@@ -186,6 +186,7 @@ private struct RemoteDesktopSessionContent: View {
     @State private var pickedPhotoItems: [PhotosPickerItem] = []
     @State private var fileImporterOpen = false
     @State private var pendingFilePasteMode = "auto"
+    @StateObject private var sharedWorkspaceState = SharedWorkspacePresentationState()
     @State private var voiceController = RemoteDesktopVoiceController()
     @State private var voiceUndoReceipt: RemoteDesktopVoiceUndoReceipt? = nil
     @State private var voiceReceiptTask: Task<Void, Never>? = nil
@@ -295,6 +296,9 @@ private struct RemoteDesktopSessionContent: View {
 
     private var connected: Bool { previewMode || store.connection == .secured }
     private var desktopSupported: Bool { previewMode || store.supportsRemoteDesktop }
+    private var supportsSharedWorkspace: Bool {
+        !previewMode && connected && store.activeConnection.supportsSharedWorkspace
+    }
     private var isConnectingOrNegotiating: Bool {
         guard !previewMode else { return false }
         if store.connection == .connecting || store.connection == .online {
@@ -326,6 +330,9 @@ private struct RemoteDesktopSessionContent: View {
                     desktop: desktop,
                     isForegroundVisible: isStageForegroundVisible,
                     fileInputMenuItems: { fileInputMenuItems() },
+                    supportsSharedWorkspace: supportsSharedWorkspace,
+                    sharedWorkspaceOpen: sharedWorkspaceState.isOpen,
+                    onOpenSharedWorkspace: { sharedWorkspaceState.openHalf() },
                     voiceActive: voiceController.isActive,
                     voiceLiveText: voiceController.liveDisplayText,
                     voiceHoldCancelArmed: voiceController.isActive && voiceController.holdIntent == .cancel,
@@ -390,6 +397,31 @@ private struct RemoteDesktopSessionContent: View {
         .orbisBottomSheet(isPresented: $settingsSheetOpen) {
             settingsSheet(palette: palette)
                 .orbisSheet([.medium, .large])
+        }
+        .orbisBottomSheet(isPresented: $sharedWorkspaceState.isOpen) {
+            if supportsSharedWorkspace {
+                SharedWorkspaceSheetView(
+                    connection: store.activeConnection,
+                    agentKind: nil,
+                    agentTitleOverride: desktop.isStageModeActive ? desktop.currentStageDisplayTitle : hostTitle,
+                    runtimeStatus: "idle",
+                    sessionCwd: store.activeConnection.botSnapshot?.projectDirs.first ?? "",
+                    sessionCwds: store.activeConnection.botSnapshot?.projectDirs ?? [],
+                    activeStageDocumentPath: desktop.isStageModeActive ? desktop.currentStageDocumentPath : nil,
+                    isStageContext: true,
+                    fullScreen: $sharedWorkspaceState.fullScreen,
+                    isDockedSplit: false,
+                    onQuickAsk: nil,
+                    onInsertReference: nil,
+                    onClose: { sharedWorkspaceState.isOpen = false }
+                )
+                .orbisSheet([.medium, .large])
+            }
+        }
+        .onChange(of: supportsSharedWorkspace) { _, ready in
+            if !ready && sharedWorkspaceState.isOpen {
+                sharedWorkspaceState.isOpen = false
+            }
         }
         .photosPicker(
             isPresented: $photoPickerOpen,
@@ -780,7 +812,13 @@ private struct RemoteDesktopSessionContent: View {
         guard !previewMode else { return }
         hudAutoHideTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(6.0))
-            guard !Task.isCancelled, inputPanel == .none, !directKeyboardActive, !voiceController.isActive, !settingsSheetOpen, !gestureGuideVisible else { return }
+            guard !Task.isCancelled,
+                  inputPanel == .none,
+                  !directKeyboardActive,
+                  !voiceController.isActive,
+                  !settingsSheetOpen,
+                  !sharedWorkspaceState.isOpen,
+                  !gestureGuideVisible else { return }
             withAnimation(motionAnimation) {
                 hudVisible = false
             }
@@ -1862,6 +1900,20 @@ private struct RemoteDesktopSessionContent: View {
                     .disabled(desktop.clipboardBusy)
                     .accessibilityIdentifier("remote-desktop-hud-clipboard")
 
+                    if supportsSharedWorkspace {
+                        hudIconButton(
+                            symbol: sharedWorkspaceState.isOpen ? "folder.fill" : "folder",
+                            label: L10n.tr("电脑工作区"),
+                            active: sharedWorkspaceState.isOpen,
+                            palette: palette,
+                            id: "remote-desktop-hud-workspace"
+                        ) {
+                            OrbisHaptics.selectionChanged()
+                            sharedWorkspaceState.openHalf()
+                            scheduleHudAutoHide()
+                        }
+                    }
+
                     hudDivider()
 
                     // Zone 3: Audio, Virtual Mic, Gesture Guide & Window Controls
@@ -2032,6 +2084,29 @@ private struct RemoteDesktopSessionContent: View {
     private func fileInputMenuItems(afterSelect: (() -> Void)? = nil) -> [OrbisMenuItem] {
         let locked = !desktop.controlEnabled || desktop.fileInputBusy
         var items: [OrbisMenuItem] = []
+        if supportsSharedWorkspace {
+            let activeDocName = desktop.isStageModeActive
+                ? stageActiveDocumentDisplayName(desktop.currentStageDocumentPath)
+                : nil
+            let workspaceTitle = if let activeDocName, !activeDocName.isEmpty {
+                "\(L10n.tr("电脑工作区")) · \(activeDocName)"
+            } else {
+                L10n.tr("电脑工作区")
+            }
+            items.append(
+                OrbisMenuItem(
+                    title: workspaceTitle,
+                    symbol: sharedWorkspaceState.isOpen ? "folder.fill" : "folder",
+                    checked: sharedWorkspaceState.isOpen,
+                    identifier: "rd-open-shared-workspace"
+                ) {
+                    OrbisHaptics.selectionChanged()
+                    afterSelect?()
+                    sharedWorkspaceState.openHalf()
+                }
+            )
+            items.append(OrbisMenuItem(title: "", isDivider: true))
+        }
         if UIImagePickerController.isSourceTypeAvailable(.camera) {
             items.append(
                 OrbisMenuItem(

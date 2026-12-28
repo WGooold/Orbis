@@ -170,6 +170,7 @@ export class StageController {
   #activePid: number | undefined;
   #activeAppName: string | undefined;
   #activeBundleId: string | undefined;
+  #activeDocumentPath: string | undefined;
   #secondaryWindowId: string | null = null;
   #secondaryPid: number | undefined;
   #secondaryAppName: string | undefined;
@@ -255,6 +256,7 @@ export class StageController {
       ...(this.#activePid !== undefined ? { activePid: this.#activePid } : {}),
       ...(this.#activeAppName !== undefined ? { activeAppName: this.#activeAppName } : {}),
       ...(this.#activeBundleId !== undefined ? { activeBundleId: this.#activeBundleId } : {}),
+      ...(this.#activeDocumentPath !== undefined ? { activeDocumentPath: this.#activeDocumentPath } : {}),
       ...(this.#secondaryWindowId !== null ? { secondaryWindowId: this.#secondaryWindowId } : {}),
       ...(this.#secondaryPid !== undefined ? { secondaryPid: this.#secondaryPid } : {}),
       ...(this.#secondaryAppName !== undefined ? { secondaryAppName: this.#secondaryAppName } : {}),
@@ -401,6 +403,7 @@ export class StageController {
       this.#activePid = result.activePid;
       this.#activeAppName = result.activeAppName;
       this.#activeBundleId = result.activeBundleId;
+      this.#activeDocumentPath = result.activeDocumentPath ?? undefined;
       this.#secondaryWindowId = result.secondaryWindowId ?? null;
       this.#secondaryPid = result.secondaryPid;
       this.#secondaryAppName = result.secondaryAppName;
@@ -757,6 +760,9 @@ export class StageController {
       if (event.shownArea !== undefined) {
         this.#shownArea = { ...event.shownArea };
       }
+      if (event.activeDocumentPath !== undefined) {
+        this.#activeDocumentPath = event.activeDocumentPath ?? undefined;
+      }
       if (event.secondaryWindowId !== undefined) {
         this.#secondaryWindowId = event.secondaryWindowId;
         this.#secondaryPid = event.secondaryWindowId === null ? undefined : event.secondaryPid;
@@ -776,6 +782,7 @@ export class StageController {
         ...(event.pid !== undefined ? { pid: event.pid } : {}),
         ...(event.appName !== undefined ? { appName: event.appName } : {}),
         ...(event.bundleId !== undefined ? { bundleId: event.bundleId } : {}),
+        ...(event.activeDocumentPath !== undefined ? { activeDocumentPath: event.activeDocumentPath } : {}),
         ...(event.shownArea !== undefined ? { shownArea: event.shownArea } : {}),
       });
       this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
@@ -797,6 +804,7 @@ export class StageController {
         this.#splitRatio = undefined;
       }
       if (event.windowId !== undefined) {
+        const prevWindowId = this.#activeWindowId;
         this.#notifyPendingWaiters({
           windowId: event.windowId,
           ...(event.pid !== undefined ? { pid: event.pid } : {}),
@@ -807,6 +815,11 @@ export class StageController {
         if (event.pid !== undefined) this.#activePid = event.pid;
         if (event.appName !== undefined) this.#activeAppName = event.appName;
         if (event.bundleId !== undefined) this.#activeBundleId = event.bundleId;
+        if (event.activeDocumentPath !== undefined) {
+          this.#activeDocumentPath = event.activeDocumentPath ?? undefined;
+        } else if (event.windowId !== prevWindowId) {
+          this.#activeDocumentPath = undefined;
+        }
         if (event.shownArea !== undefined) {
           this.#shownArea = { ...event.shownArea };
           this.#callbacks.onStageLayoutUpdated?.(owner.deviceId, owner.sessionId, this.#shownArea);
@@ -843,6 +856,11 @@ export class StageController {
         ...(event.pid !== undefined ? { pid: event.pid } : {}),
         ...(event.appName !== undefined ? { appName: event.appName } : {}),
         ...(event.bundleId !== undefined ? { bundleId: event.bundleId } : {}),
+        ...(event.activeDocumentPath !== undefined
+          ? { activeDocumentPath: event.activeDocumentPath }
+          : this.#activeDocumentPath === undefined
+            ? { activeDocumentPath: null }
+            : {}),
         ...(event.shownArea !== undefined ? { shownArea: event.shownArea } : {}),
       });
       this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
@@ -971,6 +989,7 @@ export class StageController {
         pid: res.pid ?? request.pid,
         appName: res.appName ?? request.appName,
         bundleId: res.bundleId ?? request.bundleId,
+        activeDocumentPath: res.activeDocumentPath,
         secondaryWindowId: res.secondaryWindowId,
         secondaryPid: res.secondaryPid,
         secondaryAppName: res.secondaryAppName,
@@ -1084,6 +1103,7 @@ export class StageController {
             pid: res.pid ?? existing.pid,
             appName: res.appName ?? existing.appName,
             bundleId: res.bundleId ?? existing.bundleId,
+            activeDocumentPath: res.activeDocumentPath,
             displayId: res.displayId,
             shownArea: res.shownArea,
             originalFrame: res.originalFrame ?? existing.bounds,
@@ -1137,6 +1157,7 @@ export class StageController {
           pid: launchRes.pid ?? request.pid,
           appName: launchRes.appName ?? request.appName,
           bundleId: launchRes.bundleId ?? request.bundleId,
+          activeDocumentPath: launchRes.activeDocumentPath,
           backend: launchRes.backend,
           secondaryWindowId: launchRes.secondaryWindowId,
           secondaryPid: launchRes.secondaryPid,
@@ -1210,6 +1231,7 @@ export class StageController {
         pid: focusRes.pid ?? appeared.pid,
         appName: focusRes.appName ?? appeared.appName ?? request.appName,
         bundleId: focusRes.bundleId ?? appeared.bundleId ?? request.bundleId,
+        activeDocumentPath: focusRes.activeDocumentPath,
         displayId: focusRes.displayId,
         shownArea: focusRes.shownArea,
         originalFrame: focusRes.originalFrame ?? appeared.originalFrame,
@@ -1260,6 +1282,7 @@ export class StageController {
           pid: res.pid ?? request.pid,
           appName: res.appName ?? request.appName,
           bundleId: res.bundleId ?? request.bundleId,
+          activeDocumentPath: res.activeDocumentPath,
           displayId: res.displayId,
           shownArea: res.shownArea,
           originalFrame: res.originalFrame,
@@ -1580,6 +1603,7 @@ export class StageController {
       pid?: number | undefined;
       appName?: string | undefined;
       bundleId?: string | undefined;
+      activeDocumentPath?: string | null | undefined;
       backend?: RemoteDesktopStageBackend | undefined;
       secondaryWindowId?: string | null | undefined;
       secondaryPid?: number | undefined;
@@ -1614,6 +1638,7 @@ export class StageController {
     this.#activePid = result.pid;
     this.#activeAppName = result.appName;
     this.#activeBundleId = result.bundleId;
+    this.#activeDocumentPath = result.activeDocumentPath ?? undefined;
     if (result.secondaryWindowId !== undefined) {
       this.#secondaryWindowId = result.secondaryWindowId;
       this.#secondaryPid = result.secondaryWindowId === null ? undefined : result.secondaryPid;
@@ -1695,6 +1720,7 @@ export class StageController {
             pid: res.pid ?? (next.pid > 0 ? next.pid : undefined),
             appName: res.appName ?? next.appName,
             bundleId: res.bundleId ?? next.bundleId,
+            activeDocumentPath: res.activeDocumentPath,
             secondaryWindowId: res.secondaryWindowId ?? null,
             secondaryPid: res.secondaryPid,
             secondaryAppName: res.secondaryAppName,
@@ -1720,6 +1746,7 @@ export class StageController {
     this.#activePid = undefined;
     this.#activeAppName = undefined;
     this.#activeBundleId = undefined;
+    this.#activeDocumentPath = undefined;
     this.#shownArea = undefined;
     this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
   }
@@ -1952,6 +1979,7 @@ export class StageController {
     this.#activePid = undefined;
     this.#activeAppName = undefined;
     this.#activeBundleId = undefined;
+    this.#activeDocumentPath = undefined;
     this.#secondaryWindowId = null;
     this.#secondaryPid = undefined;
     this.#secondaryAppName = undefined;

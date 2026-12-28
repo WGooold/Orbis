@@ -132,6 +132,7 @@ struct RemoteDesktopStageState: Equatable, Sendable {
     let activePid: Int?
     let activeAppName: String?
     let activeBundleId: String?
+    var activeDocumentPath: String? = nil
     let shownArea: RemoteDesktopStageRect?
     var privacyCoverActive: Bool? = nil
     var secondaryWindowId: String? = nil
@@ -268,6 +269,8 @@ struct StageEventMessage: Equatable, Sendable {
     let pid: Int?
     let appName: String?
     let bundleId: String?
+    var activeDocumentPath: String? = nil
+    var hasActiveDocumentPath: Bool = false
     let shownArea: RemoteDesktopStageRect?
     let focused: Bool?
     let caretNormRect: RemoteDesktopStageNormRect?
@@ -415,6 +418,31 @@ func buildHostDesktopStageMenuInvokeMessage(
     return msg
 }
 
+func stageActiveDocumentDisplayName(_ rawPath: String?) -> String? {
+    let trimmed = (rawPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if trimmed == "/" { return "/" }
+    let chars = Array(trimmed)
+    if (chars.count == 2 || chars.count == 3),
+       chars[0].isLetter,
+       chars[1] == ":",
+       (chars.count == 2 || chars[2] == "\\" || chars[2] == "/") {
+        return "\(String(chars[0]).uppercased()):\\"
+    }
+    var cleaned = trimmed
+    while cleaned.count > 1 && (cleaned.hasSuffix("/") || cleaned.hasSuffix("\\")) {
+        cleaned.removeLast()
+    }
+    if cleaned.isEmpty { return "/" }
+    if let lastSlash = cleaned.lastIndex(where: { $0 == "/" || $0 == "\\" }) {
+        let next = cleaned.index(after: lastSlash)
+        if next < cleaned.endIndex {
+            return String(cleaned[next...])
+        }
+    }
+    return cleaned
+}
+
 // MARK: - Wire Parsers
 
 private func stageInt(_ any: Any?) -> Int? {
@@ -478,6 +506,7 @@ func parseRemoteDesktopStageState(_ raw: [String: Any]) -> RemoteDesktopStageSta
     let activePid = stageInt(raw["activePid"]).flatMap { $0 > 0 ? $0 : nil }
     let activeAppName = raw["activeAppName"] as? String
     let activeBundleId = stageString(raw["activeBundleId"])
+    let activeDocumentPath = stageString(raw["activeDocumentPath"])
     let shownArea = (raw["shownArea"] as? [String: Any]).flatMap(parseRemoteDesktopStageRect)
     let privacyCoverActive = raw["privacyCoverActive"] as? Bool
     let secondaryWindowId = stageString(raw["secondaryWindowId"])
@@ -494,6 +523,7 @@ func parseRemoteDesktopStageState(_ raw: [String: Any]) -> RemoteDesktopStageSta
         activePid: activePid,
         activeAppName: activeAppName,
         activeBundleId: activeBundleId,
+        activeDocumentPath: activeDocumentPath,
         shownArea: shownArea,
         privacyCoverActive: privacyCoverActive,
         secondaryWindowId: secondaryWindowId,
@@ -664,6 +694,8 @@ func parseHostDesktopStageEventMessage(_ raw: [String: Any]) -> StageEventMessag
         pid: stageInt(raw["pid"]).flatMap { $0 > 0 ? $0 : nil },
         appName: raw["appName"] as? String,
         bundleId: stageString(raw["bundleId"]),
+        activeDocumentPath: stageString(raw["activeDocumentPath"]),
+        hasActiveDocumentPath: raw.keys.contains("activeDocumentPath"),
         shownArea: (raw["shownArea"] as? [String: Any]).flatMap(parseRemoteDesktopStageRect),
         focused: raw["focused"] as? Bool,
         caretNormRect: (raw["caretNormRect"] as? [String: Any]).flatMap(parseRemoteDesktopStageNormRect),
@@ -1220,6 +1252,123 @@ func resolveStageRadialFanTouchHit(
         dxPt: fingerPoint.x - clampedCenter.x,
         dyPt: fingerPoint.y - clampedCenter.y,
         isLandscape: isLandscape
+    )
+}
+
+// MARK: - Continuous 3-Detent Stage Launcher Kinematics & Cross-Stage Morphing
+
+struct StageLauncherMorphProgress: Equatable, Sendable {
+    let peekProgress: CGFloat
+    let fullProgress: CGFloat
+    let peekContentAlpha: CGFloat
+    let fullContentAlpha: CGFloat
+    let peekTranslateYFactor: CGFloat
+    let fullTranslateYFactor: CGFloat
+    let scrimAlpha: CGFloat
+
+    var showQuickPeekLayer: Bool { peekContentAlpha > 0.004 }
+    var showFullLayer: Bool { fullContentAlpha > 0.004 }
+    var fullLayerInteractive: Bool { fullProgress >= 0.52 }
+}
+
+private func stageSmoothstep01(_ x: CGFloat) -> CGFloat {
+    let t = min(1, max(0, x))
+    return t * t * (3 - 2 * t)
+}
+
+/// C¹-continuous thumb-pull -> sheet-height curve (`closed` -> `quickPeek` -> `full`) with smooth
+/// asymptotic rubber-band resistance above `fullPt` (zero slope kinks at detent thresholds).
+func mapStageBottomBarPullToHeight(
+    rawPullUpPt: CGFloat,
+    peekPt: CGFloat,
+    fullPt: CGFloat,
+    peekPullPt: CGFloat,
+    fullPullPt: CGFloat
+) -> CGFloat {
+    guard rawPullUpPt.isFinite, rawPullUpPt > 0 else { return 0 }
+    let safePeek = max(180, peekPt)
+    let safeFull = max(safePeek + 120, fullPt)
+    let u1 = max(36, peekPullPt)
+    let u2 = max(u1 + 72, fullPullPt)
+    let span = max(1, safeFull - safePeek)
+    let du = max(1, u2 - u1)
+    let s1 = max(1, safePeek / u1)
+    let s2 = max(0.4, span / du)
+    let k1 = min(s1, min(s2, (2 * s1 + s2) / 3))
+    let k2 = min(1.8 * s2, 0.65 * s2)
+
+    if rawPullUpPt <= u1 {
+        let t = min(1, max(0, rawPullUpPt / u1))
+        let m0 = u1 * max(k1, 1.28 * s1)
+        let m1 = u1 * k1
+        let h10 = t * t * t - 2 * t * t + t
+        let h01 = -2 * t * t * t + 3 * t * t
+        let h11 = t * t * t - t * t
+        return min(safePeek, max(0, h10 * m0 + h01 * safePeek + h11 * m1))
+    } else if rawPullUpPt <= u2 {
+        let t = min(1, max(0, (rawPullUpPt - u1) / du))
+        let m0 = du * k1
+        let m1 = du * k2
+        let h10 = t * t * t - 2 * t * t + t
+        let h01 = -2 * t * t * t + 3 * t * t
+        let h11 = t * t * t - t * t
+        let delta = h10 * m0 + h01 * span + h11 * m1
+        return min(safeFull, max(safePeek, safePeek + delta))
+    } else {
+        let over = rawPullUpPt - u2
+        let maxRubber = max(6, min(safeFull * 0.035, 36))
+        let slope = max(0.25, k2)
+        let stretch = maxRubber * (1 - 1 / (1 + (over * slope) / maxRubber))
+        return safeFull + stretch
+    }
+}
+
+/// Applies smooth asymptotic rubber-band resistance above `fullPt` when dragging an already-open sheet.
+func clampStageOpenSheetHeight(
+    unclampedHeightPt: CGFloat,
+    fullPt: CGFloat
+) -> CGFloat {
+    guard unclampedHeightPt.isFinite, unclampedHeightPt > 0 else { return 0 }
+    let safeFull = max(300, fullPt)
+    if unclampedHeightPt <= safeFull { return unclampedHeightPt }
+    let over = unclampedHeightPt - safeFull
+    let maxRubber = max(6, min(safeFull * 0.035, 36))
+    let stretch = maxRubber * (1 - 1 / (1 + (over * 0.45) / maxRubber))
+    return safeFull + stretch
+}
+
+/// Computes continuous, zero-pop cross-stage morphing weights between `quickPeek` and `full`
+/// directly from live sheet height `heightPt`.
+func computeStageLauncherMorphProgress(
+    heightPt: CGFloat,
+    peekPt: CGFloat,
+    fullPt: CGFloat
+) -> StageLauncherMorphProgress {
+    let safePeek = max(180, peekPt)
+    let safeFull = max(safePeek + 120, fullPt)
+    let h = heightPt.isFinite ? max(0, heightPt) : 0
+    let peekProgress = min(1, max(0, h / safePeek))
+    let span = max(1, safeFull - safePeek)
+    let fullLinear = min(1, max(0, (h - safePeek) / span))
+    let fullProgress = stageSmoothstep01(fullLinear)
+
+    let peekFadeOut = stageSmoothstep01((fullLinear - 0.14) / 0.64)
+    let peekAppear = stageSmoothstep01((peekProgress - 0.04) / 0.34)
+    let peekContentAlpha = min(1, max(0, (1 - peekFadeOut) * peekAppear))
+    let fullContentAlpha = min(1, max(0, stageSmoothstep01((fullLinear - 0.14) / 0.64)))
+
+    let peekTranslateYFactor = -fullProgress
+    let fullTranslateYFactor = 1 - fullProgress
+    let scrimAlpha = min(0.42, max(0, 0.28 * peekProgress + 0.14 * fullProgress))
+
+    return StageLauncherMorphProgress(
+        peekProgress: peekProgress,
+        fullProgress: fullProgress,
+        peekContentAlpha: peekContentAlpha,
+        fullContentAlpha: fullContentAlpha,
+        peekTranslateYFactor: peekTranslateYFactor,
+        fullTranslateYFactor: fullTranslateYFactor,
+        scrimAlpha: scrimAlpha
     )
 }
 

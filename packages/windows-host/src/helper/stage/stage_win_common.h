@@ -156,6 +156,7 @@ struct StageEventPayload {
     uint32_t pid = 0;
     std::string appName;
     std::string bundleId;
+    std::optional<std::string> activeDocumentPath; // empty string => explicitly null
     std::optional<std::string> secondaryWindowId; // empty string => explicitly null
     uint32_t secondaryPid = 0;
     std::string secondaryAppName;
@@ -188,6 +189,7 @@ struct StageConfigureResponse {
     uint32_t activePid = 0;
     std::string activeAppName;
     std::string activeBundleId;
+    std::string activeDocumentPath;
     std::optional<std::string> secondaryWindowId; // empty => null
     uint32_t secondaryPid = 0;
     std::string secondaryAppName;
@@ -225,6 +227,7 @@ struct StageWindowActionResponse {
     uint32_t pid = 0;
     std::string appName;
     std::string bundleId;
+    std::string activeDocumentPath;
     std::string backend;
     std::optional<std::string> secondaryWindowId;
     uint32_t secondaryPid = 0;

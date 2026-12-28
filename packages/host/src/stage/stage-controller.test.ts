@@ -1984,4 +1984,71 @@ describe("RemoteDesktopManager Stage bridge", () => {
 
     await rm(tmpDir, { recursive: true, force: true });
   });
+
+  it("propagates activeDocumentPath on configure, updates it live on layout/focus events, and clears it on non-document window focus", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-stage-doc-path-"));
+    const helper = new MockStageHelper();
+    const origConfigure = helper.stageConfigure.bind(helper);
+    helper.stageConfigure = async (params) => {
+      const res = await origConfigure(params);
+      if (res.mode === "stage") {
+        return {
+          ...res,
+          activeDocumentPath: "/Users/alice/Downloads/spec.pdf",
+        };
+      }
+      return res;
+    };
+
+    const events: HostDesktopStageEventMessage[] = [];
+    const ctrl = new StageController({
+      helper,
+      ledgerPath: join(tmpDir, "stage-ledger.json"),
+      callbacks: {
+        sendStageEvent: (_deviceId, ev) => events.push(ev),
+        sendDesktopState: () => {},
+      },
+    });
+    ctrl.setHelperCapabilities(["stage_core"]);
+
+    const sessId = "orbis-desktop:doc-path-sess-1";
+    const configured = await ctrl.configureStage({
+      deviceId: "dev-1",
+      sessionId: sessId,
+      stageMode: "stage",
+      viewportPoints: { width: 393, height: 852, scale: 3 },
+    });
+    expect(configured.state.activeDocumentPath).toBe("/Users/alice/Downloads/spec.pdf");
+
+    // Same window switches open document/folder -> layout_updated updates activeDocumentPath
+    ctrl.handleHelperStageEvent({
+      eventKind: "layout_updated",
+      windowId: configured.state.activeWindowId ?? "win-101",
+      activeDocumentPath: "/Users/alice/Desktop/notes.md",
+    });
+    expect(ctrl.getStageStateForSession("dev-1", sessId).activeDocumentPath).toBe(
+      "/Users/alice/Desktop/notes.md",
+    );
+    expect(events.at(-1)).toMatchObject({
+      eventKind: "layout_updated",
+      activeDocumentPath: "/Users/alice/Desktop/notes.md",
+    });
+
+    // Switching to another window with no document clears activeDocumentPath and notifies client with null
+    ctrl.handleHelperStageEvent({
+      eventKind: "focus_changed",
+      windowId: "win-settings-999",
+      pid: 4040,
+      appName: "System Settings",
+      bundleId: "com.apple.systempreferences",
+    });
+    expect(ctrl.getStageStateForSession("dev-1", sessId).activeDocumentPath).toBeUndefined();
+    expect(events.at(-1)).toMatchObject({
+      eventKind: "focus_changed",
+      windowId: "win-settings-999",
+      activeDocumentPath: null,
+    });
+
+    await rm(tmpDir, { recursive: true, force: true });
+  });
 });

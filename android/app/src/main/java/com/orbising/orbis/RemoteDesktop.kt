@@ -4961,6 +4961,9 @@ internal data class RemoteDesktopUiState(
             ?: activeStageBundleId
             ?: activeStageAppName
 
+    val activeStageDocumentPath: String?
+        get() = hostState?.stage?.activeDocumentPath?.trim()?.takeIf { it.isNotEmpty() }
+
     val activeStageIconBase64: String?
         get() {
             stageSwitchingTarget?.iconPngBase64?.let { return it }
@@ -8520,8 +8523,17 @@ internal class RemoteDesktopController(
                             }
                             val prevHost = current.hostState
                             val prevStage = prevHost?.stage
-                            val nextHost = if (isSecondaryClosed && prevHost != null && prevStage != null) {
-                                prevHost.copy(
+                            val nextHost = when {
+                                isActiveClosed && prevHost != null && prevStage != null -> prevHost.copy(
+                                    stage = prevStage.copy(
+                                        activeWindowId = null,
+                                        activePid = null,
+                                        activeAppName = null,
+                                        activeBundleId = null,
+                                        activeDocumentPath = null,
+                                    ),
+                                )
+                                isSecondaryClosed && prevHost != null && prevStage != null -> prevHost.copy(
                                     stage = prevStage.copy(
                                         secondaryWindowId = null,
                                         secondaryPid = null,
@@ -8529,8 +8541,7 @@ internal class RemoteDesktopController(
                                         splitRatio = null,
                                     ),
                                 )
-                            } else {
-                                prevHost
+                                else -> prevHost
                             }
                             current.copy(
                                 hostState = nextHost,
@@ -8557,12 +8568,18 @@ internal class RemoteDesktopController(
                         mutableUi.update { current ->
                             val prevHost = current.hostState
                             val prevStage = prevHost?.stage
+                            val nextDocPath = when {
+                                ev.hasActiveDocumentPath -> ev.activeDocumentPath
+                                ev.windowId != null && ev.windowId != prevStage?.activeWindowId -> null
+                                else -> prevStage?.activeDocumentPath
+                            }
                             val nextStage = if (prevStage != null) {
                                 prevStage.copy(
                                     activeWindowId = ev.windowId ?: prevStage.activeWindowId,
                                     activePid = ev.pid ?: prevStage.activePid,
                                     activeAppName = ev.appName ?: prevStage.activeAppName,
                                     activeBundleId = ev.bundleId ?: prevStage.activeBundleId,
+                                    activeDocumentPath = nextDocPath,
                                     shownArea = ev.shownArea ?: prevStage.shownArea,
                                 )
                             } else {
@@ -8577,6 +8594,7 @@ internal class RemoteDesktopController(
                                     activePid = ev.pid,
                                     activeAppName = ev.appName,
                                     activeBundleId = ev.bundleId,
+                                    activeDocumentPath = nextDocPath,
                                     shownArea = ev.shownArea,
                                 )
                             }
@@ -8607,13 +8625,27 @@ internal class RemoteDesktopController(
                         }
                     }
                     StageEventKind.LayoutUpdated -> {
-                        val area = ev.shownArea ?: return true
+                        val area = ev.shownArea
+                        if (area == null && !ev.hasActiveDocumentPath) return true
                         mutableUi.update { current ->
                             val prevHost = current.hostState ?: return@update current
                             val prevStage = prevHost.stage ?: return@update current
-                            current.copy(hostState = prevHost.copy(stage = prevStage.copy(shownArea = area)))
+                            current.copy(
+                                hostState = prevHost.copy(
+                                    stage = prevStage.copy(
+                                        shownArea = area ?: prevStage.shownArea,
+                                        activeDocumentPath = if (ev.hasActiveDocumentPath) {
+                                            ev.activeDocumentPath
+                                        } else {
+                                            prevStage.activeDocumentPath
+                                        },
+                                    ),
+                                ),
+                            )
                         }
-                        tryScheduleStageRevealOnMatchingFrame()
+                        if (area != null) {
+                            tryScheduleStageRevealOnMatchingFrame()
+                        }
                     }
                     StageEventKind.TextFocus -> {
                         mutableUi.update { current ->

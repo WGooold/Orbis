@@ -386,6 +386,7 @@ export interface DesktopHelperStageEvent {
   pid?: number;
   appName?: string;
   bundleId?: string;
+  activeDocumentPath?: string | null;
   secondaryWindowId?: string | null;
   secondaryPid?: number;
   secondaryAppName?: string;
@@ -419,6 +420,7 @@ export interface DesktopHelperStageConfigureResult {
   activePid?: number;
   activeAppName?: string;
   activeBundleId?: string;
+  activeDocumentPath?: string | null;
   secondaryWindowId?: string | null;
   secondaryPid?: number;
   secondaryAppName?: string;
@@ -471,6 +473,7 @@ export interface DesktopHelperStageWindowActionResult {
   pid?: number;
   appName?: string;
   bundleId?: string;
+  activeDocumentPath?: string | null;
   backend?: RemoteDesktopStageBackend;
   secondaryWindowId?: string | null;
   secondaryPid?: number;
@@ -953,6 +956,13 @@ function parseStageRestoredWindowIds(raw: unknown): string[] | undefined {
   return ids.length > 0 ? ids : undefined;
 }
 
+function parseStageDocumentPath(raw: unknown): string | null | undefined {
+  if (raw === null) return null;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 4096) : null;
+}
+
 function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent | undefined {
   let eventKind: DesktopHelperStageEventKind;
   if (raw.eventKind === "recalled_to_desktop") {
@@ -966,6 +976,7 @@ function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent 
   const pid = parseStagePid(raw.pid);
   const appName = typeof raw.appName === "string" ? raw.appName.slice(0, 256) : undefined;
   const bundleId = typeof raw.bundleId === "string" && raw.bundleId.length > 0 ? raw.bundleId.slice(0, 256) : undefined;
+  const activeDocumentPath = parseStageDocumentPath(raw.activeDocumentPath);
   const secondaryWindowId =
     raw.secondaryWindowId === null
       ? null
@@ -991,6 +1002,7 @@ function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent 
     ...(pid !== undefined ? { pid } : {}),
     ...(appName !== undefined ? { appName } : {}),
     ...(bundleId !== undefined ? { bundleId } : {}),
+    ...(activeDocumentPath !== undefined ? { activeDocumentPath } : {}),
     ...(secondaryWindowId !== undefined ? { secondaryWindowId } : {}),
     ...(secondaryPid !== undefined ? { secondaryPid } : {}),
     ...(secondaryAppName !== undefined ? { secondaryAppName } : {}),
@@ -1589,6 +1601,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const activeBundleId = typeof obj.activeBundleId === "string" && obj.activeBundleId.length > 0
       ? obj.activeBundleId.slice(0, 256)
       : undefined;
+    const activeDocumentPath = parseStageDocumentPath(obj.activeDocumentPath);
     const secondaryWindowId =
       obj.secondaryWindowId === null
         ? null
@@ -1629,6 +1642,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(activePid !== undefined ? { activePid } : {}),
       ...(activeAppName !== undefined ? { activeAppName } : {}),
       ...(activeBundleId !== undefined ? { activeBundleId } : {}),
+      ...(activeDocumentPath !== undefined ? { activeDocumentPath } : {}),
       ...(secondaryWindowId !== undefined ? { secondaryWindowId } : {}),
       ...(secondaryPid !== undefined ? { secondaryPid } : {}),
       ...(secondaryAppName !== undefined ? { secondaryAppName } : {}),
@@ -1701,6 +1715,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
         ? obj.activeBundleId
         : undefined;
     const bundleId = rawBundleId !== undefined ? rawBundleId.slice(0, 256) : undefined;
+    const activeDocumentPath = parseStageDocumentPath(obj.activeDocumentPath);
     const displayId = typeof obj.displayId === "string" && obj.displayId.length > 0 ? obj.displayId : undefined;
     const backend: RemoteDesktopStageBackend | undefined =
       obj.backend === "cg_virtual_display"
@@ -1738,6 +1753,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(pid !== undefined ? { pid } : {}),
       ...(appName !== undefined ? { appName } : {}),
       ...(bundleId !== undefined ? { bundleId } : {}),
+      ...(activeDocumentPath !== undefined ? { activeDocumentPath } : {}),
       ...(backend !== undefined ? { backend } : {}),
       ...(secondaryWindowId !== undefined ? { secondaryWindowId } : {}),
       ...(secondaryPid !== undefined ? { secondaryPid } : {}),

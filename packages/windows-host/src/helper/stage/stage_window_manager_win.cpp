@@ -311,6 +311,146 @@ std::wstring readWindowTitleNonBlocking(HWND hwnd) {
     return {};
 }
 
+std::wstring trimWinSpacesAndQuotes(std::wstring s) {
+    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t' || s.front() == L'"' || s.front() == L'\'')) {
+        s.erase(s.begin());
+    }
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' || s.back() == L'"' || s.back() == L'\'')) {
+        s.pop_back();
+    }
+    return s;
+}
+
+std::string normalizeExistingWinPathCandidate(const std::wstring& raw) {
+    std::wstring cand = trimWinSpacesAndQuotes(raw);
+    if (cand.size() < 2 || cand.size() > 2048) return {};
+    if (cand[0] == L'~' && (cand.size() == 1 || cand[1] == L'\\' || cand[1] == L'/')) {
+        wchar_t profile[MAX_PATH]{};
+        const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            cand = std::wstring(profile, n) + cand.substr(1);
+        }
+    }
+    const bool isDrivePath =
+        cand.size() >= 3 &&
+        ((cand[0] >= L'A' && cand[0] <= L'Z') || (cand[0] >= L'a' && cand[0] <= L'z')) &&
+        cand[1] == L':' &&
+        (cand[2] == L'\\' || cand[2] == L'/');
+    const bool isUncPath = cand.size() >= 5 && cand[0] == L'\\' && cand[1] == L'\\';
+    if (!isDrivePath && !isUncPath) return {};
+    for (auto& ch : cand) {
+        if (ch == L'/') ch = L'\\';
+    }
+    if (GetFileAttributesW(cand.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return {};
+    }
+    return stageWideToUtf8(cand);
+}
+
+std::string extractExistingWinPathFromText(const std::wstring& text) {
+    if (text.empty()) return {};
+    if (auto direct = normalizeExistingWinPathCandidate(text); !direct.empty()) {
+        return direct;
+    }
+    for (size_t i = 0; i + 2 < text.size(); ++i) {
+        const wchar_t c0 = text[i];
+        if (((c0 >= L'A' && c0 <= L'Z') || (c0 >= L'a' && c0 <= L'z')) &&
+            text[i + 1] == L':' &&
+            (text[i + 2] == L'\\' || text[i + 2] == L'/')) {
+            std::wstring tail = text.substr(i);
+            const wchar_t* seps[] = {L" - ", L" \u2014 ", L" \u2013 ", L" \u2022 ", L" | ", L" (", L" ["};
+            for (const wchar_t* sep : seps) {
+                const size_t pos = tail.find(sep);
+                if (pos != std::wstring::npos) {
+                    if (auto hit = normalizeExistingWinPathCandidate(tail.substr(0, pos)); !hit.empty()) {
+                        return hit;
+                    }
+                }
+            }
+            if (auto hit = normalizeExistingWinPathCandidate(tail); !hit.empty()) {
+                return hit;
+            }
+        }
+    }
+    return {};
+}
+
+std::string resolveWindowDocumentPathWin(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return {};
+    const std::wstring title = readWindowTitleNonBlocking(hwnd);
+    if (auto fromTitle = extractExistingWinPathFromText(title); !fromTitle.empty()) {
+        return fromTitle;
+    }
+
+    wchar_t cls[64]{};
+    GetClassNameW(hwnd, cls, 63);
+    const bool isExplorer =
+        _wcsicmp(cls, L"CabinetWClass") == 0 || _wcsicmp(cls, L"ExploreWClass") == 0;
+    if (!isExplorer) {
+        return {};
+    }
+
+    std::string toolbarPath;
+    EnumChildWindows(
+        hwnd,
+        [](HWND child, LPARAM lp) -> BOOL {
+            wchar_t ccls[64]{};
+            if (GetClassNameW(child, ccls, 63) <= 0) return TRUE;
+            if (_wcsicmp(ccls, L"ToolbarWindow32") != 0 && _wcsicmp(ccls, L"Edit") != 0) {
+                return TRUE;
+            }
+            const std::wstring txt = readWindowTitleNonBlocking(child);
+            if (txt.empty()) return TRUE;
+            std::string hit = extractExistingWinPathFromText(txt);
+            if (!hit.empty()) {
+                *reinterpret_cast<std::string*>(lp) = std::move(hit);
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&toolbarPath));
+    if (!toolbarPath.empty()) {
+        return toolbarPath;
+    }
+
+    std::wstring cleanTitle = trimWinSpacesAndQuotes(title);
+    const size_t suffixPos = cleanTitle.find(L" - ");
+    if (suffixPos != std::wstring::npos) {
+        cleanTitle = trimWinSpacesAndQuotes(cleanTitle.substr(0, suffixPos));
+    }
+    wchar_t profile[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+    if (n > 0 && n < MAX_PATH && !cleanTitle.empty()) {
+        const std::wstring base(profile, n);
+        struct KnownEntry {
+            const wchar_t* label;
+            const wchar_t* rel;
+        };
+        static constexpr KnownEntry kKnown[] = {
+            {L"Downloads", L"\\Downloads"},
+            {L"\u4e0b\u8f7d", L"\\Downloads"},
+            {L"Desktop", L"\\Desktop"},
+            {L"\u684c\u9762", L"\\Desktop"},
+            {L"Documents", L"\\Documents"},
+            {L"\u6587\u6863", L"\\Documents"},
+            {L"Pictures", L"\\Pictures"},
+            {L"\u56fe\u7247", L"\\Pictures"},
+            {L"Videos", L"\\Videos"},
+            {L"\u89c6\u9891", L"\\Videos"},
+            {L"Music", L"\\Music"},
+            {L"\u97f3\u4e50", L"\\Music"},
+        };
+        for (const auto& entry : kKnown) {
+            if (_wcsicmp(cleanTitle.c_str(), entry.label) == 0) {
+                if (auto hit = normalizeExistingWinPathCandidate(base + entry.rel); !hit.empty()) {
+                    return hit;
+                }
+            }
+        }
+    }
+    return {};
+}
+
 void unlockForegroundAndActivate(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd) || IsHungAppWindow(hwnd)) {
         return;
@@ -2795,6 +2935,7 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
         resp.refreshRate = st.display.refreshHz;
         resp.shownArea = st.physShownArea;
     }
+    resp.activeDocumentPath = resolveWindowDocumentPathWin(sync.primaryHwnd);
     resp.nativeTouch = StageInputManagerWin::instance().isNativeTouchAvailable();
     resp.privacyCoverActive = liveCoverActive;
     resp.restoredWindowIds = restoredIds;
@@ -3390,6 +3531,7 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         resp.displayId = st.display.displayId;
         resp.shownArea = st.physShownArea;
     }
+    resp.activeDocumentPath = resolveWindowDocumentPathWin(target);
     resp.nativeTouch = StageInputManagerWin::instance().isNativeTouchAvailable();
     resp.originalFrame = savedRec.rawRect;
     resp.wasMinimized = savedRec.wasMinimized;
@@ -3456,6 +3598,7 @@ void restoreModalParentAsPrimaryUnderLifecycleLock(
     }
 
     runLayoutAndPrepareSyncUnderLifecycleLock(outSync);
+    const std::string restoredDocPath = resolveWindowDocumentPathWin(parent.hwnd);
     {
         std::lock_guard<std::mutex> lock(st.mu);
         outEv.eventKind = "focus_changed";
@@ -3463,6 +3606,7 @@ void restoreModalParentAsPrimaryUnderLifecycleLock(
         outEv.pid = st.primaryPid;
         outEv.appName = st.primaryAppName;
         outEv.bundleId = st.primaryBundleId;
+        outEv.activeDocumentPath = restoredDocPath;
         outEv.shownArea = st.physShownArea;
     }
 }
@@ -4209,6 +4353,7 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
 
     const auto restoredIds = restoreEvictedWindowsNow(evicted, candHwnd);
     runLayoutAndPrepareSyncUnderLifecycleLock(sync);
+    const std::string adoptedDocPath = resolveWindowDocumentPathWin(candHwnd);
 
     {
         std::lock_guard<std::mutex> lock(st.mu);
@@ -4217,6 +4362,7 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
         ev.pid = st.primaryPid;
         ev.appName = st.primaryAppName;
         ev.bundleId = st.primaryBundleId;
+        ev.activeDocumentPath = adoptedDocPath;
         if (!st.secondaryHwnd) {
             ev.secondaryWindowId = std::string{};
         }

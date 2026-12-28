@@ -8601,6 +8601,10 @@ public:
             if (ev.pid > 0) obj["pid"] = static_cast<int64_t>(ev.pid);
             if (!ev.appName.empty()) obj["appName"] = ev.appName;
             if (!ev.bundleId.empty()) obj["bundleId"] = ev.bundleId;
+            if (ev.activeDocumentPath.has_value()) {
+                if (ev.activeDocumentPath->empty()) obj["activeDocumentPath"] = JsonValue(nullptr);
+                else obj["activeDocumentPath"] = *ev.activeDocumentPath;
+            }
             if (ev.secondaryWindowId.has_value()) {
                 if (ev.secondaryWindowId->empty()) obj["secondaryWindowId"] = JsonValue(nullptr);
                 else obj["secondaryWindowId"] = *ev.secondaryWindowId;
@@ -8980,6 +8984,7 @@ private:
         if (out.activePid > 0) res["activePid"] = static_cast<int64_t>(out.activePid);
         if (!out.activeAppName.empty()) res["activeAppName"] = out.activeAppName;
         if (!out.activeBundleId.empty()) res["activeBundleId"] = out.activeBundleId;
+        if (!out.activeDocumentPath.empty()) res["activeDocumentPath"] = out.activeDocumentPath;
         if (out.secondaryWindowId.has_value()) {
             if (out.secondaryWindowId->empty()) res["secondaryWindowId"] = JsonValue(nullptr);
             else res["secondaryWindowId"] = *out.secondaryWindowId;
@@ -9038,6 +9043,7 @@ private:
         if (out.pid > 0) res["pid"] = static_cast<int64_t>(out.pid);
         if (!out.appName.empty()) res["appName"] = out.appName;
         if (!out.bundleId.empty()) res["bundleId"] = out.bundleId;
+        if (!out.activeDocumentPath.empty()) res["activeDocumentPath"] = out.activeDocumentPath;
         if (!out.backend.empty()) res["backend"] = out.backend;
         if (out.secondaryWindowId.has_value()) {
             if (out.secondaryWindowId->empty()) res["secondaryWindowId"] = JsonValue(nullptr);

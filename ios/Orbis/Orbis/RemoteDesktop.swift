@@ -5814,6 +5814,14 @@ final class RemoteDesktopController: ObservableObject {
         stageSwitchingTarget?.bundleId ?? stageState?.activeBundleId ?? activeStageWindow?.bundleId
     }
 
+    var currentStageDocumentPath: String? {
+        guard let path = stageState?.activeDocumentPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty else {
+            return nil
+        }
+        return path
+    }
+
     var currentStageAppId: String? {
         if let id = stageSwitchingTarget?.appId, !id.isEmpty { return id }
         if let bid = currentStageBundleId, !bid.isEmpty { return bid }
@@ -8245,6 +8253,7 @@ final class RemoteDesktopController: ObservableObject {
                 activePid: existing.activePid,
                 activeAppName: existing.activeAppName,
                 activeBundleId: existing.activeBundleId,
+                activeDocumentPath: mode == .stage ? existing.activeDocumentPath : nil,
                 shownArea: existing.shownArea,
                 privacyCoverActive: existing.privacyCoverActive,
                 secondaryWindowId: mode == .stage ? next.secondaryWindowId : nil,
@@ -8969,6 +8978,11 @@ final class RemoteDesktopController: ObservableObject {
                 stageMenuSearchItems = []
                 cachedStageMenuPid = newPid
             }
+            let nextDocPath: String? = {
+                if event.hasActiveDocumentPath { return event.activeDocumentPath }
+                if let wid = event.windowId, wid != prev?.activeWindowId { return nil }
+                return prev?.activeDocumentPath
+            }()
             stageState = RemoteDesktopStageState(
                 mode: prev?.mode ?? .stage,
                 backend: prev?.backend ?? defaultStageVirtualBackend,
@@ -8976,6 +8990,7 @@ final class RemoteDesktopController: ObservableObject {
                 activePid: event.pid ?? prev?.activePid,
                 activeAppName: event.appName ?? prev?.activeAppName,
                 activeBundleId: event.bundleId ?? prev?.activeBundleId,
+                activeDocumentPath: nextDocPath,
                 shownArea: event.shownArea ?? prev?.shownArea,
                 privacyCoverActive: prev?.privacyCoverActive,
                 secondaryWindowId: prev?.secondaryWindowId,
@@ -8995,7 +9010,7 @@ final class RemoteDesktopController: ObservableObject {
                 appName: event.appName
             )
         case .layoutUpdated:
-            if let area = event.shownArea {
+            if event.shownArea != nil || event.hasActiveDocumentPath {
                 let prev = stageState
                 stageState = RemoteDesktopStageState(
                     mode: prev?.mode ?? .stage,
@@ -9004,7 +9019,8 @@ final class RemoteDesktopController: ObservableObject {
                     activePid: event.pid ?? prev?.activePid,
                     activeAppName: event.appName ?? prev?.activeAppName,
                     activeBundleId: event.bundleId ?? prev?.activeBundleId,
-                    shownArea: area,
+                    activeDocumentPath: event.hasActiveDocumentPath ? event.activeDocumentPath : prev?.activeDocumentPath,
+                    shownArea: event.shownArea ?? prev?.shownArea,
                     privacyCoverActive: prev?.privacyCoverActive,
                     secondaryWindowId: prev?.secondaryWindowId,
                     secondaryPid: prev?.secondaryPid,
@@ -9014,7 +9030,9 @@ final class RemoteDesktopController: ObservableObject {
                     refreshRate: prev?.refreshRate,
                     nativeTouch: prev?.nativeTouch
                 )
-                tryScheduleStageRevealOnMatchingFrame()
+                if event.shownArea != nil {
+                    tryScheduleStageRevealOnMatchingFrame()
+                }
             }
         case .textFocus:
             stageTextFocus = StageTextFocusState(
@@ -9033,6 +9051,7 @@ final class RemoteDesktopController: ObservableObject {
                     activePid: prev.activePid,
                     activeAppName: prev.activeAppName,
                     activeBundleId: prev.activeBundleId,
+                    activeDocumentPath: prev.activeDocumentPath,
                     shownArea: prev.shownArea,
                     privacyCoverActive: active
                 )

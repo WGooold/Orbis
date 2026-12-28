@@ -1,5 +1,7 @@
 package com.orbising.orbis
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -992,6 +994,7 @@ private data class WorkspaceQuickPill(
     val icon: ImageVector,
     val path: String,
     val isFavorite: Boolean = false,
+    val isLocateTarget: Boolean = false,
 )
 
 private fun quickRootIcon(kind: String): ImageVector = when (kind) {
@@ -1012,6 +1015,8 @@ internal fun SharedWorkspaceSheetContent(
     parentPath: String? = null,
     sessionCwd: String = "",
     sessionCwds: List<String> = emptyList(),
+    activeStageDocumentPath: String? = null,
+    isStageContext: Boolean = false,
     botRuntimeId: String? = null,
     botFolderTarget: BotFolderTarget? = null,
     botFolderSave: BotFolderSave? = null,
@@ -1060,8 +1065,8 @@ internal fun SharedWorkspaceSheetContent(
     onRenameEntry: (String, String) -> Unit = { _, _ -> },
     onClearHighlight: () -> Unit = {},
     onClosePreview: () -> Unit,
-    onQuickAsk: (String) -> Unit,
-    onInsertReference: (String) -> Unit = {},
+    onQuickAsk: ((String) -> Unit)? = null,
+    onInsertReference: ((String) -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -1092,6 +1097,7 @@ internal fun SharedWorkspaceSheetContent(
     var pathJumpEditing by remember { mutableStateOf(false) }
     var pathJumpDraft by remember { mutableStateOf("") }
     var uploadMenuOpen by remember { mutableStateOf(false) }
+    var moreMenuOpen by remember { mutableStateOf(false) }
     var renamingPath by remember { mutableStateOf<String?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var multiSelecting by remember { mutableStateOf(false) }
@@ -1236,8 +1242,14 @@ internal fun SharedWorkspaceSheetContent(
         }
     }
 
-    val quickPills = remember(sessionCwd, sessionCwds, roots, favoritePaths) {
-        workspaceQuickPills(sessionCwd, sessionCwds, roots, favoritePaths)
+    fun copyHostPathToClipboard(path: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("path", path))
+        showToast(L10n.tr("已复制路径"))
+    }
+
+    val quickPills = remember(activeStageDocumentPath, sessionCwd, sessionCwds, roots, favoritePaths) {
+        workspaceQuickPills(activeStageDocumentPath, sessionCwd, sessionCwds, roots, favoritePaths)
     }
 
     LaunchedEffect(toastNonce) {
@@ -1259,7 +1271,12 @@ internal fun SharedWorkspaceSheetContent(
             onRefreshRoots()
         }
         if (currentPath.isEmpty()) {
-            onListDirectory(sessionCwd.trim())
+            val stageDoc = activeStageDocumentPath?.trim().orEmpty()
+            if (isStageContext && stageDoc.isNotEmpty()) {
+                onLocatePath(stageDoc, false)
+            } else {
+                onListDirectory(sessionCwd.trim())
+            }
         }
     }
 
@@ -1520,8 +1537,10 @@ internal fun SharedWorkspaceSheetContent(
                 },
                 onDownloadFile = onDownloadFile,
                 onCancelDownload = onCancelDownload,
+                isStageContext = isStageContext,
                 onInsertReference = onInsertReference,
                 onQuickAsk = onQuickAsk,
+                onCopyHostPath = ::copyHostPathToClipboard,
                 showToast = ::showToast,
                 closeAction = {
                     previewHistoryStack = emptyList()
@@ -1582,6 +1601,9 @@ internal fun SharedWorkspaceSheetContent(
                             Text(
                                 L10n.tr("工作区"),
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             if (loading && entries.isNotEmpty()) {
                                 CircularProgressIndicator(
@@ -1592,62 +1614,12 @@ internal fun SharedWorkspaceSheetContent(
                             }
                         }
 
-                        if (hasSelectableFiles) {
-                            NeumorphIconButton(
-                                onClick = {
-                                    multiSelecting = true
-                                    selectedPaths = emptySet()
-                                },
-                                icon = Icons.Rounded.Checklist,
-                                contentDescription = L10n.tr("多选"),
-                                compact = true,
-                            )
-                        }
-
-                        if (canWriteCurrentDirectory) {
-                            val starTint by animateColorAsState(
-                                targetValue = if (isCurrentPathFavorited) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                                animationSpec = tween(220),
-                                label = "sw-star-tint",
-                            )
-                            Box(
-                                modifier = Modifier.graphicsLayer {
-                                    scaleX = starScale.value
-                                    scaleY = starScale.value
-                                    rotationZ = starRotation.value
-                                },
-                            ) {
-                                NeumorphIconButton(
-                                    onClick = { toggleFavorite(currentPath) },
-                                    icon = if (isCurrentPathFavorited) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                    contentDescription = if (isCurrentPathFavorited) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录"),
-                                    tint = starTint,
-                                    compact = true,
-                                )
-                            }
-                        }
-
-                        NeumorphIconButton(
-                            onClick = {
-                                if (pathJumpEditing) {
-                                    closePathJump()
-                                } else {
-                                    pathJumpDraft = if (currentPath == SHARED_WORKSPACE_DRIVES_PATH) "" else currentPath
-                                    pathJumpEditing = true
-                                }
-                            },
-                            icon = OrbisSymbols.Edit,
-                            contentDescription = L10n.tr("输入路径跳转"),
-                            tint = if (pathJumpEditing) accent else null,
-                            compact = true,
-                        )
-
-                        if (canWriteCurrentDirectory) {
+                        if (canWriteCurrentDirectory && botRuntimeId == null) {
                             Box {
                                 NeumorphIconButton(
                                     onClick = { uploadMenuOpen = true },
-                                    icon = if (botRuntimeId == null) Icons.Rounded.Upload else OrbisSymbols.MoreHoriz,
-                                    contentDescription = if (botRuntimeId == null) L10n.tr("上传到当前目录") else L10n.tr("目录操作"),
+                                    icon = Icons.Rounded.Upload,
+                                    contentDescription = L10n.tr("上传到当前目录"),
                                     tint = accent,
                                     enabled = !mutating,
                                     compact = true,
@@ -1673,6 +1645,83 @@ internal fun SharedWorkspaceSheetContent(
                                         text = { Text(L10n.tr("上传文件")) },
                                         onClick = {
                                             uploadMenuOpen = false
+                                            fileUploadLauncher.launch(arrayOf("*/*"))
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        Box {
+                            val hasHighlight = pathJumpEditing || isCurrentPathFavorited
+                            NeumorphIconButton(
+                                onClick = { moreMenuOpen = true },
+                                icon = OrbisSymbols.MoreHoriz,
+                                contentDescription = L10n.tr("更多"),
+                                tint = if (hasHighlight) accent else null,
+                                compact = true,
+                            )
+                            NeumorphMenu(
+                                expanded = moreMenuOpen,
+                                onDismissRequest = { moreMenuOpen = false },
+                            ) {
+                                if (hasSelectableFiles) {
+                                    NeumorphMenuItem(
+                                        text = { Text(L10n.tr("多选")) },
+                                        onClick = {
+                                            moreMenuOpen = false
+                                            multiSelecting = true
+                                            selectedPaths = emptySet()
+                                        },
+                                    )
+                                }
+                                if (canWriteCurrentDirectory) {
+                                    NeumorphMenuItem(
+                                        text = {
+                                            Text(
+                                                if (isCurrentPathFavorited) {
+                                                    L10n.tr("取消常用目录")
+                                                } else {
+                                                    L10n.tr("收藏当前目录")
+                                                },
+                                            )
+                                        },
+                                        onClick = {
+                                            moreMenuOpen = false
+                                            toggleFavorite(currentPath)
+                                        },
+                                    )
+                                }
+                                NeumorphMenuItem(
+                                    text = { Text(L10n.tr("输入路径跳转")) },
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        if (pathJumpEditing) {
+                                            closePathJump()
+                                        } else {
+                                            pathJumpDraft = if (currentPath == SHARED_WORKSPACE_DRIVES_PATH) "" else currentPath
+                                            pathJumpEditing = true
+                                        }
+                                    },
+                                )
+                                if (canWriteCurrentDirectory && botRuntimeId != null) {
+                                    BotFolderMenuItem(botFolderTarget, currentPath) {
+                                        moreMenuOpen = false
+                                        folderToAdd = it
+                                    }
+                                    NeumorphMenuItem(
+                                        text = { Text(L10n.tr("上传照片")) },
+                                        onClick = {
+                                            moreMenuOpen = false
+                                            photoUploadLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                            )
+                                        },
+                                    )
+                                    NeumorphMenuItem(
+                                        text = { Text(L10n.tr("上传文件")) },
+                                        onClick = {
+                                            moreMenuOpen = false
                                             fileUploadLauncher.launch(arrayOf("*/*"))
                                         },
                                     )
@@ -1736,7 +1785,10 @@ internal fun SharedWorkspaceSheetContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         items(quickPills, key = { it.id }) { pill ->
-                            val selected = currentPath.isNotEmpty() && currentPath == pill.path
+                            val selected = currentPath.isNotEmpty() && (
+                                currentPath == pill.path ||
+                                    (pill.isLocateTarget && highlightedPath == pill.path)
+                                )
                             val isNewlyPinned = pill.isFavorite && recentlyFavoritedPath == pill.path
                             val pillScale by animateFloatAsState(
                                 targetValue = if (animateFavorite && isNewlyPinned) 1.015f else 1f,
@@ -1778,7 +1830,11 @@ internal fun SharedWorkspaceSheetContent(
                                     previewHistoryStack = emptyList()
                                     onClearHighlight()
                                     focusManager.clearFocus()
-                                    onListDirectory(pill.path)
+                                    if (pill.isLocateTarget) {
+                                        onLocatePath(pill.path, true)
+                                    } else {
+                                        onListDirectory(pill.path)
+                                    }
                                 },
                                 onLongClick = if (pill.isFavorite) {
                                     { toggleFavorite(pill.path, pill.title) }
@@ -2097,10 +2153,13 @@ internal fun SharedWorkspaceSheetContent(
                                                 botFolderTarget = botFolderTarget,
                                                 onChooseBotFolder = { folderToAdd = it },
                                                 onToggleFavorite = { toggleFavorite(entry.path, entry.name) },
-                                                onInsertReference = {
-                                                    onInsertReference(entry.path)
-                                                    showToast(L10n.tr("已引用 {0}", entry.name))
+                                                onInsertReference = onInsertReference?.let { insertFn ->
+                                                    {
+                                                        insertFn(entry.path)
+                                                        showToast(L10n.tr("已引用 {0}", entry.name))
+                                                    }
                                                 },
+                                                onCopyPath = { copyHostPathToClipboard(entry.path) },
                                                 onStartRename = {
                                                     renamingPath = entry.path
                                                     renameDraft = entry.name
@@ -2163,10 +2222,13 @@ internal fun SharedWorkspaceSheetContent(
                                                 botFolderTarget = botFolderTarget,
                                                 onChooseBotFolder = { folderToAdd = it },
                                                 onToggleFavorite = { toggleFavorite(entry.path, entry.name) },
-                                                onInsertReference = {
-                                                    onInsertReference(entry.path)
-                                                    showToast(L10n.tr("已引用 {0}", entry.name))
+                                                onInsertReference = onInsertReference?.let { insertFn ->
+                                                    {
+                                                        insertFn(entry.path)
+                                                        showToast(L10n.tr("已引用 {0}", entry.name))
+                                                    }
                                                 },
+                                                onCopyPath = { copyHostPathToClipboard(entry.path) },
                                                 onStartRename = {
                                                     renamingPath = entry.path
                                                     renameDraft = entry.name
@@ -2212,14 +2274,16 @@ internal fun SharedWorkspaceSheetContent(
                                 showToast(L10n.tr("连接电脑后可下载文件。"))
                             }
                         },
-                        onBatchReference = {
-                            val ordered = filteredEntries.filter { !it.isDirectory && it.path in selectedPaths }
-                            ordered.forEach { onInsertReference(it.path) }
-                            val count = ordered.size
-                            multiSelecting = false
-                            selectedPaths = emptySet()
-                            if (count > 0) {
-                                showToast(L10n.tr("已引用 {0} 个文件", count))
+                        onBatchReference = onInsertReference?.let { insertFn ->
+                            {
+                                val ordered = filteredEntries.filter { !it.isDirectory && it.path in selectedPaths }
+                                ordered.forEach { insertFn(it.path) }
+                                val count = ordered.size
+                                multiSelecting = false
+                                selectedPaths = emptySet()
+                                if (count > 0) {
+                                    showToast(L10n.tr("已引用 {0} 个文件", count))
+                                }
                             }
                         },
                     )
@@ -2259,7 +2323,7 @@ internal fun SharedWorkspaceSheetContent(
 private fun SharedWorkspaceMultiSelectBar(
     selectedCount: Int,
     onBatchDownload: () -> Unit,
-    onBatchReference: () -> Unit,
+    onBatchReference: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -2277,17 +2341,20 @@ private fun SharedWorkspaceMultiSelectBar(
             onClick = onBatchDownload,
             modifier = Modifier.weight(1f),
         )
-        NeumorphTextButton(
-            text = L10n.tr("引用 ({0})", selectedCount),
-            enabled = selectedCount > 0,
-            dismissOnClick = false,
-            onClick = onBatchReference,
-            modifier = Modifier.weight(1f),
-        )
+        if (onBatchReference != null) {
+            NeumorphTextButton(
+                text = L10n.tr("引用 ({0})", selectedCount),
+                enabled = selectedCount > 0,
+                dismissOnClick = false,
+                onClick = onBatchReference,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 
 private fun workspaceQuickPills(
+    activeStageDocumentPath: String?,
     sessionCwd: String,
     sessionCwds: List<String>,
     roots: List<SharedWorkspaceRootUi>,
@@ -2295,6 +2362,19 @@ private fun workspaceQuickPills(
 ): List<WorkspaceQuickPill> {
     val list = ArrayList<WorkspaceQuickPill>()
     val seen = HashSet<String>()
+    val trimmedStageDoc = activeStageDocumentPath?.trim().orEmpty()
+    if (trimmedStageDoc.isNotEmpty()) {
+        seen.add(trimmedStageDoc)
+        list.add(
+            WorkspaceQuickPill(
+                id = "stage-active-doc",
+                title = L10n.tr("当前窗口: {0}", sharedWorkspaceFolderDisplayName(trimmedStageDoc)),
+                icon = OrbisSymbols.Computer,
+                path = trimmedStageDoc,
+                isLocateTarget = true,
+            ),
+        )
+    }
     val cleanedCwds = sessionCwds.map { it.trim() }.filter { it.isNotEmpty() }
     if (cleanedCwds.isNotEmpty()) {
         cleanedCwds.forEachIndexed { idx, dir ->
@@ -2375,8 +2455,10 @@ private fun SharedWorkspaceFilePreview(
     onSaveImage: (ByteArray) -> Unit,
     onDownloadFile: (String) -> Boolean,
     onCancelDownload: (String) -> Unit,
-    onInsertReference: (String) -> Unit,
-    onQuickAsk: (String) -> Unit,
+    isStageContext: Boolean = false,
+    onInsertReference: ((String) -> Unit)? = null,
+    onQuickAsk: ((String) -> Unit)? = null,
+    onCopyHostPath: (String) -> Unit = {},
     showToast: (String) -> Unit,
     closeAction: () -> Unit,
     liveChatStatusBanner: @Composable () -> Unit,
@@ -2546,10 +2628,11 @@ private fun SharedWorkspaceFilePreview(
     }
 
     fun submitQuickQuestion() {
+        val askFn = onQuickAsk ?: return
         val trimmed = quickAskText.trim()
         if (trimmed.isEmpty()) return
         val mention = computerPathReferenceText(fullHostPath)
-        onQuickAsk("$mention $trimmed")
+        askFn("$mention $trimmed")
         quickAskText = ""
         quickAskExpanded = false
         showToast(L10n.tr("已发给 {0}，可继续浏览文件", agentDisplayTitle))
@@ -3070,7 +3153,7 @@ private fun SharedWorkspaceFilePreview(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp),
             ) {
-                if (quickAskExpanded) {
+                if (quickAskExpanded && onQuickAsk != null) {
                     NeumorphSurface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RemoteUi.CardShape,
@@ -3159,6 +3242,52 @@ private fun SharedWorkspaceFilePreview(
                             }
                         }
                     }
+                } else if (isStageContext) {
+                    val isDownloading = downloadTask?.status == "running" || downloadTask?.status == "queued"
+                    val isDownloaded = downloadTask?.status == "completed" && !downloadTask.savedLocation.isNullOrBlank()
+                    val downloadLabel = when {
+                        isDownloading -> L10n.tr("正在下载")
+                        isDownloaded -> L10n.tr("已下载")
+                        else -> L10n.tr("下载到手机")
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        NeumorphTextButton(
+                            text = downloadLabel,
+                            icon = OrbisSymbols.Download,
+                            enabled = fullHostPath.isNotBlank() && !isDownloading,
+                            dismissOnClick = false,
+                            onClick = {
+                                if (onDownloadFile(fullHostPath)) {
+                                    showToast(L10n.tr("已加入下载队列"))
+                                } else {
+                                    showToast(L10n.tr("连接电脑后可下载文件。"))
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("sw-stage-preview-download"),
+                        )
+                        NeumorphTextButton(
+                            text = L10n.tr("复制路径"),
+                            enabled = fullHostPath.isNotBlank(),
+                            dismissOnClick = false,
+                            onClick = { onCopyHostPath(fullHostPath) },
+                            modifier = Modifier.testTag("sw-stage-preview-copy-path"),
+                        )
+                        if (!isDockedSplit) {
+                            NeumorphTextButton(
+                                text = L10n.tr("回窗口"),
+                                filled = true,
+                                dismissOnClick = false,
+                                onClick = closeAction,
+                                modifier = Modifier.testTag("sw-stage-preview-close"),
+                            )
+                        }
+                    }
                 } else {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -3172,7 +3301,8 @@ private fun SharedWorkspaceFilePreview(
                             shape = RemoteUi.ControlShape,
                             style = NeumorphStyle.Pressed,
                             shadowScale = 0.5f,
-                            onClick = { quickAskExpanded = true },
+                            enabled = onQuickAsk != null,
+                            onClick = { if (onQuickAsk != null) quickAskExpanded = true },
                         ) {
                             Row(
                                 modifier = Modifier
@@ -3199,14 +3329,16 @@ private fun SharedWorkspaceFilePreview(
                             }
                         }
 
-                        NeumorphTextButton(
-                            text = L10n.tr("引用"),
-                            dismissOnClick = false,
-                            onClick = {
-                                onInsertReference(previewFile.path)
-                                showToast(L10n.tr("已引用 {0}", previewFile.name))
-                            },
-                        )
+                        if (onInsertReference != null) {
+                            NeumorphTextButton(
+                                text = L10n.tr("引用"),
+                                dismissOnClick = false,
+                                onClick = {
+                                    onInsertReference(previewFile.path)
+                                    showToast(L10n.tr("已引用 {0}", previewFile.name))
+                                },
+                            )
+                        }
 
                         if (!isDockedSplit) {
                             NeumorphTextButton(
@@ -3814,7 +3946,8 @@ private fun SharedWorkspaceEntryMenu(
     botFolderTarget: BotFolderTarget?,
     onChooseBotFolder: (BotFolderSave) -> Unit,
     onToggleFavorite: () -> Unit,
-    onInsertReference: () -> Unit,
+    onInsertReference: (() -> Unit)?,
+    onCopyPath: () -> Unit = {},
     onStartRename: () -> Unit,
 ) {
     NeumorphMenu(
@@ -3864,13 +3997,23 @@ private fun SharedWorkspaceEntryMenu(
                 },
             )
         }
-        NeumorphMenuItem(
-            text = { Text(L10n.tr("引用到输入框")) },
-            onClick = {
-                onDismissRequest()
-                onInsertReference()
-            },
-        )
+        if (onInsertReference != null) {
+            NeumorphMenuItem(
+                text = { Text(L10n.tr("引用到输入框")) },
+                onClick = {
+                    onDismissRequest()
+                    onInsertReference()
+                },
+            )
+        } else {
+            NeumorphMenuItem(
+                text = { Text(L10n.tr("复制电脑路径")) },
+                onClick = {
+                    onDismissRequest()
+                    onCopyPath()
+                },
+            )
+        }
         if (canRename) {
             NeumorphMenuItem(
                 text = { Text(L10n.tr("重命名")) },
@@ -3901,7 +4044,8 @@ private fun SharedWorkspaceGridCard(
     botFolderTarget: BotFolderTarget?,
     onChooseBotFolder: (BotFolderSave) -> Unit,
     onToggleFavorite: () -> Unit,
-    onInsertReference: () -> Unit,
+    onInsertReference: (() -> Unit)?,
+    onCopyPath: () -> Unit = {},
     onStartRename: () -> Unit,
     onRequestThumbnail: () -> Unit,
 ) {
@@ -4019,6 +4163,7 @@ private fun SharedWorkspaceGridCard(
             onChooseBotFolder = onChooseBotFolder,
             onToggleFavorite = onToggleFavorite,
             onInsertReference = onInsertReference,
+            onCopyPath = onCopyPath,
             onStartRename = onStartRename,
         )
     }
@@ -4042,7 +4187,8 @@ private fun SharedWorkspaceListRow(
     botFolderTarget: BotFolderTarget?,
     onChooseBotFolder: (BotFolderSave) -> Unit,
     onToggleFavorite: () -> Unit,
-    onInsertReference: () -> Unit,
+    onInsertReference: (() -> Unit)?,
+    onCopyPath: () -> Unit = {},
     onStartRename: () -> Unit,
     onRequestThumbnail: () -> Unit,
 ) {
@@ -4150,10 +4296,10 @@ private fun SharedWorkspaceListRow(
                     NeumorphSurface(
                         shape = RoundedCornerShape(10.dp),
                         shadowScale = 0.35f,
-                        onClick = onInsertReference,
+                        onClick = onInsertReference ?: onDownload,
                     ) {
                         Text(
-                            L10n.tr("引用"),
+                            if (onInsertReference != null) L10n.tr("引用") else L10n.tr("下载"),
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
                             color = accent,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -4178,6 +4324,7 @@ private fun SharedWorkspaceListRow(
             onChooseBotFolder = onChooseBotFolder,
             onToggleFavorite = onToggleFavorite,
             onInsertReference = onInsertReference,
+            onCopyPath = onCopyPath,
             onStartRename = onStartRename,
         )
     }

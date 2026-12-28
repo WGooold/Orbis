@@ -128,6 +128,7 @@ internal data class RemoteDesktopStageStateUi(
     val activePid: Int? = null,
     val activeAppName: String? = null,
     val activeBundleId: String? = null,
+    val activeDocumentPath: String? = null,
     val shownArea: RemoteDesktopStageRect? = null,
     val privacyCoverActive: Boolean? = null,
     val secondaryWindowId: String? = null,
@@ -273,6 +274,8 @@ internal data class HostDesktopStageEventUi(
     val pid: Int? = null,
     val appName: String? = null,
     val bundleId: String? = null,
+    val activeDocumentPath: String? = null,
+    val hasActiveDocumentPath: Boolean = false,
     val shownArea: RemoteDesktopStageRect? = null,
     val focused: Boolean? = null,
     val caretNormRect: RemoteDesktopStageNormRect? = null,
@@ -377,6 +380,25 @@ internal fun buildHostDesktopStageMenuInvokePayload(
     put("menuPath", buildJsonArray { cleanPath.forEach { add(JsonPrimitive(it)) } })
 }
 
+internal fun stageActiveDocumentDisplayName(rawPath: String?): String? {
+    val trimmed = rawPath?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    if (trimmed == "/") return "/"
+    if (trimmed.length in 2..3 && trimmed[0].isLetter() && trimmed[1] == ':' &&
+        (trimmed.length == 2 || trimmed[2] == '\\' || trimmed[2] == '/')
+    ) {
+        return "${trimmed[0].uppercaseChar()}:\\"
+    }
+    val cleaned = trimmed.trimEnd('/', '\\')
+    if (cleaned.isEmpty()) return "/"
+    val lastSep = maxOf(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'))
+    return if (lastSep >= 0 && lastSep + 1 < cleaned.length) {
+        cleaned.substring(lastSep + 1)
+    } else {
+        cleaned
+    }
+}
+
 // ── Inbound JSON Parsers (ADR-0139) ──
 
 private fun JsonObject.stageStr(key: String): String? =
@@ -420,6 +442,7 @@ internal fun parseRemoteDesktopStageState(obj: JsonObject?): RemoteDesktopStageS
         activePid = obj.stageInt("activePid")?.takeIf { it > 0 },
         activeAppName = obj.stageStr("activeAppName")?.takeIf { it.isNotBlank() },
         activeBundleId = obj.stageStr("activeBundleId")?.takeIf { it.isNotBlank() },
+        activeDocumentPath = obj.stageStr("activeDocumentPath")?.trim()?.takeIf { it.isNotEmpty() },
         shownArea = parseRemoteDesktopStageRect(obj["shownArea"] as? JsonObject),
         privacyCoverActive = obj.stageBool("privacyCoverActive"),
         secondaryWindowId = obj.stageStr("secondaryWindowId")?.takeIf { it.isNotBlank() },
@@ -574,6 +597,8 @@ internal fun parseHostDesktopStageEvent(obj: JsonObject): HostDesktopStageEventU
         pid = obj.stageInt("pid")?.takeIf { it > 0 },
         appName = obj.stageStr("appName")?.takeIf { it.isNotBlank() },
         bundleId = obj.stageStr("bundleId")?.takeIf { it.isNotBlank() },
+        activeDocumentPath = obj.stageStr("activeDocumentPath")?.trim()?.takeIf { it.isNotEmpty() },
+        hasActiveDocumentPath = obj.containsKey("activeDocumentPath"),
         shownArea = parseRemoteDesktopStageRect(obj["shownArea"] as? JsonObject),
         focused = obj.stageBool("focused"),
         caretNormRect = parseRemoteDesktopStageNormRect(obj["caretNormRect"] as? JsonObject),
@@ -1158,3 +1183,142 @@ internal fun resolveStageRadialFanTouchHit(
         isLandscape = isLandscape,
     )
 }
+
+// ── Continuous 3-Detent Stage Launcher Kinematics & Cross-Stage Morphing ──
+
+internal data class StageLauncherMorphProgress(
+    val peekProgress: Float,
+    val fullProgress: Float,
+    val peekContentAlpha: Float,
+    val fullContentAlpha: Float,
+    val peekTranslateYFactor: Float,
+    val fullTranslateYFactor: Float,
+    val scrimAlpha: Float,
+) {
+    val showQuickPeekLayer: Boolean
+        get() = peekContentAlpha > 0.004f
+
+    val showFullLayer: Boolean
+        get() = fullContentAlpha > 0.004f
+
+    val fullLayerInteractive: Boolean
+        get() = fullProgress >= 0.52f
+}
+
+private fun stageSmoothstep01(x: Float): Float {
+    val t = x.coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}
+
+/**
+ * C¹-continuous thumb-pull -> sheet-height curve (`Hidden` -> `QuickPeek` -> `Full`) with smooth
+ * asymptotic rubber-band resistance above `fullPx` (zero slope kinks at detent thresholds).
+ */
+internal fun mapStageBottomBarPullToHeight(
+    rawPullUpPx: Float,
+    peekPx: Float,
+    fullPx: Float,
+    peekPullPx: Float,
+    fullPullPx: Float,
+): Float {
+    if (!rawPullUpPx.isFinite() || rawPullUpPx <= 0f) return 0f
+    val safePeek = peekPx.coerceAtLeast(180f)
+    val safeFull = fullPx.coerceAtLeast(safePeek + 120f)
+    val u1 = peekPullPx.coerceAtLeast(36f)
+    val u2 = fullPullPx.coerceAtLeast(u1 + 72f)
+    val span = (safeFull - safePeek).coerceAtLeast(1f)
+    val du = (u2 - u1).coerceAtLeast(1f)
+    val s1 = (safePeek / u1).coerceAtLeast(1f)
+    val s2 = (span / du).coerceAtLeast(0.4f)
+    // Shared junction slope keeps C¹ continuity while staying monotonic across both segments.
+    val k1 = minOf(s1, s2, (2f * s1 + s2) / 3f)
+    val k2 = (0.65f * s2).coerceAtMost(1.8f * s2)
+
+    return when {
+        rawPullUpPx <= u1 -> {
+            val t = (rawPullUpPx / u1).coerceIn(0f, 1f)
+            val m0 = u1 * (1.28f * s1).coerceAtLeast(k1)
+            val m1 = u1 * k1
+            val h10 = t * t * t - 2f * t * t + t
+            val h01 = -2f * t * t * t + 3f * t * t
+            val h11 = t * t * t - t * t
+            (h10 * m0 + h01 * safePeek + h11 * m1).coerceIn(0f, safePeek)
+        }
+        rawPullUpPx <= u2 -> {
+            val t = ((rawPullUpPx - u1) / du).coerceIn(0f, 1f)
+            val m0 = du * k1
+            val m1 = du * k2
+            val h00 = 2f * t * t * t - 3f * t * t + 1f
+            val h10 = t * t * t - 2f * t * t + t
+            val h01 = -2f * t * t * t + 3f * t * t
+            val h11 = t * t * t - t * t
+            val delta = h00 * 0f + h10 * m0 + h01 * span + h11 * m1
+            (safePeek + delta).coerceIn(safePeek, safeFull)
+        }
+        else -> {
+            val over = rawPullUpPx - u2
+            val maxRubber = minOf(safeFull * 0.035f, 36f).coerceAtLeast(6f)
+            val slope = k2.coerceAtLeast(0.25f)
+            val stretch = maxRubber * (1f - 1f / (1f + (over * slope) / maxRubber))
+            safeFull + stretch
+        }
+    }
+}
+
+/**
+ * Applies smooth asymptotic rubber-band resistance above `fullPx` when dragging an already-open sheet.
+ */
+internal fun clampStageOpenSheetHeight(
+    unclampedHeightPx: Float,
+    fullPx: Float,
+): Float {
+    if (!unclampedHeightPx.isFinite() || unclampedHeightPx <= 0f) return 0f
+    val safeFull = fullPx.coerceAtLeast(300f)
+    if (unclampedHeightPx <= safeFull) return unclampedHeightPx
+    val over = unclampedHeightPx - safeFull
+    val maxRubber = minOf(safeFull * 0.035f, 36f).coerceAtLeast(6f)
+    val stretch = maxRubber * (1f - 1f / (1f + (over * 0.45f) / maxRubber))
+    return safeFull + stretch
+}
+
+/**
+ * Computes continuous, zero-pop cross-stage morphing weights between `QuickPeek` and `Full`
+ * directly from live sheet height `heightPx`.
+ */
+internal fun computeStageLauncherMorphProgress(
+    heightPx: Float,
+    peekPx: Float,
+    fullPx: Float,
+): StageLauncherMorphProgress {
+    val safePeek = peekPx.coerceAtLeast(180f)
+    val safeFull = fullPx.coerceAtLeast(safePeek + 120f)
+    val h = if (heightPx.isFinite()) heightPx.coerceAtLeast(0f) else 0f
+    val peekProgress = (h / safePeek).coerceIn(0f, 1f)
+    val span = (safeFull - safePeek).coerceAtLeast(1f)
+    val fullLinear = ((h - safePeek) / span).coerceIn(0f, 1f)
+    val fullProgress = stageSmoothstep01(fullLinear)
+
+    // Overlapping smoothstep crossfade window centered symmetrically at fullLinear = 0.46
+    // so combined opacity stays ~1.0 throughout the cross-stage morph (zero blank dip or pop).
+    val peekFadeOut = stageSmoothstep01((fullLinear - 0.14f) / 0.64f)
+    val peekAppear = stageSmoothstep01((peekProgress - 0.04f) / 0.34f)
+    val peekContentAlpha = ((1f - peekFadeOut) * peekAppear).coerceIn(0f, 1f)
+    val fullContentAlpha = stageSmoothstep01((fullLinear - 0.14f) / 0.64f).coerceIn(0f, 1f)
+
+    // Subtle opposing vertical parallax (-1..+1 scaled by 18-24dp in UI) so QuickPeek recedes
+    // upward while Full Launcher rises into place inside the same expanding porcelain surface.
+    val peekTranslateYFactor = -fullProgress
+    val fullTranslateYFactor = 1f - fullProgress
+    val scrimAlpha = (0.28f * peekProgress + 0.14f * fullProgress).coerceIn(0f, 0.42f)
+
+    return StageLauncherMorphProgress(
+        peekProgress = peekProgress,
+        fullProgress = fullProgress,
+        peekContentAlpha = peekContentAlpha,
+        fullContentAlpha = fullContentAlpha,
+        peekTranslateYFactor = peekTranslateYFactor,
+        fullTranslateYFactor = fullTranslateYFactor,
+        scrimAlpha = scrimAlpha,
+    )
+}
+

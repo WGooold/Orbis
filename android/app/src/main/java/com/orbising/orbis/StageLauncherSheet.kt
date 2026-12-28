@@ -20,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -144,14 +145,18 @@ internal class StageLauncherSheetController(
     var dragStageHint by mutableIntStateOf(0)
     var dragOrigin by mutableStateOf(StageLauncherPresentation.Hidden)
 
+    val morphProgress: StageLauncherMorphProgress
+        get() = computeStageLauncherMorphProgress(
+            heightPx = heightPx.value,
+            peekPx = peekTargetPx,
+            fullPx = fullTargetPx,
+        )
+
     val currentFractionToPeek: Float
-        get() = if (peekTargetPx > 1f) (heightPx.value / peekTargetPx).coerceIn(0f, 1f) else 0f
+        get() = morphProgress.peekProgress
 
     val currentFullBlend: Float
-        get() {
-            val span = (fullTargetPx - peekTargetPx).coerceAtLeast(1f)
-            return ((heightPx.value - peekTargetPx * 1.04f) / (span * 0.58f)).coerceIn(0f, 1f)
-        }
+        get() = morphProgress.fullProgress
 
     fun updateAnchors(peekPx: Float, fullPx: Float, target: StageLauncherPresentation) {
         val nextPeek = peekPx.coerceAtLeast(180f)
@@ -175,13 +180,22 @@ internal class StageLauncherSheetController(
         StageLauncherPresentation.Full -> fullTargetPx
     }
 
-    fun animateToTarget(target: StageLauncherPresentation) {
+    fun animateToTarget(
+        target: StageLauncherPresentation,
+        initialVelocityPxPerSec: Float = 0f,
+    ) {
         val dest = targetHeightFor(target)
-        val stiffness = if (target == StageLauncherPresentation.Hidden) 520f else 430f
-        val damping = if (target == StageLauncherPresentation.Hidden) 0.92f else 0.85f
+        val stiffness = if (target == StageLauncherPresentation.Hidden) 480f else 390f
+        val damping = if (target == StageLauncherPresentation.Hidden) 0.94f else 0.88f
+        val clampedVelocity = if (initialVelocityPxPerSec.isFinite()) {
+            initialVelocityPxPerSec.coerceIn(-9_000f, 9_000f)
+        } else {
+            0f
+        }
         scope.launch {
             heightPx.animateTo(
                 targetValue = dest,
+                initialVelocity = clampedVelocity,
                 animationSpec = spring(dampingRatio = damping, stiffness = stiffness),
             )
         }
@@ -198,27 +212,18 @@ internal class StageLauncherSheetController(
         rawPullUpPx: Float,
         halfTriggerPx: Float,
         fullTriggerPx: Float,
-        maxThumbPullPx: Float,
+        peekPullPx: Float,
+        fullPullPx: Float,
         view: View,
     ) {
         val clamped = rawPullUpPx.coerceAtLeast(0f)
-        val mapped = when {
-            clamped < halfTriggerPx -> {
-                val t = (clamped / halfTriggerPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                peekTargetPx * 0.60f * t
-            }
-            clamped < fullTriggerPx -> {
-                val span = (fullTriggerPx - halfTriggerPx).coerceAtLeast(1f)
-                val t = ((clamped - halfTriggerPx) / span).coerceIn(0f, 1f)
-                peekTargetPx * (0.60f + 0.40f * t)
-            }
-            else -> {
-                val span = (maxThumbPullPx - fullTriggerPx).coerceAtLeast(1f)
-                val t = ((clamped - fullTriggerPx) / span).coerceIn(0f, 1f)
-                val eased = 1f - (1f - t) * (1f - t)
-                peekTargetPx + (fullTargetPx - peekTargetPx) * eased
-            }
-        }
+        val mapped = mapStageBottomBarPullToHeight(
+            rawPullUpPx = clamped,
+            peekPx = peekTargetPx,
+            fullPx = fullTargetPx,
+            peekPullPx = peekPullPx,
+            fullPullPx = fullPullPx,
+        )
         val hysteresis = halfTriggerPx * 0.22f
         val nextStage = when (dragStageHint) {
             0 -> when {
@@ -241,7 +246,7 @@ internal class StageLauncherSheetController(
             performStageHapticTick(view, strong = nextStage == 2)
             dragStageHint = nextStage
         }
-        scope.launch { heightPx.snapTo(mapped.coerceIn(0f, fullTargetPx)) }
+        scope.launch { heightPx.snapTo(mapped) }
     }
 
     fun endBottomBarPull(
@@ -266,8 +271,10 @@ internal class StageLauncherSheetController(
             }
             else -> StageLauncherPresentation.Hidden
         }
+        // Convert upward thumb velocity (-vy) into sheet-height growth velocity (+vh) with smooth gain
+        val sheetVelocity = (-velocityYPxPerSec * 1.85f).coerceIn(-7_500f, 7_500f)
         onCommit(destination)
-        animateToTarget(destination)
+        animateToTarget(destination, initialVelocityPxPerSec = sheetVelocity)
     }
 
     fun cancelDrag(currentTarget: StageLauncherPresentation) {
@@ -865,23 +872,26 @@ internal fun StageInteractiveLauncherOverlay(
                 sheetController.animateToTarget(prev)
             }
 
-            val fullBlend = sheetController.currentFullBlend
-            val showFullContent = fullBlend >= 0.45f
-            val scrimAlpha = (0.28f * sheetController.currentFractionToPeek + 0.14f * fullBlend)
-                .coerceIn(0f, 0.42f)
+            val morph = sheetController.morphProgress
+            val fullLayerActive = morph.fullLayerInteractive
+            val scrimAlpha = morph.scrimAlpha
+            val morphParallaxPx = with(density) { 22.dp.toPx() }
 
-            val expandDeltaPx = with(density) { 62.dp.toPx() }
-            val dismissDeltaPx = with(density) { 56.dp.toPx() }
-            val fullToHalfDeltaPx = with(density) { 68.dp.toPx() }
-            val fullToCloseDeltaPx = with(density) { 216.dp.toPx() }
-            val flingVyThreshold = with(density) { 720.dp.toPx() }
-            val fastCloseVyThreshold = with(density) { 1650.dp.toPx() }
+            val expandDeltaPx = with(density) { 46.dp.toPx() }
+            val dismissDeltaPx = with(density) { 44.dp.toPx() }
+            val fullToHalfDeltaPx = with(density) { 52.dp.toPx() }
+            val fullToCloseDeltaPx = with(density) { 188.dp.toPx() }
+            val flingVyThreshold = with(density) { 540.dp.toPx() }
+            val fastCloseVyThreshold = with(density) { 1360.dp.toPx() }
 
             var sheetDragNotch by remember { mutableIntStateOf(0) }
 
             fun applyOpenSheetDelta(dyPx: Float) {
-                val nextH = (sheetController.heightPx.value - dyPx)
-                    .coerceIn(0f, sheetController.fullTargetPx * 1.02f)
+                val rawH = sheetController.heightPx.value - dyPx
+                val nextH = clampStageOpenSheetHeight(
+                    unclampedHeightPx = rawH,
+                    fullPx = sheetController.fullTargetPx,
+                )
                 val origin = sheetController.dragOrigin
                 val nextNotch = if (origin == StageLauncherPresentation.QuickPeek) {
                     when {
@@ -933,7 +943,7 @@ internal fun StageInteractiveLauncherOverlay(
                     }
                 }
                 onPresentationChange(target)
-                sheetController.animateToTarget(target)
+                sheetController.animateToTarget(target, initialVelocityPxPerSec = -vyPxPerSec)
             }
 
             val directSheetDragModifier = Modifier.pointerInput(Unit) {
@@ -1035,7 +1045,7 @@ internal fun StageInteractiveLauncherOverlay(
                 label = "stageLauncherHandleWidth",
             )
 
-            val rootTag = if (showFullContent) "stage-launcher-sheet" else "stage-quick-switcher"
+            val rootTag = if (fullLayerActive) "stage-launcher-sheet" else "stage-quick-switcher"
             val sheetShape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
 
             Box(
@@ -1081,45 +1091,73 @@ internal fun StageInteractiveLauncherOverlay(
                             indication = null,
                             onClick = {},
                         )
-                        .then(if (!showFullContent) directSheetDragModifier else Modifier),
+                        .then(if (!fullLayerActive) directSheetDragModifier else Modifier),
                 ) {
-                    // Shared recessed tactile drag grip + live Frosted Jade detent feedback pill
-                    Column(
+                    // Generous 38dp top drag-handle zone (drag-first, tap toggles QuickPeek/Full)
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .then(if (showFullContent) directSheetDragModifier else Modifier)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) {
-                                val next = if (showFullContent) {
-                                    StageLauncherPresentation.QuickPeek
-                                } else {
-                                    StageLauncherPresentation.Full
-                                }
-                                performStageHapticTick(view, strong = next == StageLauncherPresentation.Full)
-                                onPresentationChange(next)
-                                sheetController.animateToTarget(next)
-                            }
-                            .padding(top = 10.dp, bottom = 6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                            .height(38.dp)
+                            .then(if (fullLayerActive) directSheetDragModifier else Modifier)
+                            .pointerInput(fullLayerActive) {
+                                detectTapGestures(
+                                    onTap = {
+                                        val next = if (fullLayerActive) {
+                                            StageLauncherPresentation.QuickPeek
+                                        } else {
+                                            StageLauncherPresentation.Full
+                                        }
+                                        performStageHapticTick(view, strong = next == StageLauncherPresentation.Full)
+                                        onPresentationChange(next)
+                                        sheetController.animateToTarget(next)
+                                    },
+                                )
+                            },
+                        contentAlignment = Alignment.Center,
                     ) {
                         StageRecessedGrip(
                             width = animatedHandleWidth,
-                            height = 5.dp,
+                            height = 4.5.dp,
                             emphasized = strongDetent,
                         )
                     }
 
-                    if (!showFullContent) {
-                        // Stage 1 (Half / QuickPeek): Windows strip + Background Running strip + recessed Dock porcelain tray
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
-                                .navigationBarsPadding()
-                                .padding(top = 4.dp, bottom = 16.dp),
-                        ) {
+                    // Continuous cross-stage morphing container: smoothly crossfades and glides
+                    // QuickPeek <-> Full Launcher directly with finger height without any binary pop.
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) {
+                        if (morph.showQuickPeekLayer) {
+                            // Stage 1 (Half / QuickPeek): Windows strip + Background Running strip + recessed Dock porcelain tray
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .graphicsLayer {
+                                        alpha = morph.peekContentAlpha
+                                        translationY = morph.peekTranslateYFactor * morphParallaxPx
+                                    }
+                                    .then(
+                                        if (fullLayerActive) {
+                                            Modifier.pointerInput(Unit) {
+                                                awaitPointerEventScope {
+                                                    while (true) {
+                                                        val event = awaitPointerEvent(
+                                                            androidx.compose.ui.input.pointer.PointerEventPass.Initial,
+                                                        )
+                                                        event.changes.forEach { it.consume() }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .verticalScroll(rememberScrollState())
+                                    .navigationBarsPadding()
+                                    .padding(top = 4.dp, bottom = 16.dp),
+                            ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1292,16 +1330,42 @@ internal fun StageInteractiveLauncherOverlay(
                                 }
                             }
                         }
-                    } else {
-                        // Stage 2 (Full Launcher): Header + Grouped Windows + Recessed Dock Tray + 4-Col All Apps + Search Well
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .then(directSheetDragModifier)
-                                .padding(start = 20.dp, end = 16.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                        }
+
+                        if (morph.showFullLayer) {
+                            // Stage 2 (Full Launcher): Header + Grouped Windows + Recessed Dock Tray + 4-Col All Apps + Search Well
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        alpha = morph.fullContentAlpha
+                                        translationY = morph.fullTranslateYFactor * morphParallaxPx
+                                    }
+                                    .then(
+                                        if (!fullLayerActive) {
+                                            Modifier.pointerInput(Unit) {
+                                                awaitPointerEventScope {
+                                                    while (true) {
+                                                        val event = awaitPointerEvent(
+                                                            androidx.compose.ui.input.pointer.PointerEventPass.Initial,
+                                                        )
+                                                        event.changes.forEach { it.consume() }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(if (fullLayerActive) directSheetDragModifier else Modifier)
+                                        .padding(start = 20.dp, end = 16.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
                             Text(
                                 text = L10n.tr("应用与窗口"),
                                 style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -1891,6 +1955,8 @@ internal fun StageInteractiveLauncherOverlay(
                                         }
                                     }
                                 }
+                            }
+                        }
                             }
                         }
                     }

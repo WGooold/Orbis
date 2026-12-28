@@ -1229,6 +1229,17 @@ internal fun RemoteApp(
                                             }
                                             remoteDesktopSuspendedToChat = true
                                         },
+                                        sharedWorkspaceSheetContent = { activeStageDocPath, isStageCtx, fullScreen, onToggleFullScreen, onClose ->
+                                            StageSharedWorkspacePanel(
+                                                state = state,
+                                                model = model,
+                                                activeStageDocumentPath = activeStageDocPath,
+                                                isStageContext = isStageCtx,
+                                                fullScreen = fullScreen,
+                                                onToggleFullScreen = onToggleFullScreen,
+                                                onClose = onClose,
+                                            )
+                                        },
                                     )
                                 }
                             }
@@ -5576,6 +5587,92 @@ private fun ChatSharedWorkspacePanel(
         onQuickAsk = onQuickAsk,
         onInsertReference = onInsertReference,
         onClose = onClose,
+    )
+}
+
+@Composable
+private fun StageSharedWorkspacePanel(
+    state: RemoteState,
+    model: RemoteViewModel,
+    activeStageDocumentPath: String?,
+    isStageContext: Boolean,
+    fullScreen: Boolean,
+    onToggleFullScreen: (Boolean) -> Unit,
+    onClose: () -> Unit,
+) {
+    DisposableEffect(Unit) {
+        onDispose { model.clearSharedWorkspacePreview() }
+    }
+    val sessionDirs = state.botSnapshot?.projectDirs.orEmpty()
+    val defaultCwd = sessionDirs.firstOrNull().orEmpty()
+    SharedWorkspaceSheetContent(
+        roots = state.sharedWorkspaceRoots,
+        entries = state.sharedWorkspaceEntries,
+        truncated = state.sharedWorkspaceTruncated,
+        totalEntries = state.sharedWorkspaceTotalEntries,
+        currentPath = state.sharedWorkspaceCurrentPath,
+        parentPath = state.sharedWorkspaceParentPath,
+        sessionCwd = defaultCwd,
+        sessionCwds = sessionDirs,
+        activeStageDocumentPath = activeStageDocumentPath,
+        isStageContext = isStageContext,
+        loading = state.sharedWorkspaceLoading,
+        loadingMore = state.sharedWorkspaceLoadingMore,
+        appliedSearchQuery = state.sharedWorkspaceSearchQuery,
+        mutating = state.sharedWorkspaceMutating,
+        highlightedPath = state.sharedWorkspaceHighlightedPath,
+        thumbnails = state.sharedWorkspaceThumbnails,
+        error = state.sharedWorkspaceError,
+        previewFile = state.sharedWorkspacePreviewFile,
+        previewLoading = state.sharedWorkspacePreviewLoading,
+        hostId = state.hostId,
+        downloads = state.downloads,
+        agentDisplayTitle = state.hostName ?: L10n.tr("电脑"),
+        runtimeStatus = null,
+        messageCount = 0,
+        fullScreen = fullScreen,
+        isDockedSplit = false,
+        sort = state.sharedWorkspaceSort,
+        locateNotice = state.sharedWorkspaceLocateNotice,
+        dependencies = state.sharedWorkspaceDependencies,
+        dependenciesPath = state.sharedWorkspaceDependenciesPath,
+        dependenciesLoading = state.sharedWorkspaceDependenciesLoading,
+        dependenciesTotalBytes = state.sharedWorkspaceDependenciesTotalBytes,
+        cachedResourcePaths = state.sharedWorkspaceCachedPaths,
+        onToggleFullScreen = onToggleFullScreen,
+        onRefreshRoots = model::refreshSharedWorkspaceRoots,
+        onListDirectory = { path -> model.listSharedWorkspace(path) },
+        onSearchDirectory = { path, query -> model.listSharedWorkspace(path, query) },
+        onLoadMore = model::loadMoreSharedWorkspace,
+        onToggleSort = model::toggleSharedWorkspaceSort,
+        onClearLocateNotice = model::clearSharedWorkspaceLocateNotice,
+        onScanDependencies = model::scanSharedWorkspaceDependencies,
+        onFetchResource = { path, onResult -> model.fetchSharedWorkspaceResource(path, onResult = onResult) },
+        onLocatePath = { rawPath, openPreviewIfFile ->
+            val ok = model.locateSharedWorkspace(
+                path = rawPath,
+                cwd = state.sharedWorkspaceCurrentPath.ifBlank { defaultCwd.ifBlank { null } },
+                openPreviewIfFile = openPreviewIfFile,
+            )
+            if (ok && openPreviewIfFile) {
+                onToggleFullScreen(true)
+            }
+        },
+        onOpenFile = model::readSharedWorkspaceFile,
+        onDownloadFile = { path -> model.downloadFile(path, fromSharedWorkspace = true) },
+        onPrepareShareFile = { entry -> model.prepareWorkspaceShare(state.hostId, entry) },
+        onCancelDownload = model::cancelDownload,
+        onRequestThumbnail = model::requestSharedWorkspaceThumbnail,
+        onWriteFile = model::writeSharedWorkspaceFile,
+        onRenameEntry = model::renameSharedWorkspaceEntry,
+        onClearHighlight = model::clearSharedWorkspaceHighlight,
+        onClosePreview = model::clearSharedWorkspacePreview,
+        onQuickAsk = null,
+        onInsertReference = null,
+        onClose = {
+            model.clearSharedWorkspacePreview()
+            onClose()
+        },
     )
 }
 

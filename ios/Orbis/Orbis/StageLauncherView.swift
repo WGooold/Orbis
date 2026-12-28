@@ -235,290 +235,24 @@ private struct StageBackgroundAppChip: View {
     }
 }
 
-// MARK: - Half-Height Porcelain Quick Peek Switcher
+// MARK: - Unified 3-Detent Continuous Interactive Porcelain Stage Launcher Overlay (iOS)
 
-struct StageQuickPeekView: View {
+/// Single-surface continuous Porcelain Stage Launcher sheet (`closed` <-> `quickPeek` <-> `full`).
+/// Follows thumb 1:1 with C¹-continuous height kinematics, smooth cross-stage morphing, and
+/// velocity-preserving spring settle across bottom-bar pull-up, QuickPeek drag, and Full Launcher drag.
+struct StageInteractiveLauncherSheetView: View {
     @ObservedObject var desktop: RemoteDesktopController
-    var dockCustomState: StageDockCustomState = StageDockCustomState()
-    var detentHint: String? = nil
-    var isStrongDetent: Bool = false
-    let onSelectWindow: (StageLauncherWindow) -> Void
-    var onSnapSecondaryWindow: ((StageLauncherWindow) -> Void)? = nil
-    let onCloseWindow: (StageLauncherWindow) -> Void
-    var onQuitApp: ((String?, Int?, String?, String?, String?) -> Void)? = nil
-    let onSelectApp: (StageLauncherApp) -> Void
-    var onToggleDockApp: ((StageLauncherApp) -> Void)? = nil
-    var onStartEditDock: (() -> Void)? = nil
-    let onExpandFull: () -> Void
-    let onDismiss: () -> Void
-
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.orbisReduceMotion) private var reduced
-    @State private var dragDeltaY: CGFloat = 0
-    @State private var dragNotch: Int = 0
-
-    var body: some View {
-        let p = stagePorcelainPalette(scheme)
-        let windows = desktop.stageLauncherWindows
-        let dockApps = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState)
-        let backgroundApps = stageBackgroundRunningApps(from: desktop.stageLauncherApps, windows: windows)
-        let showDockSection = !dockApps.isEmpty || !desktop.stageLauncherApps.isEmpty
-        let activeWindowId = desktop.stageState?.activeWindowId
-        let secondaryWindowId = desktop.stageState?.secondaryWindowId
-        let canSnapSplit = desktop.supportsStageSnapSplit && activeWindowId != nil && desktop.controlEnabled
-        let highlightStrong = isStrongDetent || dragNotch == 1
-        let sheetShape = UnevenRoundedRectangle(
-            topLeadingRadius: OrbisRadius.sheet,
-            bottomLeadingRadius: 0,
-            bottomTrailingRadius: 0,
-            topTrailingRadius: OrbisRadius.sheet,
-            style: .continuous
-        )
-        let dockTrayShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-
-        VStack(spacing: 12) {
-            VStack(spacing: 7) {
-                StageRecessedGrip(
-                    palette: p,
-                    width: highlightStrong ? 52 : (dragNotch != 0 ? 44 : 36),
-                    height: 5,
-                    emphasized: highlightStrong
-                )
-                .padding(.top, 10)
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(L10n.tr("窗口"))
-                        .font(.orbisLabel(.semibold))
-                        .foregroundStyle(p.secondary)
-                    Spacer()
-                    Button(action: onExpandFull) {
-                        HStack(spacing: 4) {
-                            Text(L10n.tr("全部应用"))
-                                .font(.orbisLabel(.semibold))
-                            Image(systemName: "chevron.up")
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                        .foregroundStyle(p.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                    }
-                    .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.35))
-                }
-                .padding(.horizontal, 18)
-
-                if windows.isEmpty {
-                    HStack(spacing: 8) {
-                        if desktop.stageLauncherLoading {
-                            OrbisStatusDot(tone: p.accent, working: true)
-                        }
-                        Text(L10n.tr("暂无打开窗口"))
-                            .font(.orbisLabel())
-                            .foregroundStyle(p.secondary)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 74)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 12) {
-                            ForEach(windows) { window in
-                                StageWindowThumbnailCard(
-                                    window: window,
-                                    isActive: window.windowId == activeWindowId || window.isFocused,
-                                    isSecondary: window.windowId == secondaryWindowId,
-                                    compact: true,
-                                    onSelect: { onSelectWindow(window) },
-                                    onSnapSecondary: (canSnapSplit && onSnapSecondaryWindow != nil)
-                                        ? { onSnapSecondaryWindow?(window) }
-                                        : nil,
-                                    onQuit: (desktop.controlEnabled && onQuitApp != nil &&
-                                        !isStageProtectedShellApp(bundleId: window.bundleId, appId: nil, appName: window.appName))
-                                        ? { onQuitApp?(window.windowId, window.pid, window.bundleId, window.bundleId, window.appName) }
-                                        : nil,
-                                    onClose: { onCloseWindow(window) }
-                                )
-                            }
-                        }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 6)
-                    }
-                    .frame(height: 134)
-                }
-            }
-
-            if !backgroundApps.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text(L10n.tr("后台运行"))
-                            .font(.orbisLabel(.semibold))
-                            .foregroundStyle(p.secondary)
-                        Text("\(backgroundApps.count)")
-                            .font(.orbisCaption(.medium, mono: true))
-                            .foregroundStyle(p.secondary)
-                    }
-                    .padding(.horizontal, 18)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 10) {
-                            ForEach(backgroundApps) { bgApp in
-                                StageBackgroundAppChip(
-                                    app: bgApp,
-                                    onOpen: { onSelectApp(bgApp) },
-                                    onQuit: (desktop.controlEnabled && onQuitApp != nil)
-                                        ? { onQuitApp?(nil, bgApp.pid, bgApp.bundleId, bgApp.appId, bgApp.appName) }
-                                        : nil
-                                )
-                            }
-                        }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 2)
-                    }
-                }
-            }
-
-            if showDockSection {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(L10n.tr("程序坞"))
-                        .font(.orbisLabel(.semibold))
-                        .foregroundStyle(p.secondary)
-                        .padding(.horizontal, 18)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 14) {
-                            ForEach(dockApps) { app in
-                                Button {
-                                    onSelectApp(app)
-                                } label: {
-                                    VStack(spacing: 5) {
-                                        StageAppIconBadge(
-                                            appId: app.appId,
-                                            bundleId: app.bundleId,
-                                            appName: app.appName,
-                                            iconPngBase64: app.iconPngBase64,
-                                            size: 46
-                                        )
-                                        Circle()
-                                            .fill(app.isRunning ? p.accent : Color.clear)
-                                            .frame(width: 4.5, height: 4.5)
-                                    }
-                                    .frame(width: 52)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(app.appName)
-                                .contextMenu {
-                                    if app.isRunning,
-                                       desktop.controlEnabled,
-                                       let onQuitApp,
-                                       !isStageProtectedShellApp(bundleId: app.bundleId, appId: app.appId, appName: app.appName) {
-                                        Button(role: .destructive) {
-                                            OrbisHaptics.commit()
-                                            onQuitApp(nil, app.pid, app.bundleId, app.appId, app.appName)
-                                        } label: {
-                                            Label(L10n.tr("退出并结束后台"), systemImage: "power")
-                                        }
-                                    }
-                                    if let onToggleDockApp {
-                                        Button(role: .destructive) {
-                                            OrbisHaptics.selectionChanged()
-                                            onToggleDockApp(app)
-                                        } label: {
-                                            Label(L10n.tr("从程序坞移除"), systemImage: "minus.circle")
-                                        }
-                                    }
-                                }
-                            }
-                            if let onStartEditDock {
-                                Button {
-                                    OrbisHaptics.commit()
-                                    onStartEditDock()
-                                } label: {
-                                    VStack(spacing: 5) {
-                                        Image(systemName: "plus")
-                                            .font(.system(size: 18, weight: .semibold))
-                                            .foregroundStyle(p.secondary)
-                                            .frame(width: 46, height: 46)
-                                            .stagePorcelainSurface(
-                                                RoundedRectangle(cornerRadius: 12, style: .continuous),
-                                                palette: p,
-                                                inset: false,
-                                                intensity: 0.4
-                                            )
-                                        Color.clear.frame(width: 4.5, height: 4.5)
-                                    }
-                                    .frame(width: 52)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(L10n.tr("添加到程序坞"))
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                    }
-                    .stagePorcelainSurface(dockTrayShape, palette: p, inset: true, intensity: 0.45)
-                    .padding(.horizontal, 16)
-                }
-            }
-        }
-        .padding(.bottom, 18)
-        .frame(maxWidth: .infinity)
-        .background(sheetShape.fill(p.base))
-        .overlay(
-            sheetShape.strokeBorder(
-                LinearGradient(
-                    colors: [p.light.opacity(p.dark ? 0.32 : 0.72), p.outline.opacity(0.35)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 0.85
-            )
-        )
-        .shadow(color: p.scrim.opacity(p.dark ? 0.52 : 0.24), radius: 18, x: 0, y: -4)
-        .offset(y: dragDeltaY >= 0 ? dragDeltaY : max(-72, dragDeltaY * 0.55))
-        .gesture(
-            DragGesture(minimumDistance: 6)
-                .onChanged { value in
-                    dragDeltaY = value.translation.height
-                    let nextNotch: Int
-                    if dragDeltaY <= -56 {
-                        nextNotch = 1
-                    } else if dragDeltaY >= 52 {
-                        nextNotch = -1
-                    } else {
-                        nextNotch = 0
-                    }
-                    if nextNotch != dragNotch {
-                        dragNotch = nextNotch
-                        if nextNotch == 1 {
-                            OrbisHaptics.commit()
-                        } else {
-                            OrbisHaptics.selectionChanged()
-                        }
-                    }
-                }
-                .onEnded { value in
-                    let dy = value.translation.height
-                    let predicted = value.predictedEndTranslation.height
-                    let notch = dragNotch
-                    withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
-                        dragDeltaY = 0
-                        dragNotch = 0
-                    }
-                    if notch == 1 || dy <= -56 || predicted <= -100 {
-                        onExpandFull()
-                    } else if notch == -1 || dy >= 52 || predicted >= 96 {
-                        onDismiss()
-                    }
-                }
-        )
-    }
-}
-
-// MARK: - Full Porcelain Stage Launcher Overlay
-
-struct StageLauncherView: View {
-    @ObservedObject var desktop: RemoteDesktopController
+    let presentation: StageLauncherPresentation
+    let liveHeightPt: CGFloat
+    let peekTargetPt: CGFloat
+    let fullTargetPt: CGFloat
+    let isDraggingExternal: Bool
+    let externalDetentStage: Int
     var dockCustomState: StageDockCustomState = StageDockCustomState()
     var initialEditingDock: Bool = false
+    let onSheetDragChanged: (CGFloat, StageLauncherPresentation) -> Void
+    let onSheetDragEnded: (CGFloat, CGFloat, StageLauncherPresentation) -> Void
+    let onPresentationChange: (StageLauncherPresentation) -> Void
     let onSelectWindow: (StageLauncherWindow) -> Void
     var onSnapSecondaryWindow: ((StageLauncherWindow) -> Void)? = nil
     let onCloseWindow: (StageLauncherWindow) -> Void
@@ -527,112 +261,462 @@ struct StageLauncherView: View {
     let onSelectApp: (StageLauncherApp) -> Void
     var onToggleDockApp: ((StageLauncherApp) -> Void)? = nil
     var onResetDock: (() -> Void)? = nil
-    var onCollapseToQuickPeek: (() -> Void)? = nil
-    let onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisReduceMotion) private var reduced
     @State private var query = ""
     @State private var editingDock = false
-    @State private var pullDownY: CGFloat = 0
-    @State private var pullDownNotch: Int = 0
+    @State private var localDragOrigin: StageLauncherPresentation? = nil
     @FocusState private var searchFocused: Bool
 
     private let appColumns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
 
     var body: some View {
         let p = stagePorcelainPalette(scheme)
+        let morph = computeStageLauncherMorphProgress(
+            heightPt: liveHeightPt,
+            peekPt: peekTargetPt,
+            fullPt: fullTargetPt
+        )
+        let fullLayerActive = morph.fullLayerInteractive
+        let morphParallaxPt: CGFloat = 22
+
+        let windows = desktop.stageLauncherWindows
+        let dockAppsQuick = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState)
+        let backgroundAppsQuick = stageBackgroundRunningApps(from: desktop.stageLauncherApps, windows: windows)
+        let showQuickDockSection = !dockAppsQuick.isEmpty || !desktop.stageLauncherApps.isEmpty
+
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filteredWindows = filterStageLauncherWindows(desktop.stageLauncherWindows, query: trimmedQuery)
+        let filteredWindows = filterStageLauncherWindows(windows, query: trimmedQuery)
         let groupedWindows = groupStageLauncherWindows(filteredWindows)
         let filteredApps = filterStageLauncherApps(desktop.stageLauncherApps, query: trimmedQuery)
-        let backgroundApps = stageBackgroundRunningApps(
+        let backgroundAppsFull = stageBackgroundRunningApps(
             from: desktop.stageLauncherApps,
-            windows: desktop.stageLauncherWindows,
+            windows: windows,
             query: trimmedQuery
         )
         let allDockApps = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState)
-        let showDockSection = (trimmedQuery.isEmpty || editingDock) && (!allDockApps.isEmpty || !desktop.stageLauncherApps.isEmpty)
+        let showFullDockSection = (trimmedQuery.isEmpty || editingDock)
+            && (!allDockApps.isEmpty || !desktop.stageLauncherApps.isEmpty)
+
         let activeWindowId = desktop.stageState?.activeWindowId
         let secondaryWindowId = desktop.stageState?.secondaryWindowId
         let canSnapSplit = desktop.supportsStageSnapSplit && activeWindowId != nil && desktop.controlEnabled
-        let dockTrayShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+
+        let strongDetent = externalDetentStage >= 2 || externalDetentStage <= -2
+        let draggingAny = isDraggingExternal || localDragOrigin != nil
+        let handleWidth: CGFloat = {
+            if draggingAny && strongDetent { return 54 }
+            if draggingAny && externalDetentStage != 0 { return 44 }
+            return 36
+        }()
+
+        let sheetShape = UnevenRoundedRectangle(
+            topLeadingRadius: OrbisRadius.sheet,
+            bottomLeadingRadius: 0,
+            bottomTrailingRadius: 0,
+            topTrailingRadius: OrbisRadius.sheet,
+            style: .continuous
+        )
+        let quickDockTrayShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let fullDockTrayShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         let searchShape = RoundedRectangle(cornerRadius: OrbisRadius.control, style: .continuous)
 
-        VStack(spacing: 0) {
-            // Pullable handle + Top bar (half pull-down -> QuickPeek, deep pull-down -> Close)
-            VStack(spacing: 6) {
-                StageRecessedGrip(
-                    palette: p,
-                    width: pullDownNotch <= -2 ? 52 : (pullDownNotch == -1 ? 44 : 38),
-                    height: 5,
-                    emphasized: pullDownNotch != 0
-                )
-                .padding(.top, 10)
-
-                HStack(spacing: 12) {
-                    Text(L10n.tr("应用与窗口"))
-                        .font(.orbisTitle())
-                        .foregroundStyle(p.text)
-                    Spacer()
-                    if desktop.stageLauncherLoading {
-                        OrbisStatusDot(tone: p.accent, working: true)
+        let sheetDragGesture = DragGesture(minimumDistance: 6, coordinateSpace: .global)
+            .onChanged { value in
+                let origin: StageLauncherPresentation
+                if let existing = localDragOrigin {
+                    origin = existing
+                } else {
+                    let resolved = presentation == .closed
+                        ? (fullLayerActive ? StageLauncherPresentation.full : .quickPeek)
+                        : presentation
+                    localDragOrigin = resolved
+                    origin = resolved
+                    if searchFocused {
+                        searchFocused = false
                     }
-                    Button(action: onDismiss) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13.5, weight: .bold))
-                            .foregroundStyle(p.secondary)
-                            .frame(width: 36, height: 36)
-                    }
-                    .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: false, intensity: 0.42))
-                    .accessibilityLabel(L10n.tr("关闭"))
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 4)
-                .padding(.bottom, 10)
+                onSheetDragChanged(value.translation.height, origin)
             }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 6)
-                    .onChanged { value in
-                        let down = max(0, value.translation.height)
-                        pullDownY = down
-                        let nextNotch: Int
-                        if down >= 200 {
-                            nextNotch = -2
-                        } else if down >= 64 {
-                            nextNotch = -1
-                        } else {
-                            nextNotch = 0
-                        }
-                        if nextNotch != pullDownNotch {
-                            pullDownNotch = nextNotch
-                            if nextNotch == -2 {
-                                OrbisHaptics.commit()
-                            } else {
-                                OrbisHaptics.selectionChanged()
-                            }
-                        }
+            .onEnded { value in
+                let origin = localDragOrigin
+                    ?? (presentation == .closed
+                        ? (fullLayerActive ? StageLauncherPresentation.full : .quickPeek)
+                        : presentation)
+                localDragOrigin = nil
+                onSheetDragEnded(
+                    value.translation.height,
+                    value.predictedEndTranslation.height,
+                    origin
+                )
+            }
+
+        ZStack(alignment: .bottom) {
+            p.scrim
+                .opacity(Double(morph.scrimAlpha))
+                .ignoresSafeArea()
+                .onTapGesture {
+                    searchFocused = false
+                    onPresentationChange(.closed)
+                }
+
+            VStack(spacing: 0) {
+                // Shared recessed tactile drag grip (tappable to toggle QuickPeek <-> Full)
+                HStack {
+                    Spacer()
+                    StageRecessedGrip(
+                        palette: p,
+                        width: handleWidth,
+                        height: 5,
+                        emphasized: draggingAny && strongDetent
+                    )
+                    Spacer()
+                }
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    let next: StageLauncherPresentation = fullLayerActive ? .quickPeek : .full
+                    if next == .full {
+                        OrbisHaptics.commit()
+                    } else {
+                        OrbisHaptics.selectionChanged()
                     }
-                    .onEnded { value in
-                        let down = max(0, value.translation.height)
-                        let predicted = max(0, value.predictedEndTranslation.height)
-                        let notch = pullDownNotch
-                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
-                            pullDownY = 0
-                            pullDownNotch = 0
-                        }
-                        if notch <= -2 || predicted >= 340 {
-                            onDismiss()
-                        } else if notch == -1 || down >= 64 || predicted >= 140 {
-                            if let onCollapseToQuickPeek {
-                                onCollapseToQuickPeek()
-                            } else {
-                                onDismiss()
-                            }
-                        }
+                    searchFocused = false
+                    onPresentationChange(next)
+                }
+                .gesture(sheetDragGesture)
+                .animation(reduced ? nil : .spring(response: 0.24, dampingFraction: 0.84), value: handleWidth)
+
+                ZStack(alignment: .top) {
+                    if morph.showQuickPeekLayer {
+                        quickPeekContentLayer(
+                            p: p,
+                            windows: windows,
+                            dockApps: dockAppsQuick,
+                            backgroundApps: backgroundAppsQuick,
+                            showDockSection: showQuickDockSection,
+                            activeWindowId: activeWindowId,
+                            secondaryWindowId: secondaryWindowId,
+                            canSnapSplit: canSnapSplit,
+                            dockTrayShape: quickDockTrayShape
+                        )
+                        .opacity(Double(morph.peekContentAlpha))
+                        .offset(y: morph.peekTranslateYFactor * morphParallaxPt)
+                        .allowsHitTesting(!fullLayerActive && !isDraggingExternal)
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(sheetDragGesture)
                     }
+
+                    if morph.showFullLayer {
+                        fullLauncherContentLayer(
+                            p: p,
+                            trimmedQuery: trimmedQuery,
+                            groupedWindows: groupedWindows,
+                            filteredApps: filteredApps,
+                            backgroundApps: backgroundAppsFull,
+                            allDockApps: allDockApps,
+                            showDockSection: showFullDockSection,
+                            activeWindowId: activeWindowId,
+                            secondaryWindowId: secondaryWindowId,
+                            canSnapSplit: canSnapSplit,
+                            dockTrayShape: fullDockTrayShape,
+                            searchShape: searchShape,
+                            headerDragGesture: sheetDragGesture
+                        )
+                        .opacity(Double(morph.fullContentAlpha))
+                        .offset(y: morph.fullTranslateYFactor * morphParallaxPt)
+                        .allowsHitTesting(fullLayerActive && !isDraggingExternal)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: max(1, liveHeightPt), alignment: .top)
+            .background(sheetShape.fill(p.base))
+            .clipShape(sheetShape)
+            .overlay(
+                sheetShape.strokeBorder(
+                    LinearGradient(
+                        colors: [p.light.opacity(p.dark ? 0.34 : 0.76), p.outline.opacity(0.35)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.85
+                )
             )
+            .shadow(
+                color: p.scrim.opacity((p.dark ? 0.50 : 0.22) * Double(morph.peekProgress)),
+                radius: 18,
+                x: 0,
+                y: -4
+            )
+        }
+        .ignoresSafeArea(.container, edges: .bottom)
+        .onChange(of: initialEditingDock) { _, next in
+            if next {
+                editingDock = true
+            }
+        }
+        .onChange(of: presentation) { _, next in
+            if next == .closed {
+                editingDock = false
+                query = ""
+                searchFocused = false
+            } else if next == .quickPeek && !query.isEmpty {
+                query = ""
+                searchFocused = false
+            } else if next == .full && initialEditingDock {
+                editingDock = true
+            }
+        }
+        .onAppear {
+            if initialEditingDock {
+                editingDock = true
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(fullLayerActive ? "stage-launcher-view" : "stage-quick-switcher")
+    }
+
+    @ViewBuilder
+    private func quickPeekContentLayer(
+        p: OrbisPalette,
+        windows: [StageLauncherWindow],
+        dockApps: [StageLauncherApp],
+        backgroundApps: [StageLauncherApp],
+        showDockSection: Bool,
+        activeWindowId: String?,
+        secondaryWindowId: String?,
+        canSnapSplit: Bool,
+        dockTrayShape: RoundedRectangle
+    ) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(L10n.tr("窗口"))
+                            .font(.orbisLabel(.semibold))
+                            .foregroundStyle(p.secondary)
+                        Spacer()
+                        Button {
+                            OrbisHaptics.commit()
+                            onPresentationChange(.full)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(L10n.tr("全部应用"))
+                                    .font(.orbisLabel(.semibold))
+                                Image(systemName: "chevron.up")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                            .foregroundStyle(p.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                        }
+                        .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.35))
+                    }
+                    .padding(.horizontal, 18)
+
+                    if windows.isEmpty {
+                        HStack(spacing: 8) {
+                            if desktop.stageLauncherLoading {
+                                OrbisStatusDot(tone: p.accent, working: true)
+                            }
+                            Text(L10n.tr("暂无打开窗口"))
+                                .font(.orbisLabel())
+                                .foregroundStyle(p.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 74)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 12) {
+                                ForEach(windows) { window in
+                                    StageWindowThumbnailCard(
+                                        window: window,
+                                        isActive: window.windowId == activeWindowId || window.isFocused,
+                                        isSecondary: window.windowId == secondaryWindowId,
+                                        compact: true,
+                                        onSelect: { onSelectWindow(window) },
+                                        onSnapSecondary: (canSnapSplit && onSnapSecondaryWindow != nil)
+                                            ? { onSnapSecondaryWindow?(window) }
+                                            : nil,
+                                        onQuit: (desktop.controlEnabled && onQuitApp != nil &&
+                                            !isStageProtectedShellApp(bundleId: window.bundleId, appId: nil, appName: window.appName))
+                                            ? { onQuitApp?(window.windowId, window.pid, window.bundleId, window.bundleId, window.appName) }
+                                            : nil,
+                                        onClose: { onCloseWindow(window) }
+                                    )
+                                }
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 6)
+                        }
+                        .frame(height: 134)
+                    }
+                }
+
+                if !backgroundApps.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(L10n.tr("后台运行"))
+                                .font(.orbisLabel(.semibold))
+                                .foregroundStyle(p.secondary)
+                            Text("\(backgroundApps.count)")
+                                .font(.orbisCaption(.medium, mono: true))
+                                .foregroundStyle(p.secondary)
+                        }
+                        .padding(.horizontal, 18)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 10) {
+                                ForEach(backgroundApps) { bgApp in
+                                    StageBackgroundAppChip(
+                                        app: bgApp,
+                                        onOpen: { onSelectApp(bgApp) },
+                                        onQuit: (desktop.controlEnabled && onQuitApp != nil)
+                                            ? { onQuitApp?(nil, bgApp.pid, bgApp.bundleId, bgApp.appId, bgApp.appName) }
+                                            : nil
+                                    )
+                                }
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                if showDockSection {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L10n.tr("程序坞"))
+                            .font(.orbisLabel(.semibold))
+                            .foregroundStyle(p.secondary)
+                            .padding(.horizontal, 18)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 14) {
+                                ForEach(dockApps) { app in
+                                    Button {
+                                        onSelectApp(app)
+                                    } label: {
+                                        VStack(spacing: 5) {
+                                            StageAppIconBadge(
+                                                appId: app.appId,
+                                                bundleId: app.bundleId,
+                                                appName: app.appName,
+                                                iconPngBase64: app.iconPngBase64,
+                                                size: 46
+                                            )
+                                            Circle()
+                                                .fill(app.isRunning ? p.accent : Color.clear)
+                                                .frame(width: 4.5, height: 4.5)
+                                        }
+                                        .frame(width: 52)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(app.appName)
+                                    .contextMenu {
+                                        if app.isRunning,
+                                           desktop.controlEnabled,
+                                           let onQuitApp,
+                                           !isStageProtectedShellApp(bundleId: app.bundleId, appId: app.appId, appName: app.appName) {
+                                            Button(role: .destructive) {
+                                                OrbisHaptics.commit()
+                                                onQuitApp(nil, app.pid, app.bundleId, app.appId, app.appName)
+                                            } label: {
+                                                Label(L10n.tr("退出并结束后台"), systemImage: "power")
+                                            }
+                                        }
+                                        if let onToggleDockApp {
+                                            Button(role: .destructive) {
+                                                OrbisHaptics.selectionChanged()
+                                                onToggleDockApp(app)
+                                            } label: {
+                                                Label(L10n.tr("从程序坞移除"), systemImage: "minus.circle")
+                                            }
+                                        }
+                                    }
+                                }
+                                if onToggleDockApp != nil {
+                                    Button {
+                                        OrbisHaptics.commit()
+                                        editingDock = true
+                                        onPresentationChange(.full)
+                                    } label: {
+                                        VStack(spacing: 5) {
+                                            Image(systemName: "plus")
+                                                .font(.system(size: 18, weight: .semibold))
+                                                .foregroundStyle(p.secondary)
+                                                .frame(width: 46, height: 46)
+                                                .stagePorcelainSurface(
+                                                    RoundedRectangle(cornerRadius: 12, style: .continuous),
+                                                    palette: p,
+                                                    inset: false,
+                                                    intensity: 0.4
+                                                )
+                                            Color.clear.frame(width: 4.5, height: 4.5)
+                                        }
+                                        .frame(width: 52)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(L10n.tr("添加到程序坞"))
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                        }
+                        .stagePorcelainSurface(dockTrayShape, palette: p, inset: true, intensity: 0.45)
+                        .padding(.horizontal, 16)
+                    }
+                }
+            }
+            .padding(.top, 4)
+            .padding(.bottom, 24)
+        }
+    }
+
+    @ViewBuilder
+    private func fullLauncherContentLayer<G: Gesture>(
+        p: OrbisPalette,
+        trimmedQuery: String,
+        groupedWindows: [StageLauncherWindowGroup],
+        filteredApps: [StageLauncherApp],
+        backgroundApps: [StageLauncherApp],
+        allDockApps: [StageLauncherApp],
+        showDockSection: Bool,
+        activeWindowId: String?,
+        secondaryWindowId: String?,
+        canSnapSplit: Bool,
+        dockTrayShape: RoundedRectangle,
+        searchShape: RoundedRectangle,
+        headerDragGesture: G
+    ) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text(L10n.tr("应用与窗口"))
+                    .font(.orbisTitle())
+                    .foregroundStyle(p.text)
+                Spacer()
+                if desktop.stageLauncherLoading {
+                    OrbisStatusDot(tone: p.accent, working: true)
+                }
+                Button {
+                    searchFocused = false
+                    onPresentationChange(.closed)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(p.secondary)
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: false, intensity: 0.42))
+                .accessibilityLabel(L10n.tr("关闭"))
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 2)
+            .padding(.bottom, 10)
+            .contentShape(Rectangle())
+            .gesture(headerDragGesture)
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
@@ -642,7 +726,6 @@ struct StageLauncherView: View {
                             .foregroundStyle(p.secondary)
                             .frame(maxWidth: .infinity, minHeight: 160)
                     } else {
-                        // Windows grouped by app
                         if !groupedWindows.isEmpty || trimmedQuery.isEmpty {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text(L10n.tr("窗口"))
@@ -740,7 +823,6 @@ struct StageLauncherView: View {
                             }
                         }
 
-                        // Background-running windowless apps (system tray / menu bar / closed-to-background)
                         if !backgroundApps.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 6) {
@@ -771,7 +853,6 @@ struct StageLauncherView: View {
                             }
                         }
 
-                        // Dock / Running recessed porcelain tray
                         if showDockSection {
                             let hasDockOrder = allDockApps.contains { $0.dockIndex != nil } || dockCustomState.isCustomized
                             VStack(alignment: .leading, spacing: 10) {
@@ -919,7 +1000,6 @@ struct StageLauncherView: View {
                             }
                         }
 
-                        // All Apps 4-column grid
                         if !filteredApps.isEmpty {
                             VStack(alignment: .leading, spacing: 12) {
                                 HStack {
@@ -1062,27 +1142,8 @@ struct StageLauncherView: View {
             }
             .padding(.horizontal, 18)
             .padding(.top, 8)
-            .padding(.bottom, 12)
+            .padding(.bottom, 22)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(p.base.ignoresSafeArea())
-        .clipShape(
-            UnevenRoundedRectangle(
-                topLeadingRadius: pullDownY > 2 ? OrbisRadius.sheet : 0,
-                bottomLeadingRadius: 0,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: pullDownY > 2 ? OrbisRadius.sheet : 0,
-                style: .continuous
-            )
-        )
-        .offset(y: pullDownY)
-        .onAppear {
-            if initialEditingDock {
-                editingDock = true
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("stage-launcher-view")
     }
 }
 #endif

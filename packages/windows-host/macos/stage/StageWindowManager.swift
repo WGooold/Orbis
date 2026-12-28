@@ -21,6 +21,7 @@ struct StageCaptureTarget: Equatable {
     let pid: pid_t?
     let appName: String?
     let bundleId: String?
+    var documentPath: String? = nil
     var localShownArea: CGRect
     let viewport: CGSize
     var reflowCount: Int
@@ -194,6 +195,23 @@ final class StageRuntime: @unchecked Sendable {
         lock.lock()
         onRemoteInteraction = hook
         lock.unlock()
+    }
+
+    func updateActiveDocumentPath(windowId: CGWindowID, pid: pid_t, documentPath: String?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var cur = activeTarget,
+              cur.mode == "stage",
+              cur.windowID == windowId,
+              cur.pid == pid else {
+            return false
+        }
+        if cur.documentPath == documentPath {
+            return false
+        }
+        cur.documentPath = documentPath
+        activeTarget = cur
+        return true
     }
 
     func clearModalParentStack() {
@@ -1543,6 +1561,7 @@ final class StageWindowManager: @unchecked Sendable {
             if let pid = previousTarget?.pid { pendingRes["activePid"] = Int(pid) }
             if let name = previousTarget?.appName, !name.isEmpty { pendingRes["activeAppName"] = name }
             if let bid = previousTarget?.bundleId, !bid.isEmpty { pendingRes["activeBundleId"] = bid }
+            if let doc = previousTarget?.documentPath, !doc.isEmpty { pendingRes["activeDocumentPath"] = doc }
             return .success(pendingRes)
         }
 
@@ -1578,6 +1597,7 @@ final class StageWindowManager: @unchecked Sendable {
             if let pid = prev.pid { fastRes["activePid"] = Int(pid) }
             if let name = prev.appName, !name.isEmpty { fastRes["activeAppName"] = name }
             if let bid = prev.bundleId, !bid.isEmpty { fastRes["activeBundleId"] = bid }
+            if let doc = prev.documentPath, !doc.isEmpty { fastRes["activeDocumentPath"] = doc }
             return .success(fastRes)
         }
 
@@ -1665,14 +1685,21 @@ final class StageWindowManager: @unchecked Sendable {
                 ?? CGRect(origin: vdisplay.usableArea.origin, size: defaultRect.size)
         }
 
+        let resolvedWinId = activeWindowId.flatMap { CGWindowID($0) }
+        let activeDocumentPath: String? = {
+            guard let wid = resolvedWinId, let pid = activePid else { return nil }
+            return stageResolveWindowDocumentPath(windowId: wid, pid: pid, bundleId: activeBundleId)
+        }()
+
         let target = StageCaptureTarget(
             mode: "stage",
             displayID: vdisplay.id,
             displayBounds: area.bounds,
-            windowID: activeWindowId.flatMap { CGWindowID($0) },
+            windowID: resolvedWinId,
             pid: activePid,
             appName: activeAppName,
             bundleId: activeBundleId,
+            documentPath: activeDocumentPath,
             localShownArea: localShownArea,
             viewport: viewport,
             reflowCount: 0,
@@ -1717,6 +1744,7 @@ final class StageWindowManager: @unchecked Sendable {
         if let activePid { res["activePid"] = Int(activePid) }
         if let activeAppName, !activeAppName.isEmpty { res["activeAppName"] = activeAppName }
         if let activeBundleId, !activeBundleId.isEmpty { res["activeBundleId"] = activeBundleId }
+        if let activeDocumentPath, !activeDocumentPath.isEmpty { res["activeDocumentPath"] = activeDocumentPath }
         if let orig = originalMeta {
             res["originalFrame"] = [
                 "x": Int(orig.frame.minX.rounded()),
@@ -1847,6 +1875,11 @@ final class StageWindowManager: @unchecked Sendable {
         let resolvedBundle = (res["activeBundleId"] as? String) ?? bundleId
         if !resolvedName.isEmpty { event["appName"] = String(resolvedName.prefix(256)) }
         if !resolvedBundle.isEmpty { event["bundleId"] = String(resolvedBundle.prefix(256)) }
+        if let doc = res["activeDocumentPath"] as? String, !doc.isEmpty {
+            event["activeDocumentPath"] = String(doc.prefix(4096))
+        } else {
+            event["activeDocumentPath"] = NSNull()
+        }
         if let shown = res["shownArea"] as? [String: Any] {
             event["shownArea"] = shown
         }
@@ -3201,6 +3234,129 @@ final class StageWindowManager: @unchecked Sendable {
             ])
         }
     }
+}
+
+// MARK: - Active Window Document / Directory Path Resolution (AXDocument + AXProxy + Title)
+
+func stageNormalizeExistingFileUrlOrPath(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let resolvedPath: String
+    if trimmed.lowercased().hasPrefix("file://"), let url = URL(string: trimmed), url.isFileURL {
+        resolvedPath = url.path
+    } else if trimmed.hasPrefix("~/") || trimmed == "~" {
+        resolvedPath = NSString(string: trimmed).expandingTildeInPath
+    } else if trimmed.hasPrefix("/") {
+        resolvedPath = trimmed
+    } else {
+        return nil
+    }
+    guard resolvedPath.count <= 4096,
+          FileManager.default.fileExists(atPath: resolvedPath) else {
+        return nil
+    }
+    return resolvedPath
+}
+
+func stageExtractExistingPathFromTitle(_ title: String, bundleId: String? = nil) -> String? {
+    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let direct = stageNormalizeExistingFileUrlOrPath(trimmed) {
+        return direct
+    }
+    let separators = [" — ", " - ", " • ", " – ", " | ", ": "]
+    var candidates: [String] = []
+    for sep in separators where trimmed.contains(sep) {
+        for part in trimmed.components(separatedBy: sep) {
+            let clean = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                candidates.append(clean)
+            }
+        }
+    }
+    for cand in candidates {
+        if let hit = stageNormalizeExistingFileUrlOrPath(cand) {
+            return hit
+        }
+    }
+    // Extract embedded ~/... or /Users/... or /Volumes/... token (e.g. Terminal "user@mac: ~/Downloads — zsh")
+    for prefix in ["~/", "/Users/", "/Volumes/", "/tmp/", "/opt/", "/private/"] {
+        if let range = trimmed.range(of: prefix) {
+            let tail = String(trimmed[range.lowerBound...])
+            for sep in [" — ", " - ", " (", " [", "\t"] {
+                if let end = tail.range(of: sep) {
+                    let sub = String(tail[..<end.lowerBound])
+                    if let hit = stageNormalizeExistingFileUrlOrPath(sub) {
+                        return hit
+                    }
+                }
+            }
+            if let hit = stageNormalizeExistingFileUrlOrPath(tail) {
+                return hit
+            }
+        }
+    }
+    if bundleId?.lowercased() == "com.apple.finder" {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let homeName = URL(fileURLWithPath: home).lastPathComponent
+        let knownMap: [(names: [String], rel: String)] = [
+            (["Downloads", "下载"], "Downloads"),
+            (["Desktop", "桌面"], "Desktop"),
+            (["Documents", "文稿", "文档"], "Documents"),
+            (["Pictures", "图片"], "Pictures"),
+            (["Movies", "影片", "视频"], "Movies"),
+            (["Music", "音乐"], "Music"),
+        ]
+        for entry in knownMap where entry.names.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            let full = (home as NSString).appendingPathComponent(entry.rel)
+            if FileManager.default.fileExists(atPath: full) {
+                return full
+            }
+        }
+        if !homeName.isEmpty && trimmed.caseInsensitiveCompare(homeName) == .orderedSame && FileManager.default.fileExists(atPath: home) {
+            return home
+        }
+    }
+    return nil
+}
+
+private func stageCopyUrlOrStringAttribute(_ elem: AXUIElement, _ attr: String) -> String? {
+    guard let raw = stageAXValue(elem, attr) else { return nil }
+    if let str = raw as? String {
+        return stageNormalizeExistingFileUrlOrPath(str)
+    }
+    if CFGetTypeID(raw) == CFURLGetTypeID() {
+        let url = raw as! URL
+        if url.isFileURL {
+            return stageNormalizeExistingFileUrlOrPath(url.path)
+        }
+    }
+    return nil
+}
+
+func stageResolveWindowDocumentPath(windowId: CGWindowID, pid: pid_t, bundleId: String? = nil) -> String? {
+    guard AXIsProcessTrusted(), windowId != kCGNullWindowID, pid > 0 else { return nil }
+    let identity = StageWindowIdentity(id: windowId, pid: pid)
+    guard let axWin = identity.resolve() else { return nil }
+    AXUIElementSetMessagingTimeout(axWin, 0.04)
+
+    if let doc = stageCopyUrlOrStringAttribute(axWin, kAXDocumentAttribute as String) {
+        return doc
+    }
+    if let proxy = stageAXElement(axWin, "AXProxy") {
+        AXUIElementSetMessagingTimeout(proxy, 0.04)
+        if let proxyUrl = stageCopyUrlOrStringAttribute(proxy, kAXURLAttribute as String) {
+            return proxyUrl
+        }
+        if let proxyDoc = stageCopyUrlOrStringAttribute(proxy, kAXDocumentAttribute as String) {
+            return proxyDoc
+        }
+    }
+    if let title = axCopyString(axWin, kAXTitleAttribute as String),
+       let titleHit = stageExtractExistingPathFromTitle(title, bundleId: bundleId) {
+        return titleHit
+    }
+    return nil
 }
 
 // MARK: - Self-Test (--self-test-stage)

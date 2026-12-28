@@ -35,6 +35,7 @@ final class StageObserver: @unchecked Sendable {
         kAXUIElementDestroyedNotification as String,
         kAXMovedNotification as String,
         kAXResizedNotification as String,
+        kAXTitleChangedNotification as String,
     ]
 
     private let stateLock = NSLock()
@@ -50,6 +51,7 @@ final class StageObserver: @unchecked Sendable {
 
     private var layoutDebounceWork: DispatchWorkItem? = nil
     private var textDebounceWork: DispatchWorkItem? = nil
+    private var documentDebounceWork: DispatchWorkItem? = nil
     private var postInteractionFastWork: DispatchWorkItem? = nil
     private var postInteractionSlowWork: DispatchWorkItem? = nil
     private var postPlacementFastWork: DispatchWorkItem? = nil
@@ -92,6 +94,8 @@ final class StageObserver: @unchecked Sendable {
             self.layoutDebounceWork = nil
             self.textDebounceWork?.cancel()
             self.textDebounceWork = nil
+            self.documentDebounceWork?.cancel()
+            self.documentDebounceWork = nil
             self.postInteractionFastWork?.cancel()
             self.postInteractionFastWork = nil
             self.postInteractionSlowWork?.cancel()
@@ -513,6 +517,9 @@ final class StageObserver: @unchecked Sendable {
         case kAXMovedNotification, kAXResizedNotification:
             scheduleLayoutReflow()
 
+        case kAXTitleChangedNotification:
+            scheduleDocumentPathCheck()
+
         case kAXFocusedWindowChangedNotification,
              kAXMainWindowChangedNotification,
              kAXWindowCreatedNotification:
@@ -575,9 +582,11 @@ final class StageObserver: @unchecked Sendable {
             self.postInteractionSlowWork?.cancel()
             let fast = DispatchWorkItem { [weak self] in
                 self?.reconcileActiveAppWindowsAndModals()
+                self?.scheduleDocumentPathCheck()
             }
             let slow = DispatchWorkItem { [weak self] in
                 self?.reconcileActiveAppWindowsAndModals()
+                self?.scheduleDocumentPathCheck()
             }
             self.postInteractionFastWork = fast
             self.postInteractionSlowWork = slow
@@ -746,6 +755,48 @@ final class StageObserver: @unchecked Sendable {
             self.textDebounceWork = work
             self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(50), execute: work)
         }
+    }
+
+    private func scheduleDocumentPathCheck() {
+        observerQueue.async { [weak self] in
+            guard let self else { return }
+            self.documentDebounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.inspectAndEmitDocumentPath()
+            }
+            self.documentDebounceWork = work
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(120), execute: work)
+        }
+    }
+
+    private func inspectAndEmitDocumentPath() {
+        guard AXIsProcessTrusted(),
+              !StageRuntime.shared.hasInFlightOpenApp(),
+              let target = StageRuntime.shared.currentTarget(),
+              target.mode == "stage",
+              let wid = target.windowID,
+              let pid = target.pid else {
+            return
+        }
+        let resolved = stageResolveWindowDocumentPath(
+            windowId: wid,
+            pid: pid,
+            bundleId: target.bundleId
+        )
+        guard StageRuntime.shared.updateActiveDocumentPath(
+            windowId: wid,
+            pid: pid,
+            documentPath: resolved
+        ) else {
+            return
+        }
+        writer.sendJsonObject([
+            "event": "stage.event",
+            "eventKind": "layout_updated",
+            "windowId": String(wid),
+            "pid": Int(pid),
+            "activeDocumentPath": resolved as Any? ?? NSNull(),
+        ])
     }
 
     private func axRangeBounds(_ element: AXUIElement) -> CGRect? {

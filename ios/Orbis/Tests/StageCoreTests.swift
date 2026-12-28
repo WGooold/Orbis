@@ -1203,5 +1203,145 @@ struct StageCoreTests {
         #expect(desktop.stageNotice?.contains("QQ") == true)
         desktop.stopSession(sendStop: false)
     }
+
+    @Test("Launcher pull kinematics and cross-stage morph progress stay C¹-continuous without slope kink or pop")
+    func launcherPullKinematicsAndMorphContinuity() {
+        let peekPt: CGFloat = 360
+        let fullPt: CGFloat = 812
+        let u1: CGFloat = 104
+        let u2: CGFloat = 268
+
+        #expect(mapStageBottomBarPullToHeight(rawPullUpPt: 0, peekPt: peekPt, fullPt: fullPt, peekPullPt: u1, fullPullPt: u2) == 0)
+        #expect(abs(mapStageBottomBarPullToHeight(rawPullUpPt: u1, peekPt: peekPt, fullPt: fullPt, peekPullPt: u1, fullPullPt: u2) - peekPt) < 0.5)
+        #expect(abs(mapStageBottomBarPullToHeight(rawPullUpPt: u2, peekPt: peekPt, fullPt: fullPt, peekPullPt: u1, fullPullPt: u2) - fullPt) < 0.5)
+
+        var prev: CGFloat = 0
+        for step in 1...360 {
+            let pull = CGFloat(step) * 1.0
+            let h = mapStageBottomBarPullToHeight(
+                rawPullUpPt: pull,
+                peekPt: peekPt,
+                fullPt: fullPt,
+                peekPullPt: u1,
+                fullPullPt: u2
+            )
+            #expect(h >= prev - 0.01)
+            #expect((h - prev) < 12.0)
+            prev = h
+        }
+
+        let overH = mapStageBottomBarPullToHeight(
+            rawPullUpPt: u2 + 240,
+            peekPt: peekPt,
+            fullPt: fullPt,
+            peekPullPt: u1,
+            fullPullPt: u2
+        )
+        #expect(overH > fullPt && overH <= fullPt + 36.5)
+        #expect(clampStageOpenSheetHeight(unclampedHeightPt: fullPt, fullPt: fullPt) == fullPt)
+        #expect(clampStageOpenSheetHeight(unclampedHeightPt: fullPt + 200, fullPt: fullPt) <= fullPt + 36.5)
+
+        let atPeek = computeStageLauncherMorphProgress(heightPt: peekPt, peekPt: peekPt, fullPt: fullPt)
+        #expect(abs(atPeek.peekProgress - 1) < 0.001)
+        #expect(abs(atPeek.fullProgress - 0) < 0.001)
+        #expect(abs(atPeek.peekContentAlpha - 1) < 0.001)
+        #expect(abs(atPeek.fullContentAlpha - 0) < 0.001)
+        #expect(atPeek.showQuickPeekLayer && !atPeek.showFullLayer && !atPeek.fullLayerInteractive)
+
+        let atMid = computeStageLauncherMorphProgress(heightPt: (peekPt + fullPt) * 0.5, peekPt: peekPt, fullPt: fullPt)
+        #expect(atMid.showQuickPeekLayer && atMid.showFullLayer)
+        #expect(atMid.peekContentAlpha + atMid.fullContentAlpha > 0.75)
+
+        let atFull = computeStageLauncherMorphProgress(heightPt: fullPt, peekPt: peekPt, fullPt: fullPt)
+        #expect(abs(atFull.fullProgress - 1) < 0.001)
+        #expect(abs(atFull.peekContentAlpha - 0) < 0.001)
+        #expect(abs(atFull.fullContentAlpha - 1) < 0.001)
+        #expect(!atFull.showQuickPeekLayer && atFull.showFullLayer && atFull.fullLayerInteractive)
+    }
+
+    @Test("Active Stage window document/folder path parses, updates on title/folder navigation, and clears on non-document focus or close")
+    @MainActor
+    func activeStageDocumentPathLifecycle() throws {
+        #expect(stageActiveDocumentDisplayName(nil) == nil)
+        #expect(stageActiveDocumentDisplayName("   ") == nil)
+        #expect(stageActiveDocumentDisplayName("/") == "/")
+        #expect(stageActiveDocumentDisplayName("d:/") == "D:\\")
+        #expect(stageActiveDocumentDisplayName("/Users/demo/Desktop/report.pdf") == "report.pdf")
+        #expect(stageActiveDocumentDisplayName("/Users/demo/Downloads/") == "Downloads")
+        #expect(stageActiveDocumentDisplayName("C:\\Projects\\Orbis\\spec.docx") == "spec.docx")
+
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { _ in true }
+        desktop.setSupportsDesktopStage(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "activeSessionId": sid,
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "1", "name": "Built-in", "width": 1512, "height": 982, "scaleFactor": 2.0, "isPrimary": true]],
+            "supportedCodecs": ["h264"],
+            "stage": [
+                "mode": "stage",
+                "backend": "cg_virtual_display",
+                "activeWindowId": "w-preview-1",
+                "activePid": 701,
+                "activeAppName": "Preview",
+                "activeBundleId": "com.apple.Preview",
+                "activeDocumentPath": "/Users/demo/Documents/architecture.pdf",
+            ],
+        ])
+        #expect(desktop.currentStageDocumentPath == "/Users/demo/Documents/architecture.pdf")
+
+        // Document-only layout_updated (e.g. Finder navigating to subfolder without window resize)
+        desktop.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid,
+            "eventKind": "layout_updated",
+            "windowId": "w-preview-1",
+            "activeDocumentPath": "/Users/demo/Documents/v23-notes.md",
+        ])
+        #expect(desktop.currentStageDocumentPath == "/Users/demo/Documents/v23-notes.md")
+
+        // focus_changed to a non-document window explicitly clears activeDocumentPath via NSNull
+        desktop.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid,
+            "eventKind": "focus_changed",
+            "windowId": "w-safari-2",
+            "pid": 802,
+            "appName": "Safari",
+            "bundleId": "com.apple.Safari",
+            "activeDocumentPath": NSNull(),
+        ])
+        #expect(desktop.currentStageDocumentPath == nil)
+
+        // focus_changed to Finder folder sets directory path, then window_closed clears it
+        desktop.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid,
+            "eventKind": "focus_changed",
+            "windowId": "w-finder-3",
+            "pid": 301,
+            "appName": "Finder",
+            "bundleId": "com.apple.finder",
+            "activeDocumentPath": "/Users/demo/Desktop",
+        ])
+        #expect(desktop.currentStageDocumentPath == "/Users/demo/Desktop")
+
+        desktop.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid,
+            "eventKind": "window_closed",
+            "windowId": "w-finder-3",
+        ])
+        #expect(desktop.currentStageDocumentPath == nil)
+        desktop.stopSession(sendStop: false)
+    }
 }
 

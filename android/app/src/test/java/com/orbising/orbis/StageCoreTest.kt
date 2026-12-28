@@ -1621,5 +1621,176 @@ class StageCoreTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun launcherPullKinematicsAndMorphProgressStayContinuousWithoutSlopeKinkOrAlphaPop() {
+        val peekPx = 960f
+        val fullPx = 2200f
+        val u1 = 312f
+        val u2 = 804f
+
+        assertEquals(0f, mapStageBottomBarPullToHeight(0f, peekPx, fullPx, u1, u2), 0.01f)
+        assertEquals(peekPx, mapStageBottomBarPullToHeight(u1, peekPx, fullPx, u1, u2), 0.5f)
+        assertEquals(fullPx, mapStageBottomBarPullToHeight(u2, peekPx, fullPx, u1, u2), 0.5f)
+
+        // Strictly monotonic & C¹-smooth across u1 and u2 junctions (no sudden jump or derivative kink)
+        var prev = 0f
+        for (step in 1..450) {
+            val pull = step * 2.2f
+            val h = mapStageBottomBarPullToHeight(pull, peekPx, fullPx, u1, u2)
+            assertTrue("Expected monotonic height at pull=$pull: $h >= $prev", h >= prev - 0.01f)
+            assertTrue("Expected smooth incremental delta at pull=$pull: ${h - prev}", (h - prev) < 32f)
+            prev = h
+        }
+        // Rubber-band overscroll stays bounded gently above fullPx
+        val overH = mapStageBottomBarPullToHeight(u2 + 500f, peekPx, fullPx, u1, u2)
+        assertTrue(overH > fullPx && overH <= fullPx + 36.5f)
+        assertEquals(fullPx, clampStageOpenSheetHeight(fullPx, fullPx), 0.01f)
+        assertTrue(clampStageOpenSheetHeight(fullPx + 400f, fullPx) <= fullPx + 36.5f)
+
+        // Cross-stage morphing: QuickPeek is 100% opaque at peekPx, Full is 100% opaque at fullPx,
+        // and the mid-transition overlap keeps combined visual presence smooth with zero blank frame.
+        val atPeek = computeStageLauncherMorphProgress(peekPx, peekPx, fullPx)
+        assertEquals(1f, atPeek.peekProgress, 0.001f)
+        assertEquals(0f, atPeek.fullProgress, 0.001f)
+        assertEquals(1f, atPeek.peekContentAlpha, 0.001f)
+        assertEquals(0f, atPeek.fullContentAlpha, 0.001f)
+        assertTrue(atPeek.showQuickPeekLayer && !atPeek.showFullLayer && !atPeek.fullLayerInteractive)
+
+        val atMid = computeStageLauncherMorphProgress((peekPx + fullPx) * 0.5f, peekPx, fullPx)
+        assertTrue(atMid.showQuickPeekLayer && atMid.showFullLayer)
+        assertTrue(atMid.peekContentAlpha + atMid.fullContentAlpha > 0.75f)
+
+        val atFull = computeStageLauncherMorphProgress(fullPx, peekPx, fullPx)
+        assertEquals(1f, atFull.fullProgress, 0.001f)
+        assertEquals(0f, atFull.peekContentAlpha, 0.001f)
+        assertEquals(1f, atFull.fullContentAlpha, 0.001f)
+        assertTrue(!atFull.showQuickPeekLayer && atFull.showFullLayer && atFull.fullLayerInteractive)
+    }
+
+    @Test
+    fun activeStageDocumentPathParsesUpdatesLiveAndClearsOnNonDocumentFocusOrClose() {
+        assertNull(stageActiveDocumentDisplayName(null))
+        assertNull(stageActiveDocumentDisplayName("   "))
+        assertEquals("/", stageActiveDocumentDisplayName("/"))
+        assertEquals("C:\\", stageActiveDocumentDisplayName("c:\\"))
+        assertEquals("report.pdf", stageActiveDocumentDisplayName("/Users/demo/Desktop/report.pdf"))
+        assertEquals("Downloads", stageActiveDocumentDisplayName("/Users/demo/Downloads/"))
+        assertEquals("spec.docx", stageActiveDocumentDisplayName("D:\\Projects\\Orbis\\spec.docx"))
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-stage-doc-test",
+            sendControl = { true },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.state",
+                      "platform": "darwin",
+                      "activeSessionId": "$sid",
+                      "policy": { "enabled": true, "allowInput": true },
+                      "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                      "displays": [{ "id": "1", "name": "Built-in", "width": 1512, "height": 982, "scaleFactor": 2.0, "isPrimary": true }],
+                      "supportedCodecs": ["h264"],
+                      "stage": {
+                        "mode": "stage",
+                        "backend": "cg_virtual_display",
+                        "activeWindowId": "w-preview-1",
+                        "activePid": 701,
+                        "activeAppName": "Preview",
+                        "activeBundleId": "com.apple.Preview",
+                        "activeDocumentPath": "/Users/demo/Documents/architecture.pdf"
+                      }
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            assertEquals("/Users/demo/Documents/architecture.pdf", controller.uiState.value.activeStageDocumentPath)
+
+            // Document-only layout_updated (e.g. Finder navigating to a subfolder without window resize)
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.stage.event",
+                      "sessionId": "$sid",
+                      "eventKind": "layout_updated",
+                      "windowId": "w-preview-1",
+                      "activeDocumentPath": "/Users/demo/Documents/v23-notes.md"
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            assertEquals("/Users/demo/Documents/v23-notes.md", controller.uiState.value.activeStageDocumentPath)
+
+            // focus_changed to a non-document window explicitly clears activeDocumentPath via JSON null
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.stage.event",
+                      "sessionId": "$sid",
+                      "eventKind": "focus_changed",
+                      "windowId": "w-safari-2",
+                      "pid": 802,
+                      "appName": "Safari",
+                      "bundleId": "com.apple.Safari",
+                      "activeDocumentPath": null
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            assertNull(controller.uiState.value.activeStageDocumentPath)
+
+            // focus_changed to Finder folder sets directory path, then window_closed clears it
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.stage.event",
+                      "sessionId": "$sid",
+                      "eventKind": "focus_changed",
+                      "windowId": "w-finder-3",
+                      "pid": 301,
+                      "appName": "Finder",
+                      "bundleId": "com.apple.finder",
+                      "activeDocumentPath": "/Users/demo/Desktop"
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            assertEquals("/Users/demo/Desktop", controller.uiState.value.activeStageDocumentPath)
+
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.stage.event",
+                      "sessionId": "$sid",
+                      "eventKind": "window_closed",
+                      "windowId": "w-finder-3"
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            assertNull(controller.uiState.value.activeStageDocumentPath)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
 }
 

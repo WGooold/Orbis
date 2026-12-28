@@ -1005,6 +1005,15 @@ internal fun RemoteDesktopScreen(
     miniWindowContent: (@Composable () -> Unit)? = null,
     stageActiveVisible: Boolean = true,
     onSwitchToChat: (() -> Unit)? = null,
+    sharedWorkspaceSheetContent: (
+        @Composable (
+            activeStageDocumentPath: String?,
+            isStageContext: Boolean,
+            fullScreen: Boolean,
+            onToggleFullScreen: (Boolean) -> Unit,
+            onClose: () -> Unit,
+        ) -> Unit
+    )? = null,
 ) {
     val ui by (controller?.uiState?.collectAsState() ?: remember { mutableStateOf(RemoteDesktopUiState()) })
     val remoteCursor by (controller?.cursorState?.collectAsState() ?: remember { mutableStateOf(null) })
@@ -1028,6 +1037,14 @@ internal fun RemoteDesktopScreen(
     var settingsSheetOpen by remember { mutableStateOf(false) }
     var clipboardSheetOpen by remember { mutableStateOf(false) }
     var fileInputSheetOpen by remember { mutableStateOf(false) }
+    var stageSharedWorkspaceOpen by rememberSaveable { mutableStateOf(false) }
+    var stageSharedWorkspaceFullScreen by rememberSaveable { mutableStateOf(false) }
+    val canUseSharedWorkspace = connected && state.supportsSharedWorkspace && sharedWorkspaceSheetContent != null
+    LaunchedEffect(canUseSharedWorkspace) {
+        if (!canUseSharedWorkspace && stageSharedWorkspaceOpen) {
+            stageSharedWorkspaceOpen = false
+        }
+    }
     var pendingFilePasteMode by remember { mutableStateOf("auto") }
     var gestureGuideOpen by remember { mutableStateOf(false) }
     val ioScope = rememberCoroutineScope()
@@ -1255,8 +1272,25 @@ internal fun RemoteDesktopScreen(
         }
     }
 
-    LaunchedEffect(isImmersive, hudVisible, panelOpen, settingsSheetOpen, clipboardSheetOpen, fileInputSheetOpen, gestureGuideOpen) {
-        if (isImmersive && hudVisible && !panelOpen && !settingsSheetOpen && !clipboardSheetOpen && !fileInputSheetOpen && !gestureGuideOpen) {
+    LaunchedEffect(
+        isImmersive,
+        hudVisible,
+        panelOpen,
+        settingsSheetOpen,
+        clipboardSheetOpen,
+        fileInputSheetOpen,
+        stageSharedWorkspaceOpen,
+        gestureGuideOpen,
+    ) {
+        if (isImmersive &&
+            hudVisible &&
+            !panelOpen &&
+            !settingsSheetOpen &&
+            !clipboardSheetOpen &&
+            !fileInputSheetOpen &&
+            !stageSharedWorkspaceOpen &&
+            !gestureGuideOpen
+        ) {
             delay(6000L)
             hudVisible = false
         }
@@ -2113,6 +2147,17 @@ internal fun RemoteDesktopScreen(
             onDisconnect = leaveRemoteDesktop,
             onOpenClipboard = { clipboardSheetOpen = true },
             onOpenFileInput = { fileInputSheetOpen = true },
+            supportsSharedWorkspace = canUseSharedWorkspace,
+            sharedWorkspaceOpen = stageSharedWorkspaceOpen,
+            onOpenSharedWorkspace = if (canUseSharedWorkspace) {
+                {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    stageSharedWorkspaceFullScreen = false
+                    stageSharedWorkspaceOpen = true
+                }
+            } else {
+                null
+            },
             voiceActive = voiceController.isActive,
             voiceLiveText = voiceController.liveDisplayText,
             voiceHoldCancelArmed = voiceController.isActive && voiceController.holdIntent == RemoteDesktopVoiceCommitIntent.Cancel,
@@ -2349,6 +2394,24 @@ internal fun RemoteDesktopScreen(
                                         onClick = {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             clipboardSheetOpen = true
+                                        },
+                                    )
+                                }
+
+                                if (canUseSharedWorkspace) {
+                                    ImmersiveHudDivider()
+                                    ImmersiveHudIconButton(
+                                        icon = if (stageSharedWorkspaceOpen) {
+                                            OrbisSymbols.FolderFill
+                                        } else {
+                                            OrbisSymbols.Folder
+                                        },
+                                        contentDescription = L10n.tr("电脑工作区"),
+                                        active = stageSharedWorkspaceOpen,
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            stageSharedWorkspaceFullScreen = false
+                                            stageSharedWorkspaceOpen = true
                                         },
                                     )
                                 }
@@ -3653,11 +3716,85 @@ internal fun RemoteDesktopScreen(
     if (fileInputSheetOpen) {
         val canInputFiles = ui.sessionId != null && ui.controlEnabled && !ui.fileInputBusy
         val hasClipImage = remember(fileInputSheetOpen) { hasRemoteDesktopClipboardImage(context) }
+        val activeDocName = if (isStageActive) {
+            stageActiveDocumentDisplayName(ui.activeStageDocumentPath)
+        } else {
+            null
+        }
         OrbisChoiceSheet(
-            title = L10n.tr("输入图片或文件"),
+            title = if (canUseSharedWorkspace) L10n.tr("文件与工作区") else L10n.tr("输入图片或文件"),
             onDismiss = { fileInputSheetOpen = false },
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (canUseSharedWorkspace) {
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("remote-desktop-open-shared-workspace"),
+                        shape = RoundedCornerShape(14.dp),
+                        style = if (stageSharedWorkspaceOpen) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                        shadowScale = 0.42f,
+                        onClick = {
+                            fileInputSheetOpen = false
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            stageSharedWorkspaceFullScreen = false
+                            stageSharedWorkspaceOpen = true
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (stageSharedWorkspaceOpen) {
+                                        OrbisSymbols.FolderFill
+                                    } else {
+                                        OrbisSymbols.Folder
+                                    },
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    L10n.tr("电脑工作区"),
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    if (!activeDocName.isNullOrBlank()) {
+                                        L10n.tr("当前窗口: {0}", activeDocName)
+                                    } else {
+                                        L10n.tr("浏览电脑目录、在线预览与下载到手机")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (!activeDocName.isNullOrBlank()) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
                 NeumorphSurface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3890,6 +4027,25 @@ internal fun RemoteDesktopScreen(
                     }
                 }
             }
+        }
+    }
+
+    if (stageSharedWorkspaceOpen && canUseSharedWorkspace) {
+        OrbisBottomSheet(
+            onDismissRequest = { stageSharedWorkspaceOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            maxHeightFraction = 0.94f,
+            collapsedHeightFraction = 0.58f,
+            expanded = stageSharedWorkspaceFullScreen,
+            onExpandedChange = { stageSharedWorkspaceFullScreen = it },
+        ) {
+            sharedWorkspaceSheetContent?.invoke(
+                if (isStageActive) ui.activeStageDocumentPath else null,
+                isStageActive,
+                stageSharedWorkspaceFullScreen,
+                { stageSharedWorkspaceFullScreen = it },
+                { stageSharedWorkspaceOpen = false },
+            )
         }
     }
     }
