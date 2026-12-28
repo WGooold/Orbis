@@ -17,7 +17,12 @@ import { GeminiWebBridge } from "./gemini-web-bridge.js";
 import { GEMINI_WEB_EXTENSION_VERSION, materializeGeminiWebExtension } from "./gemini-web-extension.js";
 import { GeminiWebRuntime } from "./gemini-web-runtime.js";
 import { GeminiWebSessionStore } from "./gemini-web-store.js";
-import { defaultComputerMcpHandle, GEMINI_WEB_MCP_SETTING, GEMINI_WEB_MODE_SETTING } from "./gemini-web-types.js";
+import {
+  defaultComputerMcpHandle,
+  GEMINI_WEB_MCP_SETTING,
+  GEMINI_WEB_MODE_SETTING,
+  normalizeGeminiAccount,
+} from "./gemini-web-types.js";
 import { AgentConversationState } from "./agent-conversation-state.js";
 import { AgentStateRegistry, type StateScope } from "./agent-state-registry.js";
 import { AgentToolInventory } from "./agent-tool-inventory.js";
@@ -4499,5 +4504,443 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId2)?.status).toBe("idle");
 
     api.dispose();
+  });
+
+  it("tracks per-session account metadata, guards cross-account deletion, and marks pending handoff in store", async () => {
+    const stateDir = await temporaryDirectory();
+    const store = new GeminiWebSessionStore(stateDir);
+    await store.initialize();
+
+    expect(normalizeGeminiAccount("Google 账号：Alice <Alice@Example.com>")).toBe("alice@example.com");
+    expect(normalizeGeminiAccount("  Work Profile  ")).toBe("work profile");
+    expect(normalizeGeminiAccount("   ")).toBeUndefined();
+
+    const sAlice = await store.create(stateDir);
+    const sBob = await store.create(stateDir);
+    const sUntagged = await store.create(stateDir);
+    await store.addMessage(sAlice.sessionId, {
+      messageId: "m-alice-1",
+      role: "user",
+      content: [{ type: "text", text: "Alice question" }],
+      timestamp: Date.now(),
+    });
+    await store.addMessage(sAlice.sessionId, {
+      messageId: "m-alice-2",
+      role: "assistant",
+      content: [{ type: "text", text: "Alice answer" }],
+      timestamp: Date.now(),
+    });
+
+    await store.bindChat(sAlice.sessionId, "https://gemini.google.com/app/chat_alice_1", "chat", "Alice@Example.com");
+    await store.bindChat(sBob.sessionId, "https://gemini.google.com/app/chat_bob_1", "chat", "bob@example.com");
+    await store.bindChat(sUntagged.sessionId, "https://gemini.google.com/app/chat_untagged_1", "chat");
+
+    expect((await store.get(sAlice.sessionId))?.account).toBe("alice@example.com");
+    expect((await store.get(sBob.sessionId))?.account).toBe("bob@example.com");
+    expect((await store.get(sUntagged.sessionId))?.account).toBeUndefined();
+
+    // Cross-account deletion guard: bob reporting alice's chatId as missing must NOT delete alice's session
+    const deleted = await store.deleteByChatIds(
+      ["chat_alice_1", "chat_bob_1", "chat_untagged_1"],
+      "Bob@Example.com",
+    );
+    expect(deleted.map(s => s.sessionId).sort()).toEqual([sBob.sessionId, sUntagged.sessionId].sort());
+    expect(await store.get(sAlice.sessionId)).toBeDefined();
+    expect(await store.get(sBob.sessionId)).toBeUndefined();
+    expect(await store.get(sUntagged.sessionId)).toBeUndefined();
+
+    // Mark pending handoff: unbinds chatUrl/account while preserving local entries
+    const handoffSession = await store.markPendingHandoff(sAlice.sessionId);
+    expect(handoffSession?.pendingHandoff).toBe(true);
+    expect(handoffSession?.chatUrl).toBeUndefined();
+    expect(handoffSession?.geminiChatId).toBeUndefined();
+    expect(handoffSession?.account).toBeUndefined();
+    expect(handoffSession?.entries).toHaveLength(2);
+
+    // Reload from disk to verify persistence of pendingHandoff and account fields
+    const reloaded = new GeminiWebSessionStore(stateDir);
+    await reloaded.initialize();
+    expect((await reloaded.get(sAlice.sessionId))?.pendingHandoff).toBe(true);
+    expect((await reloaded.get(sAlice.sessionId))?.entries).toHaveLength(2);
+
+    // Rebinding after handoff clears pendingHandoff and records the new account
+    await reloaded.bindChat(sAlice.sessionId, "https://gemini.google.com/app/chat_bob_new", "chat", "bob@example.com");
+    expect((await reloaded.get(sAlice.sessionId))?.pendingHandoff).toBeUndefined();
+    expect((await reloaded.get(sAlice.sessionId))?.account).toBe("bob@example.com");
+  });
+
+  it("auto-hands off single-tab account switches while preserving multi-login /u/<N>/ sessions", async () => {
+    const stateDir = await temporaryDirectory();
+    const workspace = join(stateDir, "multi-account-ws");
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis Workstation" });
+
+    const activated = await runtime.activate({ type: "new", cwd: workspace });
+    const runtimeId = activated.sessionId!;
+    const aliceUrl = "https://gemini.google.com/u/1/app/thread_alice_multi";
+
+    // Turn 1 under alice@example.com on /u/1/
+    await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: ["https://gemini.google.com/u/1/app"],
+      blockedReason: "",
+      account: "alice@example.com",
+      extensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+    });
+    expect(runtime.dispatchCommand(runtimeId, "turn-1", { type: "user_message", text: "记住代号：猎户座-42" })).toBe("handled");
+    const pollWith = async (account: string, activeChatUrls: string[]): Promise<Record<string, unknown>> => {
+      const until = Date.now() + 3000;
+      while (Date.now() < until) {
+        const res = await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+          activeTabs: activeChatUrls.length,
+          hasGeminiTab: true,
+          activeChatUrls,
+          blockedReason: "",
+          account,
+          extensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+        });
+        expect(res.status).toBe(200);
+        const task = (res.data as { task?: unknown }).task;
+        if (task && typeof task === "object") return task as Record<string, unknown>;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      throw new Error("timed out waiting for task");
+    };
+
+    const task1 = await pollWith("alice@example.com", ["https://gemini.google.com/u/1/app"]);
+    expect(task1.chatUrl || "").toBe("");
+    const fin1 = await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${encodeURIComponent(String(task1.id))}/finish`, "POST", {
+      status: "completed",
+      text: "已记住代号：猎户座-42。",
+      thinkingText: "",
+      chatUrl: aliceUrl,
+      account: "alice@example.com",
+    });
+    expect(fin1.status).toBe(200);
+    await eventually(() => (runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.status === "idle" ? true : undefined));
+
+    // Case A: Multi-login preservation — bob is active in another tab, but /u/1/ tab is still open
+    await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 2,
+      hasGeminiTab: true,
+      activeChatUrls: ["https://gemini.google.com/app", aliceUrl],
+      blockedReason: "",
+      account: "bob@example.com",
+      extensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+    });
+    expect(runtime.dispatchCommand(runtimeId, "turn-2", { type: "user_message", text: "继续用原会话" })).toBe("handled");
+    const task2 = await pollWith("bob@example.com", [
+      "https://gemini.google.com/app",
+      aliceUrl,
+    ]);
+    expect(task2.chatUrl).toBe(aliceUrl);
+    expect(String(task2.workspacePrefix ?? "")).not.toContain("[Orbis Session Handoff Context]");
+    const fin2 = await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${encodeURIComponent(String(task2.id))}/finish`, "POST", {
+      status: "completed",
+      text: "好的，仍在原会话中。",
+      thinkingText: "",
+      chatUrl: aliceUrl,
+      account: "alice@example.com",
+    });
+    expect(fin2.status).toBe(200);
+    await eventually(() => (runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.status === "idle" ? true : undefined));
+
+    // Case B: Single-tab switch — /u/1/ tab is gone, only default slot under bob@example.com is open
+    await requestJson(config.serverUrl, config.token, "/api/ext/poll", "POST", {
+      activeTabs: 1,
+      hasGeminiTab: true,
+      activeChatUrls: ["https://gemini.google.com/app"],
+      blockedReason: "",
+      account: "bob@example.com",
+      extensionVersion: GEMINI_WEB_EXTENSION_VERSION,
+    });
+    expect(runtime.dispatchCommand(runtimeId, "turn-3", { type: "user_message", text: "之前的代号是什么？" })).toBe("handled");
+    const task3 = await pollWith("bob@example.com", ["https://gemini.google.com/app"]);
+    expect(task3.chatUrl || "").toBe("");
+    const prefix3 = String(task3.workspacePrefix ?? "");
+    expect(prefix3).toContain("[Orbis Session Handoff Context]");
+    expect(prefix3).toContain("记住代号：猎户座-42");
+    expect(prefix3).toContain("已记住代号：猎户座-42。");
+
+    const bobUrl = "https://gemini.google.com/app/thread_bob_handoff";
+    const fin3 = await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${encodeURIComponent(String(task3.id))}/finish`, "POST", {
+      status: "completed",
+      text: "之前的代号是猎户座-42。",
+      thinkingText: "",
+      chatUrl: bobUrl,
+      account: "bob@example.com",
+    });
+    expect(fin3.status).toBe(200);
+    await eventually(() => (runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.status === "idle" ? true : undefined));
+
+    // Session is now bound to bob@example.com with full local history intact
+    const ctxRes = await requestJson(config.serverUrl, config.token, "/api/ext/context", "GET");
+    const ctx = (ctxRes.data as { context: { sidebarSessions: Array<{ sessionId: string; chatUrl?: string; account?: string }> } }).context;
+    const matched = ctx.sidebarSessions.find(s => s.sessionId === runtimeId);
+    expect(matched?.chatUrl).toBe(bobUrl);
+    expect(matched?.account).toBe("bob@example.com");
+    const transcript = await runtime.readTranscript({ sessionId: runtimeId, cwd: workspace }, 20);
+    expect(transcript?.messages.length).toBeGreaterThanOrEqual(6);
+  });
+
+  it("supports /handoff slash command, handoffSessionId context trigger, and cross-account deleted-chats protection", async () => {
+    const stateDir = await temporaryDirectory();
+    const workspace = join(stateDir, "handoff-cmd-ws");
+    const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis Workstation" });
+
+    const activated = await runtime.activate({ type: "new", cwd: workspace });
+    const runtimeId = activated.sessionId!;
+    const aliceUrl = "https://gemini.google.com/app/thread_alice_cmd";
+
+    // Seed turn 1 under alice@example.com
+    await markExtensionOnline(config.serverUrl, config.token);
+    expect(runtime.dispatchCommand(runtimeId, "seed-1", { type: "user_message", text: "第一轮需求：做多账号接力" })).toBe("handled");
+    const task1 = await pollUntilTask(config.serverUrl, config.token);
+    const finSeed = await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${encodeURIComponent(String(task1.id))}/finish`, "POST", {
+      status: "completed",
+      text: "收到，准备实现多账号接力。",
+      thinkingText: "",
+      chatUrl: aliceUrl,
+      account: "alice@example.com",
+    });
+    expect(finSeed.status).toBe(200);
+    await eventually(() => (runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.status === "idle" ? true : undefined));
+
+    // Cross-account /api/ext/deleted-chats from bob must NOT delete alice's session
+    const delRes = await requestJson(config.serverUrl, config.token, "/api/ext/deleted-chats", "POST", {
+      chatIds: ["thread_alice_cmd"],
+      account: "bob@example.com",
+    });
+    expect(delRes.status).toBe(200);
+    expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId)).toBeDefined();
+
+    // Trigger /handoff slash command
+    expect(runtime.dispatchCommand(runtimeId, "cmd-handoff", { type: "slash.execute", name: "handoff", args: "" })).toBe("handled");
+    let ctxAfterSlash: {
+      pendingHandoff?: boolean;
+      sidebarSessions: Array<{ sessionId: string; chatUrl?: string }>;
+    } | undefined;
+    for (let i = 0; i < 50; i += 1) {
+      const candidate = ((await requestJson(config.serverUrl, config.token, "/api/ext/context", "GET")).data as {
+        context: {
+          pendingHandoff?: boolean;
+          sidebarSessions: Array<{ sessionId: string; chatUrl?: string }>;
+        };
+      }).context;
+      if (candidate.pendingHandoff === true) {
+        ctxAfterSlash = candidate;
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    expect(ctxAfterSlash?.pendingHandoff).toBe(true);
+    expect(ctxAfterSlash?.sidebarSessions.find(s => s.sessionId === runtimeId)?.chatUrl || "").toBe("");
+
+    // Next message injects handoff context even on the same account (quota-limit switch flow)
+    expect(runtime.dispatchCommand(runtimeId, "turn-after-handoff", { type: "user_message", text: "继续推进" })).toBe("handled");
+    const task2 = await pollUntilTask(config.serverUrl, config.token);
+    expect(task2.chatUrl || "").toBe("");
+    expect(String(task2.workspacePrefix ?? "")).toContain("[Orbis Session Handoff Context]");
+    expect(String(task2.workspacePrefix ?? "")).toContain("第一轮需求：做多账号接力");
+
+    const newUrl = "https://gemini.google.com/app/thread_after_slash";
+    const finHandoff = await requestJson(config.serverUrl, config.token, `/api/ext/tasks/${encodeURIComponent(String(task2.id))}/finish`, "POST", {
+      status: "completed",
+      text: "已接力继续推进。",
+      thinkingText: "",
+      chatUrl: newUrl,
+      account: "bob@example.com",
+    });
+    expect(finHandoff.status).toBe(200);
+    await eventually(() => (runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.status === "idle" ? true : undefined));
+
+    // Trigger handoff via web bar button (POST /api/ext/context { handoffSessionId })
+    const webHandoffRes = await requestJson(config.serverUrl, config.token, "/api/ext/context", "POST", {
+      handoffSessionId: runtimeId,
+    });
+    expect(webHandoffRes.status).toBe(200);
+    expect((webHandoffRes.data as { context: { pendingHandoff?: boolean } }).context.pendingHandoff).toBe(true);
+  });
+
+  it("extension background invalidates caches on account switch, prefers active tab slot, and guards cross-account redirects", async () => {
+    const stateDir = await temporaryDirectory();
+    const deletedReports: Array<{ chatIds: string[]; account?: string }> = [];
+    const bridge = new GeminiWebBridge({
+      stateDir,
+      onHeartbeat: () => undefined,
+      onDeleteWebChats: (chatIds, _chatUrl, account) => {
+        deletedReports.push({ chatIds, account });
+        return 0;
+      },
+    });
+    bridges.push(bridge);
+    await bridge.start();
+
+    const extensionDirectory = await materializeGeminiWebExtension(stateDir, {
+      serverUrl: bridge.baseUrl,
+      token: bridge.token,
+    });
+    const backgroundSource = await readFile(join(extensionDirectory, "background.js"), "utf8");
+
+    const stored: Record<string, unknown> = {
+      cachedModels: [{ value: "old", label: "OldModel" }],
+      cachedModelsAccount: "alice@example.com",
+      cachedActiveModel: { value: "old", label: "OldModel" },
+    };
+    let onMessageListener: ((msg: Record<string, unknown>, sender: { tab?: { id?: number; active?: boolean } }, sendResponse: (res: unknown) => void) => unknown) | undefined;
+    let suspendWorker: (() => void) | undefined;
+    const sentTabMessages: Array<{ tabId: number; message: Record<string, unknown> }> = [];
+    const probeUrls: string[] = [];
+    let currentTab2Url = "https://gemini.google.com/app";
+    const tabsState = [
+      { id: 1, url: "https://gemini.google.com/u/1/app", active: false, status: "complete" },
+      { id: 2, url: currentTab2Url, active: true, status: "complete" },
+    ];
+    const noopEvent = { addListener: () => undefined };
+    const chromeApi = {
+      runtime: {
+        getURL: (path: string) => `chrome-extension://${"c".repeat(32)}/${path}`,
+        getManifest: () => ({ version: GEMINI_WEB_EXTENSION_VERSION }),
+        reload: () => undefined,
+        onStartup: noopEvent,
+        onInstalled: noopEvent,
+        onSuspend: { addListener: (fn: () => void) => { suspendWorker = fn; } },
+        onMessage: { addListener: (fn: typeof onMessageListener) => { onMessageListener = fn; } },
+      },
+      storage: {
+        local: {
+          get: async (keys: string[]) => {
+            const out: Record<string, unknown> = {};
+            for (const k of keys) if (k in stored) out[k] = stored[k];
+            return out;
+          },
+          set: async (items: Record<string, unknown>) => { Object.assign(stored, items); },
+        },
+        session: { get: async () => ({}), set: async () => undefined },
+      },
+      alarms: { create: () => undefined, onAlarm: noopEvent },
+      tabs: {
+        query: async () => tabsState.map(t => (t.id === 2 ? { ...t, url: currentTab2Url } : { ...t })),
+        get: async (id: number) => {
+          if (id === 99) return { id: 99, url: probeUrls.at(-1) ?? "https://gemini.google.com/customize/connectors", status: "complete" };
+          const found = tabsState.find(t => t.id === id);
+          if (!found) throw new Error("tab not found");
+          return id === 2 ? { ...found, url: currentTab2Url } : { ...found };
+        },
+        create: async (props: { url?: string; active?: boolean }) => {
+          if (props.url) probeUrls.push(props.url);
+          return { id: 99, url: props.url ?? "", active: Boolean(props.active), status: "complete" };
+        },
+        remove: async () => undefined,
+        update: async (id: number, props: { url?: string }) => {
+          // Simulate Gemini redirecting an unauthorized cross-account thread URL back to /app home
+          if (id === 2 && props.url?.includes("thread_alice_only")) {
+            currentTab2Url = "https://gemini.google.com/app";
+          } else if (id === 2 && props.url) {
+            currentTab2Url = props.url;
+          }
+          return { id, url: currentTab2Url, status: "complete" };
+        },
+        sendMessage: async (tabId: number, message: Record<string, unknown>) => {
+          sentTabMessages.push({ tabId, message });
+          if (message.type === "PING_TASK") {
+            return { ok: true, busy: false, account: "bob@example.com" };
+          }
+          return { ok: true };
+        },
+      },
+      scripting: { executeScript: async () => undefined },
+    };
+
+    const extFetch = async (input: string, init?: RequestInit): Promise<Response> => {
+      if (input.endsWith("/bridge-config.json")) {
+        const text = await readFile(join(extensionDirectory, "bridge-config.json"), "utf8");
+        return new Response(text, { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (input.endsWith("/manifest.json")) {
+        return new Response(JSON.stringify({ version: GEMINI_WEB_EXTENSION_VERSION }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (input.startsWith("https://gemini.google.com/")) {
+        probeUrls.push(input);
+        return new Response("<html></html>", { status: 200, headers: { "Content-Type": "text/html" } });
+      }
+      return fetch(input, init);
+    };
+
+    runInNewContext(backgroundSource, {
+      chrome: chromeApi,
+      navigator: { userAgent: "Mozilla/5.0 Chrome/138.0.0.0" },
+      fetch: extFetch,
+      AbortController,
+      URL,
+      Blob,
+      Uint8Array,
+      ArrayBuffer,
+      btoa: (val: string) => Buffer.from(val, "binary").toString("base64"),
+      setTimeout,
+      clearTimeout,
+    });
+
+    await eventually(() => (onMessageListener ? true : undefined));
+    const sendRuntimeMessage = (msg: Record<string, unknown>, tabId = 2) => new Promise<unknown>(resolve => {
+      onMessageListener!(msg, { tab: { id: tabId, active: tabId === 2 } }, resolve);
+    });
+
+    // 1. Seed PAGE_STATUS under alice@example.com
+    await sendRuntimeMessage({
+      type: "PAGE_STATUS",
+      account: "alice@example.com",
+      availableModels: [{ value: "flash", label: "Flash" }, { value: "pro", label: "Pro" }],
+      activeModel: { value: "pro", label: "Pro" },
+      availableMcps: ["Orbis Workstation"],
+    }, 2);
+    expect(stored.cachedModelsAccount).toBe("alice@example.com");
+
+    // 2. Switch account to bob@example.com on active tab 2 (default /app slot, while tab 1 is /u/1/)
+    probeUrls.length = 0;
+    await sendRuntimeMessage({
+      type: "PAGE_STATUS",
+      account: "bob@example.com",
+      availableModels: [],
+      activeModel: null,
+      availableMcps: [],
+    }, 2);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(stored.cachedModelsAccount).toBe("bob@example.com");
+    expect(stored.cachedModels).toEqual([]);
+    expect(stored.cachedActiveModel).toBeNull();
+    // Active tab 2 is default slot (https://gemini.google.com/), so connector probe must NOT hit /u/1/
+    expect(probeUrls.some(u => u === "https://gemini.google.com/customize/connectors")).toBe(true);
+    expect(probeUrls.some(u => u.includes("/u/1/"))).toBe(false);
+
+    // 3. NAVIGATE_GEMINI_URL to alice's chat while signed in as bob -> redirected to /app
+    // Must NOT report deleted-chats and MUST notify tab with ACCOUNT_MISMATCH_REDIRECT
+    sentTabMessages.length = 0;
+    const navRes = await sendRuntimeMessage({
+      type: "NAVIGATE_GEMINI_URL",
+      url: "https://gemini.google.com/app/thread_alice_only",
+      checkDeletedOnRedirect: true,
+      expectedAccount: "alice@example.com",
+      sessionId: "sess-alice-1",
+      sessionTitle: "Alice Private Task",
+      sessionMode: "task",
+    }, 2);
+    expect(navRes).toMatchObject({ ok: true });
+    const mismatchMsg = await eventually(
+      () => sentTabMessages.find(m => m.message.type === "ACCOUNT_MISMATCH_REDIRECT"),
+      6000,
+    );
+    expect(deletedReports).toHaveLength(0);
+    expect(mismatchMsg.message).toMatchObject({
+      type: "ACCOUNT_MISMATCH_REDIRECT",
+      expectedAccount: "alice@example.com",
+      currentAccount: "bob@example.com",
+      sessionId: "sess-alice-1",
+    });
+
+    suspendWorker?.();
   });
 });

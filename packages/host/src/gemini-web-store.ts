@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { AgentSessionSummarySchema, ChatMessageSchema, RemoteSessionEntrySchema, type AgentSessionSummary, type ChatMessage, type RemoteContent, type RemoteSessionEntry } from "@orbis/protocol";
 import type { NativeTranscript } from "./bot-transcript.js";
 import {
+  normalizeGeminiAccount,
   normalizeGeminiWebModelId,
   normalizeGeminiWebThinkingLevel,
   type GeminiWebMode,
@@ -27,6 +28,8 @@ export type GeminiWebSession = {
   chatUrl?: string | undefined;
   geminiChatId?: string | undefined;
   boundChatMode?: GeminiWebMode | undefined;
+  account?: string | undefined;
+  pendingHandoff?: boolean | undefined;
   model: string;
   thinking: string;
   mode: GeminiWebMode;
@@ -46,6 +49,8 @@ type StoredSession = {
   chatUrl?: string;
   geminiChatId?: string;
   boundChatMode?: GeminiWebMode;
+  account?: string;
+  pendingHandoff?: boolean;
   model: string;
   thinking: string;
   mode?: GeminiWebMode;
@@ -104,6 +109,8 @@ function parseStored(value: unknown): GeminiWebSession | undefined {
   const mode: GeminiWebMode = value.mode === "chat" ? "chat" : "task";
   const boundChatMode: GeminiWebMode | undefined =
     value.boundChatMode === "chat" || value.boundChatMode === "task" ? value.boundChatMode : undefined;
+  const account = normalizeGeminiAccount(stringField(value.account, 256));
+  const pendingHandoff = value.pendingHandoff === true ? true : undefined;
   const rawMcp = stringField(value.mcpAttachment, 512)?.trim();
   const mcpAttachment = rawMcp && rawMcp.length > 0 ? rawMcp : "current";
   return {
@@ -119,6 +126,8 @@ function parseStored(value: unknown): GeminiWebSession | undefined {
     mode,
     mcpAttachment,
     ...(chatUrl === undefined ? {} : { chatUrl, geminiChatId, ...(boundChatMode ? { boundChatMode } : {}) }),
+    ...(account === undefined ? {} : { account }),
+    ...(pendingHandoff ? { pendingHandoff: true } : {}),
     ...(name === undefined ? {} : { name }),
     ...(workspacePromptCwd === undefined ? {} : { workspacePromptCwd }),
   };
@@ -135,6 +144,8 @@ function toStored(session: GeminiWebSession): StoredSession {
     ...(session.chatUrl ? { chatUrl: session.chatUrl } : {}),
     ...(session.geminiChatId ? { geminiChatId: session.geminiChatId } : {}),
     ...(session.chatUrl && session.boundChatMode ? { boundChatMode: session.boundChatMode } : {}),
+    ...(session.account ? { account: session.account } : {}),
+    ...(session.pendingHandoff ? { pendingHandoff: true } : {}),
     model: session.model,
     thinking: session.thinking,
     mode: session.mode,
@@ -319,7 +330,12 @@ export class GeminiWebSessionStore {
     await this.update(sessionId, session => { session.archived = archived; });
   }
 
-  async bindChat(sessionId: string, chatUrl: string | undefined, boundMode?: GeminiWebMode): Promise<GeminiWebSession> {
+  async bindChat(
+    sessionId: string,
+    chatUrl: string | undefined,
+    boundMode?: GeminiWebMode,
+    account?: string,
+  ): Promise<GeminiWebSession> {
     return this.#serialize(async () => {
       const session = await this.#readFile(this.#file(sessionId));
       if (!session) throw new Error("gemini_web_session_not_found");
@@ -327,6 +343,7 @@ export class GeminiWebSessionStore {
         delete session.chatUrl;
         delete session.geminiChatId;
         delete session.boundChatMode;
+        delete session.account;
         delete session.workspacePromptCwd;
       } else {
         const chatId = geminiChatIdFromUrl(chatUrl);
@@ -338,7 +355,28 @@ export class GeminiWebSessionStore {
         session.chatUrl = chatUrl;
         session.geminiChatId = chatId;
         session.boundChatMode = boundMode ?? session.mode;
+        const normalizedAccount = normalizeGeminiAccount(account);
+        if (normalizedAccount) {
+          session.account = normalizedAccount;
+        }
+        delete session.pendingHandoff;
       }
+      session.modifiedAt = Date.now();
+      await this.#write(session);
+      return session;
+    });
+  }
+
+  async markPendingHandoff(sessionId: string): Promise<GeminiWebSession> {
+    return this.#serialize(async () => {
+      const session = await this.#readFile(this.#file(sessionId));
+      if (!session) throw new Error("gemini_web_session_not_found");
+      delete session.chatUrl;
+      delete session.geminiChatId;
+      delete session.boundChatMode;
+      delete session.account;
+      delete session.workspacePromptCwd;
+      session.pendingHandoff = true;
       session.modifiedAt = Date.now();
       await this.#write(session);
       return session;
@@ -401,16 +439,21 @@ export class GeminiWebSessionStore {
     });
   }
 
-  async deleteByChatIds(chatIds: readonly string[]): Promise<GeminiWebSession[]> {
+  async deleteByChatIds(chatIds: readonly string[], currentAccount?: string): Promise<GeminiWebSession[]> {
     const wanted = new Set(
       chatIds
         .map(id => id.trim())
         .filter(id => id.length > 0 && !isSharedGeminiAgentChatId(id)),
     );
     if (wanted.size === 0) return [];
+    const normalizedCurrent = normalizeGeminiAccount(currentAccount);
     return this.#serialize(async () => {
       const all = await this.#listUnsafe();
-      const matched = all.filter(session => session.geminiChatId !== undefined && wanted.has(session.geminiChatId));
+      const matched = all.filter(session => {
+        if (session.geminiChatId === undefined || !wanted.has(session.geminiChatId)) return false;
+        if (normalizedCurrent && session.account && session.account !== normalizedCurrent) return false;
+        return true;
+      });
       for (const session of matched) {
         await rm(this.#file(session.sessionId), { force: true }).catch(() => undefined);
       }

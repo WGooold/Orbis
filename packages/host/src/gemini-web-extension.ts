@@ -8,7 +8,7 @@ export type GeminiWebExtensionConfig = {
   readonly updatedAt?: number | undefined;
 };
 
-export const GEMINI_WEB_EXTENSION_VERSION = "1.6.3";
+export const GEMINI_WEB_EXTENSION_VERSION = "1.6.4";
 
 const MANIFEST = {
   manifest_version: 3,
@@ -298,12 +298,39 @@ async function pageTabs() {
   const valid = tabs.filter(tab => !tab.discarded && typeof tab.id === "number" && !isCustomizeUrl(tab.url || ""));
   return { tabs: valid, activeTabs: valid.length, activeChatUrls: valid.map(tab => tab.url || "").filter(Boolean) };
 }
-function resolveAccountBaseUrl(tabs) {
-  for (const tab of tabs || []) {
+function normalizeAccount(raw) {
+  const cleaned = String(raw || "").replace(/[\r\n\0]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  const m = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.exec(cleaned);
+  return m && m[0] ? m[0].toLowerCase() : cleaned.slice(0, 256).toLowerCase();
+}
+function extractAccountSlot(raw) {
+  try {
+    const parsed = new URL(raw || "");
+    if (parsed.hostname !== "gemini.google.com") return "";
+    const m = /^\/(u\/\d+\/)/i.exec(parsed.pathname);
+    return m && m[1] ? m[1].toLowerCase() : "";
+  } catch (_) { return ""; }
+}
+function resolveAccountBaseUrl(tabs, preferredTabId = null) {
+  const list = Array.isArray(tabs) ? tabs : [];
+  const preferred = (preferredTabId !== null
+    ? list.find(tab => tab && tab.id === preferredTabId)
+    : null) || list.find(tab => tab && tab.active) || null;
+  if (preferred && preferred.url) {
+    try {
+      const parsed = new URL(preferred.url);
+      if (parsed.hostname === "gemini.google.com") {
+        const slot = extractAccountSlot(preferred.url);
+        return parsed.origin + "/" + slot;
+      }
+    } catch (_) {}
+  }
+  for (const tab of list) {
     try {
       const parsed = new URL(tab.url || "");
-      const m = /^\/(u\/\d+\/)/i.exec(parsed.pathname);
-      if (m && m[1]) return parsed.origin + "/" + m[1];
+      const slot = extractAccountSlot(tab.url || "");
+      if (slot) return parsed.origin + "/" + slot;
     } catch (_) {}
   }
   return GEMINI_ORIGIN + "/";
@@ -316,15 +343,16 @@ async function ensureContentScript(tabId) {
   await new Promise(resolve => setTimeout(resolve, 260));
   return await chrome.tabs.sendMessage(tabId, { type: "PING_TASK" }).catch(() => null);
 }
-async function probeInstalledConnectors(force = false) {
+async function probeInstalledConnectors(force = false, preferredTabId = null) {
   if (mcpProbeBusy) return lastPageState.availableMcps || [];
   if (lastPageState.blockedReason) return lastPageState.availableMcps || [];
   if (!chrome.tabs || typeof chrome.tabs.create !== "function" || typeof chrome.tabs.remove !== "function") {
     return lastPageState.availableMcps || [];
   }
   const now = Date.now();
-  const currentAccount = lastPageState.account || "";
-  const accountChanged = Boolean(currentAccount && lastMcpProbeAccount && currentAccount !== lastMcpProbeAccount);
+  const currentAccount = normalizeAccount(lastPageState.account);
+  const lastProbed = normalizeAccount(lastMcpProbeAccount);
+  const accountChanged = Boolean(currentAccount && lastProbed && currentAccount !== lastProbed);
   if (!force && !accountChanged && connectorsAuthoritative && (now - lastMcpProbeAt < MCP_PROBE_TTL_MS)) {
     return lastPageState.availableMcps || [];
   }
@@ -333,7 +361,7 @@ async function probeInstalledConnectors(force = false) {
   mcpProbeBusy = true;
   let probeTabId = null;
   try {
-    const baseUrl = resolveAccountBaseUrl(found.tabs);
+    const baseUrl = resolveAccountBaseUrl(found.tabs, preferredTabId);
     const connectorsUrl = baseUrl + "customize/connectors";
     const created = await chrome.tabs.create({ url: connectorsUrl, active: false });
     if (!created || typeof created.id !== "number") return lastPageState.availableMcps || [];
@@ -355,7 +383,7 @@ async function probeInstalledConnectors(force = false) {
       };
       connectorsAuthoritative = true;
       lastMcpProbeAt = Date.now();
-      lastMcpProbeAccount = result.account || currentAccount || lastMcpProbeAccount;
+      lastMcpProbeAccount = normalizeAccount(result.account) || currentAccount || lastMcpProbeAccount;
       if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === "function") {
         try {
           await Promise.resolve(chrome.storage.local.set({
@@ -538,9 +566,12 @@ async function getOrOpenTaskTab(task) {
   if (wantedThread) {
     const exact = all.tabs.find(tab => (tab.url || "").split("#")[0] === wantedThread.split("#")[0]);
     if (exact) return { tab: exact, targetUrl: "" };
-    const reusable = all.tabs.find(tab => isAppHomeUrl(tab.url || "") || isAgentHomeUrl(tab.url || ""))
-      || all.tabs.find(tab => tab.active)
-      || all.tabs[0];
+    const wantedSlot = extractAccountSlot(wantedThread);
+    const sameSlotTabs = all.tabs.filter(tab => extractAccountSlot(tab.url || "") === wantedSlot);
+    const pool = sameSlotTabs.length > 0 ? sameSlotTabs : all.tabs;
+    const reusable = pool.find(tab => isAppHomeUrl(tab.url || "") || isAgentHomeUrl(tab.url || ""))
+      || pool.find(tab => tab.active)
+      || pool[0];
     if (reusable) return { tab: reusable, targetUrl: wantedThread };
     const created = await createGeminiTabSafe(wantedThread, true);
     activeTabId = created.id;
@@ -549,16 +580,23 @@ async function getOrOpenTaskTab(task) {
     return { tab: await chrome.tabs.get(created.id), targetUrl: "" };
   }
 
+  const baseSlot = extractAccountSlot(baseUrl);
+  const baseSlotTabs = all.tabs.filter(tab => extractAccountSlot(tab.url || "") === baseSlot);
+  const homePool = baseSlotTabs.length > 0 ? baseSlotTabs : all.tabs;
+
   if (effectiveMode === "task") {
-    const reusableAppHome = all.tabs.find(tab => isAppHomeUrl(tab.url || ""));
+    const reusableAppHome = homePool.find(tab => tab.active && isAppHomeUrl(tab.url || ""))
+      || homePool.find(tab => isAppHomeUrl(tab.url || ""));
     if (reusableAppHome) return { tab: reusableAppHome, targetUrl: "" };
     if (!agentRouteUnsupported) {
-      const existingAgentHome = all.tabs.find(tab => isAgentHomeUrl(tab.url || ""));
+      const existingAgentHome = homePool.find(tab => tab.active && isAgentHomeUrl(tab.url || ""))
+        || homePool.find(tab => isAgentHomeUrl(tab.url || ""));
       if (existingAgentHome) return { tab: existingAgentHome, targetUrl: "" };
-      const existingAgentAny = all.tabs.find(tab => isAgentUrl(tab.url || ""));
+      const existingAgentAny = homePool.find(tab => tab.active && isAgentUrl(tab.url || ""))
+        || homePool.find(tab => isAgentUrl(tab.url || ""));
       if (existingAgentAny) return { tab: existingAgentAny, targetUrl: agentHomeUrl };
     }
-    const existingAny = all.tabs.find(tab => tab.active) || all.tabs[0];
+    const existingAny = homePool.find(tab => tab.active) || homePool[0];
     if (existingAny) return { tab: existingAny, targetUrl: appHomeUrl };
     const created = await createGeminiTabSafe(appHomeUrl, true);
     activeTabId = created.id;
@@ -567,9 +605,10 @@ async function getOrOpenTaskTab(task) {
     return { tab: await chrome.tabs.get(created.id), targetUrl: "" };
   }
 
-  const reusableAppHome = all.tabs.find(tab => isAppHomeUrl(tab.url || ""));
+  const reusableAppHome = homePool.find(tab => tab.active && isAppHomeUrl(tab.url || ""))
+    || homePool.find(tab => isAppHomeUrl(tab.url || ""));
   if (reusableAppHome) return { tab: reusableAppHome, targetUrl: "" };
-  const existingAny = all.tabs.find(tab => tab.active) || all.tabs[0];
+  const existingAny = homePool.find(tab => tab.active) || homePool[0];
   if (existingAny) return { tab: existingAny, targetUrl: appHomeUrl };
   const created = await createGeminiTabSafe(appHomeUrl, true);
   activeTabId = created.id;
@@ -715,10 +754,17 @@ async function dispatch(task) {
     }
     const latestTab = await chrome.tabs.get(tab.id).catch(() => currentTab);
     const settledUrl = result.chatUrl || (isAgentUrl(latestTab.url) || isAppChatUrl(latestTab.url) ? latestTab.url.split("#")[0] : "");
+    const settledAccount = normalizeAccount((result && result.account) || lastPageState.account);
     if (task.mode !== "chat" && task.sessionUuid && isAppChatUrl(settledUrl)) {
       agentFallbackChatBySession.set(task.sessionUuid, settledUrl);
     }
-    await finish(task.id, "completed", { text: result.responseText || "", thinkingText: result.thinkingText || "", chatUrl: settledUrl, artifacts });
+    await finish(task.id, "completed", {
+      text: result.responseText || "",
+      thinkingText: result.thinkingText || "",
+      chatUrl: settledUrl,
+      ...(settledAccount ? { account: settledAccount } : {}),
+      artifacts,
+    });
     if (tab && typeof tab.id === "number") {
       void chrome.tabs.sendMessage(tab.id, { type: "REFRESH_ORBIS_BAR" }).catch(() => {});
     }
@@ -745,6 +791,7 @@ async function poll() {
       state.hasGeminiTab,
       state.activeTabs,
       state.blockedReason,
+      state.account,
       state.availableMcps,
       state.availableModels,
       state.activeModel,
@@ -871,42 +918,65 @@ setTimeout(() => { void refreshAllOpenGeminiTabs(); }, 180);
 chrome.runtime.onSuspend.addListener(() => { if (pollTimer !== null) clearTimeout(pollTimer); pollTimer = null; });
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.type === "PAGE_STATUS") {
+    const senderTabId = sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : null;
+    const prevAccount = normalizeAccount(lastPageState.account);
+    const nextAccount = normalizeAccount(message.account);
+    const accountSwitched = Boolean(prevAccount && nextAccount && prevAccount !== nextAccount);
+    if (accountSwitched) {
+      connectorsAuthoritative = false;
+      lastMcpProbeAt = 0;
+    }
     const incomingMcps = Array.isArray(message.availableMcps) && message.availableMcps.length > 0
-      ? (message.authoritativeConnectors
+      ? (message.authoritativeConnectors || accountSwitched
           ? mergeUniqueMcps(message.availableMcps, [])
           : mergeUniqueMcps(lastPageState.availableMcps || [], message.availableMcps))
-      : (lastPageState.availableMcps || []);
+      : (accountSwitched ? [] : (lastPageState.availableMcps || []));
     if (message.authoritativeConnectors) {
       connectorsAuthoritative = true;
       lastMcpProbeAt = Date.now();
+      if (nextAccount) lastMcpProbeAccount = nextAccount;
       if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === "function") {
-        try { Promise.resolve(chrome.storage.local.set({ cachedMcps: incomingMcps, cachedMcpsAt: lastMcpProbeAt, cachedMcpsSchema: 6 })).catch(() => {}); } catch (_) {}
+        try {
+          Promise.resolve(chrome.storage.local.set({
+            cachedMcps: incomingMcps,
+            cachedMcpsAt: lastMcpProbeAt,
+            cachedMcpsAccount: lastMcpProbeAccount,
+            cachedMcpsSchema: 6,
+          })).catch(() => {});
+        } catch (_) {}
       }
     }
     const incomingModels = Array.isArray(message.availableModels) && message.availableModels.length > 0
       ? message.availableModels.slice(0, 16)
-      : (lastPageState.availableModels || []);
+      : (accountSwitched ? [] : (lastPageState.availableModels || []));
     const incomingActiveModel = (message.activeModel && typeof message.activeModel.value === "string" && typeof message.activeModel.label === "string")
       ? { value: message.activeModel.value, label: message.activeModel.label }
-      : (lastPageState.activeModel || null);
+      : (accountSwitched ? null : (lastPageState.activeModel || null));
     if (chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === "function") {
       const toStore = {};
       if (Array.isArray(message.availableModels) && message.availableModels.length > 0) {
         toStore.cachedModels = incomingModels;
+        toStore.cachedModelsAccount = nextAccount || prevAccount;
+        toStore.cachedModelsSchema = 4;
+      } else if (accountSwitched) {
+        toStore.cachedModels = [];
+        toStore.cachedModelsAccount = nextAccount;
         toStore.cachedModelsSchema = 4;
       }
       if (incomingActiveModel) {
         toStore.cachedActiveModel = incomingActiveModel;
+      } else if (accountSwitched) {
+        toStore.cachedActiveModel = null;
       }
       if (Object.keys(toStore).length > 0) {
         try { Promise.resolve(chrome.storage.local.set(toStore)).catch(() => {}); } catch (_) {}
       }
     }
     if ((sender.tab && sender.tab.id === activeTabId) || !activeTaskId) {
-      const focusableSender = !sender.tab || sender.tab.active || sender.tab.id === activeTabId || !lastPageState.activeModel;
+      const focusableSender = !sender.tab || sender.tab.active || sender.tab.id === activeTabId || !lastPageState.activeModel || accountSwitched;
       lastPageState = {
         blockedReason: String(message.blockedReason || ""),
-        account: String(message.account || lastPageState.account || ""),
+        account: nextAccount || prevAccount,
         availableMcps: incomingMcps,
         availableModels: incomingModels,
         activeModel: focusableSender ? incomingActiveModel : (lastPageState.activeModel || incomingActiveModel),
@@ -914,12 +984,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     } else {
       lastPageState = { ...lastPageState, availableMcps: incomingMcps, availableModels: incomingModels };
     }
-    if (!connectorsAuthoritative && !mcpProbeBusy && !activeTaskId) {
-      void probeInstalledConnectors(false);
+    if ((!connectorsAuthoritative || accountSwitched) && !mcpProbeBusy && !activeTaskId) {
+      void probeInstalledConnectors(accountSwitched, senderTabId);
     }
     const nextSig = JSON.stringify([
       true,
       lastPageState.blockedReason,
+      lastPageState.account,
       lastPageState.availableMcps,
       lastPageState.availableModels,
       lastPageState.activeModel,
@@ -935,7 +1006,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message && message.type === "PASSIVE_TURN") {
-    void bridgeRequest("/api/ext/passive-turn", { method: "POST", body: JSON.stringify(message.turn) })
+    const turnPayload = message.turn && typeof message.turn === "object" ? { ...message.turn } : {};
+    const turnAccount = normalizeAccount(turnPayload.account || lastPageState.account);
+    if (turnAccount) turnPayload.account = turnAccount;
+    void bridgeRequest("/api/ext/passive-turn", { method: "POST", body: JSON.stringify(turnPayload) })
       .then(data => sendResponse({ ...(data && typeof data === "object" ? data : {}), ok: true }))
       .catch(() => sendResponse({ ok: false }));
     return true;
@@ -956,9 +1030,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.type === "REPORT_DELETED_CHATS") {
     const chatIds = Array.isArray(message.chatIds) ? message.chatIds : [];
     const chatUrl = typeof message.chatUrl === "string" ? message.chatUrl : "";
+    const account = normalizeAccount(message.account || lastPageState.account);
     void bridgeRequest("/api/ext/deleted-chats", {
       method: "POST",
-      body: JSON.stringify({ chatIds, chatUrl }),
+      body: JSON.stringify({ chatIds, chatUrl, ...(account ? { account } : {}) }),
       timeoutMs: 10000,
     }).then(async data => {
       if (typeof data.contextRevision === "number" && data.contextRevision > 0) {
@@ -992,7 +1067,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : null;
     if (tabId === null) { sendResponse({ ok: false, error: "no_sender_tab" }); return false; }
     void pageTabs().then(found => {
-      const base = resolveAccountBaseUrl(found.tabs);
+      const base = resolveAccountBaseUrl(found.tabs, tabId);
       const targetUrl = (message.mode === "task" && !agentRouteUnsupported) ? base + "agent" : base + "app";
       return chrome.tabs.update(tabId, { url: targetUrl });
     }).then(() => sendResponse({ ok: true })).catch(err => sendResponse({ ok: false, error: String(err && err.message || err) }));
@@ -1009,6 +1084,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       const targetHref = parsed.toString();
       const checkDeleted = message.checkDeletedOnRedirect === true && isAppChatUrl(targetHref);
+      const expectedAccount = normalizeAccount(message.expectedAccount);
+      const targetSessionId = typeof message.sessionId === "string" ? message.sessionId : "";
+      const targetTitle = typeof message.sessionTitle === "string" ? message.sessionTitle : "";
+      const targetMode = message.sessionMode === "task" ? "task" : "chat";
       void chrome.tabs.update(tabId, { url: targetHref })
         .then(() => {
           sendResponse({ ok: true });
@@ -1019,9 +1098,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               await new Promise(resolve => setTimeout(resolve, 650));
               const settled = await chrome.tabs.get(tabId).catch(() => null);
               if (settled && settled.status === "complete" && !lastPageState.blockedReason && isAppHomeUrl(settled.url || "")) {
+                const ping = await chrome.tabs.sendMessage(tabId, { type: "PING_TASK" }).catch(() => null);
+                const settledAccount = normalizeAccount((ping && ping.account) || lastPageState.account);
+                const isAccountMismatch = Boolean(expectedAccount && settledAccount && expectedAccount !== settledAccount);
+                if (isAccountMismatch) {
+                  void chrome.tabs.sendMessage(tabId, {
+                    type: "ACCOUNT_MISMATCH_REDIRECT",
+                    sessionId: targetSessionId,
+                    expectedAccount,
+                    currentAccount: settledAccount,
+                    title: targetTitle,
+                    mode: targetMode,
+                  }).catch(() => {});
+                  return;
+                }
                 const data = await bridgeRequest("/api/ext/deleted-chats", {
                   method: "POST",
-                  body: JSON.stringify({ chatIds: [targetHref], chatUrl: settled.url || "" }),
+                  body: JSON.stringify({
+                    chatIds: [targetHref],
+                    chatUrl: settled.url || "",
+                    ...(settledAccount ? { account: settledAccount } : {}),
+                  }),
                   timeoutMs: 10000,
                 }).catch(() => null);
                 if (data && typeof data.contextRevision === "number" && data.contextRevision > 0) {
@@ -3375,7 +3472,7 @@ const CONTENT_JS = String.raw`
       }
       if (!settled) throw new Error("generation_timeout");
       void refreshOrbisBarContext(true);
-      return { ok: true, responseText, thinkingText, chatUrl: currentChatUrl(), artifacts: latestMedia };
+      return { ok: true, responseText, thinkingText, chatUrl: currentChatUrl(), account: getAccount(), artifacts: latestMedia };
     } catch (error) {
       const errMsg = String(error && error.message ? error.message : error);
       return {
@@ -4129,6 +4226,7 @@ const CONTENT_JS = String.raw`
     sampledColor: "",
     sampledBtnHeight: 36,
     inlineMode: true,
+    handoffNotice: null,
   };
   const modalState = {
     open: false,
@@ -5124,6 +5222,48 @@ const CONTENT_JS = String.raw`
       toolbar.appendChild(modeBtn);
     }
 
+    if (barState.handoffNotice && barState.handoffNotice.sessionId) {
+      const notice = barState.handoffNotice;
+      const handoffBtn = document.createElement("button");
+      handoffBtn.type = "button";
+      handoffBtn.setAttribute("data-orbis-action", "handoff");
+      handoffBtn.className = "action-btn selected";
+      handoffBtn.title = "该会话属于账号 " + notice.expectedAccount + "，点击在当前账号新开对话并携带历史上下文续聊";
+      handoffBtn.setAttribute("aria-label", handoffBtn.title);
+      const hLbl = document.createElement("span");
+      hLbl.className = "lbl";
+      hLbl.textContent = "换号接力";
+      handoffBtn.append(createM3Icon("bolt", 16), hLbl);
+      handoffBtn.addEventListener("click", async e => {
+        e.stopPropagation();
+        barState.handoffNotice = null;
+        const res = await chrome.runtime.sendMessage({
+          type: "SET_ORBIS_CONTEXT",
+          update: { handoffSessionId: notice.sessionId },
+        }).catch(() => null);
+        if (res && res.ok && res.context) {
+          barState.online = true;
+          barState.context = res.context;
+          renderOrbisBar();
+          renderOrbisSidebar();
+        }
+        await chrome.runtime.sendMessage({ type: "NAVIGATE_GEMINI_MODE", mode: notice.mode || "chat" }).catch(() => {});
+      });
+      toolbar.appendChild(handoffBtn);
+    } else if (ctx && ctx.pendingHandoff) {
+      const pendingBtn = document.createElement("button");
+      pendingBtn.type = "button";
+      pendingBtn.setAttribute("data-orbis-action", "handoff-pending");
+      pendingBtn.className = "action-btn selected";
+      pendingBtn.title = "已就绪：发送下一条消息将自动携带本会话历史上下文在当前账号续聊";
+      pendingBtn.setAttribute("aria-label", pendingBtn.title);
+      const pLbl = document.createElement("span");
+      pLbl.className = "lbl";
+      pLbl.textContent = "待接力";
+      pendingBtn.append(createM3Icon("bolt", 16), pLbl);
+      toolbar.appendChild(pendingBtn);
+    }
+
     barShadow.appendChild(toolbar);
   }
 
@@ -5269,9 +5409,10 @@ const CONTENT_JS = String.raw`
   }
 
   async function openSidebarSession(item) {
+    barState.handoffNotice = null;
     const res = await chrome.runtime.sendMessage({
       type: "SET_ORBIS_CONTEXT",
-      update: { sessionId: item.sessionId, chatUrl: item.chatUrl || "" },
+      update: { sessionId: item.sessionId, chatUrl: item.chatUrl || "", account: getAccount() || "" },
     }).catch(() => null);
     if (res && res.ok && res.context) {
       barState.online = true;
@@ -5290,6 +5431,10 @@ const CONTENT_JS = String.raw`
           type: "NAVIGATE_GEMINI_URL",
           url: item.chatUrl,
           checkDeletedOnRedirect: true,
+          expectedAccount: item.account || "",
+          sessionId: item.sessionId || "",
+          sessionTitle: item.displayTitle || item.title || "",
+          sessionMode: item.mode || "chat",
         }).catch(() => {});
       }
       return;
@@ -5345,6 +5490,7 @@ const CONTENT_JS = String.raw`
       type: "REPORT_DELETED_CHATS",
       chatIds: ids,
       chatUrl: url,
+      account: getAccount() || "",
     }).catch(() => null);
     if (disposed || isBridgeSuperseded()) return false;
     if (res && res.ok && res.context) {
@@ -5916,7 +6062,10 @@ const CONTENT_JS = String.raw`
             : Boolean(item.geminiChatId && item.geminiChatId !== "agent" && item.geminiChatId === currentPageChatId);
           const row = document.createElement("div");
           row.className = "sess-row" + (isCurrent ? " active" : "");
-          row.title = item.displayTitle + "\n" + group.cwd;
+          const acctSuffix = item.account && ctx.currentAccount && item.account !== ctx.currentAccount
+            ? ("\n所属账号: " + item.account)
+            : "";
+          row.title = item.displayTitle + "\n" + group.cwd + acctSuffix;
 
           const sTitle = document.createElement("span");
           sTitle.className = "stitle";
@@ -6271,7 +6420,19 @@ const CONTENT_JS = String.raw`
   function onRuntimeMessage(message, _sender, sendResponse) {
     if (isBridgeSuperseded()) return false;
     if (message && message.type === "PING_TASK") {
-      sendResponse({ ok: true, activeTask, version: EXTENSION_VERSION });
+      sendResponse({ ok: true, activeTask, version: EXTENSION_VERSION, account: getAccount() });
+      return false;
+    }
+    if (message && message.type === "ACCOUNT_MISMATCH_REDIRECT") {
+      barState.handoffNotice = {
+        sessionId: String(message.sessionId || ""),
+        expectedAccount: String(message.expectedAccount || ""),
+        currentAccount: String(message.currentAccount || ""),
+        title: String(message.title || ""),
+        mode: message.mode === "task" ? "task" : "chat",
+      };
+      renderOrbisBar();
+      sendResponse({ ok: true });
       return false;
     }
     if (message && message.type === "REFRESH_ORBIS_BAR") {

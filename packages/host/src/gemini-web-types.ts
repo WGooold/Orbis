@@ -29,6 +29,7 @@ export type GeminiWebSidebarSessionItem = {
   readonly geminiChatId: string;
   readonly mode: GeminiWebMode;
   readonly modifiedAt: number;
+  readonly account?: string | undefined;
 };
 
 export type GeminiWebPageContextSnapshot = {
@@ -44,6 +45,8 @@ export type GeminiWebPageContextSnapshot = {
   readonly defaultCwd: string;
   readonly sidebarSessions: readonly GeminiWebSidebarSessionItem[];
   readonly knownChatIds?: readonly string[] | undefined;
+  readonly currentAccount?: string | undefined;
+  readonly pendingHandoff?: boolean | undefined;
   readonly lastUserText?: string | undefined;
   readonly lastAssistantText?: string | undefined;
 };
@@ -59,6 +62,8 @@ export type GeminiWebPageContextUpdate = {
   readonly title?: string | undefined;
   readonly createNewInCwd?: boolean | undefined;
   readonly archived?: boolean | undefined;
+  readonly account?: string | undefined;
+  readonly handoffSessionId?: string | undefined;
 };
 
 export type GeminiWebControlSync = {
@@ -116,6 +121,16 @@ export function normalizeGeminiWebThinkingLevel(raw: string | undefined): string
   const cleaned = (raw ?? "").trim().toLowerCase();
   if (!cleaned) return "auto";
   return LEGACY_THINKING_ALIASES[cleaned] ?? cleaned;
+}
+
+const EMAIL_IN_ACCOUNT_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu;
+
+export function normalizeGeminiAccount(raw: string | undefined): string | undefined {
+  const cleaned = (raw ?? "").replace(/[\r\n\0]+/gu, " ").replace(/\s+/gu, " ").trim();
+  if (!cleaned) return undefined;
+  const emailMatch = EMAIL_IN_ACCOUNT_RE.exec(cleaned);
+  if (emailMatch?.[0]) return emailMatch[0].toLowerCase();
+  return cleaned.slice(0, 256).toLowerCase();
 }
 
 export function isGeminiWebId(id: unknown): boolean {

@@ -59,6 +59,7 @@ export type GeminiWebBridgeTaskResult = {
   readonly text: string;
   readonly thinkingText: string;
   readonly chatUrl?: string | undefined;
+  readonly account?: string | undefined;
   readonly errorCode?: string | undefined;
   readonly errorMessage?: string | undefined;
   readonly artifacts: readonly GeminiWebBridgeArtifact[];
@@ -87,6 +88,7 @@ export type GeminiWebPassiveTurn = {
   readonly mode?: GeminiWebMode | undefined;
   readonly model?: string | undefined;
   readonly modelLabel?: string | undefined;
+  readonly account?: string | undefined;
 };
 export type GeminiWebPassiveTurnControl = {
   readonly deferCompletion?: boolean | undefined;
@@ -114,7 +116,7 @@ export type GeminiWebBridgeOptions = {
   readonly onPassiveTurn?: ((turn: GeminiWebPassiveTurn) => GeminiWebPassiveTurnControl | void | Promise<GeminiWebPassiveTurnControl | void>) | undefined;
   readonly onGetWebContext?: ((chatUrl: string) => Promise<GeminiWebPageContextSnapshot>) | undefined;
   readonly onUpdateWebContext?: ((update: GeminiWebPageContextUpdate) => Promise<GeminiWebPageContextSnapshot>) | undefined;
-  readonly onDeleteWebChats?: ((chatIds: readonly string[], chatUrl: string) => Promise<GeminiWebPageContextSnapshot>) | undefined;
+  readonly onDeleteWebChats?: ((chatIds: readonly string[], chatUrl: string, account?: string) => Promise<GeminiWebPageContextSnapshot>) | undefined;
   readonly onBrowseDirectory?: ((rawPath: string | undefined) => Promise<GeminiWebDirectoryBrowseResult>) | undefined;
 };
 export type GeminiWebBridgeTaskHandle = {
@@ -419,6 +421,7 @@ function resultFor(task: MutableTask, status: GeminiWebBridgeTaskResult["status"
     text: fields.text ?? task.responseText,
     thinkingText: fields.thinkingText ?? task.thinkingText,
     ...(fields.chatUrl ?? task.chatUrl ? { chatUrl: fields.chatUrl ?? task.chatUrl } : {}),
+    ...(fields.account ? { account: fields.account } : {}),
     ...(fields.errorCode ? { errorCode: fields.errorCode } : {}),
     ...(fields.errorMessage ? { errorMessage: fields.errorMessage } : {}),
     artifacts: fields.artifacts ?? task.artifacts,
@@ -916,6 +919,8 @@ export class GeminiWebBridge {
         const title = text(body.title, 256);
         const createNewInCwd = typeof body.createNewInCwd === "boolean" ? body.createNewInCwd : undefined;
         const archived = typeof body.archived === "boolean" ? body.archived : undefined;
+        const account = text(body.account, 256);
+        const handoffSessionId = text(body.handoffSessionId, 128);
         const snapshot = await this.#options.onUpdateWebContext({
           ...(chatUrl !== undefined ? { chatUrl } : {}),
           ...(cwd !== undefined ? { cwd } : {}),
@@ -927,6 +932,8 @@ export class GeminiWebBridge {
           ...(title !== undefined ? { title } : {}),
           ...(createNewInCwd !== undefined ? { createNewInCwd } : {}),
           ...(archived !== undefined ? { archived } : {}),
+          ...(account !== undefined ? { account } : {}),
+          ...(handoffSessionId !== undefined ? { handoffSessionId } : {}),
         });
         reply(res, 200, { ok: true, context: snapshot }, origin);
         return;
@@ -945,7 +952,8 @@ export class GeminiWebBridge {
             .filter(item => item.length > 0 && item.length <= 4096 && !/[\r\n\0]/u.test(item)),
         )].slice(0, 64);
         const chatUrl = text(body.chatUrl ?? "", 4096) ?? "";
-        const snapshot = await this.#options.onDeleteWebChats(chatIds, chatUrl);
+        const account = text(body.account, 256);
+        const snapshot = await this.#options.onDeleteWebChats(chatIds, chatUrl, account);
         reply(res, 200, { ok: true, context: snapshot, contextRevision: this.#contextRevision }, origin);
         return;
       }
@@ -1107,6 +1115,7 @@ export class GeminiWebBridge {
           const responseText = text(body.text, 500_000);
           const thinkingText = text(body.thinkingText, 500_000);
           const chatUrl = text(body.chatUrl, 4096);
+          const account = text(body.account, 256);
           const errorCode = text(body.errorCode, 128);
           const errorMessage = text(body.errorMessage, 2000);
           if (responseText === undefined || thinkingText === undefined || chatUrl === undefined || chatUrl && !GEMINI_CHAT_URL.test(chatUrl) ||
@@ -1117,6 +1126,7 @@ export class GeminiWebBridge {
           if (chatUrl) task.chatUrl = chatUrl;
           this.#settle(task, status, {
             text: responseText, thinkingText, chatUrl: task.chatUrl,
+            ...(account ? { account } : {}),
             ...(errorCode ? { errorCode } : {}), ...(errorMessage ? { errorMessage } : {}), artifacts: task.artifacts,
           });
           reply(res, 200, { ok: true }, origin);
@@ -1177,6 +1187,7 @@ export class GeminiWebBridge {
         const model = rawModel && !/[\r\n\0]/u.test(rawModel) ? rawModel : undefined;
         const rawModelLabel = text(body.modelLabel, 64)?.trim();
         const modelLabel = rawModelLabel && !/[\r\n\0]/u.test(rawModelLabel) ? rawModelLabel : undefined;
+        const account = text(body.account, 256);
         if (this.#heartbeat) this.#heartbeat = { ...this.#heartbeat, at: Date.now() };
         const passiveControl = await this.#options.onPassiveTurn?.({
           chatUrl,
@@ -1191,6 +1202,7 @@ export class GeminiWebBridge {
           ...(mode !== undefined ? { mode } : {}),
           ...(model !== undefined ? { model } : {}),
           ...(modelLabel !== undefined ? { modelLabel } : {}),
+          ...(account !== undefined ? { account } : {}),
         });
         reply(res, 200, {
           ok: true,

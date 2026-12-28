@@ -32,6 +32,7 @@ import {
   defaultComputerMcpHandle,
   GEMINI_WEB_MCP_SETTING,
   GEMINI_WEB_MODE_SETTING,
+  normalizeGeminiAccount,
   normalizeGeminiWebModelId,
   normalizeGeminiWebThinkingLevel,
   type GeminiMcpToolCallEvent,
@@ -212,6 +213,8 @@ function isPathInsideWorkspace(workspacePath: string, candidatePath: string): bo
 }
 
 const MAX_TURN_TEXT = 500_000;
+const HANDOFF_CONTEXT_MAX_CHARS = 12_000;
+const HANDOFF_MESSAGE_MAX_CHARS = 2_400;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const ORBIS_HANDLE_INLINE_RE = /(?:^|[\s([{"'“‘])@(Orbis(?:[\s·•\-_]+(?:[A-Z][A-Za-z0-9._-]*|[A-Za-z0-9._-]*\d[A-Za-z0-9._-]*)){1,3})(?=$|[\s)\]}"'”’，。！？、,:;]|[\u0080-\u{10FFFF}])/gu;
 
@@ -328,6 +331,56 @@ function lastAssistantEntryText(entries: readonly RemoteSessionEntry[]): string 
   }
   return undefined;
 }
+function accountSlotFromUrl(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname !== "gemini.google.com") return undefined;
+    const m = /^\/(u\/\d+\/)/iu.exec(parsed.pathname);
+    return m?.[1]?.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+function trimHandoffSnippet(raw: string, maxChars: number): string {
+  const cleaned = raw.trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  const head = Math.floor(maxChars * 0.65);
+  const tail = Math.max(0, maxChars - head - 24);
+  return `${cleaned.slice(0, head)}\n...[truncated]...\n${cleaned.slice(cleaned.length - tail)}`;
+}
+function buildAccountHandoffPrefix(
+  session: GeminiWebSession,
+  entries: readonly RemoteSessionEntry[],
+  excludeMessageId?: string,
+): string {
+  const blocks: string[] = [];
+  let usedChars = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    const msg = entry.data.message;
+    if (!object(msg) || (msg.role !== "user" && msg.role !== "assistant")) continue;
+    if (msg.isError === true) continue;
+    if (excludeMessageId && msg.messageId === excludeMessageId) continue;
+    const text = entryRoleText(entry, msg.role);
+    if (!text) continue;
+    const label = msg.role === "user" ? "User" : "Assistant";
+    const block = `${label}: ${trimHandoffSnippet(text, HANDOFF_MESSAGE_MAX_CHARS)}`;
+    if (blocks.length > 0 && usedChars + block.length > HANDOFF_CONTEXT_MAX_CHARS) break;
+    blocks.push(block);
+    usedChars += block.length;
+  }
+  if (blocks.length === 0) return "";
+  blocks.reverse();
+  const headerLines = [
+    "[Orbis Session Handoff Context]",
+    "The user switched Google accounts and is continuing this Orbis session in a new Gemini chat.",
+    "Use the recent conversation transcript below as prior context and answer the latest user message directly.",
+  ];
+  if (session.cwd) {
+    headerLines.push(`Workspace: ${session.cwd}`);
+  }
+  return `${headerLines.join("\n")}\n\n${blocks.join("\n\n")}\n[End of Handoff Context]\n\n`;
+}
 function hasMatchingHistoricalTurn(
   entries: readonly RemoteSessionEntry[],
   _userText: string,
@@ -396,7 +449,7 @@ export class GeminiWebRuntime implements AgentBackend {
       onPassiveTurn: turn => this.#onPassiveTurn(turn),
       onGetWebContext: rawChatUrl => this.#getWebContext(rawChatUrl),
       onUpdateWebContext: update => this.#updateWebContext(update),
-      onDeleteWebChats: (chatIds, rawChatUrl) => this.#deleteWebChats(chatIds, rawChatUrl),
+      onDeleteWebChats: (chatIds, rawChatUrl, account) => this.#deleteWebChats(chatIds, rawChatUrl, account),
       onBrowseDirectory: rawPath => this.#browseDirectory(rawPath),
     });
   }
@@ -1026,6 +1079,8 @@ export class GeminiWebRuntime implements AgentBackend {
           active.session.chatUrl = undefined;
           active.session.geminiChatId = undefined;
           active.session.boundChatMode = undefined;
+          active.session.account = undefined;
+          active.session.pendingHandoff = undefined;
           active.session.workspacePromptCwd = undefined;
           void this.#store.bindChat(active.session.sessionId, undefined).then(() => {
             this.onCatalogChange?.();
@@ -1042,6 +1097,36 @@ export class GeminiWebRuntime implements AgentBackend {
           });
           return "handled";
         }
+        if (command.name === "handoff") {
+          if (this.#isSessionBusy(active)) {
+            this.#commandResult(active, commandId, false, "failure", "请先停止当前正在生成的回答，再执行换号接力");
+            return "handled";
+          }
+          void this.#store.markPendingHandoff(active.session.sessionId).then(updated => {
+            active.session.chatUrl = undefined;
+            active.session.geminiChatId = undefined;
+            active.session.boundChatMode = undefined;
+            active.session.account = undefined;
+            active.session.workspacePromptCwd = undefined;
+            active.session.pendingHandoff = true;
+            active.session.modifiedAt = updated.modifiedAt;
+            this.#pendingWebNewSessionId = active.session.sessionId;
+            if (active.session.mode === "task") {
+              this.#activeAgentSessionId = active.session.sessionId;
+              this.#lastAgentPromptSessionId = undefined;
+            }
+            this.#bridge.bumpContextRevision();
+            this.onCatalogChange?.();
+            this.announce(active.session.runtimeId);
+            return this.#appendAssistant(
+              active,
+              "已准备好换号接力：在浏览器切换到目标 Google 账号后，直接发送下一条消息即可携带本会话历史上下文无缝续聊。",
+              "",
+            );
+          }).then(() => this.#commandResult(active, commandId, true, "success"))
+            .catch(error => this.#commandResult(active, commandId, false, "failure", error instanceof Error ? error.message : "gemini_web_handoff_failed"));
+          return "handled";
+        }
         if (command.name === "status") {
           const toolCount = active.entries.filter(entry => {
             const message = entry.data.message;
@@ -1049,11 +1134,14 @@ export class GeminiWebRuntime implements AgentBackend {
           }).length;
           const resolvedMcps = this.#resolveMcpHandles(active.session.mcpAttachment);
           const thinkingInfo = active.session.mode === "chat" ? active.session.thinking : "任务模式不支持";
+          const currentAccount = this.#currentBrowserAccount();
           const diagnostic = [
             `Gemini Web bridge: ${this.status().state}`,
             `Mode: ${active.session.mode === "chat" ? "对话模式 (chat)" : "任务模式 (task)"}`,
             `Model: ${active.session.model} (thinking: ${thinkingInfo})`,
             `Attached MCP: ${resolvedMcps.length > 0 ? resolvedMcps.map(h => `@${h}`).join(", ") : "none"}`,
+            `Account: ${active.session.account ?? "未记录"} (browser: ${currentAccount ?? "未知"})`,
+            ...(active.session.pendingHandoff ? ["Handoff: 待换号接力（下一条消息将携带本地上下文开启新对话）"] : []),
             `Chat URL: ${active.session.chatUrl ?? "未绑定"}`,
             `Verified MCP tool calls: ${toolCount}`,
           ].join("\n");
@@ -1590,6 +1678,7 @@ export class GeminiWebRuntime implements AgentBackend {
         },
       },
       { name: "new", description: "解绑当前 Gemini Web 网页会话", source: "builtin" },
+      { name: "handoff", description: "换号接力：下一条消息携带本地上下文在新账号续聊", source: "builtin" },
       { name: "status", description: "查看 Gemini Web 桥接状态", source: "builtin" },
     ];
     return { commands };
@@ -1849,7 +1938,17 @@ export class GeminiWebRuntime implements AgentBackend {
       const compatibleChatUrl = isCompatibleModeChatUrl(active.session.chatUrl, active.session.mode, active.session.boundChatMode)
         ? active.session.chatUrl
         : undefined;
-      if (!await this.#ensureExtensionOnline(compatibleChatUrl)) {
+      const currentBrowserAccount = this.#currentBrowserAccount();
+      const accountMismatchHandoff = Boolean(
+        compatibleChatUrl &&
+        active.session.account &&
+        currentBrowserAccount &&
+        active.session.account !== currentBrowserAccount &&
+        !this.#hasOpenTabForChatUrl(compatibleChatUrl),
+      );
+      const needsHandoff = Boolean(active.session.pendingHandoff || accountMismatchHandoff);
+      const effectiveChatUrl = needsHandoff ? undefined : compatibleChatUrl;
+      if (!await this.#ensureExtensionOnline(effectiveChatUrl)) {
         if (turn.interrupted || turn.settled || turn.settling || active.turn !== turn) return;
         turn.settling = true;
         const message = `Gemini Web 浏览器扩展尚未连接。可在电脑端 Orbis Host 点击 Gemini Web 旁的「连接浏览器」，在浏览器打开 chrome://extensions（Edge 为 edge://extensions）并先开启右上角「开发者模式」开关后，直接拖入高亮扩展文件夹：\n${this.extensionDirectory()}\n\n扩展连接后即可继续发送消息。`;
@@ -1864,10 +1963,14 @@ export class GeminiWebRuntime implements AgentBackend {
       const sharedAgentSwitched = active.session.mode === "task" && this.#lastAgentPromptSessionId !== active.session.sessionId;
       const needsWorkspacePrefix = !!workspaceCwd && (
         active.session.workspacePromptCwd !== workspaceCwd ||
-        !compatibleChatUrl ||
+        !effectiveChatUrl ||
         sharedAgentSwitched
       );
-      const workspacePrefix = needsWorkspacePrefix ? `[Orbis Workspace: ${workspaceCwd}]\n\n` : "";
+      const handoffPrefix = needsHandoff
+        ? buildAccountHandoffPrefix(active.session, active.entries, turn.userMessageId)
+        : "";
+      const rawWorkspacePrefix = needsWorkspacePrefix ? `[Orbis Workspace: ${workspaceCwd}]\n\n` : "";
+      const workspacePrefix = `${rawWorkspacePrefix}${handoffPrefix}`;
       if (needsWorkspacePrefix) {
         turn.workspacePromptCwdCandidate = workspaceCwd;
       }
@@ -1893,7 +1996,7 @@ export class GeminiWebRuntime implements AgentBackend {
         sessionUuid: active.session.sessionId.slice("gemini-web:".length),
         prompt,
         workspacePrefix,
-        ...(compatibleChatUrl ? { chatUrl: compatibleChatUrl } : {}),
+        ...(effectiveChatUrl ? { chatUrl: effectiveChatUrl } : {}),
         model: normalizedModel,
         thinking: normalizedThinking,
         mode: active.session.mode,
@@ -1992,12 +2095,34 @@ export class GeminiWebRuntime implements AgentBackend {
     };
   }
 
-  async #bindChat(active: ActiveSession, value: string): Promise<void> {
-    if (!chatUrl(value) || active.session.chatUrl === value) return;
-    if (active.turn?.pendingChatUrl === value) return;
+  #currentBrowserAccount(): string | undefined {
+    return normalizeGeminiAccount(this.#bridge.extensionHeartbeat?.account);
+  }
+
+  #hasOpenTabForChatUrl(targetUrl: string): boolean {
+    const activeUrls = this.#bridge.extensionHeartbeat?.activeChatUrls ?? [];
+    if (activeUrls.length === 0) return false;
+    const cleanTarget = targetUrl.split("#")[0] ?? "";
+    const targetSlot = accountSlotFromUrl(cleanTarget);
+    for (const raw of activeUrls) {
+      const clean = raw.split("#")[0] ?? "";
+      if (clean === cleanTarget) return true;
+      if (targetSlot && accountSlotFromUrl(clean) === targetSlot) return true;
+    }
+    return false;
+  }
+
+  async #bindChat(active: ActiveSession, value: string, account?: string): Promise<void> {
+    if (!chatUrl(value)) return;
+    const effectiveAccount = normalizeGeminiAccount(account) ?? this.#currentBrowserAccount();
+    const alreadySame = active.session.chatUrl === value &&
+      (!effectiveAccount || active.session.account === effectiveAccount) &&
+      !active.session.pendingHandoff;
+    if (alreadySame) return;
+    if (active.turn?.pendingChatUrl === value && active.session.chatUrl === value) return;
     if (active.turn) active.turn.pendingChatUrl = value;
     let bound: GeminiWebSession;
-    try { bound = await this.#store.bindChat(active.session.sessionId, value, active.session.mode); }
+    try { bound = await this.#store.bindChat(active.session.sessionId, value, active.session.mode, effectiveAccount); }
     catch (error) {
       if (active.turn?.pendingChatUrl === value) active.turn.pendingChatUrl = undefined;
       throw error;
@@ -2005,6 +2130,8 @@ export class GeminiWebRuntime implements AgentBackend {
     active.session.chatUrl = bound.chatUrl;
     active.session.geminiChatId = bound.geminiChatId;
     active.session.boundChatMode = bound.boundChatMode;
+    active.session.account = bound.account;
+    active.session.pendingHandoff = bound.pendingHandoff;
     active.session.modifiedAt = bound.modifiedAt;
     if (this.#pendingWebNewSessionId === active.session.sessionId) {
       this.#pendingWebNewSessionId = undefined;
@@ -2019,7 +2146,7 @@ export class GeminiWebRuntime implements AgentBackend {
     turn.responseText = result.text.slice(0, MAX_TURN_TEXT);
     turn.thinkingText = result.thinkingText.slice(0, MAX_TURN_TEXT);
     if (result.chatUrl && chatUrl(result.chatUrl)) {
-      try { await this.#bindChat(active, result.chatUrl); }
+      try { await this.#bindChat(active, result.chatUrl, result.account); }
       catch (error) {
         this.#log(`Gemini chat binding rejected without changing the other owner's history: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -2262,16 +2389,19 @@ export class GeminiWebRuntime implements AgentBackend {
     if (await this.#store.hasArchivedOwner(cleanUrl)) return undefined;
     if (turn.liveObserved !== true || turn.phase === "cancelled") return undefined;
 
+    const effectiveAccount = normalizeGeminiAccount(turn.account) ?? this.#currentBrowserAccount();
     if (this.#pendingWebNewSessionId) {
       const pending = await this.#store.get(this.#pendingWebNewSessionId);
       if (pending && !pending.archived && !pending.chatUrl) {
-        const bound = await this.#store.bindChat(pending.sessionId, cleanUrl, turn.mode ?? pending.mode);
+        const bound = await this.#store.bindChat(pending.sessionId, cleanUrl, turn.mode ?? pending.mode, effectiveAccount);
         this.#pendingWebNewSessionId = undefined;
         const activePending = this.#active.get(bound.runtimeId);
         if (activePending) {
           activePending.session.chatUrl = bound.chatUrl;
           activePending.session.geminiChatId = bound.geminiChatId;
           activePending.session.boundChatMode = bound.boundChatMode;
+          activePending.session.account = bound.account;
+          activePending.session.pendingHandoff = bound.pendingHandoff;
           activePending.session.modifiedAt = bound.modifiedAt;
         }
         this.onCatalogChange?.();
@@ -2287,10 +2417,12 @@ export class GeminiWebRuntime implements AgentBackend {
       ? unboundActives.find(item => normalizePathForCompare(item.session.cwd) === wantedCwdNorm)
       : undefined) ?? unboundActives[0];
     if (matchedActive) {
-      const bound = await this.#store.bindChat(matchedActive.session.sessionId, cleanUrl, turn.mode ?? matchedActive.session.mode);
+      const bound = await this.#store.bindChat(matchedActive.session.sessionId, cleanUrl, turn.mode ?? matchedActive.session.mode, effectiveAccount);
       matchedActive.session.chatUrl = bound.chatUrl;
       matchedActive.session.geminiChatId = bound.geminiChatId;
       matchedActive.session.boundChatMode = bound.boundChatMode;
+      matchedActive.session.account = bound.account;
+      matchedActive.session.pendingHandoff = bound.pendingHandoff;
       matchedActive.session.modifiedAt = bound.modifiedAt;
       this.onCatalogChange?.();
       return matchedActive.session;
@@ -2318,7 +2450,7 @@ export class GeminiWebRuntime implements AgentBackend {
       mode: turn.mode ?? "task",
       mcpAttachment: "current",
     });
-    const bound = await this.#store.bindChat(created.sessionId, cleanUrl, turn.mode ?? created.mode);
+    const bound = await this.#store.bindChat(created.sessionId, cleanUrl, turn.mode ?? created.mode, effectiveAccount);
     if (bound.mode === "task") {
       this.#activeAgentSessionId = bound.sessionId;
     }
@@ -2900,6 +3032,7 @@ export class GeminiWebRuntime implements AgentBackend {
         geminiChatId: chatId,
         mode: session.mode,
         modifiedAt: session.modifiedAt,
+        ...(session.account ? { account: session.account } : {}),
       });
       if (sidebarSessions.length >= 100) break;
     }
@@ -2912,6 +3045,7 @@ export class GeminiWebRuntime implements AgentBackend {
     const mcpAttachment = bound ? (this.#normalizeMcpSetting(bound.mcpAttachment) ?? "current") : "current";
     const boundEntries = bound ? (this.#active.get(bound.runtimeId)?.entries ?? bound.entries) : undefined;
     const includeTailHistory = Boolean(bound && boundEntries && !isSharedGeminiAgentChatId(bound.geminiChatId));
+    const currentAccount = this.#currentBrowserAccount();
     return {
       boundSessionId: bound?.sessionId ?? null,
       cwd: bound?.cwd ?? "",
@@ -2925,6 +3059,8 @@ export class GeminiWebRuntime implements AgentBackend {
       defaultCwd,
       sidebarSessions,
       knownChatIds,
+      ...(currentAccount ? { currentAccount } : {}),
+      ...(bound?.pendingHandoff ? { pendingHandoff: true } : {}),
       ...(includeTailHistory ? {
         lastUserText: lastUserEntryText(boundEntries!) ?? "",
         lastAssistantText: lastAssistantEntryText(boundEntries!) ?? "",
@@ -2959,6 +3095,35 @@ export class GeminiWebRuntime implements AgentBackend {
       : undefined;
     if (normalizedModel && update.modelLabel?.trim()) {
       this.#liveModelLabels.set(normalizedModel, update.modelLabel.trim());
+    }
+
+    if (update.handoffSessionId && this.#storeIdIsValid(update.handoffSessionId)) {
+      const target = await this.#store.get(update.handoffSessionId);
+      if (target && !target.archived) {
+        const activeTarget = this.#active.get(target.runtimeId) ?? this.#detachedRunning.get(target.runtimeId);
+        if (!activeTarget || !this.#isSessionBusy(activeTarget)) {
+          const updated = await this.#store.markPendingHandoff(target.sessionId);
+          if (activeTarget) {
+            activeTarget.session.chatUrl = undefined;
+            activeTarget.session.geminiChatId = undefined;
+            activeTarget.session.boundChatMode = undefined;
+            activeTarget.session.account = undefined;
+            activeTarget.session.workspacePromptCwd = undefined;
+            activeTarget.session.pendingHandoff = true;
+            activeTarget.session.modifiedAt = updated.modifiedAt;
+            this.announce(activeTarget.session.runtimeId);
+          }
+          this.#pendingWebNewSessionId = updated.sessionId;
+          if (updated.mode === "task") {
+            this.#activeAgentSessionId = updated.sessionId;
+            this.#lastAgentPromptSessionId = undefined;
+          }
+          this.#bridge.bumpContextRevision();
+          this.onCatalogChange?.();
+          return this.#getWebContext("", updated);
+        }
+      }
+      return this.#getWebContext(rawChatUrl);
     }
 
     const explicitSession = update.sessionId && this.#storeIdIsValid(update.sessionId)
@@ -3073,7 +3238,8 @@ export class GeminiWebRuntime implements AgentBackend {
 
     if (!explicitSession && bindableUrl && isCompatibleModeChatUrl(bindableUrl, session.mode, session.boundChatMode) && session.chatUrl !== bindableUrl) {
       try {
-        session = await this.#store.bindChat(session.sessionId, bindableUrl, session.mode);
+        const effectiveAccount = normalizeGeminiAccount(update.account) ?? this.#currentBrowserAccount();
+        session = await this.#store.bindChat(session.sessionId, bindableUrl, session.mode, effectiveAccount);
       } catch {
         // Ignore if bound to another specific chat thread
       }
@@ -3099,6 +3265,8 @@ export class GeminiWebRuntime implements AgentBackend {
       active.session.chatUrl = session.chatUrl;
       active.session.geminiChatId = session.geminiChatId;
       active.session.boundChatMode = session.boundChatMode;
+      active.session.account = session.account;
+      active.session.pendingHandoff = session.pendingHandoff;
       active.session.modifiedAt = session.modifiedAt;
       if (session.name) active.session.name = session.name;
       this.announce(active.session.runtimeId);
@@ -3109,7 +3277,11 @@ export class GeminiWebRuntime implements AgentBackend {
     return this.#getWebContext(effectiveContextUrl, explicitSession ? session : undefined);
   }
 
-  async #deleteWebChats(rawTargets: readonly string[], rawChatUrl: string): Promise<GeminiWebPageContextSnapshot> {
+  async #deleteWebChats(
+    rawTargets: readonly string[],
+    rawChatUrl: string,
+    rawAccount?: string,
+  ): Promise<GeminiWebPageContextSnapshot> {
     if (!this.isReady()) throw new Error("gemini_web_not_ready");
     const targetIds: string[] = [];
     const seen = new Set<string>();
@@ -3126,7 +3298,8 @@ export class GeminiWebRuntime implements AgentBackend {
     if (targetIds.length === 0) {
       return this.#getWebContext(rawChatUrl);
     }
-    const deletedSessions = await this.#store.deleteByChatIds(targetIds);
+    const effectiveAccount = normalizeGeminiAccount(rawAccount) ?? this.#currentBrowserAccount();
+    const deletedSessions = await this.#store.deleteByChatIds(targetIds, effectiveAccount);
     for (const deleted of deletedSessions) {
       const sessionId = deleted.sessionId;
       if (this.#activeAgentSessionId === sessionId) {
