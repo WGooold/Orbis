@@ -75,6 +75,28 @@ describe("PathSelector", () => {
     expect(selector.observeRtt("lan", 1)).toEqual({ changed: false });
     expect(selector.rttOf("lan")).toBeUndefined();
   });
+
+  it("ADR-0146：怀疑态高优路径立即让位给新鲜低优路径，收到回声后无感切回，无备选时保底不置空", () => {
+    const selector = new PathSelector();
+    selector.markAvailable("lan");
+    // 无其他可用路径时，即便置 suspect 也保留自身兜底，不产生断流空窗。
+    expect(selector.markSuspect("lan")).toEqual({ changed: false });
+    expect(selector.isSuspect("lan")).toBe(true);
+    expect(selector.active).toBe("lan");
+
+    // 一旦低优 relay 可用且新鲜，当拍从 suspect 的 lan 切到 relay。
+    expect(selector.markAvailable("relay")).toMatchObject({ changed: true, from: "lan", to: "relay" });
+    expect(selector.active).toBe("relay");
+
+    // lan 随后收到合法入站帧解除 suspect，立即夺回最高优生效路径。
+    expect(selector.clearSuspect("lan")).toMatchObject({ changed: true, from: "relay", to: "lan" });
+    expect(selector.isSuspect("lan")).toBe(false);
+    expect(selector.active).toBe("lan");
+
+    // 常规双路径在线时将 lan 标 suspect，立即回落 relay。
+    expect(selector.markSuspect("lan")).toMatchObject({ changed: true, from: "lan", to: "relay" });
+    expect(selector.active).toBe("relay");
+  });
 });
 
 describe("describePath", () => {

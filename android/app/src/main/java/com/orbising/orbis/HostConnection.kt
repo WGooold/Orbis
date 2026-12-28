@@ -198,6 +198,11 @@ internal class HostConnection(
         }
     }
 
+    internal var monotonicClockMs: () -> Long = {
+        val boot = runCatching { android.os.SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        if (boot > 0L) boot else System.nanoTime() / 1_000_000L
+    }
+
     val browserPreview = ChatFilePreview(scope, hostId, relay::sendFilePreviewControl, ::filePreviewPressure)
     val imageThumbnails = ChatImageThumbnails(scope, relay::sendFilePreviewControl)
     internal val remoteDesktop: RemoteDesktopController = RemoteDesktopController(
@@ -213,6 +218,8 @@ internal class HostConnection(
             val cur = mutableState.value
             cur.e2eReady && cur.supportsRemoteDesktop && !negotiatingDeviceFeatures && (cur.connection == RelayConnection.ONLINE || cur.path == "lan" || cur.path == "p2p")
         },
+        isTransportVerified = { relay.hasVerifiedForegroundChannel() },
+        clockMs = { monotonicClockMs() },
         sendUploadChunk = { transferId, offset, bytes ->
             relay.sendUploadChunk(REMOTE_DESKTOP_BINARY_RUNTIME_ID, transferId, offset, bytes)
         },
@@ -230,7 +237,9 @@ internal class HostConnection(
                 event = event,
             )
         },
-    )
+    ).also { controller ->
+        relay.onForegroundPathVerified = { controller.onTransportVerified() }
+    }
 
     fun openFilePreview(runtimeId: String, sessionId: String?, key: ChatFilePreview.Key, fullScreen: Boolean = false, thumbnail: ByteArray? = null) {
         val state = mutableState.value
@@ -671,6 +680,9 @@ internal class HostConnection(
     private val appForegroundLock = Any()
     private var backgroundGraceGeneration = 0L
     private var backgroundGraceJob: Job? = null
+    private var backgroundedAtMs = 0L
+    private var backgroundGraceLimitMs = 0L
+    private var backgroundGraceExpired = false
     @Volatile private var wasAppBackgrounded = false
     /** ADR-0049：接受后 Runtime 一直空闲时没有新事件，到期后自己再核对一次。 */
     private var pendingSendCheckJob: Job? = null
@@ -4597,27 +4609,50 @@ internal class HostConnection(
     internal fun setTransferFeedbackScope(downloads: Boolean, uploadIds: Set<String>) { transferFeedbackScope = TransferFeedbackScope(downloads, uploadIds) }
     fun setAppForeground(foreground: Boolean, backgroundGraceMs: Long = 0L) {
         if (foreground) {
-            val returningFromBackground = synchronized(appForegroundLock) {
+            val (returningFromBackground, graceExpired) = synchronized(appForegroundLock) {
                 backgroundGraceGeneration += 1L
                 backgroundGraceJob?.cancel()
                 backgroundGraceJob = null
                 val wasBg = wasAppBackgrounded
+                val elapsedBgMs = if (wasBg && backgroundedAtMs > 0L) {
+                    (monotonicClockMs() - backgroundedAtMs).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+                val expired = wasBg && (
+                    backgroundGraceExpired ||
+                        (backgroundGraceLimitMs > 0L && elapsedBgMs >= backgroundGraceLimitMs)
+                    )
                 wasAppBackgrounded = false
-                wasBg
+                backgroundedAtMs = 0L
+                backgroundGraceLimitMs = 0L
+                backgroundGraceExpired = false
+                wasBg to expired
             }
             relay.setForegroundActive(true)
-            wakeConnectionOnForeground(probeExistingSocket = returningFromBackground)
+            wakeConnectionOnForeground(
+                probeExistingSocket = returningFromBackground,
+                forceReconnect = graceExpired,
+            )
+            if (graceExpired && remoteDesktop.isBackgroundSuspended()) {
+                remoteDesktop.expireBackgroundSuspensionLocally()
+            }
         } else {
+            val nowMs = monotonicClockMs()
             if (backgroundGraceMs > 0L) {
                 synchronized(appForegroundLock) {
                     val gen = ++backgroundGraceGeneration
                     wasAppBackgrounded = true
+                    backgroundedAtMs = nowMs
+                    backgroundGraceLimitMs = backgroundGraceMs
+                    backgroundGraceExpired = false
                     backgroundGraceJob?.cancel()
                     backgroundGraceJob = scope.launch {
                         delay(backgroundGraceMs)
                         val shouldDeactivate = synchronized(appForegroundLock) {
                             if (backgroundGraceGeneration == gen && wasAppBackgrounded) {
                                 backgroundGraceJob = null
+                                backgroundGraceExpired = true
                                 true
                             } else {
                                 false
@@ -4632,6 +4667,9 @@ internal class HostConnection(
                 synchronized(appForegroundLock) {
                     backgroundGraceGeneration += 1L
                     wasAppBackgrounded = true
+                    backgroundedAtMs = nowMs
+                    backgroundGraceLimitMs = 0L
+                    backgroundGraceExpired = true
                     backgroundGraceJob?.cancel()
                     backgroundGraceJob = null
                 }
@@ -4657,7 +4695,7 @@ internal class HostConnection(
             updateState { it.copy(feedback = it.feedback.visible(visible)) }
         }
     }
-    private fun wakeConnectionOnForeground(probeExistingSocket: Boolean) {
+    private fun wakeConnectionOnForeground(probeExistingSocket: Boolean, forceReconnect: Boolean = false) {
         reconnectDelayMs = 500L
         if (!shouldConnect || pairingAwaitingAccept) return
         val credential = device
@@ -4666,7 +4704,10 @@ internal class HostConnection(
             reconnectJob = null
             connect(credential)
         } else {
-            relay.wakeOnForeground(probeExistingSocket = probeExistingSocket)
+            relay.wakeOnForeground(
+                probeExistingSocket = probeExistingSocket,
+                forceReconnect = forceReconnect,
+            )
         }
     }
     fun clearFeedbackScope() {

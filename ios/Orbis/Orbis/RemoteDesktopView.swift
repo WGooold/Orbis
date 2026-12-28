@@ -463,6 +463,7 @@ private struct RemoteDesktopSessionContent: View {
         .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)|\(isStageForegroundVisible)") {
             guard !previewMode else { return }
             if scenePhase == .active {
+                store.activateForeground()
                 desktop.resumeFromBackground()
                 desktop.setScreenMounted(isStageForegroundVisible)
             } else if !desktop.isBackgroundSuspended {
@@ -482,6 +483,7 @@ private struct RemoteDesktopSessionContent: View {
             }
             if nextPhase == .active {
                 if !previewMode {
+                    store.activateForeground()
                     desktop.resumeFromBackground()
                 }
                 if !desktop.prefersStageOrientation, isStageForegroundVisible, immersiveRequested, !previewMode, !isPadDevice {

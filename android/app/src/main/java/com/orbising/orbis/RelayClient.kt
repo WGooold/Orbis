@@ -165,12 +165,14 @@ internal fun tcpNoDelaySocketFactory(delegate: SocketFactory = SocketFactory.get
     }
 
 internal const val BACKGROUND_CONNECTION_GRACE_MS = 30_000L
-internal const val FOREGROUND_SOCKET_PROBE_TIMEOUT_MS = 3_500L
+internal const val FOREGROUND_SOCKET_PROBE_TIMEOUT_MS = 750L
+internal const val FOREGROUND_LAN_PROBE_TIMEOUT_MS = 350L
 internal const val FOREGROUND_PROBE_TAG_DEVICE: Byte = 0x44
 
 class RelayClient internal constructor(
     private val http: OkHttpClient = OkHttpClient.Builder()
         .socketFactory(tcpNoDelaySocketFactory())
+        .connectTimeout(5, TimeUnit.SECONDS)
         .pingInterval(30, TimeUnit.SECONDS)
         .build(),
     private val json: Json = Json { ignoreUnknownKeys = true },
@@ -196,6 +198,9 @@ class RelayClient internal constructor(
     private var foregroundProbeJob: Job? = null
     private val inboundFrameSeq = java.util.concurrent.atomic.AtomicLong(0L)
     private val foregroundProbeCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var relayProbeBaselineSeq: Long = -1L
+    @Volatile private var relayForceReconnectPending: Boolean = false
+    var onForegroundPathVerified: (() -> Unit)? = null
     private var p2pRetryJob: Job? = null
     @Volatile private var lan: LanTransport? = null
     @Volatile private var lanEndpoints: List<LanEndpoint> = emptyList()
@@ -252,92 +257,156 @@ class RelayClient internal constructor(
         return (!state.disconnected && state.bootstrapReady) || lan?.isReady == true || p2p?.isReady == true
     }
 
+    fun isRelayProbingForeground(): Boolean {
+        val base = relayProbeBaselineSeq
+        return base >= 0L && webSocket != null && inboundFrameSeq.get() == base
+    }
+
+    fun hasVerifiedForegroundChannel(): Boolean {
+        val state = e2e
+        if (activePath == "p2p" && p2p?.isReady == true) return true
+        val directLan = lan
+        if (activePath == "lan" && directLan?.isReady == true) {
+            if (!directLan.isProbingForeground) return true
+            return isRelayVerifiedReady(state)
+        }
+        return isRelayVerifiedReady(state)
+    }
+
+    private fun isRelayVerifiedReady(state: E2eSession? = e2e): Boolean =
+        state != null && !state.disconnected && state.bootstrapReady &&
+            !relayForceReconnectPending && !isRelayProbingForeground()
+
+    private fun shouldRouteViaLan(state: E2eSession? = e2e): Boolean {
+        val direct = lan ?: return false
+        if (activePath != "lan" || !direct.isReady) return false
+        if (direct.isProbingForeground && isRelayVerifiedReady(state)) return false
+        return true
+    }
+
     fun hasActiveAttempt(): Boolean = synchronized(relayLock) {
         val state = e2e
         state != null && !state.disconnected && (webSocket != null || relayReconnect?.isActive == true)
     }
 
-    fun wakeOnForeground(probeExistingSocket: Boolean) {
-        lan?.wakeOnForeground(probeExistingSocket)
+    fun wakeOnForeground(probeExistingSocket: Boolean, forceReconnect: Boolean = false) {
+        lan?.wakeOnForeground(probeExistingSocket = probeExistingSocket, forceReconnect = forceReconnect)
+        var oldP2pToClose: SessionP2pTransport? = null
+        var probeTarget: Triple<RelaySocketConnection, E2eSession, Long>? = null
+        var evictPool = false
+        var shouldOpenNow = false
+        var forceDownReason: String? = null
+        synchronized(relayLock) {
+            if (foregroundActive) {
+                reconcileP2pTransportLocked()?.let { oldP2pToClose = it }
+            }
+            val state = e2e ?: return@synchronized
+            if (state.disconnected) return@synchronized
+            val ws = webSocket
+            if (ws == null) {
+                relayReconnect?.cancel()
+                relayReconnect = null
+                relayProbeBaselineSeq = -1L
+                relayForceReconnectPending = false
+                evictPool = true
+                shouldOpenNow = true
+            } else if (ws.isRealNetworkSocket && (forceReconnect || (probeExistingSocket && !state.bootstrapReady))) {
+                foregroundProbeJob?.cancel()
+                foregroundProbeJob = null
+                relayProbeBaselineSeq = -1L
+                relayForceReconnectPending = true
+                evictPool = true
+                val reason = if (forceReconnect) "foreground_force_reconnect" else "foreground_handshake_reset"
+                trace("socket.foreground_probe reason=$reason")
+                forceDownReason = reason
+            } else if (probeExistingSocket && ws.isRealNetworkSocket) {
+                val seqNow = inboundFrameSeq.get()
+                relayProbeBaselineSeq = seqNow
+                probeTarget = Triple(ws, state, seqNow)
+            }
+        }
         reconnectScope.launch {
-            var oldP2pToClose: SessionP2pTransport? = null
-            var probeTarget: Triple<RelaySocketConnection, E2eSession, Long>? = null
-            var probeEncrypted = false
-            synchronized(relayLock) {
-                if (foregroundActive) {
-                    reconcileP2pTransportLocked()?.let { oldP2pToClose = it }
+            if (evictPool) {
+                runCatching { http.connectionPool.evictAll() }
+            }
+            if (shouldOpenNow) {
+                synchronized(relayLock) {
+                    if (webSocket == null && e2e?.disconnected == false) {
+                        openRelayNow?.invoke()
+                    }
                 }
-                val state = e2e ?: return@synchronized
-                if (state.disconnected) return@synchronized
-                val ws = webSocket
-                if (ws == null) {
-                    relayReconnect?.cancel()
-                    relayReconnect = null
-                    openRelayNow?.invoke()
-                } else if (probeExistingSocket && ws.isRealNetworkSocket) {
-                    probeEncrypted = state.bootstrapReady
-                    probeTarget = Triple(ws, state, inboundFrameSeq.get())
+            } else if (forceDownReason != null) {
+                synchronized(relayLock) {
+                    if (relayForceReconnectPending) {
+                        relayDownNow?.invoke(forceDownReason)
+                    }
                 }
             }
             oldP2pToClose?.close(sendCloseNotice = true, reason = "lan_ready")
             val (ws, state, seqBefore) = probeTarget ?: return@launch
-            if (probeEncrypted) {
-                val probeBytes = java.nio.ByteBuffer.allocate(9)
-                    .put(FOREGROUND_PROBE_TAG_DEVICE)
-                    .putLong(foregroundProbeCounter.incrementAndGet())
-                    .array()
-                val sent = synchronized(relayLock) {
-                    if (webSocket !== ws || e2e !== state || state.disconnected || !state.bootstrapReady) {
-                        true
-                    } else {
-                        val reply = synchronized(state.lock) {
-                            val channel = state.channel ?: return@synchronized null
-                            channel.seal(
-                                "ping",
-                                state.room,
-                                state.options.deviceId,
-                                state.options.hostId,
-                                probeBytes,
-                                outboundChannel(),
-                            )
-                        }
-                        if (reply == null) true else sendV2Frame(reply, state.relayProtocolVersion)
+            val probeBytes = java.nio.ByteBuffer.allocate(9)
+                .put(FOREGROUND_PROBE_TAG_DEVICE)
+                .putLong(foregroundProbeCounter.incrementAndGet())
+                .array()
+            val sent = synchronized(relayLock) {
+                if (webSocket !== ws || e2e !== state || state.disconnected || !state.bootstrapReady) {
+                    true
+                } else {
+                    val reply = synchronized(state.lock) {
+                        val channel = state.channel ?: return@synchronized null
+                        channel.seal(
+                            "ping",
+                            state.room,
+                            state.options.deviceId,
+                            state.options.hostId,
+                            probeBytes,
+                            outboundChannel(),
+                        )
+                    }
+                    if (reply == null) true else sendV2Frame(reply, state.relayProtocolVersion)
+                }
+            }
+            if (!sent) {
+                runCatching { http.connectionPool.evictAll() }
+                synchronized(relayLock) {
+                    if (webSocket === ws && e2e === state) {
+                        relayProbeBaselineSeq = -1L
+                        trace("socket.foreground_probe write_failed")
+                        relayDownNow?.invoke("foreground_write_failed")
                     }
                 }
-                if (!sent) {
-                    synchronized(relayLock) {
-                        if (webSocket === ws && e2e === state) {
-                            trace("socket.foreground_probe write_failed")
-                            relayDownNow?.invoke("foreground_write_failed")
-                        }
-                    }
-                    return@launch
-                }
+                return@launch
             }
             synchronized(relayLock) {
                 foregroundProbeJob?.cancel()
                 foregroundProbeJob = null
                 if (webSocket !== ws || e2e !== state || state.disconnected || !desiredForegroundActive) {
+                    if (webSocket === ws && e2e === state && relayProbeBaselineSeq == seqBefore) {
+                        relayProbeBaselineSeq = -1L
+                    }
                     return@synchronized
-                }
-                val timeoutReason = if (probeEncrypted) {
-                    "foreground_liveness_timeout"
-                } else {
-                    "foreground_handshake_timeout"
                 }
                 foregroundProbeJob = reconnectScope.launch {
                     delay(FOREGROUND_SOCKET_PROBE_TIMEOUT_MS)
-                    if (!desiredForegroundActive) return@launch
+                    if (!desiredForegroundActive) {
+                        synchronized(relayLock) {
+                            if (webSocket === ws && e2e === state && relayProbeBaselineSeq == seqBefore) {
+                                relayProbeBaselineSeq = -1L
+                            }
+                        }
+                        return@launch
+                    }
+                    var timedOut = false
                     synchronized(relayLock) {
-                        val stillUnverified = if (probeEncrypted) {
-                            inboundFrameSeq.get() == seqBefore
-                        } else {
-                            !state.bootstrapReady && inboundFrameSeq.get() == seqBefore
+                        if (webSocket === ws && e2e === state && inboundFrameSeq.get() == seqBefore) {
+                            relayProbeBaselineSeq = -1L
+                            timedOut = true
+                            trace("socket.foreground_probe reason=foreground_liveness_timeout")
+                            relayDownNow?.invoke("foreground_liveness_timeout")
                         }
-                        if (webSocket === ws && e2e === state && stillUnverified) {
-                            trace("socket.foreground_probe reason=$timeoutReason")
-                            relayDownNow?.invoke(timeoutReason)
-                        }
+                    }
+                    if (timedOut) {
+                        runCatching { http.connectionPool.evictAll() }
                     }
                 }
             }
@@ -447,7 +516,10 @@ class RelayClient internal constructor(
                     p2pRetryJob?.cancel()
                     p2pRetryJob = null
                 }
-                if (e2e === state) notifyE2eState(true)
+                if (e2e === state) {
+                    notifyE2eState(true)
+                    onForegroundPathVerified?.invoke()
+                }
             },
             onDown = {
                 synchronized(relayLock) {
@@ -588,6 +660,8 @@ class RelayClient internal constructor(
             lateinit var openRelay: () -> Unit
             fun relayDown(reason: String?) {
                 val old = webSocket; webSocket = null
+                relayProbeBaselineSeq = -1L
+                relayForceReconnectPending = false
                 retire(old)
                 synchronized(connection.lock) {
                     connection.channel = null
@@ -604,13 +678,18 @@ class RelayClient internal constructor(
                 if ((lanEndpoints.isNotEmpty() || p2p?.isReady == true) && connection.options.pskRoot != null) {
                     // Direct paths (LAN or established Session P2P) have an independent lifetime: keep them running while Relay reconnects.
                     val immediate = reason?.startsWith("foreground_") == true
+                    val hasLiveDirect = lan?.isReady == true || p2p?.isReady == true
                     relayReconnect?.cancel()
-                    relayReconnect = reconnectScope.launch {
-                        if (!immediate) delay(2_000)
-                        val retired = synchronized(relayLock) { retirement }
-                        retired?.join()
-                        synchronized(relayLock) {
-                            if (e2e === connection && webSocket == null) openRelay()
+                    relayReconnect = null
+                    if (immediate) {
+                        if (e2e === connection && webSocket == null) openRelay()
+                    } else {
+                        val backoffMs = if (hasLiveDirect) 2_000L else 400L
+                        relayReconnect = reconnectScope.launch {
+                            delay(backoffMs)
+                            synchronized(relayLock) {
+                                if (e2e === connection && webSocket == null) openRelay()
+                            }
                         }
                     }
                 } else {
@@ -676,10 +755,16 @@ class RelayClient internal constructor(
                 }
 
                 override fun onMessage(socket: RelaySocketConnection, text: String) {
+                    var notifyProbeVerified = false
                     synchronized(relayLock) {
                         val ws = socket
                         if (!isCurrent(ws)) return
-                        inboundFrameSeq.incrementAndGet()
+                        val prevSeq = inboundFrameSeq.getAndIncrement()
+                        val baseSeq = relayProbeBaselineSeq
+                        if (baseSeq >= 0L && prevSeq == baseSeq) {
+                            relayProbeBaselineSeq = -1L
+                            notifyProbeVerified = stateReadyForProbeVerify()
+                        }
                         traceIncoming(text)
                         val notice = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
                         val nextVersion = nextSupportedProtocolVersion(connection.relayProtocolVersion)
@@ -707,15 +792,27 @@ class RelayClient internal constructor(
                         }
 
                     }
+                    if (notifyProbeVerified) {
+                        onForegroundPathVerified?.invoke()
+                    }
                 }
 
                 override fun onBinaryMessage(connection: RelaySocketConnection, bytes: ByteArray) {
+                    var notifyProbeVerified = false
                     synchronized(relayLock) {
                         val ws = connection
                         if (!isCurrent(ws)) return
-                        inboundFrameSeq.incrementAndGet()
+                        val prevSeq = inboundFrameSeq.getAndIncrement()
+                        val baseSeq = relayProbeBaselineSeq
+                        if (baseSeq >= 0L && prevSeq == baseSeq) {
+                            relayProbeBaselineSeq = -1L
+                            notifyProbeVerified = stateReadyForProbeVerify()
+                        }
                         onBinaryMessage(bytes)
 
+                    }
+                    if (notifyProbeVerified) {
+                        onForegroundPathVerified?.invoke()
                     }
                 }
 
@@ -747,16 +844,7 @@ class RelayClient internal constructor(
             }
             openRelay = open@{
                 if (e2e === connection) {
-                    val retired = retirement
-                    if (retired != null && !retired.isCompleted) {
-                        relayReconnect = reconnectScope.launch {
-                            retired.join()
-                            synchronized(relayLock) {
-                                if (e2e === connection && webSocket == null) openRelay()
-                            }
-                        }
-                        return@open
-                    }
+                    relayForceReconnectPending = false
                     val socket = socketFactory(request, listener)
                     webSocket = socket
                     socket.start()
@@ -800,6 +888,7 @@ class RelayClient internal constructor(
                             val oldP2p = synchronized(relayLock) { detachP2pTransportLocked() }
                             oldP2p?.let { reconnectScope.launch { it.close(sendCloseNotice = true, reason = "lan_ready") } }
                             notifyE2eState(true)
+                            onForegroundPathVerified?.invoke()
                         }
                     },
                     onDown = {
@@ -812,6 +901,9 @@ class RelayClient internal constructor(
                     },
                     trace = ::trace,
                 )
+                transport.onInboundVerified = {
+                    if (e2e === state) onForegroundPathVerified?.invoke()
+                }
                 lan = transport
                 transport.start()
             }
@@ -844,6 +936,9 @@ class RelayClient internal constructor(
                 val rttMs = message["rttMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
                 activePath = path
                 onPathChanged?.invoke(path, rttMs)
+                if (hasVerifiedForegroundChannel()) {
+                    onForegroundPathVerified?.invoke()
+                }
                 trace("path.announced path=$path rttMs=${rttMs ?: "<none>"}")
                 return true
             }
@@ -987,7 +1082,7 @@ class RelayClient internal constructor(
     fun sendUploadChunk(runtimeId: String, uploadId: String, offset: Long, data: ByteArray, importChannel: Any? = null): Boolean {
         val state = e2e ?: return false
         val direct = lan
-        val useLan = activePath == "lan" && direct?.isReady == true
+        val useLan = shouldRouteViaLan(state)
         val directP2p = p2p
         val useP2p = !useLan && activePath == "p2p" && directP2p?.isReady == true
         val version = when {
@@ -1210,6 +1305,8 @@ class RelayClient internal constructor(
         e2e = null
         openRelayNow = null
         relayDownNow = null
+        relayProbeBaselineSeq = -1L
+        relayForceReconnectPending = false
         foregroundProbeJob?.cancel()
         foregroundProbeJob = null
         relayReconnect?.cancel()
@@ -1481,6 +1578,11 @@ class RelayClient internal constructor(
         }
     }
 
+    private fun stateReadyForProbeVerify(): Boolean {
+        val state = e2e ?: return false
+        return !state.disconnected && state.bootstrapReady
+    }
+
     private fun activateRelay(state: E2eSession) {
         synchronized(state.lock) {
             state.bootstrapReady = true
@@ -1491,6 +1593,7 @@ class RelayClient internal constructor(
         }
         webSocket?.setBusinessReady(true)
         notifyE2eState(true)
+        onForegroundPathVerified?.invoke()
         sendRelayPayload(state, buildJsonObject { put("type", "host.lan.request"); put("protocolVersion", PROTOCOL_VERSION) })
     }
 
@@ -1527,7 +1630,7 @@ class RelayClient internal constructor(
      */
     private fun sendE2ePayload(state: E2eSession, payload: JsonObject, traceLabel: String): Boolean {
         val direct = lan
-        if (activePath == "lan" && direct?.isReady == true && direct.sendPayload(payload)) {
+        if (shouldRouteViaLan(state) && direct != null && direct.sendPayload(payload)) {
             return true
         }
         val directP2p = p2p
@@ -1574,21 +1677,23 @@ class RelayClient internal constructor(
 
     /** A scope token is granted only by a validated ready on the path this send would use. */
     internal fun externalImportChannel(): Any? {
+        val state = e2e
         val direct = lan
-        if (activePath == "lan" && direct?.isReady == true) return direct.importChannel
+        if (shouldRouteViaLan(state) && direct != null) return direct.importChannel
         val directP2p = p2p
         if (activePath == "p2p" && directP2p?.isReady == true) return directP2p.importChannel
-        val state = e2e ?: return null
+        if (state == null) return null
         return synchronized(state.lock) { state.importChannel.takeIf { state.bootstrapReady && !state.disconnected } }
     }
 
     /** Unlike legacy commands, never queue a scoped import behind a future handshake. */
     internal fun sendExternalImport(payload: JsonObject, channel: Any): Boolean {
+        val state = e2e
         val direct = lan
-        if (activePath == "lan" && direct?.isReady == true) return direct.sendPayload(payload, channel)
+        if (shouldRouteViaLan(state) && direct != null) return direct.sendPayload(payload, channel)
         val directP2p = p2p
         if (activePath == "p2p" && directP2p?.isReady == true) return directP2p.sendPayload(payload, channel)
-        val state = e2e ?: return false
+        if (state == null) return false
         return synchronized(state.lock) {
             if (state.disconnected || !state.bootstrapReady || state.importChannel !== channel) false
             else sealAndSendLocked(state, payload)
@@ -1603,11 +1708,12 @@ class RelayClient internal constructor(
 
     /** Preview control belongs to this authenticated socket; never carry it into a new handshake's queue. */
     internal fun sendFilePreviewControl(payload: JsonObject): Boolean {
+        val state = e2e
         val direct = lan
-        if (activePath == "lan" && direct?.isReady == true) return direct.sendFilePreview(payload)
+        if (shouldRouteViaLan(state) && direct != null) return direct.sendFilePreview(payload)
         val directP2p = p2p
         if (activePath == "p2p" && directP2p?.isReady == true) return directP2p.sendFilePreview(payload)
-        val state = e2e ?: return false
+        if (state == null) return false
         val thumbnail = imageThumbnailCommand(payload)
         val native = nativeFilePreviewCommand(payload)
         val web = webFilePreviewCommand(payload)
@@ -1624,8 +1730,9 @@ class RelayClient internal constructor(
 
     /** Launch recovery belongs to the current ready connection, never a future handshake's queue. */
     internal fun sendReadyDeviceMessage(payload: JsonObject, admit: () -> Boolean): Boolean {
+        val state = e2e
         val direct = lan
-        if (activePath == "lan" && direct?.isReady == true) {
+        if (shouldRouteViaLan(state) && direct != null) {
             if (!admit()) return false
             if (direct.sendPayload(payload)) return true
         }
@@ -1634,10 +1741,10 @@ class RelayClient internal constructor(
             if (!admit()) return false
             if (directP2p.sendPayload(payload)) return true
         }
-        val state = e2e ?: return false
-        if (state.disconnected || !state.bootstrapReady || !admit()) return false
+        if (state == null) return false
+        if (state.disconnected || !state.bootstrapReady || relayForceReconnectPending || !admit()) return false
         return synchronized(state.lock) {
-            if (state.disconnected || !state.bootstrapReady) false else sealAndSendLocked(state, payload)
+            if (state.disconnected || !state.bootstrapReady || relayForceReconnectPending) false else sealAndSendLocked(state, payload)
         }
     }
 

@@ -128,6 +128,8 @@ function deviceRecord(pskRoot: Buffer): DeviceRecord {
 function harness(input: { probeIntervalMs?: number; pskRoot: Buffer; bulkQueueLimitBytes?: number;
   relayHistoryMode?: "shared" | "background"; fiveStreams?: boolean;
   msgQueueLimitBytes?: number;
+  stalePathSuspectMs?: number;
+  suspectProbeDeadlineMs?: number;
   onQueueDiagnostic?: (kind: PathKind, sample: OutboundQueueDiagnostic) => void }) {
   const outbox: { kind: PathKind; envelope: EnvelopeV2 }[] = [];
   const payloads: string[] = [];
@@ -143,6 +145,8 @@ function harness(input: { probeIntervalMs?: number; pskRoot: Buffer; bulkQueueLi
     hostId: HOST_ID,
     device: deviceRecord(input.pskRoot),
     probeIntervalMs: input.probeIntervalMs ?? 0,
+    ...(input.stalePathSuspectMs === undefined ? {} : { stalePathSuspectMs: input.stalePathSuspectMs }),
+    ...(input.suspectProbeDeadlineMs === undefined ? {} : { suspectProbeDeadlineMs: input.suspectProbeDeadlineMs }),
     ...(input.relayHistoryMode === undefined ? {} : { relayHistoryMode: input.relayHistoryMode }),
     ...(input.bulkQueueLimitBytes === undefined ? {} : { bulkQueueLimitBytes: input.bulkQueueLimitBytes }),
     ...(input.msgQueueLimitBytes === undefined ? {} : { msgQueueLimitBytes: input.msgQueueLimitBytes }),
@@ -158,11 +162,12 @@ function harness(input: { probeIntervalMs?: number; pskRoot: Buffer; bulkQueueLi
     },
   });
 
-  const attach = (
+    const attach = (
     kind: PathKind,
     backlog?: () => number,
     onWrite?: (envelope: EnvelopeV2) => void,
     channelBacklog?: (channel: EnvelopeChannel) => number,
+    onClose?: () => void,
   ): FakePeer => {
     const peer = new FakePeer(kind, input.pskRoot, input.fiveStreams);
     peers.set(kind, peer);
@@ -173,6 +178,7 @@ function harness(input: { probeIntervalMs?: number; pskRoot: Buffer; bulkQueueLi
     // 多路复用器靠它判水位：`bulk` 只在「socket 还没发出去的字节」低的时候才写得进去。
     if (backlog !== undefined) sink.backlog = backlog;
     if (channelBacklog !== undefined) sink.channelBacklog = channelBacklog;
+    if (onClose !== undefined) sink.close = onClose;
     sink.supportsHistoryStreams = () => input.fiveStreams === true;
     link.attach(kind, sink);
     return peer;
@@ -1063,6 +1069,95 @@ describe("DeviceLink", () => {
       await vi.waitFor(() => {
         expect(harnessed.messagesSent()).toEqual(["bulk:1"]);
       });
+    });
+  });
+
+  describe("ADR-0146：新鲜入站抢占怀疑死链与自动剔除", () => {
+    it("LAN 静默超阈值后手机从 Relay 发来新握手/帧：0ms 切到 Relay，LAN 超时未回即自动 detach 并销毁底层 socket", () => {
+      vi.useFakeTimers();
+      let nowMs = 1_000;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+      let lanClosedCount = 0;
+      const h = harness({
+        pskRoot: randomKey(),
+        stalePathSuspectMs: 2_500,
+        suspectProbeDeadlineMs: 400,
+      });
+      try {
+        h.attach("lan", undefined, undefined, undefined, () => { lanClosedCount += 1; });
+        h.handshake("lan");
+        h.handshake("relay");
+        expect(h.link.active).toBe("lan");
+        expect(h.link.hasOtherFreshReadyPath("relay", nowMs)).toBe(true);
+        h.outbox.length = 0;
+
+        // 模拟手机切入后台切网，LAN 半开假死 3 秒无任何入站帧，随后手机在 Relay 上发来新请求。
+        nowMs = 4_200;
+        expect(h.link.hasOtherFreshReadyPath("relay", nowMs)).toBe(false);
+        expect(h.link.handle("relay", h.peer("relay").sendData("wake-over-relay"))).toBe(true);
+
+        // 0ms 当拍生效路径切至 relay，不再向死 LAN 灌业务回包；同时向 suspect 的 LAN 发出一帧取证探针。
+        expect(h.link.active).toBe("relay");
+        expect(h.link.isPathSuspect("lan")).toBe(true);
+        expect(h.changes.at(-1)).toEqual({ from: "lan", to: "relay" });
+        const lanProbes = h.outbox.filter((e) => e.kind === "lan" && e.envelope.hdr.k === "ping");
+        expect(lanProbes).toHaveLength(1);
+
+        // 此刻 Host 发出的业务数据严格走已证实存活的 relay。
+        h.outbox.length = 0;
+        expect(h.link.send(Buffer.from("reply-fast", "utf8"), "ctl")).toBe(true);
+        expect(h.outbox.map((e) => e.kind)).toEqual(["relay"]);
+
+        // 400ms 截止期到，死 LAN 仍无回音：自动 detach("lan") 并触发底层 socket close。
+        nowMs = 4_700;
+        vi.advanceTimersByTime(450);
+        expect(h.link.paths).toEqual(["relay"]);
+        expect(lanClosedCount).toBe(1);
+        expect(h.link.active).toBe("relay");
+      } finally {
+        h.link.close();
+        nowSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it("怀疑态 LAN 若在取证截止期内回传探针回声，立即解除 suspect 并无感切回 LAN", () => {
+      vi.useFakeTimers();
+      let nowMs = 1_000;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+      let lanClosedCount = 0;
+      const h = harness({
+        pskRoot: randomKey(),
+        stalePathSuspectMs: 2_500,
+        suspectProbeDeadlineMs: 500,
+      });
+      try {
+        h.attach("lan", undefined, undefined, undefined, () => { lanClosedCount += 1; });
+        h.handshake("lan");
+        h.handshake("relay");
+        h.outbox.length = 0;
+
+        nowMs = 4_000;
+        expect(h.link.handle("relay", h.peer("relay").sendData("relay-frame"))).toBe(true);
+        expect(h.link.active).toBe("relay");
+        const probe = h.outbox.find((e) => e.kind === "lan" && e.envelope.hdr.k === "ping")!;
+        expect(probe).toBeDefined();
+
+        // LAN 其实还活着，100ms 后回传加密回声 -> 立刻恢复 lan 为 active，且绝不误杀 socket。
+        nowMs = 4_100;
+        h.link.handle("lan", h.peer("lan").echoPing(probe.envelope));
+        expect(h.link.isPathSuspect("lan")).toBe(false);
+        expect(h.link.active).toBe("lan");
+
+        nowMs = 5_000;
+        vi.advanceTimersByTime(600);
+        expect(lanClosedCount).toBe(0);
+        expect(h.link.paths).toContain("lan");
+      } finally {
+        h.link.close();
+        nowSpy.mockRestore();
+        vi.useRealTimers();
+      }
     });
   });
 });

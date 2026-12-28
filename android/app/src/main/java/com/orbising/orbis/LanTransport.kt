@@ -68,6 +68,11 @@ internal class LanTransport(
     var protocolVersion: Int = INITIAL_WIRE_PROTOCOL_VERSION
         private set
 
+    val isProbingForeground: Boolean
+        get() = attempt?.isProbing == true
+
+    var onInboundVerified: (() -> Unit)? = null
+
     private fun syncPublishedStateLocked() {
         val active = attempt?.takeIf { !closed && it.channel != null }
         isReady = active != null
@@ -112,23 +117,38 @@ internal class LanTransport(
         }
     }
 
-    fun wakeOnForeground(probeExistingSocket: Boolean) {
-        val current = synchronized(lock) {
+    fun wakeOnForeground(probeExistingSocket: Boolean, forceReconnect: Boolean = false) {
+        var forceResetNotifyDown = false
+        val probe = synchronized(lock) {
             if (closed) return
             val active = attempt
             if (active == null || active.down.isCompleted) {
                 retryWake.trySend(Unit)
                 return
             }
-            if (!probeExistingSocket || active.channel == null) return
-            active
+            if (forceReconnect || (probeExistingSocket && active.channel == null)) {
+                val reason = if (forceReconnect) "foreground_force_reconnect" else "foreground_handshake_reset"
+                active.probeBaselineSeq = -1L
+                forceResetNotifyDown = active.failLocked(reason)
+                retryWake.trySend(Unit)
+                return@synchronized null
+            }
+            if (!probeExistingSocket) return
+            val seqBefore = active.inboundFrameSeq.get()
+            active.probeBaselineSeq = seqBefore
+            active to seqBefore
         }
-        val seqBefore = current.inboundFrameSeq.get()
+        if (probe == null) {
+            if (forceResetNotifyDown) onDown()
+            return
+        }
+        val (current, seqBefore) = probe
         val payload = ByteBuffer.allocate(9)
             .put(FOREGROUND_PROBE_TAG_DEVICE)
             .putLong(probeCounter.incrementAndGet())
             .array()
         if (!current.sealAndSend("ping", payload, "ctl")) {
+            current.probeBaselineSeq = -1L
             var shouldWake = false
             val notifyDown = synchronized(lock) {
                 if (!closed) {
@@ -143,10 +163,11 @@ internal class LanTransport(
             return
         }
         scope.launch {
-            delay(FOREGROUND_SOCKET_PROBE_TIMEOUT_MS)
+            delay(FOREGROUND_LAN_PROBE_TIMEOUT_MS)
             var notifyDown = false
             synchronized(lock) {
                 if (!closed && attempt === current && current.inboundFrameSeq.get() == seqBefore) {
+                    current.probeBaselineSeq = -1L
                     notifyDown = current.failLocked("foreground_liveness_timeout")
                 }
             }
@@ -219,6 +240,12 @@ internal class LanTransport(
         val rxLock = Any()
         val txLock = Any()
         val inboundFrameSeq = AtomicLong(0L)
+        @Volatile var probeBaselineSeq: Long = -1L
+        val isProbing: Boolean
+            get() {
+                val base = probeBaselineSeq
+                return base >= 0L && inboundFrameSeq.get() == base
+            }
         var failureReason: String? = null
         @Volatile var socket: WebSocket? = null
         @Volatile var channel: E2eChannel? = null
@@ -248,7 +275,12 @@ internal class LanTransport(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            inboundFrameSeq.incrementAndGet()
+            val prevSeq = inboundFrameSeq.getAndIncrement()
+            val baseSeq = probeBaselineSeq
+            val clearedProbe = baseSeq >= 0L && prevSeq == baseSeq
+            if (clearedProbe) {
+                probeBaselineSeq = -1L
+            }
             var becameReady = false
             var plainAction: Pair<String, String?>? = null
             var binAction: ByteArray? = null
@@ -337,6 +369,7 @@ internal class LanTransport(
                 }
             }
             if (becameReady) onReady()
+            else if (clearedProbe && !notifyDown) onInboundVerified?.invoke()
             plainAction?.let { (plain, ch) -> onPlaintext(plain, ch) }
             binAction?.let(onBinary)
             if (notifyDown) onDown()

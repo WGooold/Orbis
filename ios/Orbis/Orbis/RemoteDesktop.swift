@@ -5994,6 +5994,8 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     var isReady: (() -> Bool)?
+    var isTransportVerified: (() -> Bool)?
+    var monotonicUptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var requestFeatureRenegotiation: (() -> Void)?
     var send: (([String: Any]) -> Bool)?
     var sendBinary: ((Data) -> Bool)?
@@ -6291,6 +6293,9 @@ final class RemoteDesktopController: ObservableObject {
 
     private(set) var isBackgroundSuspended = false
     private var backgroundStopTask: Task<Void, Never>?
+    private var backgroundSuspendedAtUptime: TimeInterval = 0
+    private var backgroundGraceSeconds: Double = 28.0
+    private var pendingForegroundResumeSid: String?
 
     func setScreenMounted(_ mounted: Bool) {
         screenMounted = mounted
@@ -6329,6 +6334,9 @@ final class RemoteDesktopController: ObservableObject {
         }
         audioPlayer.setEnabled(false)
         isBackgroundSuspended = true
+        backgroundSuspendedAtUptime = monotonicUptime()
+        backgroundGraceSeconds = max(1.0, graceSeconds)
+        pendingForegroundResumeSid = nil
         decoder.setBackgroundSuspended(true)
         backgroundStopTask?.cancel()
         backgroundStopTask = Task { @MainActor [weak self] in
@@ -6338,9 +6346,11 @@ final class RemoteDesktopController: ObservableObject {
         }
     }
 
-    func flushBackgroundStop() {
+    func flushBackgroundStop(sendStop: Bool = true) {
         backgroundStopTask?.cancel()
         backgroundStopTask = nil
+        backgroundSuspendedAtUptime = 0
+        pendingForegroundResumeSid = nil
         let shouldStop = isBackgroundSuspended || activeSessionId != nil || isStarting
         if isBackgroundSuspended {
             isBackgroundSuspended = false
@@ -6348,14 +6358,48 @@ final class RemoteDesktopController: ObservableObject {
         }
         setScreenMounted(false)
         if shouldStop {
-            stopSession(sendStop: true, preserveViewOnlyPreference: true)
+            stopSession(sendStop: sendStop, preserveViewOnlyPreference: true)
         }
     }
 
-    func resumeFromBackground() {
+    func onTransportVerified() {
+        if let sessionId = pendingForegroundResumeSid {
+            guard activeSessionId == sessionId,
+                  startDispatchedSessionId == sessionId,
+                  (isReady?() ?? true),
+                  (isTransportVerified?() ?? true) else {
+                return
+            }
+            pendingForegroundResumeSid = nil
+            let kfReqId = "host-desktop:cfg:wake-idr:" + UUID().uuidString
+            _ = send?(buildHostDesktopConfigureMessage(
+                requestId: kfReqId,
+                sessionId: sessionId,
+                requestKeyframe: true
+            ))
+            return
+        }
+        handleConnectionNegotiated()
+    }
+
+    func resumeFromBackground(forceExpired: Bool = false) {
         backgroundStopTask?.cancel()
         backgroundStopTask = nil
         guard isBackgroundSuspended else { return }
+        let elapsed = backgroundSuspendedAtUptime > 0
+            ? max(0, monotonicUptime() - backgroundSuspendedAtUptime)
+            : 0
+        let expired = forceExpired || elapsed >= backgroundGraceSeconds
+        backgroundSuspendedAtUptime = 0
+        if expired {
+            let wasMounted = screenMounted
+            flushBackgroundStop(sendStop: false)
+            if wasMounted {
+                setScreenMounted(true)
+                _ = startSession()
+            }
+            return
+        }
         isBackgroundSuspended = false
         decoder.setBackgroundSuspended(false)
         audioPlayer.setEnabled(audioEnabled)
@@ -6363,12 +6407,17 @@ final class RemoteDesktopController: ObservableObject {
         if let sessionId = activeSessionId,
            startDispatchedSessionId == sessionId,
            (isReady?() ?? true) {
-            let kfReqId = "host-desktop:cfg:wake-idr:" + UUID().uuidString
-            _ = send?(buildHostDesktopConfigureMessage(
-                requestId: kfReqId,
-                sessionId: sessionId,
-                requestKeyframe: true
-            ))
+            if isTransportVerified?() ?? true {
+                pendingForegroundResumeSid = nil
+                let kfReqId = "host-desktop:cfg:wake-idr:" + UUID().uuidString
+                _ = send?(buildHostDesktopConfigureMessage(
+                    requestId: kfReqId,
+                    sessionId: sessionId,
+                    requestKeyframe: true
+                ))
+            } else {
+                pendingForegroundResumeSid = sessionId
+            }
         }
     }
 
@@ -6456,6 +6505,7 @@ final class RemoteDesktopController: ObservableObject {
                 guard !Task.isCancelled, let self, self.activeSessionId == sessionId else { break }
                 guard !self.isBackgroundSuspended else { continue }
                 guard self.startDispatchedSessionId == sessionId else { continue }
+                guard self.pendingForegroundResumeSid != sessionId || (self.isTransportVerified?() ?? true) else { continue }
                 let rttGuess = min(400, max(15, self.rttMs ?? 45))
                 let stuckThresholdMs = max(180, rttGuess * 2 + 60)
                 let needsRecoveryIdr = (!self.isStreaming && self.isStarting)
@@ -6540,6 +6590,8 @@ final class RemoteDesktopController: ObservableObject {
     func stopSession(sendStop: Bool = true, preserveViewOnlyPreference: Bool = true) {
         backgroundStopTask?.cancel()
         backgroundStopTask = nil
+        backgroundSuspendedAtUptime = 0
+        pendingForegroundResumeSid = nil
         if isBackgroundSuspended {
             isBackgroundSuspended = false
             decoder.setBackgroundSuspended(false)

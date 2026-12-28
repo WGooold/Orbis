@@ -42,6 +42,7 @@ export type PathSink = ((envelope: EnvelopeV2) => void) & {
   channelBacklog?: (channel: EnvelopeChannel) => number;
   supportsHistoryStreams?: () => boolean;
   onDrain?: (listener: (() => void) | undefined) => void;
+  close?: () => void;
 };
 
 export const SESSION_SYNC_WIRE_LIMIT_BYTES = 12 * 1024 * 1024;
@@ -85,6 +86,9 @@ const PROBE_BYTES = 9;
 const DEFAULT_PROBE_INTERVAL_MS = 2_000;
 const PROBE_TIMEOUT_MS = 30_000;
 const DEFAULT_REACTIVE_RESET_INTERVAL_MS = 2_000;
+export const DEFAULT_STALE_PATH_SUSPECT_MS = 2_500;
+export const DEFAULT_SUSPECT_PROBE_DEADLINE_MS = 1_200;
+const PATH_PRIORITY_ORDER: readonly PathKind[] = ["lan", "p2p", "relay"];
 
 export type ActivePathChange = {
   from: PathKind | undefined;
@@ -98,6 +102,10 @@ export type DeviceLinkOptions = {
   device: DeviceRecord;
   /** 0 表示不探测；默认每两秒采样可用路径的 RTT。 */
   probeIntervalMs?: number;
+  /** ADR-0146 §2：高优路径多久无入站即在低优路径新鲜入站时进入 suspect 降级探测（默认 3000ms）。 */
+  stalePathSuspectMs?: number;
+  /** ADR-0146 §2：suspect 路径主动取证探针的剔除截止时间（默认 1200ms）。 */
+  suspectProbeDeadlineMs?: number;
   /** 生效路径变了。HostService 据此给手机发 `device.path`（§6.2 / §14 B4）。 */
   onActivePathChange?: (change: ActivePathChange) => void;
   /** 当前生效路径的新 RTT 样本。仅更新展示，不执行换路时的业务清理。 */
@@ -275,6 +283,10 @@ export class DeviceLink {
   readonly #reassembler: EnvelopeReassembler;
   /** 尚未回来的探测：`key` → 发出时刻与所属路径。 */
   readonly #pending = new Map<string, { sentAt: number; kind: PathKind }>();
+  readonly #lastInboundAt = new Map<PathKind, number>();
+  readonly #suspectTimers = new Map<PathKind, ReturnType<typeof setTimeout>>();
+  #lastDeviceInboundAt: number | undefined;
+  #missedLanProbes = 0;
   #notificationProbe: { key: string; kind: PathKind; promise: Promise<boolean>; finish: (reachable: boolean) => void } | undefined;
   #probeTimer: NodeJS.Timeout | undefined;
   #probeCounter = 0;
@@ -342,6 +354,30 @@ export class DeviceLink {
 
   get paths(): readonly PathKind[] {
     return this.#selector.available;
+  }
+
+  isPathSuspect(kind: PathKind): boolean {
+    return this.#selector.isSuspect(kind);
+  }
+
+  lastDeviceInboundAt(): number | undefined {
+    return this.#lastDeviceInboundAt;
+  }
+
+  /** 是否存在除 `excluding` 之外当前已就绪且非怀疑态的活跃路径（ADR-0146 §1 多路径热备判据）。 */
+  hasOtherFreshReadyPath(excluding: PathKind, now: number = performance.now()): boolean {
+    const threshold = this.#staleSuspectThresholdMs();
+    for (const candidate of this.#selector.available) {
+      if (candidate === excluding) continue;
+      if (this.#absentPeers.has(candidate) || this.#selector.isSuspect(candidate)) continue;
+      if (this.#sessions.get(candidate)?.state !== "ready") continue;
+      if (threshold !== undefined) {
+        const lastAt = this.#lastInboundAt.get(candidate);
+        if (lastAt === undefined || now - lastAt >= threshold) continue;
+      }
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -470,6 +506,9 @@ export class DeviceLink {
     const relaySink = kind === "relay" ? this.#sinks.get("relay") : undefined;
     const activeReset = relaySink === undefined ? undefined : this.#sessions.get("relay")?.buildActiveResetEnvelope();
     if (this.#notificationProbe?.kind === kind) this.#notificationProbe.finish(false);
+    this.#clearSuspectTimer(kind);
+    this.#lastInboundAt.delete(kind);
+    if (kind === "lan") this.#missedLanProbes = 0;
     this.#sessions.delete(kind);
     this.#absentPeers.delete(kind);
     this.#lastReactiveResetAt.delete(kind);
@@ -543,6 +582,7 @@ export class DeviceLink {
       this.#resetMux(kind);
       // 新会话 = 新的序号空间：上一条会话留下的半截消息永远凑不齐了。
       this.#reassembler.clear();
+      this.#noteVerifiedInbound(kind);
       // An encrypted Relay request must select the business format before this
       // path can replace an already usable path or publish versioned ready/state.
       if (session.protocolVersion === undefined) return true;
@@ -558,9 +598,11 @@ export class DeviceLink {
       // 但**完全静默**会让「发送端的序号计数与接收端水位线错位」这类问题不可诊断
       // （2026-09-17：上传分片全部被当重放丢弃，进度永远 0%，日志里一个字都没有），
       // 所以限频留痕。
+      this.#noteVerifiedInbound(kind);
       this.#reportStale(kind, outcome);
       return true;
     }
+    this.#noteVerifiedInbound(kind);
     if (outcome.frame === "ping") {
       this.#handleProbe(kind, outcome.payload);
       return true;
@@ -847,6 +889,9 @@ export class DeviceLink {
       clearInterval(this.#probeTimer);
       this.#probeTimer = undefined;
     }
+    for (const timer of this.#suspectTimers.values()) clearTimeout(timer);
+    this.#suspectTimers.clear();
+    this.#lastInboundAt.clear();
     this.#pending.clear();
     this.#lastReactiveResetAt.clear();
   }
@@ -912,20 +957,109 @@ export class DeviceLink {
     this.#probeOnce();
   }
 
+  #staleSuspectThresholdMs(): number | undefined {
+    if (this.#options.stalePathSuspectMs !== undefined) {
+      return this.#options.stalePathSuspectMs > 0 ? this.#options.stalePathSuspectMs : undefined;
+    }
+    const probeInterval = this.#options.probeIntervalMs ?? DEFAULT_PROBE_INTERVAL_MS;
+    return probeInterval > 0 ? Math.max(DEFAULT_STALE_PATH_SUSPECT_MS, probeInterval + 500) : undefined;
+  }
+
+  #clearSuspectTimer(kind: PathKind): void {
+    const existing = this.#suspectTimers.get(kind);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.#suspectTimers.delete(kind);
+    }
+  }
+
+  #evictDeadPath(kind: PathKind): void {
+    this.#clearSuspectTimer(kind);
+    const sink = this.#sinks.get(kind);
+    if (kind === "lan" || kind === "p2p") {
+      this.detach(kind);
+      try { sink?.close?.(); } catch { /* 底层销毁幂等保底 */ }
+    } else {
+      this.resetSession(kind);
+    }
+  }
+
+  #suspectPath(kind: PathKind, suspectedAt: number = performance.now()): void {
+    if (this.#closed || !this.#selector.available.includes(kind)) return;
+    this.#announce(this.#selector.markSuspect(kind));
+    if (this.#suspectTimers.has(kind)) return;
+    if (!this.#absentPeers.has(kind) && this.#sessions.get(kind)?.state === "ready") {
+      this.#sendHostProbe(kind);
+    }
+    const deadlineMs = Math.max(100, this.#options.suspectProbeDeadlineMs ?? DEFAULT_SUSPECT_PROBE_DEADLINE_MS);
+    const timer = setTimeout(() => {
+      this.#suspectTimers.delete(kind);
+      if (this.#closed || !this.#selector.isSuspect(kind)) return;
+      const latest = this.#lastInboundAt.get(kind);
+      if (latest !== undefined && latest > suspectedAt) {
+        this.#announce(this.#selector.clearSuspect(kind));
+        return;
+      }
+      this.#evictDeadPath(kind);
+    }, deadlineMs);
+    timer.unref?.();
+    this.#suspectTimers.set(kind, timer);
+  }
+
+  #noteVerifiedInbound(kind: PathKind): void {
+    const now = performance.now();
+    this.#lastInboundAt.set(kind, now);
+    this.#lastDeviceInboundAt = now;
+    if (kind === "lan") this.#missedLanProbes = 0;
+    this.#clearSuspectTimer(kind);
+    this.#announce(this.#selector.clearSuspect(kind));
+    const threshold = this.#staleSuspectThresholdMs();
+    if (threshold === undefined) return;
+    const rank = PATH_PRIORITY_ORDER.indexOf(kind);
+    if (rank <= 0) return;
+    for (let i = 0; i < rank; i += 1) {
+      const higher = PATH_PRIORITY_ORDER[i]!;
+      if (!this.#selector.available.includes(higher) || this.#selector.isSuspect(higher)) continue;
+      if (this.#sessions.get(higher)?.state !== "ready") continue;
+      const lastHigher = this.#lastInboundAt.get(higher);
+      if (lastHigher === undefined || now - lastHigher >= threshold) {
+        this.#suspectPath(higher, now);
+      }
+    }
+  }
+
+  #sendHostProbe(kind: PathKind): boolean {
+    const token = Buffer.alloc(8);
+    token.writeBigUInt64BE(BigInt(this.#probeCounter++));
+    const payload = Buffer.concat([Buffer.from([PROBE_TAG_HOST]), token]);
+    const key = token.toString("hex");
+    this.#pending.set(key, { sentAt: performance.now(), kind });
+    const sent = this.#sendSealed("ping", payload, kind, "ctl");
+    if (!sent) this.#pending.delete(key);
+    return sent;
+  }
+
   #probeOnce(): void {
     if (this.#closed) return;
     const now = performance.now();
+    let unansweredLanProbe = false;
     for (const [key, pending] of this.#pending) {
-      if (now - pending.sentAt > PROBE_TIMEOUT_MS) this.#pending.delete(key);
+      if (now - pending.sentAt > PROBE_TIMEOUT_MS) {
+        this.#pending.delete(key);
+      } else if (pending.kind === "lan" && key !== this.#notificationProbe?.key) {
+        unansweredLanProbe = true;
+      }
     }
     for (const kind of this.#readyPaths()) {
       if (this.#absentPeers.has(kind)) continue;
-      const token = Buffer.alloc(8);
-      token.writeBigUInt64BE(BigInt(this.#probeCounter++));
-      const payload = Buffer.concat([Buffer.from([PROBE_TAG_HOST]), token]);
-      const key = token.toString("hex");
-      this.#pending.set(key, { sentAt: performance.now(), kind });
-      if (!this.#sendSealed("ping", payload, kind, "ctl")) this.#pending.delete(key);
+      if (kind === "lan" && unansweredLanProbe) {
+        this.#missedLanProbes += 1;
+        if (this.#missedLanProbes >= 2) {
+          this.#suspectPath("lan", now);
+          continue;
+        }
+      }
+      this.#sendHostProbe(kind);
     }
   }
 

@@ -2396,6 +2396,182 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun `ADR-0146 defers foreground resume keyframe until probing transport is verified and detects monotonic sleep expiry`(): Unit = kotlinx.coroutines.runBlocking {
+        val sent = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        var transportVerified = true
+        var fakeClockMs = 10_000L
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-adr0146",
+            sendControl = { msg: JsonObject ->
+                sent.add(msg)
+                true
+            },
+            isReady = { true },
+            isTransportVerified = { transportVerified },
+            clockMs = { fakeClockMs },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.onScreenStarted(allowAutoStart = true)
+            val startSid = controller.uiState.value.sessionId
+            assertNotNull(startSid)
+            val deadlineInitialStart = System.nanoTime() + 2_000_000_000L
+            while (sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } && System.nanoTime() < deadlineInitialStart) {
+                kotlinx.coroutines.delay(15L)
+            }
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("platform", "darwin")
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put("activeSessionId", startSid!!)
+                },
+            )
+
+            // 1. Short background (< 30s) returning while transport is still in probing state (`transportVerified == false`):
+            //    must NOT pour `requestKeyframe: true` into a half-open dead socket until `onTransportVerified()` fires!
+            controller.onScreenBackgrounded(graceMs = 30_000L)
+            assertTrue(controller.isBackgroundSuspended())
+            fakeClockMs += 5_000L
+            transportVerified = false
+            sent.clear()
+            controller.onScreenStarted(allowAutoStart = true)
+            kotlinx.coroutines.delay(50L)
+            assertEquals(
+                0,
+                sent.count {
+                    it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                        it["requestKeyframe"]?.jsonPrimitive?.content == "true"
+                },
+            )
+            // The instant foreground transport probe succeeds, keyframe configure flushes in 0ms!
+            transportVerified = true
+            controller.onTransportVerified()
+            val deadlineVerify = System.nanoTime() + 1_000_000_000L
+            while (
+                sent.none {
+                    it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                        it["requestKeyframe"]?.jsonPrimitive?.content == "true"
+                } && System.nanoTime() < deadlineVerify
+            ) {
+                kotlinx.coroutines.delay(10L)
+            }
+            assertEquals(
+                1,
+                sent.count {
+                    it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                        it["requestKeyframe"]?.jsonPrimitive?.content == "true" &&
+                        it["sessionId"]?.jsonPrimitive?.content == startSid
+                },
+            )
+
+            // 2. Monotonic clock sleep jump (OS cgroup froze process for 120s so coroutine timer never fired):
+            //    onScreenStarted immediately recognizes grace expiry via monotonic clock and starts fresh session!
+            controller.onScreenBackgrounded(graceMs = 30_000L)
+            assertTrue(controller.isBackgroundSuspended())
+            fakeClockMs += 120_000L
+            sent.clear()
+            controller.onScreenStarted(allowAutoStart = true)
+            val deadlineFreshStart = System.nanoTime() + 1_000_000_000L
+            while (sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } && System.nanoTime() < deadlineFreshStart) {
+                kotlinx.coroutines.delay(10L)
+            }
+            val newStart = sent.last { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            assertTrue(startSid != newStart["sessionId"]?.jsonPrimitive?.content)
+
+            // 3. expireBackgroundSuspensionLocally tears down stale local state WITHOUT sending stop to dead socket
+            //    and preserves screenOpen == true so onConnectionReady() auto-restarts Stage after forceReconnect!
+            controller.onScreenBackgrounded(graceMs = 30_000L)
+            assertTrue(controller.isBackgroundSuspended())
+            sent.clear()
+            controller.expireBackgroundSuspensionLocally()
+            assertTrue(!controller.isBackgroundSuspended())
+            assertEquals(0, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.stop" })
+            controller.onConnectionReady()
+            val deadlineAutoRestart = System.nanoTime() + 1_000_000_000L
+            while (sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } && System.nanoTime() < deadlineAutoRestart) {
+                kotlinx.coroutines.delay(10L)
+            }
+            assertEquals(1, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.start" })
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `ADR-0146 RelayClient foreground wake does not block on wedged socket retirement and routes away from probing LAN`(): Unit = kotlinx.coroutines.runBlocking {
+        val psk = ByteArray(32) { (it + 3).toByte() }
+        val wedgedStopped = kotlinx.coroutines.CompletableDeferred<Unit>()
+        class FakeSocket(val listener: RelaySocketListener, val wedgeClose: Boolean) : RelaySocketConnection {
+            override val isRealNetworkSocket: Boolean = true
+            val outbound = java.util.concurrent.CopyOnWriteArrayList<String>()
+            @Volatile var closed = false
+            override fun start() {
+                listener.onOpen(this)
+            }
+            override fun queueSize(): Long = 0L
+            override fun send(text: String): Boolean {
+                if (closed) return false
+                outbound.add(text)
+                return true
+            }
+            override fun close(code: Int, reason: String?): Boolean {
+                closed = true
+                return true
+            }
+            override fun cancel() {
+                closed = true
+            }
+            override suspend fun cancelAndJoin() {
+                cancel()
+                if (wedgeClose) wedgedStopped.await()
+            }
+        }
+        val createdSockets = java.util.concurrent.CopyOnWriteArrayList<FakeSocket>()
+        var socketCount = 0
+        val client = RelayClient(
+            socketFactory = { _, listener ->
+                val idx = socketCount++
+                FakeSocket(listener, wedgeClose = (idx == 0)).also { createdSockets.add(it) }
+            },
+        )
+        try {
+            client.connect(
+                device = DeviceCredential("wss://relay.example.test", "dev-1", "cred-1"),
+                onMessage = { _, _ -> },
+                onOpen = {},
+                onClosed = {},
+                e2eOptions = E2eConnectOptions(
+                    hostId = "host-1",
+                    deviceId = "dev-1",
+                    deviceKeyPair = X25519KeyPair.generate(),
+                    pskRoot = psk,
+                    lanEndpoints = listOf(LanEndpoint("127.0.0.1", 1)),
+                ),
+            )
+            assertEquals(1, createdSockets.size)
+            // First socket never finished bootstrap (`!bootstrapReady`) and its `cancelAndJoin()` is permanently wedged!
+            // Waking on foreground MUST immediately reset the half-open handshake in 0ms and open Socket #2 without waiting on `cancelAndJoin()`!
+            client.wakeOnForeground(probeExistingSocket = true, forceReconnect = false)
+            val deadline = System.nanoTime() + 1_000_000_000L
+            while (createdSockets.size < 2 && System.nanoTime() < deadline) {
+                kotlinx.coroutines.delay(15L)
+            }
+            assertEquals("New socket must open immediately without waiting for wedged retirement", 2, createdSockets.size)
+            assertTrue(createdSockets[1].outbound.any { it.contains("device.authenticate") })
+        } finally {
+            wedgedStopped.complete(Unit)
+            client.disconnect()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

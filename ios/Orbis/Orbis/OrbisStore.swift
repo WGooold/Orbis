@@ -503,8 +503,8 @@ final class HostConnection: ObservableObject {
     func setTransportForeground(_ active: Bool) {
         transport.setForegroundActive(active)
     }
-    func wakeTransportOnForeground(probeExistingSocket: Bool) {
-        transport.wakeOnForeground(probeExistingSocket: probeExistingSocket)
+    func wakeTransportOnForeground(probeExistingSocket: Bool, forceReconnect: Bool = false) {
+        transport.wakeOnForeground(probeExistingSocket: probeExistingSocket, forceReconnect: forceReconnect)
     }
     func clearFeedbackScope(preservingConnectionConditions: Bool = false) {
         toastTimeout?.cancel(); toastTimeout = nil
@@ -1891,6 +1891,12 @@ final class HostConnection: ObservableObject {
             guard let self else { return false }
             return self.connection == .secured && self.supportsRemoteDesktop && self.filteredReady == nil
         }
+        remoteDesktop.isTransportVerified = { [weak self] in
+            self?.transport.isForegroundChannelVerified ?? true
+        }
+        self.transport.onForegroundChannelVerified = { [weak self] in
+            self?.remoteDesktop.onTransportVerified()
+        }
         remoteDesktop.requestFeatureRenegotiation = { [weak self] in
             self?.renegotiateDeviceFeaturesIfNeeded()
         }
@@ -2582,10 +2588,13 @@ final class HostConnection: ObservableObject {
         }
     }
 
-    func resumeForeground() {
+    func resumeForeground(forceReconnect: Bool = false) {
         transport.setForegroundActive(true)
-        transport.wakeOnForeground(probeExistingSocket: true)
-        guard connection == .secured else {
+        transport.wakeOnForeground(
+            probeExistingSocket: !forceReconnect,
+            forceReconnect: forceReconnect
+        )
+        guard !forceReconnect, connection == .secured else {
             if connection == .offline || connection == .error {
                 reconnectSelectedHost()
             }

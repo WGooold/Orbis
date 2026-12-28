@@ -128,20 +128,31 @@ protocol OrbisTransport: AnyObject {
     func disconnect()
     @discardableResult func send(_ object: [String: Any]) -> Bool
     var allowsExternalImports: Bool { get }
+    var isForegroundChannelVerified: Bool { get }
+    var onForegroundChannelVerified: (() -> Void)? { get set }
     @discardableResult func sendFilePreviewControl(_ object: [String: Any]) -> Bool
     @discardableResult func sendBinary(_ data: Data) -> Bool
     func setForegroundActive(_ active: Bool)
     func wakeOnForeground(probeExistingSocket: Bool)
+    func wakeOnForeground(probeExistingSocket: Bool, forceReconnect: Bool)
 }
 
 extension OrbisTransport {
     var receivedPayload: Data? { nil }
     var feedbackCondition: FeedbackCondition? { nil }
     var allowsExternalImports: Bool { true } // Injected transports are also gated by the Store's authenticated ready.
+    var isForegroundChannelVerified: Bool { true }
+    var onForegroundChannelVerified: (() -> Void)? {
+        get { nil }
+        set {}
+    }
     func sendFilePreviewControl(_ object: [String: Any]) -> Bool { send(object) }
     @discardableResult func sendBinary(_ data: Data) -> Bool { false }
     func setForegroundActive(_ active: Bool) {}
     func wakeOnForeground(probeExistingSocket: Bool) {}
+    func wakeOnForeground(probeExistingSocket: Bool, forceReconnect: Bool) {
+        wakeOnForeground(probeExistingSocket: probeExistingSocket)
+    }
 }
 
 /// One instance per path/handshake generation. No mutable cipher or reassembly state crosses
@@ -227,8 +238,28 @@ final class RelayTransport: NSObject, OrbisTransport {
     private var bootstrapReady = false
     private var relayAllowsExternalImports = false
     private var relayFilePreviewFeatures: Set<String> = []
+    var onForegroundChannelVerified: (() -> Void)?
+    private var hasVerifiedRelayChannel: Bool {
+        socket != nil && bootstrapReady && channel != nil && socket?.isProbingForeground != true
+    }
+    private var canUseDirectLanForOutbound: Bool {
+        guard activePath == "lan", let lan, lan.isReady else { return false }
+        if lan.isProbingForeground && hasVerifiedRelayChannel {
+            return false
+        }
+        return true
+    }
+    var isForegroundChannelVerified: Bool {
+        if activePath == "p2p", let p2p, p2p.isReady {
+            return true
+        }
+        if activePath == "lan", let lan, lan.isReady, !lan.isProbingForeground {
+            return true
+        }
+        return hasVerifiedRelayChannel
+    }
     var allowsExternalImports: Bool {
-        if activePath == "lan", let lan, lan.isReady { return lan.allowsExternalImports }
+        if canUseDirectLanForOutbound, let lan { return lan.allowsExternalImports }
         if activePath == "p2p", let p2p, p2p.isReady { return p2p.allowsExternalImports }
         return bootstrapReady && relayAllowsExternalImports
     }
@@ -392,28 +423,33 @@ final class RelayTransport: NSObject, OrbisTransport {
     }
 
     func wakeOnForeground(probeExistingSocket: Bool) {
+        wakeOnForeground(probeExistingSocket: probeExistingSocket, forceReconnect: false)
+    }
+
+    func wakeOnForeground(probeExistingSocket: Bool, forceReconnect: Bool) {
         if foregroundActive {
             reconcileP2PTransport()
         }
-        lan?.wakeOnForeground(probeExistingSocket: probeExistingSocket)
+        lan?.wakeOnForeground(probeExistingSocket: probeExistingSocket, forceReconnect: forceReconnect)
         guard reconnect, pairing != nil else { return }
         if socket == nil {
-            if retirement == nil {
-                reconnectTask?.cancel()
-                reconnectTask = nil
-                openSocket()
-            } else {
-                scheduleReconnect(immediate: true)
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            openSocket()
+        } else if forceReconnect || (probeExistingSocket && (!bootstrapReady || channel == nil)) {
+            immediateReconnectUntilUptime = ProcessInfo.processInfo.systemUptime + 2.5
+            if let current = socket {
+                socketClosed(current, error: nil)
             }
         } else if probeExistingSocket {
-            immediateReconnectUntilUptime = ProcessInfo.processInfo.systemUptime + 4.5
-            socket?.probeLiveness(timeoutSeconds: 3.5)
+            immediateReconnectUntilUptime = ProcessInfo.processInfo.systemUptime + 2.5
+            socket?.probeLiveness(timeoutSeconds: 0.75)
         }
     }
 
     @discardableResult
     func send(_ object: [String: Any]) -> Bool {
-        if activePath == "lan", let lan, lan.isReady { return lan.send(object) }
+        if canUseDirectLanForOutbound, let lan { return lan.send(object) }
         if activePath == "p2p", let p2p, p2p.isReady { return p2p.send(object) }
         return sendRelay(object)
     }
@@ -425,7 +461,7 @@ final class RelayTransport: NSObject, OrbisTransport {
             ? ChatFilePreview.thumbnailFeature
             : command?["previewFormat"] != nil ? ChatFilePreview.nativeFeature : command?["web"] != nil ? ChatFilePreview.webFeature : nil
         func allows(_ features: Set<String>) -> Bool { required.map(features.contains) ?? !features.isEmpty }
-        if activePath == "lan", let lan, lan.isReady { return allows(lan.filePreviewFeatures) && lan.send(object) }
+        if canUseDirectLanForOutbound, let lan { return allows(lan.filePreviewFeatures) && lan.send(object) }
         if activePath == "p2p", let p2p, p2p.isReady { return allows(p2p.filePreviewFeatures) && p2p.send(object) }
         return allows(relayFilePreviewFeatures) && sendRelay(object)
     }
@@ -503,16 +539,6 @@ final class RelayTransport: NSObject, OrbisTransport {
     }
 
     private func openSocket() {
-        if retirementPending {
-            let generation = pairingGeneration, retired = retirement
-            reconnectTask = Task { @MainActor [weak self] in
-                await retired?.value
-                guard let self, !Task.isCancelled, self.pairingGeneration == generation,
-                      self.socket == nil else { return }
-                self.openSocket()
-            }
-            return
-        }
         guard let credential, let url = RelayURL.endpoint(credential.relayUrl, path: "v1/device", webSocket: true) else {
             feedbackCondition = .pairing
             stateHandler?(.error, L10n.tr("配对信息不完整，请重新配对。"))
@@ -521,6 +547,10 @@ final class RelayTransport: NSObject, OrbisTransport {
         if !hasDirectPath { stateHandler?(.connecting, nil) }
         let task = makeSocket(url, { [weak self] in self?.socketOpened($0) },
             { [weak self] in self?.socketClosed($0, error: $1) })
+        task.onProbeVerified = { [weak self, weak task] in
+            guard let self, let task, self.socket === task, self.bootstrapReady, self.channel != nil else { return }
+            self.onForegroundChannelVerified?()
+        }
         socket = task
         task.start()
     }
@@ -550,7 +580,7 @@ final class RelayTransport: NSObject, OrbisTransport {
 
     @discardableResult
     func sendBinary(_ data: Data) -> Bool {
-        if activePath == "lan", let lan, lan.isReady { return lan.sendBinary(data) }
+        if canUseDirectLanForOutbound, let lan { return lan.sendBinary(data) }
         if activePath == "p2p", let p2p, p2p.isReady { return p2p.sendBinary(data) }
         guard socket != nil, bootstrapReady else { return false }
         return queueEncrypted(data, kind: "bin", lane: "bulk")
@@ -732,6 +762,7 @@ final class RelayTransport: NSObject, OrbisTransport {
         timeoutTask?.cancel(); timeoutTask = nil
         feedbackCondition = nil
         stateHandler?(.secured, nil)
+        onForegroundChannelVerified?()
         _ = sendRelay(["type": "host.lan.request", "protocolVersion": orbisProtocolVersion])
     }
 
@@ -747,6 +778,10 @@ final class RelayTransport: NSObject, OrbisTransport {
         if activePath == "lan" { activePath = nil }
         guard !valid.isEmpty else { return }
         let direct = LANTransport(endpoints: valid, hostId: hostId, deviceId: fromId, root: root)
+        direct.onProbeVerified = { [weak self, weak direct] in
+            guard let self, let direct, self.lan === direct, direct.isReady else { return }
+            self.onForegroundChannelVerified?()
+        }
         direct.receive = { [weak self, weak direct] data, channel, binary, message in
             guard let self, let direct, self.lan === direct else { return }
             if binary { self.deliver(data, channel: channel, binary: true) }
@@ -757,6 +792,7 @@ final class RelayTransport: NSObject, OrbisTransport {
             if ready {
                 self.p2pRetryTask?.cancel(); self.p2pRetryTask = nil
                 self.stopP2PTransport(sendCloseNotice: true, reason: "lan_ready")
+                self.onForegroundChannelVerified?()
             } else {
                 if self.activePath == "lan" { self.activePath = nil }
                 self.reconcileP2PTransport()
@@ -802,6 +838,7 @@ final class RelayTransport: NSObject, OrbisTransport {
             if ready {
                 self.p2pRetryTask?.cancel(); self.p2pRetryTask = nil
                 self.stateHandler?(.secured, nil)
+                self.onForegroundChannelVerified?()
             } else {
                 let wasEstablished = directP2P.hadEstablishedSession
                 self.p2p = nil
@@ -847,6 +884,9 @@ final class RelayTransport: NSObject, OrbisTransport {
             guard message["protocolVersion"] as? Int == orbisProtocolVersion,
                   let path = message["path"] as? String, ["lan", "p2p", "relay"].contains(path) else { return true }
             activePath = path
+            if isForegroundChannelVerified {
+                onForegroundChannelVerified?()
+            }
             receiveHandler?(message, "ctl")
             return true
         case "host.p2p.offer":
@@ -949,14 +989,13 @@ final class RelayTransport: NSObject, OrbisTransport {
     private func scheduleReconnect(immediate: Bool = false) {
         let skipDelay = immediate || ProcessInfo.processInfo.systemUptime <= immediateReconnectUntilUptime
         immediateReconnectUntilUptime = 0
+        let delayNs: UInt64 = (!lanEndpoints.isEmpty && !hasDirectPath) ? 400_000_000 : 2_000_000_000
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
             if !skipDelay {
-                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: delayNs) } catch { return }
             }
-            guard let self else { return }
-            await self.retirement?.value
-            guard !Task.isCancelled, self.reconnect, self.socket == nil else { return }
+            guard let self, !Task.isCancelled, self.reconnect, self.socket == nil else { return }
             self.openSocket()
         }
     }
@@ -1068,7 +1107,9 @@ final class InboundFrameLanes {
 final class LANTransport: NSObject, URLSessionWebSocketDelegate {
     var receive: ((Data, String?, Bool, [String: Any]?) -> Void)?
     var state: ((Bool) -> Void)?
+    var onProbeVerified: (() -> Void)?
     var isReady: Bool { channel != nil }
+    private(set) var isProbingForeground = false
     private(set) var allowsExternalImports = false
     private(set) var filePreviewFeatures: Set<String> = []
     private let urls: [URL]
@@ -1086,6 +1127,7 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
     private var timeout: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
     private var inboundEventSeq: UInt64 = 0
+    private var probeBaselineSeq: UInt64 = 0
     private var closed = false
     private var endpointIndex = 0
     private var queue: [(String, String?)] = []
@@ -1110,9 +1152,18 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
         return url
     }
 
+    private func noteInboundVerified() {
+        inboundEventSeq &+= 1
+        if isProbingForeground && inboundEventSeq != probeBaselineSeq {
+            isProbingForeground = false
+            onProbeVerified?()
+        }
+    }
+
     func start() { guard !closed, socket == nil, !urls.isEmpty else { return }; open() }
     func close() {
         closed = true
+        isProbingForeground = false
         outboundGeneration = UUID()
         retry?.cancel(); retry = nil
         timeout?.cancel(); timeout = nil
@@ -1173,7 +1224,7 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
     nonisolated func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
         Task { @MainActor [weak self] in
             guard let self, self.socket === webSocketTask, let handshake = self.handshake else { return }
-            self.inboundEventSeq &+= 1
+            self.noteInboundVerified()
             do { try self.sendHandshake(handshake.hs1()); self.read(webSocketTask) }
             catch { self.fail(webSocketTask) }
         }
@@ -1227,7 +1278,7 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
                 let decoder = self.decoder
                 do {
                     guard let message = RelayMessage(try result.get()) else { self.read(task); return }
-                    self.inboundEventSeq &+= 1
+                    self.noteInboundVerified()
                     let decoded = try await decoder.decode(message, hostId: self.hostId, deviceId: self.deviceId,
                         keys: self.channel?.keys, relay: false)
                     guard self.socket === task, self.decoder === decoder else { return }
@@ -1281,34 +1332,42 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
                     Task { @MainActor in
                         guard let self, let socket, self.socket === socket else { return }
                         if error != nil { self.fail(socket) }
-                        else { self.inboundEventSeq &+= 1 }
+                        else { self.noteInboundVerified() }
                     }
                 }
             }
         }
     }
-    func wakeOnForeground(probeExistingSocket: Bool) {
+    func wakeOnForeground(probeExistingSocket: Bool, forceReconnect: Bool = false) {
         guard !closed, !urls.isEmpty else { return }
         if socket == nil {
             retry?.cancel()
             retry = nil
             open()
+        } else if forceReconnect || (probeExistingSocket && channel == nil) {
+            if let current = socket {
+                fail(current, immediateRetry: true)
+            }
         } else if probeExistingSocket, let probedSocket = socket {
             let seqBefore = inboundEventSeq
+            probeBaselineSeq = seqBefore
+            isProbingForeground = true
             probedSocket.sendPing { [weak self, weak probedSocket] error in
                 Task { @MainActor in
                     guard let self, let probedSocket, self.socket === probedSocket, !self.closed else { return }
                     if error != nil {
+                        self.isProbingForeground = false
                         self.fail(probedSocket, immediateRetry: true)
                     } else {
-                        self.inboundEventSeq &+= 1
+                        self.noteInboundVerified()
                     }
                 }
             }
             Task { @MainActor [weak self, weak probedSocket] in
-                do { try await Task.sleep(nanoseconds: 3_500_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
                 guard let self, let probedSocket, self.socket === probedSocket, !self.closed else { return }
                 if self.inboundEventSeq == seqBefore {
+                    self.isProbingForeground = false
                     self.fail(probedSocket, immediateRetry: true)
                 }
             }
@@ -1316,6 +1375,7 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
     }
     private func fail(_ task: URLSessionWebSocketTask, immediateRetry: Bool = false) {
         guard socket === task, !closed else { return }
+        isProbingForeground = false
         let wasReady = isReady
         outboundGeneration = UUID()
         socket = nil; channel = nil; allowsExternalImports = false; filePreviewFeatures = []; handshake = nil; decoder = InboundFrameDecoder()

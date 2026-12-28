@@ -25,6 +25,7 @@ import { describeError } from "./describe-error.js";
 
 /** 默认 LAN 端点端口。写在 spec §4.2 的 `lan[].port` 里，因此要稳定。 */
 export const DEFAULT_LAN_PORT = 42130;
+export const DEFAULT_LAN_PING_INTERVAL_MS = 10_000;
 
 /**
  * 设备连 LAN 端点用的路径。
@@ -51,6 +52,8 @@ const LanFrameSchema = V2FrameSchema.extend({ protocolVersion: RelayWireProtocol
 export type HostLanServerOptions = {
   /** 0 表示让系统分配（测试用）；正式运行时用配置里的固定端口。 */
   port?: number;
+  /** LAN WebSocket 死链心跳周期（毫秒），默认 10s；0 表示关闭。 */
+  pingIntervalMs?: number;
   /** 只有已配对且未被撤销的设备才配得到一条 LAN 路径。 */
   resolveDevice: (deviceId: string) => { deviceId: string } | undefined;
   onEnvelope: LanConnectionHandler;
@@ -109,6 +112,24 @@ export class HostLanServer {
     let deviceId: string | undefined;
     let protocolVersion: RelayWireProtocolVersion | undefined;
     let closed = false;
+    let awaitingPong = false;
+    const pingInterval = this.#options.pingIntervalMs ?? DEFAULT_LAN_PING_INTERVAL_MS;
+    const pingTimer = pingInterval > 0
+      ? setInterval(() => {
+        if (closed) return;
+        if (awaitingPong) {
+          socket.terminate();
+          return;
+        }
+        awaitingPong = true;
+        try {
+          socket.ping();
+        } catch {
+          socket.terminate();
+        }
+      }, pingInterval)
+      : undefined;
+    pingTimer?.unref?.();
 
     const sink: PathSink = (envelope: EnvelopeV2): void => {
       if (closed) return;
@@ -116,8 +137,16 @@ export class HostLanServer {
     };
     // 交给多路复用器当水位判据：它决定分片什么时候才能写进这条 socket。
     sink.backlog = () => socket.bufferedAmount;
+    sink.close = () => {
+      if (!closed) socket.terminate();
+    };
+
+    socket.on("pong", () => {
+      awaitingPong = false;
+    });
 
     socket.on("message", (raw, isBinary) => {
+      awaitingPong = false;
       if (isBinary) {
         socket.close(1008, "LAN 端点只接受文本帧");
         return;
@@ -162,6 +191,7 @@ export class HostLanServer {
 
     socket.on("close", () => {
       closed = true;
+      if (pingTimer !== undefined) clearInterval(pingTimer);
       if (deviceId === undefined) return;
       if (this.#connections.get(deviceId) !== socket) return;
       this.#connections.delete(deviceId);

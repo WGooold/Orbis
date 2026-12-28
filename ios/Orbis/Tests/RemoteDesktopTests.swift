@@ -2201,4 +2201,184 @@ struct RemoteDesktopTests {
         #expect(desktop.stagePrivacyCover == true)
         desktop.exitScreen()
     }
+
+    @Test("ADR-0146: defers foreground resume keyframe until probing transport is verified, detects monotonic sleep expiry, and never blocks Relay wake on wedged socket retirement")
+    @MainActor
+    func adr0146ForegroundRecoveryVerificationAndNonBlockingRetirement() async throws {
+        // 1. Deferred foreground resume keyframe while transport is probing (`isTransportVerified == false`),
+        //    plus monotonic uptime jump across OS background freeze.
+        var sent: [[String: Any]] = []
+        var transportVerified = true
+        var fakeUptime: TimeInterval = 1_000.0
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.isTransportVerified = { transportVerified }
+        desktop.monotonicUptime = { fakeUptime }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+        let firstSid = try #require(desktop.activeSessionId)
+
+        desktop.enterBackgroundGrace(graceSeconds: 28.0)
+        #expect(desktop.isBackgroundSuspended == true)
+        fakeUptime += 4.0
+        transportVerified = false
+        sent.removeAll()
+
+        desktop.resumeFromBackground()
+        #expect(desktop.isBackgroundSuspended == false)
+        try await Task.sleep(nanoseconds: 220_000_000)
+        // Must NOT pour `requestKeyframe: true` (from wake OR idrWatchdogTask) into an unverified probing socket!
+        let prematurePli = sent.filter {
+            ($0["type"] as? String) == "host.desktop.configure" && ($0["requestKeyframe"] as? Bool) == true
+        }
+        #expect(prematurePli.isEmpty)
+
+        // The instant transport probe completes, wake keyframe flushes immediately!
+        transportVerified = true
+        desktop.onTransportVerified()
+        let verifiedPli = sent.filter {
+            ($0["type"] as? String) == "host.desktop.configure"
+                && ($0["requestKeyframe"] as? Bool) == true
+                && ($0["sessionId"] as? String) == firstSid
+        }
+        #expect(verifiedPli.count == 1)
+
+        // Simulate iOS freezing the process for 120s in background (Task.sleep never fired):
+        // monotonic uptime jump must immediately flush old session and start a fresh session when mounted.
+        desktop.enterBackgroundGrace(graceSeconds: 28.0)
+        #expect(desktop.isBackgroundSuspended == true)
+        fakeUptime += 120.0
+        sent.removeAll()
+        desktop.resumeFromBackground()
+        #expect(desktop.isBackgroundSuspended == false)
+        let restartedSid = try #require(desktop.activeSessionId)
+        #expect(restartedSid != firstSid)
+        #expect(!sent.contains { ($0["type"] as? String) == "host.desktop.stop" && ($0["sessionId"] as? String) == firstSid })
+        #expect(sent.contains { ($0["type"] as? String) == "host.desktop.start" && ($0["sessionId"] as? String) == restartedSid })
+        desktop.exitScreen()
+
+        // 2. OrbisStore monotonic grace expiry routes `forceReconnect: true` on `activateForeground()`.
+        final class ForceTrackingTransport: OrbisTransport {
+            var wakeCalls: [(probe: Bool, force: Bool)] = []
+            func pair(qr: PairingQR, deviceName: String, identity: DeviceIdentity, completion: @escaping (Result<HostPairing, Error>) -> Void) {
+                completion(.failure(PairingError.invalidQR))
+            }
+            func connect(pairing: HostPairing, identity: DeviceIdentity, receive: @escaping ([String: Any], String?) -> Void, state: @escaping (ConnectionState, String?) -> Void) {
+                state(.secured, nil)
+                receive([
+                    "type": "device.ready",
+                    "protocolVersion": orbisProtocolVersion,
+                    "deviceId": pairing.relay.deviceId,
+                    "modelEpoch": "epoch-adr0146",
+                    "runtimes": [],
+                    "hostFeatures": ["device.features", "host.desktop.v1"],
+                    "deviceFeatures": ["host.desktop.v1"],
+                    "dshDesktop": NSNull(),
+                ], "ctl")
+            }
+            func disconnect() {}
+            func send(_ object: [String: Any]) -> Bool { true }
+            func wakeOnForeground(probeExistingSocket: Bool, forceReconnect: Bool) {
+                wakeCalls.append((probeExistingSocket, forceReconnect))
+            }
+        }
+        let forceTransport = ForceTrackingTransport()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("orbis-adr0146-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var storeUptime: TimeInterval = 500.0
+        let store = OrbisStore(
+            secure: Storage(),
+            transport: forceTransport,
+            autoConnect: true,
+            preferences: nil,
+            transferRoot: folder
+        )
+        store.monotonicUptime = { storeUptime }
+        store.enterBackgroundGrace(graceSeconds: 28.0)
+        storeUptime += 95.0 // Slept > 28s without coroutine timer firing
+        store.activateForeground()
+        // Child-before-parent or parent-after-child second activateForeground() call MUST be a pure no-op!
+        store.activateForeground()
+        #expect(forceTransport.wakeCalls.count == 1)
+        #expect(forceTransport.wakeCalls.last?.probe == false)
+        #expect(forceTransport.wakeCalls.last?.force == true)
+
+        // 3. RelayTransport foreground wake immediately discards half-open (`!bootstrapReady`) socket in 0ms
+        //    and opens a replacement socket WITHOUT waiting on a wedged `cancelAndWait()`.
+        var releaseWedgedRetirement: CheckedContinuation<Void, Never>?
+        @MainActor final class WedgedRelaySocket: RelaySocketConnection {
+            let wedge: Bool
+            let onOpen: (any RelaySocketConnection) -> Void
+            let captureWaiter: (CheckedContinuation<Void, Never>) -> Void
+            var sentFrames: [String] = []
+            var cancelled = false
+            init(
+                wedge: Bool,
+                onOpen: @escaping (any RelaySocketConnection) -> Void,
+                captureWaiter: @escaping (CheckedContinuation<Void, Never>) -> Void
+            ) {
+                self.wedge = wedge
+                self.onOpen = onOpen
+                self.captureWaiter = captureWaiter
+            }
+            func start() {
+                onOpen(self)
+            }
+            func send(_ message: RelayMessage, completionHandler: @escaping @Sendable (Error?) -> Void) -> Bool {
+                if case .string(let text) = message {
+                    sentFrames.append(text)
+                }
+                completionHandler(nil)
+                return true
+            }
+            func receive(completionHandler: @escaping @Sendable (Result<RelayMessage, Error>) -> Void) {}
+            func cancel() {
+                cancelled = true
+            }
+            func cancelAndWait() async {
+                cancel()
+                if wedge {
+                    await withCheckedContinuation { cont in
+                        captureWaiter(cont)
+                    }
+                }
+            }
+        }
+        var createdRelaySockets: [WedgedRelaySocket] = []
+        let relayTransport = RelayTransport { _, opened, _ in
+            let idx = createdRelaySockets.count
+            let sock = WedgedRelaySocket(
+                wedge: idx == 0,
+                onOpen: opened,
+                captureWaiter: { releaseWedgedRetirement = $0 }
+            )
+            createdRelaySockets.append(sock)
+            return sock
+        }
+        let identity = DeviceIdentity.generate()
+        let psk = Base64URL.encode(Data((0..<32).map { UInt8($0 + 5) }))
+        let pairing = HostPairing(
+            hostId: "host-wedged",
+            hostName: "Mac",
+            hostPub: identity.publicText,
+            pskRoot: psk,
+            relay: RelayCredential(relayUrl: "wss://relay.example.test", deviceId: "dev-wedged", credential: "secret"),
+            lan: []
+        )
+        relayTransport.connect(pairing: pairing, identity: identity, receive: { _, _ in }, state: { _, _ in })
+        #expect(createdRelaySockets.count == 1)
+        // Socket #0 is half-open (`!bootstrapReady`) and its `cancelAndWait()` is permanently wedged.
+        relayTransport.wakeOnForeground(probeExistingSocket: true, forceReconnect: false)
+        for _ in 0..<30 where createdRelaySockets.count < 2 {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        #expect(createdRelaySockets.count == 2)
+        #expect(createdRelaySockets[1].sentFrames.contains { $0.contains("device.authenticate") })
+        releaseWedgedRetirement?.resume()
+        relayTransport.disconnect()
+    }
 }

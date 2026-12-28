@@ -349,6 +349,10 @@ final class OrbisStore: ObservableObject {
     private var feedbackForeground = true
     private var transportForeground = true
     private var wasAppBackgrounded = false
+    var monotonicUptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private var backgroundEnteredAtUptime: TimeInterval = 0
+    private var activeBackgroundGraceSeconds: Double = 28.0
+    private var backgroundGraceExpired = false
     private var backgroundGraceTask: Task<Void, Never>?
     #if canImport(UIKit)
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -359,14 +363,18 @@ final class OrbisStore: ObservableObject {
         emptyConnection.setFeedbackForeground(active && selectedHostId == nil, appForeground: transportForeground)
     }
     func enterBackgroundGrace(graceSeconds: Double = 28.0) {
+        let effectiveGrace = max(1.0, graceSeconds)
         wasAppBackgrounded = true
+        backgroundEnteredAtUptime = monotonicUptime()
+        activeBackgroundGraceSeconds = effectiveGrace
+        backgroundGraceExpired = false
         for connection in connections.values where connection.remoteDesktop.hasActiveOrPendingSession {
-            connection.remoteDesktop.enterBackgroundGrace(graceSeconds: graceSeconds)
+            connection.remoteDesktop.enterBackgroundGrace(graceSeconds: effectiveGrace)
         }
         beginSystemBackgroundLease()
         backgroundGraceTask?.cancel()
         backgroundGraceTask = Task { @MainActor [weak self] in
-            let ns = UInt64(max(1.0, graceSeconds) * 1_000_000_000)
+            let ns = UInt64(effectiveGrace * 1_000_000_000)
             do { try await Task.sleep(nanoseconds: ns) } catch { return }
             self?.expireBackgroundGrace()
         }
@@ -376,24 +384,38 @@ final class OrbisStore: ObservableObject {
         backgroundGraceTask = nil
         endSystemBackgroundLease()
         let returningFromBackground = wasAppBackgrounded
+        let elapsed = (returningFromBackground && backgroundEnteredAtUptime > 0)
+            ? max(0, monotonicUptime() - backgroundEnteredAtUptime)
+            : 0
+        let graceExpired = returningFromBackground && (backgroundGraceExpired || elapsed >= activeBackgroundGraceSeconds)
         wasAppBackgrounded = false
+        backgroundEnteredAtUptime = 0
+        backgroundGraceExpired = false
         transportForeground = true
+        // Wake or force-reconnect transports BEFORE resuming Remote Desktop / Stage so
+        // probing flags or socket teardown take effect before any wake keyframe request runs.
         for (id, connection) in connections {
             connection.setTransportForeground(true)
-            connection.remoteDesktop.resumeFromBackground()
             if returningFromBackground, started.contains(id), id != selectedHostId {
-                connection.wakeTransportOnForeground(probeExistingSocket: true)
+                connection.wakeTransportOnForeground(
+                    probeExistingSocket: !graceExpired,
+                    forceReconnect: graceExpired
+                )
             }
         }
         emptyConnection.setTransportForeground(true)
         if returningFromBackground {
-            resumeForeground()
+            resumeForeground(forceReconnect: graceExpired)
+        }
+        for connection in connections.values {
+            connection.remoteDesktop.resumeFromBackground(forceExpired: graceExpired)
         }
     }
     private func expireBackgroundGrace() {
         backgroundGraceTask?.cancel()
         backgroundGraceTask = nil
         if wasAppBackgrounded {
+            backgroundGraceExpired = true
             transportForeground = false
             for connection in connections.values {
                 connection.remoteDesktop.flushBackgroundStop()
@@ -514,7 +536,7 @@ final class OrbisStore: ObservableObject {
     func refresh() { activeConnection.refresh() }
     func reconcileCatalog() { activeConnection.reconcileCatalog() }
     func reconcileHistoryWindow() { activeConnection.reconcileHistoryWindow() }
-    func resumeForeground() { activeConnection.resumeForeground() }
+    func resumeForeground(forceReconnect: Bool = false) { activeConnection.resumeForeground(forceReconnect: forceReconnect) }
     func setHistoryWindowVisible(_ visible: Bool) {
         historyWindowVisible = visible
         activeConnection.setHistoryWindowVisible(visible)

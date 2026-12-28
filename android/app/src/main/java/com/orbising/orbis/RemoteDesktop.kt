@@ -5423,10 +5423,14 @@ internal class RemoteDesktopController(
     private val bindPhysicalIpv6Socket: ((DatagramSocket) -> Boolean)? = null,
     private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
     private val callbackDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
-    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val clockMs: () -> Long = {
+        val boot = runCatching { android.os.SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        if (boot > 0L) boot else System.nanoTime() / 1_000_000L
+    },
     private val onRequestFeatureRenegotiation: () -> Unit = {},
     private val micBackend: RemoteDesktopMicBackend = RemoteDesktopMicCapturer(),
     private val onDesktopNotification: ((HostDesktopNotificationEvent) -> Unit)? = null,
+    private val isTransportVerified: () -> Boolean = { true },
 ) {
     private class ActiveDesktopFileUpload(
         val requestId: String,
@@ -6308,43 +6312,123 @@ internal class RemoteDesktopController(
     private val backgroundLifecycleLock = Any()
     private var backgroundStopGeneration = 0L
     private var backgroundStopJob: Job? = null
+    private var backgroundSuspendedAtMs = 0L
+    private var backgroundGraceLimitMs = 0L
     @Volatile private var backgroundSuspended = false
+    @Volatile private var pendingForegroundResumeSid: String? = null
+    @Volatile private var pendingForegroundUdpCandidates: List<RemoteDesktopUdpCandidate>? = null
 
     fun isBackgroundSuspended(): Boolean = backgroundSuspended
 
-    fun onScreenStarted(allowAutoStart: Boolean = true) {
+    fun expireBackgroundSuspensionLocally() {
         val wasSuspended = synchronized(backgroundLifecycleLock) {
             backgroundStopGeneration += 1L
             backgroundStopJob?.cancel()
             backgroundStopJob = null
             val prev = backgroundSuspended
             backgroundSuspended = false
+            backgroundSuspendedAtMs = 0L
+            backgroundGraceLimitMs = 0L
+            pendingForegroundResumeSid = null
+            pendingForegroundUdpCandidates = null
             prev
+        }
+        if (!wasSuspended) return
+        decoder.setBackgroundSuspended(false)
+        needsFreshSurfaceOnNextStart = true
+        stopSession(sendStop = false, preservePreferences = true, clearDecoderSurface = true)
+    }
+
+    private fun dispatchForegroundResumeKeyframeIfVerified(expectedSid: String) {
+        if (!isReady() || !isTransportVerified()) return
+        synchronized(backgroundLifecycleLock) {
+            if (pendingForegroundResumeSid != expectedSid) return
+            pendingForegroundResumeSid = null
+        }
+        val refreshedCands = pendingForegroundUdpCandidates
+        pendingForegroundUdpCandidates = null
+        if (mutableUi.value.sessionId != expectedSid || startDispatchedSessionId != expectedSid) return
+        val reqId = connectionRequestId()
+        trackedRequestIds.add(reqId)
+        val sent = sendControl(
+            buildHostDesktopConfigurePayload(
+                sessionId = expectedSid,
+                requestId = reqId,
+                requestKeyframe = true,
+                udpCandidates = refreshedCands?.takeIf { it.isNotEmpty() },
+            ),
+        )
+        if (!sent) {
+            trackedRequestIds.remove(reqId)
+            synchronized(backgroundLifecycleLock) {
+                if (mutableUi.value.sessionId == expectedSid && pendingForegroundResumeSid == null) {
+                    pendingForegroundResumeSid = expectedSid
+                    pendingForegroundUdpCandidates = refreshedCands
+                }
+            }
+        }
+    }
+
+    fun onTransportVerified() {
+        val pendingSid = pendingForegroundResumeSid
+        if (pendingSid != null) {
+            scope.launch(ioDispatcher) {
+                dispatchForegroundResumeKeyframeIfVerified(pendingSid)
+            }
+            return
+        }
+        if (screenOpen && !backgroundSuspended && mutableUi.value.sessionId == null && isReady()) {
+            scope.launch(callbackDispatcher) {
+                if (screenOpen && !backgroundSuspended && mutableUi.value.sessionId == null && isReady()) {
+                    startOrResumeSession()
+                }
+            }
+        }
+    }
+
+    fun onScreenStarted(allowAutoStart: Boolean = true) {
+        val nowMs = clockMs()
+        val (wasSuspended, graceExpired) = synchronized(backgroundLifecycleLock) {
+            backgroundStopGeneration += 1L
+            backgroundStopJob?.cancel()
+            backgroundStopJob = null
+            val prev = backgroundSuspended
+            val elapsedMs = if (prev && backgroundSuspendedAtMs > 0L) {
+                (nowMs - backgroundSuspendedAtMs).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val expired = prev && backgroundGraceLimitMs > 0L && elapsedMs >= backgroundGraceLimitMs
+            backgroundSuspended = false
+            backgroundSuspendedAtMs = 0L
+            backgroundGraceLimitMs = 0L
+            prev to expired
+        }
+        if (graceExpired) {
+            pendingForegroundResumeSid = null
+            pendingForegroundUdpCandidates = null
+            decoder.setBackgroundSuspended(false)
+            needsFreshSurfaceOnNextStart = true
+            stopSession(sendStop = false, preservePreferences = true, clearDecoderSurface = true)
         }
         if (allowAutoStart) {
             screenOpen = true
         }
         featureRetryCount = 0
-        if (wasSuspended) {
+        if (wasSuspended && !graceExpired) {
             decoder.setBackgroundSuspended(false)
             audioPlayer.setEnabled(mutableUi.value.audioEnabled)
             val resumedSid = mutableUi.value.sessionId
             if (resumedSid != null) {
-                scope.launch(Dispatchers.IO) {
+                synchronized(backgroundLifecycleLock) {
+                    pendingForegroundResumeSid = resumedSid
+                }
+                scope.launch(ioDispatcher) {
                     val refreshedCands = udpClient?.wakeOnForeground()
-                    if (mutableUi.value.sessionId != resumedSid || startDispatchedSessionId != resumedSid || !isReady()) {
-                        return@launch
+                    if (!refreshedCands.isNullOrEmpty()) {
+                        pendingForegroundUdpCandidates = refreshedCands
                     }
-                    val reqId = connectionRequestId()
-                    trackedRequestIds.add(reqId)
-                    sendControl(
-                        buildHostDesktopConfigurePayload(
-                            sessionId = resumedSid,
-                            requestId = reqId,
-                            requestKeyframe = true,
-                            udpCandidates = refreshedCands?.takeIf { it.isNotEmpty() },
-                        ),
-                    )
+                    dispatchForegroundResumeKeyframeIfVerified(resumedSid)
                 }
             }
         }
@@ -6372,9 +6456,14 @@ internal class RemoteDesktopController(
         }
         audioPlayer.setEnabled(false)
         decoder.setBackgroundSuspended(true)
+        val nowMs = clockMs()
         synchronized(backgroundLifecycleLock) {
             val gen = ++backgroundStopGeneration
             backgroundSuspended = true
+            backgroundSuspendedAtMs = nowMs
+            backgroundGraceLimitMs = graceMs
+            pendingForegroundResumeSid = null
+            pendingForegroundUdpCandidates = null
             backgroundStopJob?.cancel()
             backgroundStopJob = ioScope.launch {
                 delay(graceMs)
@@ -6382,6 +6471,8 @@ internal class RemoteDesktopController(
                     if (backgroundStopGeneration == gen && backgroundSuspended) {
                         backgroundStopJob = null
                         backgroundSuspended = false
+                        backgroundSuspendedAtMs = 0L
+                        backgroundGraceLimitMs = 0L
                         true
                     } else {
                         false
@@ -6400,6 +6491,10 @@ internal class RemoteDesktopController(
             backgroundStopJob?.cancel()
             backgroundStopJob = null
             backgroundSuspended = false
+            backgroundSuspendedAtMs = 0L
+            backgroundGraceLimitMs = 0L
+            pendingForegroundResumeSid = null
+            pendingForegroundUdpCandidates = null
         }
         decoder.setBackgroundSuspended(false)
         screenOpen = false
@@ -6414,12 +6509,19 @@ internal class RemoteDesktopController(
     }
 
     fun onConnectionReady() {
+        val pendingSid = pendingForegroundResumeSid
+        if (pendingSid != null && mutableUi.value.sessionId == pendingSid) {
+            dispatchForegroundResumeKeyframeIfVerified(pendingSid)
+            return
+        }
         if (screenOpen && mutableUi.value.sessionId == null) {
             startOrResumeSession()
         }
     }
 
     fun onConnectionReset() {
+        pendingForegroundResumeSid = null
+        pendingForegroundUdpCandidates = null
         notificationsFeatureNegotiated = false
         needsFreshSurfaceOnNextStart = true
         stopSession(sendStop = false, preservePreferences = true, clearDecoderSurface = true)
@@ -6584,6 +6686,7 @@ internal class RemoteDesktopController(
                     val cur = mutableUi.value
                     if (cur.sessionId != sessionId) break
                     if (startDispatchedSessionId != sessionId || !isReady()) continue
+                    if (pendingForegroundResumeSid == sessionId && !isTransportVerified()) continue
                     val rttGuess = (cur.rttMs ?: 45).coerceIn(15, 400)
                     val stuckThresholdMs = maxOf(180L, rttGuess * 2L + 60L)
                     val needsRecoveryIdr =
@@ -6621,7 +6724,7 @@ internal class RemoteDesktopController(
                         }
                     }
                 }
-                if (tick % 2 == 0 && isReady()) {
+                if (tick % 2 == 0 && isReady() && isTransportVerified()) {
                     val refreshedCands = udpClient?.checkNetworkChangeAndReprobe()
                     if (!refreshedCands.isNullOrEmpty()) {
                         val cfgReqId = connectionRequestId()
@@ -6636,7 +6739,7 @@ internal class RemoteDesktopController(
                     }
                 }
                 val udpFresh = (SystemClock.elapsedRealtime() - lastUdpRttAtMs) < 5_000L
-                if (!udpFresh && tick % 3 == 0 && isReady()) {
+                if (!udpFresh && tick % 3 == 0 && isReady() && isTransportVerified()) {
                     val pingReqId = connectionRequestId()
                     trackedRequestIds.add(pingReqId)
                     pendingStateReadSentAtMs[pingReqId] = SystemClock.elapsedRealtime()

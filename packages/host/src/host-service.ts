@@ -522,6 +522,10 @@ export class HostService {
   #relay: HostRelayClient | undefined;
   #loopback: HostLoopbackServer | undefined;
   #lan: HostLanServer | undefined;
+  readonly #lastDeviceSeenAt = new Map<string, number>();
+  readonly #desktopLeaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #desktopLeaseFeatures = new Map<string, ReadonlySet<string>>();
+  readonly #deviceOfflineLeaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #spawner: SessionSpawner;
   readonly #loopbackPids = new LoopbackPidCache();
   readonly #resources: HostResourceManager;
@@ -1213,17 +1217,17 @@ export class HostService {
         this.#sendToDevice(deviceId, message);
       },
       publishBinary: (deviceId, frame) => {
-        if (!this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) return false;
+        if (!this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_REMOTE_DESKTOP)) return false;
         return this.#links.get(deviceId)?.sendBinary(frame) ?? false;
       },
       canSendBulk: (deviceId, byteLength) => {
-        if (!this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) return false;
+        if (!this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_REMOTE_DESKTOP)) return false;
         return this.canSendDesktopBinary(deviceId, byteLength);
       },
       getDevicePath: (deviceId) => this.#links.get(deviceId)?.active,
       getDeviceLabel: (deviceId) => findActiveDeviceRecord(this.#store, deviceId)?.label,
       getRelayUrl: () => this.#options.relayUrl,
-      hasDeviceFeature: (deviceId, feature) => this.#deviceFeatures.get(deviceId)?.has(feature) === true,
+      hasDeviceFeature: (deviceId, feature) => this.#hasEffectiveDesktopFeature(deviceId, feature),
     });
     this.#sessionP2pManager = new SessionP2pManager({
       resolveDevice: (deviceId) => findActiveDeviceRecord(this.#store, deviceId),
@@ -3013,10 +3017,10 @@ export class HostService {
     if ((envelope.type === "host.bot.snapshot" || envelope.type === "host.bot.result") && !this.#deviceHasBot(deviceId)) {
       return undefined;
     }
-    if (envelope.type?.startsWith("host.desktop.") && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) {
+    if (envelope.type?.startsWith("host.desktop.") && !this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_REMOTE_DESKTOP)) {
       return undefined;
     }
-    if (envelope.type?.startsWith("host.desktop.stage.") && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE)) {
+    if (envelope.type?.startsWith("host.desktop.stage.") && !this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_STAGE)) {
       return undefined;
     }
     if (envelope.type === "host.desktop.notification" && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS)) {
@@ -6426,6 +6430,12 @@ export class HostService {
       this.#commandOwners.close();
       for (const { timer } of this.#bootstrapReplays.values()) clearTimeout(timer);
       this.#bootstrapReplays.clear();
+      for (const timer of this.#desktopLeaseTimers.values()) clearTimeout(timer);
+      this.#desktopLeaseTimers.clear();
+      for (const timer of this.#deviceOfflineLeaseTimers.values()) clearTimeout(timer);
+      this.#deviceOfflineLeaseTimers.clear();
+      this.#desktopLeaseFeatures.clear();
+      this.#lastDeviceSeenAt.clear();
       this.#bootstrapChats.clear();
       this.refreshHostFacts();
       clearInterval(this.#toolDiagnosticTimer); this.#toolDiagnosticTimer = undefined; this.#flushToolDiagnostics();
@@ -6554,6 +6564,10 @@ export class HostService {
   revokeDevice(deviceId: string): boolean {
     const changed = revokeDeviceRecord(this.#store, deviceId);
     if (!changed) return false;
+    this.#clearDesktopLeaseConfirmation(deviceId);
+    this.#clearDeviceOfflineLeaseTimer(deviceId);
+    this.#desktopLeaseFeatures.delete(deviceId);
+    this.#lastDeviceSeenAt.delete(deviceId);
     this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
     this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
     this.#toolContentService.releaseDevice(deviceId); this.#toolInventory.closeOwner(deviceId);
@@ -6659,6 +6673,8 @@ export class HostService {
     }
     const message = parseDevicePayload(wire?.payload ?? payload);
     if (message !== undefined && wire !== undefined) {
+      this.#lastDeviceSeenAt.set(deviceId, performance.now());
+      this.#clearDeviceOfflineLeaseTimer(deviceId);
       const link = this.#links.get(deviceId);
       if (!link?.bindProtocolVersion(path, wire.version)) {
         this.#sendToDeviceOn(deviceId, path, { type: "protocol.error", code: "protocol_version_mismatch", message: "会话业务协议不能中途更换",
@@ -6690,6 +6706,9 @@ export class HostService {
     if (message.type === "device.features") {
       // The relay probe itself can synchronously trigger device.ready. Only the
       // feature declaration (or the legacy deadline) resolves this window.
+      const leaseFeatures = this.#desktopLeaseFeatures.get(deviceId);
+      const hadPendingDesktopLease = this.#clearDesktopLeaseConfirmation(deviceId) || leaseFeatures !== undefined;
+      this.#desktopLeaseFeatures.delete(deviceId);
       const scoped = message.features.includes("session.history.interest.v1");
       this.#settleBootstrapChats(deviceId, scoped);
       const before = this.#agentView(deviceId);
@@ -6706,13 +6725,13 @@ export class HostService {
         !!previous?.has(HOST_FEATURE_BOT_SCHEDULES) !== message.features.includes(HOST_FEATURE_BOT_SCHEDULES)
       );
       const remoteDesktopChanged = !!previous?.has(HOST_FEATURE_REMOTE_DESKTOP) !== message.features.includes(HOST_FEATURE_REMOTE_DESKTOP);
-      if (previous?.has(HOST_FEATURE_REMOTE_DESKTOP) && !message.features.includes(HOST_FEATURE_REMOTE_DESKTOP)) {
+      if ((previous?.has(HOST_FEATURE_REMOTE_DESKTOP) || hadPendingDesktopLease) && !message.features.includes(HOST_FEATURE_REMOTE_DESKTOP)) {
         this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
       }
       const stageCapableHost = process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isStageSupported();
       const nextDesktopStage = stageCapableHost && message.features.includes(HOST_FEATURE_DESKTOP_STAGE);
       const desktopStageChanged = !!previous?.has(HOST_FEATURE_DESKTOP_STAGE) !== nextDesktopStage;
-      if (previous?.has(HOST_FEATURE_DESKTOP_STAGE) && !nextDesktopStage) {
+      if ((previous?.has(HOST_FEATURE_DESKTOP_STAGE) || leaseFeatures?.has(HOST_FEATURE_DESKTOP_STAGE)) && !nextDesktopStage) {
         this.#remoteDesktopManager.handleDeviceStageWithdrawn(deviceId);
       }
       const notifCapableHost = process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isNotificationsSupported();
@@ -6758,7 +6777,8 @@ export class HostService {
       if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !desktopNotificationsChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
       if (codexViewChanged) this.#invalidateCatalog();
       this.#resetAgentView(deviceId);
-      this.#sendToDevice(deviceId, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
+      // ADR-0146 §2.3：原路应答亲和性——严禁从活的入站路径收 device.features 却把 device.ready 发进怀疑态旧路径。
+      this.#sendToDeviceOn(deviceId, path, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
       if (nextDesktopNotifications) {
         this.#remoteDesktopManager.setDeviceNotificationsCapable(deviceId, true);
         if (desktopNotificationsChanged) {
@@ -6767,7 +6787,7 @@ export class HostService {
       }
       for (const runtime of this.#runtimesSnapshot()) {
         if (!allowedRuntimesBefore.has(runtime.runtimeId) && this.#allowsDeviceRuntime(deviceId, runtime.runtimeId)) {
-          this.#sendToDevice(deviceId, this.#notifications.snapshot(runtime.runtimeId, deviceId));
+          this.#sendToDeviceOn(deviceId, path, this.#notifications.snapshot(runtime.runtimeId, deviceId));
         }
       }
       if (botChanged && this.#deviceHasBot(deviceId)) {
@@ -6929,7 +6949,7 @@ export class HostService {
       // Refresh addresses for already-paired phones and DHCP changes, only after E2E authentication.
       // Pairing-only processes do not advertise a listener they haven't started.
       const response = { type: "host.lan", protocolVersion: PROTOCOL_VERSION, endpoints: this.#lan?.endpoints ?? [] };
-      this.#sendJsonToDevice(deviceId, response, "ctl");
+      this.#sendJsonToDeviceOn(deviceId, path, response, "ctl");
       return;
     }
     // ── 接收方驱动的范围下载（ADR-0005）：设备发 read 索取一段，Host 按范围应答。
@@ -7055,13 +7075,13 @@ export class HostService {
       return;
     }
     if (isHostDesktopDeviceRequest(message)) {
-      if (!this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) {
+      if (!this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_REMOTE_DESKTOP)) {
         this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown });
         return;
       }
       if (
         isHostDesktopStageDeviceRequest(message) &&
-        !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE)
+        !this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_STAGE)
       ) {
         this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown });
         return;
@@ -8835,25 +8855,107 @@ export class HostService {
    * 注意这不属于「路径变了」（见 `#handlePathChange`）：同一条路上的重新握手不会改变生效
    * 路径，而对端恰恰是那时候最需要目录——把它挂在路径变更上，手机重开就永远补不到。
    */
+  #hasEffectiveDesktopFeature(deviceId: string, feature: string): boolean {
+    if (this.#deviceFeatures.get(deviceId)?.has(feature) === true) return true;
+    if (feature === HOST_FEATURE_REMOTE_DESKTOP || feature === HOST_FEATURE_DESKTOP_STAGE) {
+      return this.#desktopLeaseFeatures.get(deviceId)?.has(feature) === true;
+    }
+    return false;
+  }
+
+  #clearDesktopLeaseConfirmation(deviceId: string): boolean {
+    const existing = this.#desktopLeaseTimers.get(deviceId);
+    if (existing === undefined) return false;
+    clearTimeout(existing);
+    this.#desktopLeaseTimers.delete(deviceId);
+    return true;
+  }
+
+  #armDesktopLeaseConfirmation(deviceId: string, timeoutMs = 5_000): void {
+    if (this.#desktopLeaseTimers.has(deviceId)) return;
+    const timer = setTimeout(() => {
+      this.#desktopLeaseTimers.delete(deviceId);
+      this.#desktopLeaseFeatures.delete(deviceId);
+      if (!this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) {
+        this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+      }
+    }, timeoutMs);
+    timer.unref?.();
+    this.#desktopLeaseTimers.set(deviceId, timer);
+  }
+
+  #clearDeviceOfflineLeaseTimer(deviceId: string): void {
+    const existing = this.#deviceOfflineLeaseTimers.get(deviceId);
+    if (existing === undefined) return;
+    clearTimeout(existing);
+    this.#deviceOfflineLeaseTimers.delete(deviceId);
+  }
+
+  #armDeviceOfflineLeaseTimer(deviceId: string, remainingMs: number): void {
+    this.#clearDeviceOfflineLeaseTimer(deviceId);
+    const timer = setTimeout(() => {
+      this.#deviceOfflineLeaseTimers.delete(deviceId);
+      if (this.#links.get(deviceId)?.active !== undefined) return;
+      this.#clearDesktopLeaseConfirmation(deviceId);
+      this.#desktopLeaseFeatures.delete(deviceId);
+      this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+    }, Math.max(1, remainingMs));
+    timer.unref?.();
+    this.#deviceOfflineLeaseTimers.set(deviceId, timer);
+  }
+
   #handleSessionReady(deviceId: string, kind: PathKind, active: PathKind, change: PathChange): void {
     // Features belong to the App process on the other end; a new handshake may be a different (older) build.
+    // ADR-0146 §1: Clear unconfirmed agent features on non-P2P handshakes so an immediate App rollback
+    // (even <3s after closing Relay before Relay notices absence) never leaks capabilities (ADR-0064),
+    // while keeping active Stage / Remote Desktop sessions alive across the 60s device session lease
+    // under a 5s `device.features` reconfirmation window.
+    const now = performance.now();
+    this.#clearDeviceOfflineLeaseTimer(deviceId);
+    const link = this.#links.get(deviceId);
+    const hasOtherFreshPath = link?.hasOtherFreshReadyPath(kind, now) ?? false;
+    const prevSeenAt = this.#lastDeviceSeenAt.get(deviceId);
+    const withinSessionLease = hasOtherFreshPath || (prevSeenAt !== undefined && now - prevSeenAt <= 60_000);
+    this.#lastDeviceSeenAt.set(deviceId, now);
+
     const previousView = this.#agentView(deviceId);
     const previousUnifiedCodex = this.#unifiedCodex(deviceId);
     const existingFeatures = this.#deviceFeatures.get(deviceId);
+    const leaseFeatures = this.#desktopLeaseFeatures.get(deviceId);
     const preserveFullP2pSession =
       kind === "p2p" && existingFeatures?.has(HOST_FEATURE_SESSION_P2P) === true;
     const preservedSessionP2p =
       kind === "lan" && existingFeatures?.has(HOST_FEATURE_SESSION_P2P) === true;
-    if (!preserveFullP2pSession) {
+    if (preserveFullP2pSession) {
+      this.#clearDesktopLeaseConfirmation(deviceId);
+      this.#desktopLeaseFeatures.delete(deviceId);
+      this.#remoteDesktopManager.handleDevicePathChanged(deviceId, active);
+    } else {
+      const hadRemoteDesktop =
+        existingFeatures?.has(HOST_FEATURE_REMOTE_DESKTOP) === true ||
+        leaseFeatures?.has(HOST_FEATURE_REMOTE_DESKTOP) === true;
+      const hadDesktopStage =
+        existingFeatures?.has(HOST_FEATURE_DESKTOP_STAGE) === true ||
+        leaseFeatures?.has(HOST_FEATURE_DESKTOP_STAGE) === true;
       this.#deviceFeatures.delete(deviceId);
       if (preservedSessionP2p) {
         this.#deviceFeatures.set(deviceId, new Set([HOST_FEATURE_SESSION_P2P]));
       }
-      this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
-    } else {
-      this.#remoteDesktopManager.handleDevicePathChanged(deviceId, active);
+      if (withinSessionLease && hadRemoteDesktop) {
+        const preservedDesktop = new Set<string>([
+          HOST_FEATURE_REMOTE_DESKTOP,
+          ...(hadDesktopStage ? [HOST_FEATURE_DESKTOP_STAGE] : []),
+        ]);
+        this.#desktopLeaseFeatures.set(deviceId, preservedDesktop);
+        this.#armDesktopLeaseConfirmation(deviceId);
+        this.#remoteDesktopManager.handleDevicePathChanged(deviceId, active);
+      } else {
+        this.#clearDesktopLeaseConfirmation(deviceId);
+        this.#desktopLeaseFeatures.delete(deviceId);
+        this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+      }
     }
-    if (kind !== "p2p") {
+    if (kind !== "p2p" && !hasOtherFreshPath) {
       this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
     }
     if (previousUnifiedCodex || previousView !== this.#agentView(deviceId)) this.#deviceViewEpochs.set(deviceId, randomUUID());
@@ -8918,13 +9020,31 @@ export class HostService {
         + (change.rttMs === undefined ? "" : `（${Math.round(change.rttMs)} ms）`),
     );
     if (change.to === undefined) {
-      this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+      const now = performance.now();
+      const prevSeenAt = this.#lastDeviceSeenAt.get(deviceId);
+      const elapsedMs = prevSeenAt === undefined ? Number.POSITIVE_INFINITY : now - prevSeenAt;
+      const hadDesktop = this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_REMOTE_DESKTOP);
+      if (hadDesktop && elapsedMs < 60_000) {
+        const hadStage = this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_STAGE);
+        this.#desktopLeaseFeatures.set(
+          deviceId,
+          new Set<string>([HOST_FEATURE_REMOTE_DESKTOP, ...(hadStage ? [HOST_FEATURE_DESKTOP_STAGE] : [])]),
+        );
+        this.#clearDesktopLeaseConfirmation(deviceId);
+        this.#armDeviceOfflineLeaseTimer(deviceId, 60_000 - elapsedMs);
+      } else {
+        this.#clearDesktopLeaseConfirmation(deviceId);
+        this.#clearDeviceOfflineLeaseTimer(deviceId);
+        this.#desktopLeaseFeatures.delete(deviceId);
+        this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+      }
       this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
       this.#sessionSync.clearDevice(deviceId);
       this.#clearProcessReadsForDevice(deviceId);
       this.#dropPendingLivePatches(deviceId);
       return;
     }
+    this.#clearDeviceOfflineLeaseTimer(deviceId);
     this.#remoteDesktopManager.handleDevicePathChanged(deviceId, change.to);
     this.#sendToDevice(deviceId, {
       type: "device.path",
@@ -9010,18 +9130,22 @@ export class HostService {
     }
   }
 
-  /** 指定路径上的发送（握手刚完成时用，理由见 `DeviceLink.sendOn`）。 */
-  #sendToDeviceOn(deviceId: string, kind: PathKind, original: RelayToDeviceMessage): void {
+  #sendJsonToDeviceOn(deviceId: string, kind: PathKind, original: object, channel: EnvelopeChannel): void {
     const link = this.#links.get(deviceId);
     if (link === undefined) return;
-    const message = this.#visibleTo(deviceId, original) as RelayToDeviceMessage | undefined;
+    const message = this.#visibleTo(deviceId, original);
     if (message === undefined) return;
     try {
       const payload = this.#encodeForDevice(deviceId, message);
-      link.sendOn(kind, payload, channelForDeviceMessage(message), outboundQueueSource(message, payload.byteLength));
+      link.sendOn(kind, payload, channel, outboundQueueSource(message, payload.byteLength));
     } catch (error) {
       this.#options.onDeviceError?.(deviceId, error);
     }
+  }
+
+  /** 指定路径上的发送（握手刚完成时用，理由见 `DeviceLink.sendOn`）。 */
+  #sendToDeviceOn(deviceId: string, kind: PathKind, original: RelayToDeviceMessage): void {
+    this.#sendJsonToDeviceOn(deviceId, kind, original, channelForDeviceMessage(original));
   }
 
   async #acceptFileChangeBoundary(input: unknown, signal?: AbortSignal): Promise<boolean> {

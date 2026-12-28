@@ -3534,4 +3534,281 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       await manager.close();
     }
   });
+
+  it("ADR-0146: preserves active Stage/RemoteDesktop session across foreground Relay re-handshake while zombie LAN blackholes outbound frames", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "orbis-rdp-adr0146-"));
+    const identity = await loadOrCreateHostIdentity({ dir: tempDir });
+    const psk = randomBytes(32);
+    await saveDeviceStore(tempDir, {
+      version: 1,
+      devices: [
+        {
+          deviceId: "phone-1",
+          label: "Test Phone",
+          devicePub: randomBytes(32).toString("base64url"),
+          pskRoot: psk.toString("base64url"),
+          createdAt: 1,
+          revoked: false,
+        },
+      ],
+    });
+
+    relay = await createRelayServer({
+      port: 0,
+      runtimeCredentials: ["host-cred"],
+      deviceCredentials: [{ deviceId: "phone-1", hostId: identity.hostId, name: "Test Phone", credential: "phone-1" }],
+    });
+
+    const helper = new MockDesktopHelperDriver();
+    const rdpManager = new RemoteDesktopManager({
+      stateDir: tempDir,
+      helper,
+      udpOptions: false,
+    });
+
+    host = await HostService.create({
+      relayUrl: relay.url,
+      credential: "host-cred",
+      stateDir: tempDir,
+      openClaw: false,
+      opencodeConnection: false,
+      lanPort: 0,
+      reconnect: false,
+      probeIntervalMs: 1_500,
+      remoteDesktopManager: rdpManager,
+    });
+    await host.start();
+    const lanPort = host.lan!.port!;
+
+    // 1. Connect phone over LAN first and start a Stage / Remote Desktop session.
+    const lanWs = new WebSocket(`ws://127.0.0.1:${lanPort}/v1/lan`);
+    sockets.push(lanWs);
+    await once(lanWs, "open");
+    let dropLanInbound = false;
+    const lanHs = new DeviceHandshake(psk);
+    const lanInbox: Record<string, unknown>[] = [];
+    const lanReassembler = new EnvelopeReassembler();
+    let lanChannel: E2eChannel | undefined;
+
+    lanWs.on("message", (raw) => {
+      if (dropLanInbound) return; // Simulate silent half-open Wi-Fi/LAN blackhole!
+      const msg = JSON.parse(raw.toString()) as { type?: string; envelope?: EnvelopeV2 };
+      if (msg.type !== "v2.frame" || !msg.envelope) return;
+      const full = lanReassembler.accept(msg.envelope);
+      if (!full) return;
+      if (full.hdr.k === "hs") {
+        const hs2 = readHandshakeEnvelope(full);
+        if (hs2.type === "hs2") {
+          const hs3 = lanHs.accept(hs2);
+          lanChannel = new E2eChannel({ keys: lanHs.keys, role: "device" });
+          lanWs.send(JSON.stringify({
+            type: "v2.frame",
+            protocolVersion: PROTOCOL_VERSION,
+            envelope: buildHandshakeEnvelope({ room: identity.hostId, from: "phone-1", to: identity.hostId, body: hs3 }),
+          }));
+        }
+        return;
+      }
+      if (!lanChannel) return;
+      const opened = lanChannel.open(full);
+      if (!opened) return;
+      if (full.hdr.k === "ping") {
+        if (opened[0] !== 0x44) {
+          const echo = lanChannel.seal(
+            { k: "ping", room: identity.hostId, from: "phone-1", to: identity.hostId, ch: "ctl", n: lanChannel.nextSequence("ctl") },
+            opened,
+          );
+          lanWs.send(JSON.stringify({ type: "v2.frame", protocolVersion: PROTOCOL_VERSION, envelope: echo }));
+        }
+      } else if (full.hdr.k === "data") {
+        lanInbox.push(JSON.parse(Buffer.from(opened).toString("utf8")) as Record<string, unknown>);
+      }
+    });
+
+    lanWs.send(JSON.stringify({
+      type: "v2.frame",
+      protocolVersion: PROTOCOL_VERSION,
+      envelope: buildHandshakeEnvelope({ room: identity.hostId, from: "phone-1", to: identity.hostId, body: lanHs.start() }),
+    }));
+    await vi.waitFor(() => expect(lanChannel).toBeDefined());
+    const sendLan = (payload: Record<string, unknown>) => {
+      const env = lanChannel!.seal(
+        { k: "data", room: identity.hostId, from: "phone-1", to: identity.hostId, ch: "ctl", n: lanChannel!.nextSequence("ctl") },
+        Buffer.from(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, ...payload }), "utf8"),
+      );
+      lanWs.send(JSON.stringify({ type: "v2.frame", protocolVersion: PROTOCOL_VERSION, envelope: env }));
+    };
+
+    await vi.waitFor(() => expect(lanInbox.some((m) => m.type === "device.ready")).toBe(true));
+    sendLan({ type: "device.features", features: [HOST_FEATURE_REMOTE_DESKTOP] });
+    await vi.waitFor(() =>
+      expect(lanInbox.some((m) => m.type === "device.ready" && Array.isArray(m.deviceFeatures))).toBe(true),
+    );
+    sendLan({
+      type: "host.desktop.start",
+      requestId: "start-lan-1",
+      sessionId: "orbis-desktop:lease-keep-1",
+      quality: "auto",
+    });
+    await vi.waitFor(() =>
+      expect(lanInbox.some((m) => m.type === "host.desktop.state" && m.requestId === "start-lan-1")).toBe(true),
+    );
+    expect(rdpManager.getStatus().activeSessionsCount).toBe(1);
+
+    // 2. Simulate mobile backgrounding + Wi-Fi silent blackhole (no FIN/RST on lanWs!) for > 3s,
+    // then returning to foreground over 5G Relay!
+    dropLanInbound = true;
+    await new Promise((r) => setTimeout(r, 2_700));
+
+    const relayWs = new WebSocket(`${relay.url}/v1/device`);
+    sockets.push(relayWs);
+    await once(relayWs, "open");
+    const authReply = once(relayWs, "message");
+    relayWs.send(JSON.stringify({ type: "device.authenticate", protocolVersion: PROTOCOL_VERSION, credential: "phone-1" }));
+    await authReply;
+
+    const relayHs = new DeviceHandshake(psk);
+    const relayInbox: Record<string, unknown>[] = [];
+    const relayBinaries: Uint8Array[] = [];
+    const relayReassembler = new EnvelopeReassembler();
+    let relayChannel: E2eChannel | undefined;
+
+    relayWs.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString()) as { type?: string; envelope?: EnvelopeV2 };
+      if (msg.type !== "v2.frame" || !msg.envelope) return;
+      const full = relayReassembler.accept(msg.envelope);
+      if (!full) return;
+      if (full.hdr.k === "hs") {
+        const hs2 = readHandshakeEnvelope(full);
+        if (hs2.type === "hs2") {
+          const hs3 = relayHs.accept(hs2);
+          relayChannel = new E2eChannel({ keys: relayHs.keys, role: "device" });
+          relayWs.send(JSON.stringify({
+            type: "v2.frame",
+            protocolVersion: PROTOCOL_VERSION,
+            envelope: buildHandshakeEnvelope({ room: identity.hostId, from: "phone-1", to: identity.hostId, body: hs3 }),
+          }));
+        }
+        return;
+      }
+      if (!relayChannel) return;
+      const opened = relayChannel.open(full);
+      if (!opened) return;
+      if (full.hdr.k === "ping") {
+        if (opened[0] !== 0x44) {
+          const echo = relayChannel.seal(
+            { k: "ping", room: identity.hostId, from: "phone-1", to: identity.hostId, ch: "ctl", n: relayChannel.nextSequence("ctl") },
+            opened,
+          );
+          relayWs.send(JSON.stringify({ type: "v2.frame", protocolVersion: PROTOCOL_VERSION, envelope: echo }));
+        }
+      } else if (full.hdr.k === "bin") {
+        relayBinaries.push(opened);
+      } else if (full.hdr.k === "data") {
+        relayInbox.push(JSON.parse(Buffer.from(opened).toString("utf8")) as Record<string, unknown>);
+      }
+    });
+
+    relayWs.send(JSON.stringify({
+      type: "v2.frame",
+      protocolVersion: PROTOCOL_VERSION,
+      envelope: buildHandshakeEnvelope({ room: identity.hostId, from: "phone-1", to: identity.hostId, body: relayHs.start() }),
+    }));
+    await vi.waitFor(() => expect(relayChannel).toBeDefined());
+    const sendRelay = (payload: Record<string, unknown>) => {
+      const env = relayChannel!.seal(
+        { k: "data", room: identity.hostId, from: "phone-1", to: identity.hostId, ch: "ctl", n: relayChannel!.nextSequence("ctl") },
+        Buffer.from(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, ...payload }), "utf8"),
+      );
+      relayWs.send(JSON.stringify({ type: "v2.frame", protocolVersion: PROTOCOL_VERSION, envelope: env }));
+    };
+
+    sendRelay({ type: "host.lan.request" });
+    await vi.waitFor(() => expect(relayInbox.some((m) => m.type === "device.ready")).toBe(true));
+
+    // Must immediately select "relay" (NOT stale blackholed "lan"!) and keep the running Stage session alive!
+    expect(host.activePathOf("phone-1")).toBe("relay");
+    expect(rdpManager.getStatus().activeSessionsCount).toBe(1);
+
+    // Early wake configure(requestKeyframe: true) arriving BEFORE device.features MUST succeed under the 5s lease window!
+    sendRelay({
+      type: "host.desktop.configure",
+      requestId: "early-wake-kf",
+      sessionId: "orbis-desktop:lease-keep-1",
+      requestKeyframe: true,
+    });
+    helper.emitFrame({
+      codec: "h264",
+      keyframe: true,
+      seq: 2,
+      timestampMs: 850,
+      data: Uint8Array.from([0, 0, 0, 1, 0x67, 0x64]),
+    });
+    await vi.waitFor(() => expect(relayBinaries.length).toBeGreaterThanOrEqual(1));
+    expect(relayInbox.some((m) => m.type === "protocol.error")).toBe(false);
+
+    // A consecutive 2nd handshake arriving BEFORE device.features is processed MUST NOT clobber hadRemoteDesktop!
+    const relayHs2 = new DeviceHandshake(psk);
+    relayChannel = undefined;
+    relayInbox.length = 0;
+    relayWs.onmessage = null;
+    relayWs.removeAllListeners("message");
+    relayWs.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString()) as { type?: string; envelope?: EnvelopeV2 };
+      if (msg.type !== "v2.frame" || !msg.envelope) return;
+      const full = relayReassembler.accept(msg.envelope);
+      if (!full) return;
+      if (full.hdr.k === "hs") {
+        const hs2 = readHandshakeEnvelope(full);
+        if (hs2.type === "hs2") {
+          const hs3 = relayHs2.accept(hs2);
+          relayChannel = new E2eChannel({ keys: relayHs2.keys, role: "device" });
+          relayWs.send(JSON.stringify({
+            type: "v2.frame",
+            protocolVersion: PROTOCOL_VERSION,
+            envelope: buildHandshakeEnvelope({ room: identity.hostId, from: "phone-1", to: identity.hostId, body: hs3 }),
+          }));
+        }
+        return;
+      }
+      if (!relayChannel) return;
+      const opened = relayChannel.open(full);
+      if (!opened) return;
+      if (full.hdr.k === "bin") relayBinaries.push(opened);
+      else if (full.hdr.k === "data") relayInbox.push(JSON.parse(Buffer.from(opened).toString("utf8")) as Record<string, unknown>);
+    });
+    relayWs.send(JSON.stringify({
+      type: "v2.frame",
+      protocolVersion: PROTOCOL_VERSION,
+      envelope: buildHandshakeEnvelope({ room: identity.hostId, from: "phone-1", to: identity.hostId, body: relayHs2.start() }),
+    }));
+    await vi.waitFor(() => expect(relayChannel).toBeDefined());
+    sendRelay({ type: "host.lan.request" });
+    await vi.waitFor(() => expect(relayInbox.some((m) => m.type === "device.ready")).toBe(true));
+    expect(rdpManager.getStatus().activeSessionsCount).toBe(1);
+
+    // Negotiated device.ready MUST arrive directly on Relay (0ms blackhole loss)
+    sendRelay({ type: "device.features", features: [HOST_FEATURE_REMOTE_DESKTOP] });
+    await vi.waitFor(() =>
+      expect(relayInbox.some((m) => m.type === "device.ready" && Array.isArray(m.deviceFeatures))).toBe(true),
+    );
+    expect(rdpManager.getStatus().activeSessionsCount).toBe(1);
+
+    // Configure keyframe on the preserved session ID succeeds without restarting the session!
+    const binariesBeforePostNegotiate = relayBinaries.length;
+    sendRelay({
+      type: "host.desktop.configure",
+      requestId: "resume-kf-1",
+      sessionId: "orbis-desktop:lease-keep-1",
+      requestKeyframe: true,
+    });
+    helper.emitFrame({
+      codec: "h264",
+      keyframe: true,
+      seq: 3,
+      timestampMs: 900,
+      data: Uint8Array.from([0, 0, 0, 1, 0x67, 0x64]),
+    });
+    await vi.waitFor(() => expect(relayBinaries.length).toBeGreaterThan(binariesBeforePostNegotiate));
+  });
 });

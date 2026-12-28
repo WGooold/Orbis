@@ -27,6 +27,7 @@ const UNCHANGED: PathChange = { changed: false };
 
 export class PathSelector {
   readonly #available = new Set<PathKind>();
+  readonly #suspect = new Set<PathKind>();
   readonly #rtt = new Map<PathKind, number>();
   #active: PathKind | undefined;
 
@@ -42,12 +43,37 @@ export class PathSelector {
     return this.#ordered();
   }
 
+  isSuspect(kind: PathKind): boolean {
+    return this.#suspect.has(kind);
+  }
+
   rttOf(kind: PathKind): number | undefined {
     return this.#rtt.get(kind);
   }
 
   markAvailable(kind: PathKind): PathChange {
     this.#available.add(kind);
+    this.#suspect.delete(kind);
+    const best = this.#best();
+    if (best === this.#active) return UNCHANGED;
+    return this.#activate(best);
+  }
+
+  /**
+   * ADR-0146 §2：高优路径长期无入站而低优路径已证实新鲜可达时，将高优路径置为怀疑态（suspect），
+   * 让已验证新鲜的可用路径当拍接管出站；若当前没有任何非怀疑态备选路径，则保留自身作为兜底，不制造空窗。
+   */
+  markSuspect(kind: PathKind): PathChange {
+    if (!this.#available.has(kind) || this.#suspect.has(kind)) return UNCHANGED;
+    this.#suspect.add(kind);
+    const best = this.#best();
+    if (best === this.#active) return UNCHANGED;
+    return this.#activate(best);
+  }
+
+  /** 怀疑态路径收到合法入站帧（或探针回声），立即恢复其正常优先级选路资格。 */
+  clearSuspect(kind: PathKind): PathChange {
+    if (!this.#suspect.delete(kind)) return UNCHANGED;
     const best = this.#best();
     if (best === this.#active) return UNCHANGED;
     return this.#activate(best);
@@ -59,6 +85,7 @@ export class PathSelector {
    */
   markUnavailable(kind: PathKind): PathChange {
     this.#available.delete(kind);
+    this.#suspect.delete(kind);
     this.#rtt.delete(kind);
     if (this.#active !== kind) return UNCHANGED;
     return this.#activate(this.#best());
@@ -78,9 +105,15 @@ export class PathSelector {
     return (["lan", "p2p", "relay"] as const).filter((kind) => this.#available.has(kind));
   }
 
+  #orderedFresh(): PathKind[] {
+    return (["lan", "p2p", "relay"] as const).filter(
+      (kind) => this.#available.has(kind) && !this.#suspect.has(kind),
+    );
+  }
+
   #best(): PathKind | undefined {
-    // 目前每一级只有一条路径，所以优先级就是全部依据。
-    return this.#ordered()[0];
+    // ADR-0146 §2：优先在已验证新鲜的路径中按 lan > p2p > relay 选择；若全部处于怀疑探测中则保留最高档兜底。
+    return this.#orderedFresh()[0] ?? this.#ordered()[0];
   }
 
   #activate(kind: PathKind | undefined): PathChange {

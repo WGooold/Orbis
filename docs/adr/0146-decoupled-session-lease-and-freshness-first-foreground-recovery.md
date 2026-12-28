@@ -1,7 +1,7 @@
 # ADR-0146：会话租约与物理路径解耦、新鲜入站优先选路及零阻塞前台恢复架构
 
 - 日期：2026-12-28
-- 状态：Proposed（架构定稿，待按本规范实施 Host / Android / iOS 三端改造与回归验收）
+- 状态：Accepted（已完成 Host / Android / iOS 三端实现、两轮全链路代码审查及跨平台单元/集成回归验收）
 - 关联：[ADR-0050](0050-fixed-lan-relay-routing.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0120](0120-lightweight-remote-desktop-and-mcp.md)、[ADR-0122](0122-foreground-p2p-kcp-session-transport.md)、[ADR-0130](0130-remote-desktop-fullscreen-lifecycle-zoom-and-session-resume.md)、[ADR-0139](0139-orbis-stage-core-architecture.md)、[ADR-0144](0144-mobile-background-keepalive-grace-and-wake-probe.md)
 - 演进关系：在保留 [ADR-0144](0144-mobile-background-keepalive-grace-and-wake-probe.md) 短时后台音视频/UI 保活门控与 [ADR-0050](0050-fixed-lan-relay-routing.md) / [ADR-0122](0122-foreground-p2p-kcp-session-transport.md) `lan > p2p > relay` 稳态优先级的基础上，**取代** `ADR-0144 §2` 的 `3.5s` 串行前台探活与 `ADR-0050` 无新鲜度校验的静态死链选路。
 
@@ -46,14 +46,14 @@ Orbis 确立「**会话租约与物理路径解耦 + 新鲜入站证明优先选
      1. 该设备当前至少还有另一条已认证且新鲜存活的传输路径；或
      2. 距该设备最近一次合法入站帧不超过 `60_000ms`（覆盖移动端 `28–30s` 后台保活宽限 + 前台重连余量）。
 
-2. **租约期内路径重握手零破坏（无损保留 `deviceFeatures` 与 Stage / 远程桌面会话）**：
-   - 在租约期内，无论设备通过 `lan`、`p2p` 还是 `relay` 重新完成 `HS1..HS3` 握手，`#handleSessionReady` **不再删除 `this.#deviceFeatures.get(deviceId)`，也不再调用 `remoteDesktopManager.handleDeviceDisconnected(deviceId)`**；改为统一调用 `remoteDesktopManager.handleDevicePathChanged(deviceId, active)` 切换媒体/控制承载路径。
-   - 因此，Host 在 `#handleSessionReady` 发出的**第一帧 `device.ready` 即携带完整的已协商 `deviceFeatures` 与桌面视图投影**；Android（`requestedAgentFeatures`）与 iOS（`filtered`）收到首帧即完成能力对齐（**`0` 额外协商 RTT**，完全绕开 `5,000ms` `filteredReady` 门控）。
-   - **降级安全护栏（[ADR-0064](0064-protocol-compatibility.md) 兼容保障）**：现代客户端在每次路径 `HS3` 确认后（与 `host.lan.request` 同批 `0-RTT` 流水线）仍幂等发送一次 `device.features`；若租约期内发生单路径重握手、当时无其他活跃路径，且在新会话建立后 `5,000ms` 内未收到客户端 `device.features` 刷新（对应极端情况：用户在 60 秒内卸载新包并降级安装了不支持 `device.features` 的远古版本），Host 自动回退清理旧 `deviceFeatures` 并补发基础版 `device.ready`。
+2. **租约期内路径重握手零破坏（无损保活 Stage / 远程桌面会话，且严守 `ADR-0064` 零未协商能力泄露）**：
+   - 在租约期内，当设备通过 `lan` 或 `relay` 重新完成 `HS1..HS3` 握手时（`p2p` 仍直接保留已确认会话），`#handleSessionReady` 先清空尚未在新连接上重申的 `this.#deviceFeatures`（确保首帧未协商 `device.ready` 严格遵循 [ADR-0064](0064-protocol-compatibility.md) `OPENCLAW-02` 回滚能力隔离，绝不向可能刚降级安装的旧版 App 泄露受门控能力），但将此前已协商的桌面能力暂存至 `this.#desktopLeaseFeatures`（`host.desktop.v1` / `host.desktop.stage.v1`），**不再调用 `remoteDesktopManager.handleDeviceDisconnected(deviceId)`**，而是统一调用 `remoteDesktopManager.handleDevicePathChanged(deviceId, active)` 无损切换媒体/控制承载路径。
+   - **双路径并发握手与单路径瞬断保护**：`#handleSessionReady` 同时检查 `existingFeatures` 与 `#desktopLeaseFeatures`，确保并发/连续双路径握手（如 `relay` 先完成 `HS3`、`lan` 紧随完成 `HS3` 而 `device.features` 尚在途中）不会误清空桌面租约，且 `5,000ms` 确认定时器（`#desktopLeaseTimers`）不因连续握手无限续期；在 `5,000ms` 重确认窗口内，`#hasEffectiveDesktopFeature` 允许桌面媒体帧（`publishBinary`）、`host.desktop.*` / `host.desktop.stage.*` 状态通知及早期 `configure(requestKeyframe: true)` 正常通行。当单路径设备短暂失联导致 `change.to === undefined` 且仍在 `60,000ms` 租约期内时，`#deviceOfflineLeaseTimers` 按剩余租约保留虚拟显示器/Stage 会话，超时未重连则确定性回收。
+   - **降级安全护栏（[ADR-0064](0064-protocol-compatibility.md) 兼容保障）**：现代客户端在收到首帧 `device.ready` 后立即原路回传 `device.features`，Host 通过 `#sendToDeviceOn(deviceId, path, ...)` 原路秒回正式 `device.ready` 并清除确认定时器；若新握手后 `5,000ms` 内未收到包含 `host.desktop.v1` 的 `device.features`（或客户端显式撤回 `host.desktop.v1` / `host.desktop.stage.v1`），Host 立即调用 `handleDeviceDisconnected` / `handleDeviceStageWithdrawn` 安全回收桌面会话。
    - **Stage / 远程桌面会话终止边界**：Host 仅在以下明确条件终止设备的远程桌面 / Stage 会话：
      1. 客户端显式发送 `host.desktop.session.stop`（包括移动端后台 `28s/30s` 宽限到期主动关闭或用户退出）；
-     2. 客户端发来的 `device.features` 显式撤回 `host.desktop.v1`；
-     3. 设备所有路径均离线且超出会话租约期（或远程桌面自身的无响应会话超时到期）。
+     2. 客户端发来的 `device.features` 显式撤回 `host.desktop.v1`（或新握手后 `5,000ms` 内未重新确认 `host.desktop.v1`）；
+     3. 设备所有路径均离线且超出 `60,000ms` 会话租约期（或设备被 `revokeDevice` 撤销配对）。
 
 ### 2. Host + 客户端：新鲜入站证明优先选路（Freshness-First Routing）与 LAN 死链主动剔除
 
@@ -122,15 +122,15 @@ Orbis 确立「**会话租约与物理路径解耦 + 新鲜入站证明优先选
   - `packages/host/src/path.ts`：`PathSelector` 增加路径新鲜度（`suspect` 降级与恢复）选路语义；
   - `packages/host/src/device-link.ts`：记录每路径 `lastInboundAt`，实现低优路径新鲜入站触发高优老旧路径 `suspect` + `1.2s` 快速探针取证/剔除，以及 `2` 拍无应答 LAN 自动摘除；
   - `packages/host/src/lan-server.ts`：增加 `10s` WS `ping/pong` 死连接终止与主动踢除接口；
-  - `packages/host/src/host-service.ts`：维护 `deviceId` `60s` 会话租约（租约内 `#handleSessionReady` 保留 `#deviceFeatures` 与活跃远程桌面/Stage 会话 + `5s` 降级回退护栏），并将 `device.features` / `host.lan.request` 改为 `#sendToDeviceOn(deviceId, path, ...)` 原路应答。
+  - `packages/host/src/host-service.ts`：维护 `deviceId` `60s` 会话租约（`#lastDeviceSeenAt`、`#desktopLeaseFeatures`、`#desktopLeaseTimers` `5s` 重确认护栏及 `#deviceOfflineLeaseTimers` 剩余租约回收），并将 `device.features` / `host.lan.request` 改为 `#sendToDeviceOn` / `#sendJsonToDeviceOn` 原路应答。
 - **Android（`android/app`）**：
-  - `HostConnection.kt`：`SystemClock.elapsedRealtime()` 单调后台计时、超期 `forceReconnect` 分流、`0-RTT` `device.features` 握手后流水线发送；
-  - `RelayClient.kt`、`LanTransport.kt`、`RelaySocket.kt`：`750ms` / `350ms` 窄窗口探活、移除 `retired.join()` 阻塞、`connectTimeout(5s)`、`connectionPool.evictAll()`、`probing` 态出站防黑洞回落、修正 `lan?.isReady == true` 直连存活判定；
-  - `RemoteDesktop.kt`：单调后台宽限校核与 `pendingForegroundResume` 待路径证实后精确补发关键帧。
+  - `HostConnection.kt`：`SystemClock.elapsedRealtime()` 单调后台计时、超期先 `forceReconnect` 再本地无网络写清理挂起桌面态（`expireBackgroundSuspensionLocally`）；
+  - `RelayClient.kt`、`LanTransport.kt`：调用线程同步置位 `750ms` / `350ms` 窄窗口探活与 `relayForceReconnectPending`、移除 `retired.join()` 阻塞、`connectTimeout(5s)`、`connectionPool.evictAll()`、`probing` 态出站防黑洞回落及 `hasVerifiedForegroundChannel()` 路由一致性对齐、修正 `lan?.isReady == true` 直连存活判定（无活跃直连时 `400ms` 快重连）；
+  - `RemoteDesktop.kt`：单调后台宽限校核与 `pendingForegroundResumeSid` 待路径证实后精确补发关键帧。
 - **iOS（`ios/Orbis`）**：
-  - `OrbisHub.swift`、`OrbisStore.swift`：`ProcessInfo.processInfo.systemUptime` 单调后台计时、超期 `forceReconnect` 分流、`0-RTT` `device.features` 流水线确认；
-  - `WebSocketTransport.swift`、`RelaySocket.swift`：`0.75s` / `0.35s` 窄窗口探活、移除 `retirementPending` 对前台重拨的串行阻塞、`probing` 态出站选路保护；
-  - `RemoteDesktop.swift`：与 Android 对齐的前台路径证实后关键帧恢复。
+  - `OrbisHub.swift`、`OrbisStore.swift`、`RemoteDesktopView.swift`：`ProcessInfo.processInfo.systemUptime` 单调后台计时、子视图 `scenePhase` 统一先经幂等 `store.activateForeground()` 触发传输探活/强重连再恢复桌面会话；
+  - `WebSocketTransport.swift`、`RelaySocket.swift`：`0.75s` / `0.35s` 窄窗口探活、`10s` 请求超时上限、移除 `retirementPending` / `retirement?.value` 串行阻塞、`probing` 态出站选路保护及无活跃直连 `400ms` 快重连；
+  - `RemoteDesktop.swift`：超期唤醒 `flushBackgroundStop(sendStop: false)` 本地清理与 `pendingForegroundResumeSid` 前台路径证实后关键帧恢复。
 
 ---
 
