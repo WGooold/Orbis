@@ -29,6 +29,7 @@ final class StageObserver: @unchecked Sendable {
         kAXSheetCreatedNotification as String,
         kAXFocusedUIElementChangedNotification as String,
         kAXSelectedTextChangedNotification as String,
+        kAXValueChangedNotification as String,
     ]
 
     private static let windowNotificationNames: [String] = [
@@ -45,6 +46,7 @@ final class StageObserver: @unchecked Sendable {
     private var axAppElement: AXUIElement? = nil
     private var axWindowElement: AXUIElement? = nil
     private var axSheetElement: AXUIElement? = nil
+    private var axFocusedTextElement: AXUIElement? = nil
     private var workspaceObservers: [NSObjectProtocol] = []
     private var emittedClosedWindowId: CGWindowID = kCGNullWindowID
     private var lastTextFocusSignature: String = ""
@@ -112,6 +114,7 @@ final class StageObserver: @unchecked Sendable {
         stateLock.lock()
         observedPid = 0
         observedWindowId = kCGNullWindowID
+        axFocusedTextElement = nil
         emittedClosedWindowId = kCGNullWindowID
         lastTextFocusSignature = ""
         stateLock.unlock()
@@ -247,6 +250,7 @@ final class StageObserver: @unchecked Sendable {
         axAppElement = nil
         axWindowElement = nil
         axSheetElement = nil
+        axFocusedTextElement = nil
         stateLock.unlock()
 
         guard let observer = obs else { return }
@@ -516,6 +520,9 @@ final class StageObserver: @unchecked Sendable {
 
         case kAXMovedNotification, kAXResizedNotification:
             scheduleLayoutReflow()
+            if notification == (kAXResizedNotification as String) {
+                scheduleTextFocusCheck()
+            }
 
         case kAXTitleChangedNotification:
             scheduleDocumentPathCheck()
@@ -532,6 +539,14 @@ final class StageObserver: @unchecked Sendable {
 
         case kAXFocusedUIElementChangedNotification, kAXSelectedTextChangedNotification:
             scheduleTextFocusCheck()
+
+        case kAXValueChangedNotification:
+            stateLock.lock()
+            let matchesFocusedText = axFocusedTextElement.map { CFEqual(element, $0) } ?? false
+            stateLock.unlock()
+            if matchesFocusedText {
+                scheduleTextFocusCheck()
+            }
 
         default:
             break
@@ -583,10 +598,12 @@ final class StageObserver: @unchecked Sendable {
             let fast = DispatchWorkItem { [weak self] in
                 self?.reconcileActiveAppWindowsAndModals()
                 self?.scheduleDocumentPathCheck()
+                self?.scheduleTextFocusCheck()
             }
             let slow = DispatchWorkItem { [weak self] in
                 self?.reconcileActiveAppWindowsAndModals()
                 self?.scheduleDocumentPathCheck()
+                self?.scheduleTextFocusCheck()
             }
             self.postInteractionFastWork = fast
             self.postInteractionSlowWork = slow
@@ -799,16 +816,17 @@ final class StageObserver: @unchecked Sendable {
         ])
     }
 
-    private func axRangeBounds(_ element: AXUIElement) -> CGRect? {
-        guard let rangeRef = stageAXValue(element, kAXSelectedTextRangeAttribute as String),
-              CFGetTypeID(rangeRef) == AXValueGetTypeID() else {
-            return nil
-        }
+    // Max normalized height (26% of viewport) allowed when falling back from exact caret geometry
+    // to a control's outer frame; taller multi-line / full-window containers omit bogus midpoint rects
+    // so mobile falls back to the user's last tap (`lastTapNormY`).
+    private static let maxFallbackControlNormHeight: Double = 260.0
+
+    private func axCopyRangeBounds(_ element: AXUIElement, rangeValue: CFTypeRef) -> CGRect? {
         var boundsRef: CFTypeRef?
         guard AXUIElementCopyParameterizedAttributeValue(
             element,
             kAXBoundsForRangeParameterizedAttribute as CFString,
-            rangeRef,
+            rangeValue,
             &boundsRef
         ) == .success,
               let value = boundsRef,
@@ -818,11 +836,60 @@ final class StageObserver: @unchecked Sendable {
         var rect = CGRect.zero
         guard AXValueGetValue(value as! AXValue, .cgRect, &rect),
               rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.width.isFinite, rect.height.isFinite,
               (rect.width > 0 || rect.height > 0) else {
             return nil
         }
         // Caret can have 0..1 width; give it a minimum 2pt visible box for normalization.
-        return CGRect(x: rect.minX, y: rect.minY, width: max(2.0, rect.width), height: max(12.0, rect.height))
+        return CGRect(
+            x: rect.minX,
+            y: rect.minY,
+            width: max(2.0, rect.width),
+            height: max(12.0, rect.height)
+        )
+    }
+
+    private func axRangeBounds(_ element: AXUIElement) -> CGRect? {
+        let rangeRef = stageAXValue(element, kAXSelectedTextRangeAttribute as String)
+        if let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() {
+            if let direct = axCopyRangeBounds(element, rangeValue: rangeRef) {
+                return direct
+            }
+            // Custom character-grid / self-drawn text views return 0x0 for zero-length insertion points
+            // (`length == 0`) while honoring 1-character cell or current-line ranges.
+            var sel = CFRange(location: -1, length: 0)
+            if AXValueGetValue(rangeRef as! AXValue, .cfRange, &sel), sel.location >= 0 {
+                var nextChar = CFRange(location: sel.location, length: 1)
+                if let axNext = AXValueCreate(.cfRange, &nextChar),
+                   let nextBounds = axCopyRangeBounds(element, rangeValue: axNext) {
+                    return nextBounds
+                }
+            }
+        }
+        if let lineRef = stageAXValue(element, "AXInsertionPointLineNumber") {
+            var lineRangeRef: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                element,
+                kAXRangeForLineParameterizedAttribute as CFString,
+                lineRef,
+                &lineRangeRef
+            ) == .success,
+               let lineRangeRef,
+               let lineBounds = axCopyRangeBounds(element, rangeValue: lineRangeRef) {
+                return lineBounds
+            }
+        }
+        if let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() {
+            var sel = CFRange(location: -1, length: 0)
+            if AXValueGetValue(rangeRef as! AXValue, .cfRange, &sel), sel.location > 0 {
+                var prevChar = CFRange(location: sel.location - 1, length: 1)
+                if let axPrev = AXValueCreate(.cfRange, &prevChar),
+                   let prevBounds = axCopyRangeBounds(element, rangeValue: axPrev) {
+                    return prevBounds
+                }
+            }
+        }
+        return nil
     }
 
     private func inspectAndEmitTextFocus() {
@@ -835,6 +902,7 @@ final class StageObserver: @unchecked Sendable {
 
         let appAx = stageAXApplication(pid)
         var focused = false
+        var focusedTextElem: AXUIElement? = nil
         var caretNormRect: [String: Double]? = nil
 
         if let elem = stageAXElement(appAx, kAXFocusedUIElementAttribute as String) {
@@ -842,8 +910,11 @@ final class StageObserver: @unchecked Sendable {
             if isAxElementSecure(elem) {
                 // Secure password field: report focused = true with element geometry only, NEVER read text!
                 focused = true
-                if let bounds = axCopyBounds(elem) {
-                    caretNormRect = target.normalizeGlobalRect(bounds)
+                focusedTextElem = elem
+                if let bounds = axCopyBounds(elem),
+                   let norm = target.normalizeGlobalRect(bounds),
+                   (norm["height"] ?? 1000.0) <= Self.maxFallbackControlNormHeight {
+                    caretNormRect = norm
                 }
             } else {
                 let role = stageAXRole(elem)
@@ -852,25 +923,27 @@ final class StageObserver: @unchecked Sendable {
                     (role == "AXGroup" && axCopyBool(elem, "AXEditable") == true)
                 if isTextRole {
                     focused = true
+                    focusedTextElem = elem
                     if let caretRect = axRangeBounds(elem),
                        let norm = target.normalizeGlobalRect(caretRect) {
                         caretNormRect = norm
                     } else if let bounds = axCopyBounds(elem),
-                              let norm = target.normalizeGlobalRect(bounds) {
+                              let norm = target.normalizeGlobalRect(bounds),
+                              (norm["height"] ?? 1000.0) <= Self.maxFallbackControlNormHeight {
                         caretNormRect = norm
                     }
                 }
             }
         }
 
+        stateLock.lock()
+        axFocusedTextElement = focusedTextElem
         let sig: String
         if let r = caretNormRect {
             sig = "\(focused):\(Int((r["x"] ?? 0) * 2)):\(Int((r["y"] ?? 0) * 2)):\(Int((r["width"] ?? 0) * 2)):\(Int((r["height"] ?? 0) * 2))"
         } else {
             sig = "\(focused):none"
         }
-
-        stateLock.lock()
         if sig == lastTextFocusSignature {
             stateLock.unlock()
             return
