@@ -691,7 +691,7 @@ struct AgentProvidersView: View {
     @Environment(\.orbisVisible) private var visible
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var selectedId: String?
-    @State private var chosenKind = "codex"
+    @State private var chosenKind = ""
     @State private var moving = false
     @State private var displayedNotice: HostConnection.AgentDialNotice?
     @State private var previousProfiles: [AgentProvider] = []
@@ -706,7 +706,7 @@ struct AgentProvidersView: View {
     private var managed: Bool { owner.agentEnablementAvailable || owner.agentDialCached != nil }
     private var legacyKinds: [String]? { legacyAgentDialKinds(supported: owner.supportedAgents, launchable: owner.launchableAgents) }
     private var kinds: [String] {
-        managed ? rows.map(\.id) : legacyKinds ?? groups
+        managed ? orderedAgentDialKinds(rows) : legacyKinds ?? groups
     }
     private var kind: String { kinds.contains(chosenKind) ? chosenKind : (kinds.first ?? "") }
     // DeepSeek Desktop has a separate, read-only native catalog (ADR-0076).
@@ -822,7 +822,19 @@ struct AgentProvidersView: View {
                 try? await Task.sleep(for: .seconds(4))
                 if !Task.isCancelled { displayedNotice = nil }
             }
-            .onChange(of: host.hostKey) { _, _ in previousProfiles = []; chosenKind = "codex"; selectedId = nil; moving = false; displayedNotice = nil; dismissReviewDialog() }
+            .onChange(of: kinds, initial: true) { _, current in
+                if !current.isEmpty, !current.contains(chosenKind), let first = current.first {
+                    chosenKind = first
+                }
+            }
+            .onChange(of: host.hostKey) { _, _ in
+                previousProfiles = []
+                chosenKind = ""
+                selectedId = nil
+                moving = false
+                displayedNotice = nil
+                dismissReviewDialog()
+            }
             .onChange(of: online) { _, value in if !value { moving = false; dismissReviewDialog() } }
             .onChange(of: owner.agentDialReview) { _, review in showReview(review) }
             .onChange(of: visible) { _, value in if value { showReview(owner.agentDialReview) } else { dismissReviewDialog(); moving = false } }
@@ -871,10 +883,12 @@ struct AgentProvidersView: View {
         let pinRests = Dictionary(uniqueKeysWithValues: kinds.map { k in
             (k, ProviderDialGeometry.pinRest(pendingTarget: owner.agentDialChoice(k)?.target, enabled: rows.first { $0.id == k }?.enabled == true))
         })
+        let enabledAgentCount = managed ? rows.filter(\.enabled).count : kinds.count
         return ProviderDialView(kinds: kinds, kind: kind, providers: visualOn && !powered ? previousProfiles : profiles, selected: selectedIndex,
             onKind: choose, onSelect: { if profiles.indices.contains($0) { selectedId = profiles[$0].id } }, onMoving: { moving = $0 },
             rows: rows, statuses: statuses, pinRests: pinRests, label: label, status: sourceStatus.0, statusColor: sourceStatus.1, managed: managed, powered: visualOn,
             offline: !online, editable: editable, pending: write, queued: queued,
+            enabledAgentCount: enabledAgentCount,
             activeSessionCount: activeSessionCount, externalSubtitle: externalSubtitle, errorReason: errorReason,
             autoNudge: editable && !rows.isEmpty && rows.allSatisfy { !$0.enabled },
             conflictID: displayedNotice?.kind == kind && displayedNotice?.status == "conflict" ? displayedNotice?.id : nil,
@@ -1114,6 +1128,7 @@ private struct ProviderDialView: View {
     let editable: Bool
     let pending: HostConnection.AgentDialChoice?
     let queued: Bool
+    let enabledAgentCount: Int
     let activeSessionCount: Int
     let externalSubtitle: String?
     let errorReason: String?
@@ -1201,6 +1216,7 @@ private struct ProviderDialView: View {
                         .position(x: g.centerX + g.agentRadius, y: g.centerY)
                 }
                 DialAgentRing(position: groupPosition, travel: selectedTravel, g: g, kinds: kinds, kind: kind, managed: managed,
+                    enabledAgentCount: enabledAgentCount,
                     dimmed: handle == .profile, rests: pinRests, palette: palette, conflict: conflictID != nil, recoil: recoil,
                     offline: offline, enabled: agentEnabled, onTap: settleAgent) { agent, gate in agentBead(agent, gate: gate) }
                 Circle().fill(!managed ? palette.agent(kind) : actualPower && !offline && status == "已连接" ? statusColor : .clear)
@@ -1589,6 +1605,7 @@ private struct DialAgentRing<Bead: View>: View, Animatable {
     let kinds: [String]
     let kind: String
     let managed: Bool
+    let enabledAgentCount: Int
     let dimmed: Bool
     let rests: [String: Double]
     let palette: OrbisPalette
@@ -1601,6 +1618,29 @@ private struct DialAgentRing<Bead: View>: View, Animatable {
     var body: some View {
         ZStack {
             if managed && !kind.isEmpty { socket }
+            if managed && enabledAgentCount > 0 && enabledAgentCount < kinds.count {
+                let sepDistance = (Double(enabledAgentCount) - 0.5) - position
+                if abs(sepDistance) < 3.1 {
+                    let clearance = ProviderDialGeometry.clamp((abs(sepDistance) - 0.28) / 0.20, 0, 1)
+                    let sepAngle = sepDistance * g.agentStep * .pi / 180
+                    let outerX = g.centerX + (g.hubRadius - 14) * cos(sepAngle)
+                    if clearance > 0.01 && outerX >= 20 {
+                        Path { path in
+                            path.move(to: CGPoint(
+                                x: g.centerX + (g.holeRadius + 10) * cos(sepAngle),
+                                y: g.centerY + (g.holeRadius + 10) * sin(sepAngle)
+                            ))
+                            path.addLine(to: CGPoint(
+                                x: outerX,
+                                y: g.centerY + (g.hubRadius - 14) * sin(sepAngle)
+                            ))
+                        }.stroke(
+                            palette.faint.opacity((offline ? 0.30 : 0.55) * clearance),
+                            style: StrokeStyle(lineWidth: 1.25, lineCap: .round)
+                        ).allowsHitTesting(false)
+                    }
+                }
+            }
             ForEach(Array(kinds.enumerated()), id: \.element) { index, agent in
                 let distance = Double(index) - position
                 let selected = agent == kind

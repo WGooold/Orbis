@@ -12,6 +12,24 @@ internal fun legacyAgentDialKinds(supported: Set<String>?, launchable: Set<Strin
     return DIAL_PROVIDER_GROUPS.filter(announced::contains)
 }
 
+/**
+ * Keep enabled Agents contiguous at the top of the dial ring so sparse enabled sets
+ * sit adjacent, while preserving canonical catalog order within enabled and disabled groups.
+ */
+internal fun orderedAgentDialKinds(rows: List<AgentEnablementRow>): List<String> {
+    val enabled = ArrayList<String>(rows.size)
+    val disabled = ArrayList<String>(rows.size)
+    for (row in rows) {
+        if (row.enabled) {
+            enabled.add(row.kind)
+        } else {
+            disabled.add(row.kind)
+        }
+    }
+    enabled.addAll(disabled)
+    return enabled
+}
+
 internal fun agentDialProviderGroup(kind: String): String? = AgentCatalog.dialProviderGroup(kind)
 
 internal fun agentDialVariant(kind: String): String? = AgentCatalog.variantBadge(kind)

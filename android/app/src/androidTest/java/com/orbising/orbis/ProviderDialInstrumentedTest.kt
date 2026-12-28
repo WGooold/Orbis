@@ -228,13 +228,13 @@ class ProviderDialInstrumentedTest {
         assertEquals(codex, actionTop(1), 0.5f)
         compose.onNodeWithTag("provider-running-sessions").assertExists()
         assertEquals(codex, actionTop(2), 0.5f)
-        compose.onNodeWithText("启用 DeepSeek").assertExists()
-        assertEquals(codex, actionTop(3), 0.5f)
         // The first prompt sits on the line under the action and stays in view without scrolling.
         val action = compose.onNodeWithTag("provider-apply").fetchSemanticsNode().boundsInRoot
         val problem = compose.onNodeWithTag("provider-catalog-problem").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         assertTrue(problem.top >= action.bottom)
         assertTrue(problem.bottom <= compose.onRoot().fetchSemanticsNode().boundsInRoot.bottom)
+        assertEquals(codex, actionTop(3), 0.5f)
+        compose.onNodeWithText("启用 DeepSeek").assertExists()
     }
     /** S36 / SC57: refresh is not hidden once a reading exists; each tap reaches a new query and failures stay visible. */
     @Test fun quotaRefreshStaysAvailableAfterTheFirstReading() {
@@ -327,6 +327,11 @@ class ProviderDialInstrumentedTest {
                 showBack = false, onAgentEnabled = { _, kind, target, review, _ -> enablementChanges += Triple(kind, target, review) })
         } }
         compose.onNodeWithTag("provider-summary").assertExists()
+        val selection = compose.onNodeWithTag("provider-agent-reel")
+        selection.assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Pi"))
+        selection.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(1f)) }
+        compose.waitForIdle()
+        selection.assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex CLI"))
         val dial = compose.onNodeWithTag("provider-dual-dial")
         val bounds = dial.fetchSemanticsNode().boundsInRoot
         val geometry = with(compose.density) { DualDialGeometry.measure(bounds.width.toDp().value, bounds.height.toDp().value) }
@@ -348,7 +353,6 @@ class ProviderDialInstrumentedTest {
             assertEquals(listOf(Triple("codex", true, null)), enablementChanges)
             assertTrue(changes.isEmpty())
         }
-        val selection = compose.onNodeWithTag("provider-agent-reel")
         selection.assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex CLI"))
         selection.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(0f)) }
         selection.assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Pi"))
@@ -358,6 +362,29 @@ class ProviderDialInstrumentedTest {
             assertEquals("codex", enablementChanges.single().first)
             assertTrue(changes.isEmpty())
         }
+    }
+
+    @Test fun sparseEnabledAgentsSitAdjacentAtTheTopAndStartOnFirstEnabledAgent() {
+        val dial = managedDial(
+            AgentEnablementRow("codex", "Codex CLI", false),
+            AgentEnablementRow("claude", "Claude Code", true),
+            AgentEnablementRow("dsh", "DeepSeek Web", false),
+            AgentEnablementRow("pi", "Pi", false),
+            AgentEnablementRow("openclaw", "OpenClaw", false),
+            AgentEnablementRow(GEMINI_WEB_KIND, "Gemini Web", true),
+        )
+        val reel = compose.onNodeWithTag("provider-agent-reel")
+        reel.assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Claude Code"))
+        val g = pinGeometry(dial)
+        val slot = with(compose.density) { androidx.compose.ui.geometry.Offset((g.cx + g.agentRadius).dp.toPx(), g.cy.dp.toPx()) }
+        val step = with(compose.density) { 84.dp.toPx() }
+        dial.performTouchInput {
+            down(slot)
+            moveTo(slot + androidx.compose.ui.geometry.Offset(0f, -step), 250)
+            up()
+        }
+        compose.waitForIdle()
+        reel.assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Gemini Web"))
     }
 
     /** SC63: every Agent's ring follows the finger before release, then supports a reverse drag. */

@@ -240,7 +240,7 @@ int main(int argc, char *argv[]) {
         const QRect restoredGeometry = ensureVisibleGeometry(savedGeometry);
         if (restoredGeometry.isValid()) createdWindow->setGeometry(restoredGeometry);
         createdWindow->setProperty("restoringState", true);
-        if (!savedSelectedAgent.isEmpty() && savedSelectedAgent != QLatin1StringView("codex"))
+        if (!savedSelectedAgent.isEmpty())
             createdWindow->setProperty("selectedAgent", savedSelectedAgent);
         if (savedPage != 0)
             QMetaObject::invokeMethod(createdWindow, "selectPage", Q_ARG(QVariant, savedPage));

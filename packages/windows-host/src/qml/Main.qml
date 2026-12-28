@@ -166,7 +166,10 @@ ApplicationWindow {
          }).map(function(agent) {
             const backend = window.backendFor(agent.kind)
             return {kind: agent.kind, name: agent.label, installed: backend?.ready === true || backend?.launchable === true, broken: false, passive: true}
-         })).filter(row => window.agentEnabled(row.kind)).sort((a, b) => window.agentRows.findIndex(row => row.kind === a.kind) - window.agentRows.findIndex(row => row.kind === b.kind))
+         })).filter(row => window.agentEnabled(row.kind)).sort((a, b) => {
+            return window.catalogAgentRows.findIndex(row => row.kind === a.kind)
+                - window.catalogAgentRows.findIndex(row => row.kind === b.kind)
+         })
     }
     // HOST-PERF-03: a status snapshot can change values without changing which rows
     // exist. Keep the Repeater's model stable so focus, hover and row geometry survive.
@@ -189,7 +192,8 @@ ApplicationWindow {
     }
     StableRows { id: overviewRows; rows: window.overviewAgents; keyField: "kind" }
     StableRows { id: deviceRows; rows: host.devices; keyField: "deviceId" }
-    StableRows { id: railRows; rows: window.agentRows; keyField: "kind" }
+    StableRows { id: enabledRailRows; rows: window.enabledAgentRows; keyField: "kind" }
+    StableRows { id: disabledRailRows; rows: window.disabledAgentRows; keyField: "kind" }
 
     function agentEnabled(kind) {
         if (kind === "kimiCodeDesktop" && !host.kimiDesktopSupported) return false
@@ -474,17 +478,25 @@ ApplicationWindow {
     }
     function showAgentBatch() { batchInstallDialog.open() }
     function closeAgentDialogs() { installDialog.close(); batchInstallDialog.close() }
-    property string selectedAgent: "codex"
+    property string selectedAgent: ""
     property var selectedAgents: []
     property string agentSelectionAnchor: ""
     property string previewProviderId: ""
     property var agentFeedback: ({})
     // The Host details page names this entry by its Web UI; keep the shared wire catalog unchanged for older clients.
-    readonly property var agentRows: (host.agentEnablement.agents || []).map(row => {
+    readonly property var catalogAgentRows: (host.agentEnablement.agents || []).map(row => {
         const nextLabel = AgentCatalog.hostDisplayLabel(row.kind, row.label)
         return nextLabel !== row.label ? Object.assign({}, row, {label: nextLabel}) : row
     })
-    readonly property int enabledAgentCount: agentRows.filter(row => row.enabled).length
+    readonly property var enabledAgentRows: catalogAgentRows.filter(row => row.enabled === true)
+    readonly property var disabledAgentRows: catalogAgentRows.filter(row => row.enabled !== true)
+    readonly property var agentRows: enabledAgentRows.concat(disabledAgentRows)
+    onAgentRowsChanged: {
+        if (!selectedAgent && agentRows.length > 0) {
+            selectedAgent = agentRows[0].kind
+        }
+    }
+    readonly property int enabledAgentCount: enabledAgentRows.length
     readonly property var selectedAgentRow: agentRows.find(row => row.kind === selectedAgent) || agentRows[0] || null
     readonly property string detailKind: selectedAgentRow ? selectedAgentRow.kind : ""
     readonly property string detailProviderGroup: providerGroup(detailKind)
@@ -3364,80 +3376,213 @@ ApplicationWindow {
                                         else return
                                         event.accepted = true
                                     }
-                                    ColumnLayout {
-                                        anchors.fill: parent; spacing: 2
-                                        Repeater {
-                                            model: railRows.keys
-                                            delegate: Item {
-                                                id: railRow
-                                                required property string modelData
-                                                readonly property var agent: railRows.row(modelData) || ({kind: modelData, label: ""})
-                                                readonly property string kind: modelData
-                                                readonly property bool chosen: window.detailKind === kind
-                                                readonly property bool multi: window.selectedAgents.includes(kind)
-                                                readonly property var change: window.choiceFor(kind)
-                                                readonly property var state: window.agentStatus(agent)
-                                                readonly property int sessions: window.runningSessionsFor(kind).total
-                                                readonly property bool hasUpdate: railRow.agent.enabled === true && (railRow.kind === "claude"
-                                                    ? (host.claudeInstalled && host.claudeUpdateAvailable && host.claudeLatestVersion.length > 0)
-                                                    : Boolean(host.agents.find(a => a.kind === railRow.kind)?.installed && host.agents.find(a => a.kind === railRow.kind)?.updateAvailable))
-                                                readonly property string subText: window.agentStatusWithSessions(state, sessions)
-                                                objectName: "agent-rail-" + kind
-                                                Layout.fillWidth: true; Layout.preferredHeight: 56
-                                                Accessible.role: Accessible.ListItem
-                                                Accessible.name: agent.label + "，" + subText + (hasUpdate ? "，有可用更新" : "")
-                                                Accessible.onPressAction: window.chooseAgent(kind, 0)
-                                                Rectangle {
-                                                    anchors.fill: parent; radius: Theme.radiusMd
-                                                    color: railRow.chosen || rowHover.hovered ? Theme.surfaceLift : "transparent"
-                                                    border.color: Theme.accent; border.width: railRow.multi || railRow.chosen && agentRail.activeFocus ? 1.5 : 0
-                                                }
-                                                Rectangle {
-                                                    x: 2; y: AgentCatalog.isPrimaryTwin(railRow.kind) ? parent.height / 2 : 0
-                                                    radius: 1; width: 2; height: parent.height / 2 + 1; color: Theme.hairline
-                                                    visible: AgentCatalog.hasTwin(railRow.kind)
-                                                }
-                                                HoverHandler { id: rowHover }
-                                                TapHandler { acceptedButtons: Qt.RightButton; onTapped: { window.chooseAgent(railRow.kind, 0); agentMenu.popup() } }
-                                                Menu {
-                                                    id: agentMenu
-                                                    MenuItem { text: railRow.change && railRow.change.withdrawable ? "撤回排队" : railRow.agent.enabled ? "停用" : "启用"; enabled: window.canEditAgent && (!railRow.change || railRow.change.withdrawable); onTriggered: window.flipAgent(railRow.kind) }
-                                                    MenuItem { text: "复制诊断信息"; onTriggered: host.copyDiagnostics() }
-                                                }
+                                    component AgentRailSectionHeader: Item {
+                                        required property string title
+                                        required property int count
+                                        required property bool activeGroup
+                                        visible: count > 0
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 26
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 12
+                                            anchors.rightMargin: 12
+                                            spacing: 6
+                                            Rectangle {
+                                                Layout.preferredWidth: 6
+                                                Layout.preferredHeight: 6
+                                                radius: 3
+                                                color: activeGroup ? Theme.success : Theme.inkFaint
+                                            }
+                                            Label {
+                                                text: title
+                                                font.pixelSize: Theme.caption
+                                                font.weight: Font.DemiBold
+                                                color: activeGroup ? Theme.inkMuted : Theme.inkFaint
+                                            }
+                                            Item { Layout.fillWidth: true }
+                                            Label {
+                                                text: String(count)
+                                                font.pixelSize: Theme.caption
+                                                color: Theme.inkFaint
+                                            }
+                                        }
+                                    }
+                                    component AgentRailRow: Item {
+                                        id: railRow
+                                        required property string modelData
+                                        required property int index
+                                        required property var rowStore
+                                        required property var groupKeys
+                                        readonly property var agent: rowStore.row(modelData) || ({kind: modelData, label: ""})
+                                        readonly property string kind: modelData
+                                        readonly property bool chosen: window.detailKind === kind
+                                        readonly property bool multi: window.selectedAgents.includes(kind)
+                                        readonly property var change: window.choiceFor(kind)
+                                        readonly property var state: window.agentStatus(agent)
+                                        readonly property int sessions: window.runningSessionsFor(kind).total
+                                        readonly property string twin: AgentCatalog.twinKind(kind)
+                                        readonly property bool twinAbove: twin.length > 0 && index > 0 && groupKeys[index - 1] === twin
+                                        readonly property bool twinBelow: twin.length > 0 && index + 1 < groupKeys.length && groupKeys[index + 1] === twin
+                                        readonly property bool hasUpdate: railRow.agent.enabled === true && (railRow.kind === "claude"
+                                            ? (host.claudeInstalled && host.claudeUpdateAvailable && host.claudeLatestVersion.length > 0)
+                                            : Boolean(host.agents.find(a => a.kind === railRow.kind)?.installed
+                                                && host.agents.find(a => a.kind === railRow.kind)?.updateAvailable))
+                                        readonly property string subText: window.agentStatusWithSessions(state, sessions)
+                                        objectName: "agent-rail-" + kind
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 56
+                                        Accessible.role: Accessible.ListItem
+                                        Accessible.name: agent.label + "，" + subText + (hasUpdate ? "，有可用更新" : "")
+                                        Accessible.onPressAction: window.chooseAgent(kind, 0)
+                                        Rectangle {
+                                            anchors.fill: parent
+                                            radius: Theme.radiusMd
+                                            color: railRow.chosen || rowHover.hovered ? Theme.surfaceLift : "transparent"
+                                            border.color: Theme.accent
+                                            border.width: railRow.multi || (railRow.chosen && agentRail.activeFocus) ? 1.5 : 0
+                                        }
+                                        Rectangle {
+                                            objectName: "agentRailTwinConnector-" + railRow.kind
+                                            x: 2
+                                            y: railRow.twinAbove ? 0 : parent.height / 2
+                                            radius: 1
+                                            width: 2
+                                            height: (railRow.twinAbove && railRow.twinBelow) ? parent.height : parent.height / 2 + 1
+                                            color: Theme.hairline
+                                            visible: railRow.twinAbove || railRow.twinBelow
+                                        }
+                                        HoverHandler { id: rowHover }
+                                        TapHandler {
+                                            acceptedButtons: Qt.RightButton
+                                            onTapped: {
+                                                window.chooseAgent(railRow.kind, 0)
+                                                agentMenu.popup()
+                                            }
+                                        }
+                                        Menu {
+                                            id: agentMenu
+                                            MenuItem {
+                                                text: railRow.change && railRow.change.withdrawable
+                                                    ? "撤回排队"
+                                                    : (railRow.agent.enabled ? "停用" : "启用")
+                                                enabled: window.canEditAgent && (!railRow.change || railRow.change.withdrawable)
+                                                onTriggered: window.flipAgent(railRow.kind)
+                                            }
+                                            MenuItem {
+                                                text: "复制诊断信息"
+                                                onTriggered: host.copyDiagnostics()
+                                            }
+                                        }
+                                        RowLayout {
+                                            id: railControls
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 12
+                                            anchors.rightMargin: 10
+                                            spacing: 11
+                                            AgentDisc {
+                                                kind: railRow.kind
+                                                powered: window.agentVisualOn(railRow.agent)
+                                                showVariant: true
+                                            }
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 1
                                                 RowLayout {
-                                                    anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 10; spacing: 11
-                                                    id: railControls
-                                                    AgentDisc { kind: railRow.kind; powered: window.agentVisualOn(railRow.agent); showVariant: true }
-                                                    ColumnLayout {
-                                                        Layout.fillWidth: true; spacing: 1
-                                                        RowLayout {
-                                                            Layout.fillWidth: true; spacing: 6
-                                                            Label { text: railRow.agent.label; font.pixelSize: Theme.body; color: Theme.ink; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
-                                                            Rectangle {
-                                                                objectName: "agentRailUpdateDot-" + railRow.kind
-                                                                visible: railRow.hasUpdate
-                                                                Layout.preferredWidth: 6; Layout.preferredHeight: 6; radius: 3
-                                                                color: Theme.warning
-                                                            }
-                                                        }
-                                                        Label { text: railRow.subText; font.pixelSize: Theme.caption; color: railRow.state.color; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                    Layout.fillWidth: true
+                                                    spacing: 6
+                                                    Label {
+                                                        text: railRow.agent.label
+                                                        font.pixelSize: Theme.body
+                                                        color: railRow.agent.enabled || railRow.chosen || rowHover.hovered
+                                                            ? Theme.ink
+                                                            : Theme.inkMuted
+                                                        font.weight: Font.DemiBold
+                                                        elide: Text.ElideRight
+                                                        Layout.fillWidth: true
                                                     }
-                                                    AgentLatch {
-                                                        id: railLatch
-                                                        objectName: "enableAgent-" + railRow.kind
-                                                        Accessible.name: railRow.agent.label
-                                                        powered: window.agentVisualOn(railRow.agent); change: railRow.change; tint: Theme.agent(railRow.kind)
-                                                        failed: window.agentFeedback.status === "conflict" && (window.agentFeedback.kinds || []).includes(railRow.kind)
-                                                        enabled: window.canEditAgent && (!change || change.withdrawable)
-                                                        onClicked: window.flipAgent(railRow.kind)
+                                                    Rectangle {
+                                                        objectName: "agentRailUpdateDot-" + railRow.kind
+                                                        visible: railRow.hasUpdate
+                                                        Layout.preferredWidth: 6
+                                                        Layout.preferredHeight: 6
+                                                        radius: 3
+                                                        color: Theme.warning
                                                     }
                                                 }
-                                                // The latch and the row own disjoint hit regions, including when the latch is waiting.
-                                                Item {
-                                                    anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
-                                                    width: railControls.x + railLatch.x
-                                                    TapHandler { onTapped: point => { window.chooseAgent(railRow.kind, point.modifiers); agentRail.forceActiveFocus() } }
+                                                Label {
+                                                    text: railRow.subText
+                                                    font.pixelSize: Theme.caption
+                                                    color: railRow.state.color
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
                                                 }
+                                            }
+                                            AgentLatch {
+                                                id: railLatch
+                                                objectName: "enableAgent-" + railRow.kind
+                                                Accessible.name: railRow.agent.label
+                                                powered: window.agentVisualOn(railRow.agent)
+                                                change: railRow.change
+                                                tint: Theme.agent(railRow.kind)
+                                                failed: window.agentFeedback.status === "conflict"
+                                                    && (window.agentFeedback.kinds || []).includes(railRow.kind)
+                                                enabled: window.canEditAgent && (!change || change.withdrawable)
+                                                onClicked: window.flipAgent(railRow.kind)
+                                            }
+                                        }
+                                        // The latch and the row own disjoint hit regions, including when the latch is waiting.
+                                        Item {
+                                            anchors.left: parent.left
+                                            anchors.top: parent.top
+                                            anchors.bottom: parent.bottom
+                                            width: railControls.x + railLatch.x
+                                            TapHandler {
+                                                onTapped: point => {
+                                                    window.chooseAgent(railRow.kind, point.modifiers)
+                                                    agentRail.forceActiveFocus()
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ColumnLayout {
+                                        anchors.fill: parent
+                                        spacing: 2
+                                        AgentRailSectionHeader {
+                                            objectName: "agentRailEnabledHeader"
+                                            title: "已启用"
+                                            count: enabledRailRows.keys.length
+                                            activeGroup: true
+                                        }
+                                        Repeater {
+                                            model: enabledRailRows.keys
+                                            delegate: AgentRailRow {
+                                                rowStore: enabledRailRows
+                                                groupKeys: enabledRailRows.keys
+                                            }
+                                        }
+                                        Rectangle {
+                                            objectName: "agentRailStatusDivider"
+                                            visible: enabledRailRows.keys.length > 0 && disabledRailRows.keys.length > 0
+                                            Layout.fillWidth: true
+                                            Layout.leftMargin: 10
+                                            Layout.rightMargin: 10
+                                            Layout.topMargin: 4
+                                            Layout.bottomMargin: 4
+                                            implicitHeight: 1
+                                            color: Theme.hairline
+                                        }
+                                        AgentRailSectionHeader {
+                                            objectName: "agentRailDisabledHeader"
+                                            title: "未启用"
+                                            count: disabledRailRows.keys.length
+                                            activeGroup: false
+                                        }
+                                        Repeater {
+                                            model: disabledRailRows.keys
+                                            delegate: AgentRailRow {
+                                                rowStore: disabledRailRows
+                                                groupKeys: disabledRailRows.keys
                                             }
                                         }
                                     }

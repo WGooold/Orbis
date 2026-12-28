@@ -11,6 +11,19 @@ struct ProviderDialGeometryTests {
         #expect(legacyAgentDialKinds(supported: [], launchable: []) == [])
         #expect(legacyAgentDialKinds(supported: nil, launchable: nil) == nil)
     }
+    @Test func orderedDialRosterClustersEnabledAgentsAtTopInCatalogOrder() {
+        let rows: [HostConnection.AgentEnablementRow] = [
+            .init(id: "codex", label: "Codex CLI", enabled: false),
+            .init(id: "codexDesktop", label: "Codex Desktop", enabled: false),
+            .init(id: "claude", label: "Claude Code", enabled: true),
+            .init(id: "dsh", label: "DeepSeek Web", enabled: false),
+            .init(id: "pi", label: "Pi", enabled: false),
+            .init(id: "geminiWeb", label: "Gemini Web", enabled: true),
+        ]
+        #expect(orderedAgentDialKinds(rows) == ["claude", "geminiWeb", "codex", "codexDesktop", "dsh", "pi"])
+        let allOff = rows.map { HostConnection.AgentEnablementRow(id: $0.id, label: $0.label, enabled: false) }
+        #expect(orderedAgentDialKinds(allOff) == ["codex", "codexDesktop", "claude", "dsh", "pi", "geminiWeb"])
+    }
     @Test func touchStartsInExactlyOneHandle() {
         let g = ProviderDialGeometry.Layout(width: 390, height: 400)
         #expect(g.centerX < 0)

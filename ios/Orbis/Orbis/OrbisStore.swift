@@ -53,6 +53,12 @@ func legacyAgentDialKinds(supported: [String]?, launchable: [String]?) -> [Strin
     return AgentCatalog.dialProviderGroups.filter(announced.contains)
 }
 
+/// Keep enabled Agents contiguous at the top of the dial ring so sparse enabled sets sit adjacent,
+/// while preserving canonical catalog order within the enabled and disabled groups.
+func orderedAgentDialKinds(_ rows: [HostConnection.AgentEnablementRow]) -> [String] {
+    rows.filter(\.enabled).map(\.id) + rows.filter { !$0.enabled }.map(\.id)
+}
+
 /// 首页同步进度。首版快照发布前由列表区域显示，发布后由连接胶囊显示，不再占用单独一行。
 enum HomeSyncStatus: Equatable {
     case idle

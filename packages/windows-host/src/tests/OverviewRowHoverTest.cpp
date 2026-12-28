@@ -2575,6 +2575,130 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();
     }
+
+    void agentRailGroupsEnabledAboveDisabledAndSuppressesSplitTwinConnector() {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QDir().mkpath(root.filePath("packages/host/dist"));
+        QFile bridgeFile(root.filePath("packages/host/dist/desktop-bridge.js"));
+        QVERIFY(bridgeFile.open(QIODevice::WriteOnly));
+        bridgeFile.write(R"JS(
+const out = value => process.stdout.write(JSON.stringify(value) + "\n");
+let revision = 1;
+let agents = [
+  { kind: "codex", label: "Codex CLI", enabled: false },
+  { kind: "codexDesktop", label: "Codex Desktop", enabled: true },
+  { kind: "claude", label: "Claude Code", enabled: false },
+  { kind: "dsh", label: "DeepSeek CLI", enabled: false },
+  { kind: "dshDesktop", label: "DeepSeek Desktop", enabled: false },
+  { kind: "geminiWeb", label: "Gemini Web", enabled: true }
+];
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") {
+    out({
+      id,
+      result: {
+        hostId: "fixture-rail-groups",
+        hostName: "Fixture",
+        devices: [],
+        agentEnablement: { revision, agents },
+        agentVersionRequirements: {}
+      }
+    });
+    out({ event: "state", state: "connected" });
+    return;
+  }
+  if (method === "agent.enablement.write") {
+    revision += 1;
+    agents = agents.map(row => row.kind === params.kind ? { ...row, enabled: params.enabled } : row);
+    const snapshot = { revision, agents };
+    out({ id, result: { status: "applied", snapshot } });
+    return;
+  }
+  out({ id, result: {} });
+});
+)JS");
+        bridgeFile.close();
+
+        const auto desktop = root.filePath("desktop");
+        QDir().mkpath(desktop);
+        HostController controller(root.path(), desktop, root.filePath("state"), desktop, false);
+        controller.m_settings.setValue("relayUrl", "ws://127.0.0.1:1");
+        controller.m_tick.stop();
+        controller.m_credential = "orbis_host_fixture";
+        controller.m_desiredRunning = true;
+
+        QQmlApplicationEngine engine;
+        QList<QQmlError> qmlWarnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&](const QList<QQmlError> &warnings) {
+            qmlWarnings.append(warnings);
+        });
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(desktop + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1080, 780);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 10000);
+
+        // Initial selection defaults to the first enabled Agent ("codexDesktop") rather than disabled "codex".
+        QTRY_COMPARE(window->property("selectedAgent").toString(), QString("codexDesktop"));
+        QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 2)));
+        QTest::qWait(32);
+
+        const auto item = [window](const QString &name) { return findVisualItem(window->contentItem(), name); };
+        const auto sceneTop = [](QQuickItem *node) { return node->mapToScene(QPointF(0, 0)).y(); };
+
+        auto *enabledHeader = item("agentRailEnabledHeader");
+        auto *statusDivider = item("agentRailStatusDivider");
+        auto *disabledHeader = item("agentRailDisabledHeader");
+        auto *rowCodexDesktop = item("agent-rail-codexDesktop");
+        auto *rowGeminiWeb = item("agent-rail-geminiWeb");
+        auto *rowCodex = item("agent-rail-codex");
+        auto *rowClaude = item("agent-rail-claude");
+        auto *rowDsh = item("agent-rail-dsh");
+        auto *rowDshDesktop = item("agent-rail-dshDesktop");
+        QVERIFY(enabledHeader && statusDivider && disabledHeader);
+        QVERIFY(rowCodexDesktop && rowGeminiWeb && rowCodex && rowClaude && rowDsh && rowDshDesktop);
+        QVERIFY(enabledHeader->isVisible() && statusDivider->isVisible() && disabledHeader->isVisible());
+
+        // Enabled rows sit above the status divider, and all disabled rows sit below the disabled header.
+        QVERIFY(sceneTop(enabledHeader) < sceneTop(rowCodexDesktop));
+        QVERIFY(sceneTop(rowCodexDesktop) < sceneTop(rowGeminiWeb));
+        QVERIFY(sceneTop(rowGeminiWeb) < sceneTop(statusDivider));
+        QVERIFY(sceneTop(statusDivider) < sceneTop(disabledHeader));
+        QVERIFY(sceneTop(disabledHeader) < sceneTop(rowCodex));
+        QVERIFY(sceneTop(rowCodex) < sceneTop(rowClaude));
+        QVERIFY(sceneTop(rowClaude) < sceneTop(rowDsh));
+        QVERIFY(sceneTop(rowDsh) < sceneTop(rowDshDesktop));
+
+        // Split twins (codex disabled, codexDesktop enabled) hide dangling connector stubs;
+        // co-grouped twins (dsh & dshDesktop both disabled) keep their connector visible.
+        auto *codexConnector = item("agentRailTwinConnector-codex");
+        auto *codexDesktopConnector = item("agentRailTwinConnector-codexDesktop");
+        auto *dshConnector = item("agentRailTwinConnector-dsh");
+        auto *dshDesktopConnector = item("agentRailTwinConnector-dshDesktop");
+        QVERIFY(codexConnector && codexDesktopConnector && dshConnector && dshDesktopConnector);
+        QVERIFY(!codexConnector->isVisible() && !codexDesktopConnector->isVisible());
+        QVERIFY(dshConnector->isVisible() && dshDesktopConnector->isVisible());
+
+        // Enabling "codex" moves it into the top enabled section above "codexDesktop" and restores the twin connector.
+        auto *enableCodex = item("enableAgent-codex");
+        QVERIFY(enableCodex && QMetaObject::invokeMethod(enableCodex, "clicked"));
+        QTRY_VERIFY(sceneTop(item("agent-rail-codex")) < sceneTop(item("agent-rail-codexDesktop")));
+        QVERIFY(sceneTop(item("agent-rail-geminiWeb")) < sceneTop(statusDivider));
+        QVERIFY(item("agentRailTwinConnector-codex")->isVisible());
+        QVERIFY(item("agentRailTwinConnector-codexDesktop")->isVisible());
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
+        controller.shutdown();
+    }
 };
 QTEST_MAIN(OverviewRowHoverTest)
 #include "OverviewRowHoverTest.moc"

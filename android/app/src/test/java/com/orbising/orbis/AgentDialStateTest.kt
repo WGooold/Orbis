@@ -40,6 +40,26 @@ class AgentDialStateTest {
         assertNull(legacyAgentDialKinds(null, null))
     }
 
+    @Test fun orderedAgentDialKindsGroupsEnabledAgentsAdjacentAtTopInCatalogOrder() {
+        val sparse = listOf(
+            AgentEnablementRow("codex", "Codex CLI", false),
+            AgentEnablementRow("codexDesktop", "Codex Desktop", false),
+            AgentEnablementRow("claude", "Claude Code", true),
+            AgentEnablementRow("dsh", "DeepSeek Web", false),
+            AgentEnablementRow("pi", "Pi", false),
+            AgentEnablementRow("geminiWeb", "Gemini Web", true),
+        )
+        assertEquals(
+            listOf("claude", "geminiWeb", "codex", "codexDesktop", "dsh", "pi"),
+            orderedAgentDialKinds(sparse),
+        )
+        val allOff = sparse.map { it.copy(enabled = false) }
+        assertEquals(
+            listOf("codex", "codexDesktop", "claude", "dsh", "pi", "geminiWeb"),
+            orderedAgentDialKinds(allOff),
+        )
+    }
+
     @Test fun broadcastChangesPolicyButNotTheOwnPinUntilItsReceipt() {
         val initial = ready()
         val sending = initial.copy(agentDial = initial.agentDial.enqueue("pi", false, rows, 1).beginWrite("off", rows, 1))

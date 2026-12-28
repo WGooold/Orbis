@@ -57,7 +57,7 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
     onAgentRefresh: (String?) -> Unit = {}, onDismissAgentReview: (String?, AgentDialReview) -> Unit = { _, _ -> },
     onOpenExtensions: (() -> Unit)? = null) {
     val active = LocalPageActive.current
-    var chosenKind by rememberSaveable(state.hostId) { mutableStateOf("codex") }
+    var chosenKind by rememberSaveable(state.hostId) { mutableStateOf("") }
     var previewId by rememberSaveable(state.hostId, chosenKind) { mutableStateOf("") }
     var moving by remember(state.hostId) { mutableStateOf(false) }
     var hostMenu by remember { mutableStateOf(false) }
@@ -67,9 +67,17 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
     // Offline management facts never feed launch/catalog policy; they are cached for this dial only.
     val rows = if (connected && state.agentEnablementRevision != null) state.agentEnablementRows else state.agentDial.cached?.rows.orEmpty()
     val managed = state.agentEnablementAvailable || state.agentDial.cached != null
-    val kinds = if (managed) rows.map { it.kind }
-        else legacyAgentDialKinds(state.supportedAgents, state.launchableAgents) ?: DIAL_PROVIDER_GROUPS
+    val kinds = if (managed) {
+        orderedAgentDialKinds(rows)
+    } else {
+        legacyAgentDialKinds(state.supportedAgents, state.launchableAgents) ?: DIAL_PROVIDER_GROUPS
+    }
     val kind = chosenKind.takeIf { it in kinds } ?: kinds.firstOrNull().orEmpty()
+    LaunchedEffect(hostId, kinds) {
+        if (kinds.isNotEmpty() && chosenKind !in kinds) {
+            chosenKind = kinds.first()
+        }
+    }
     val row = rows.firstOrNull { it.kind == kind }
     val group = agentDialProviderGroup(kind)
     val label = row?.label ?: desktopAgentTitle(kind) ?: knownAgentBrand(kind)?.title ?: kind
@@ -159,8 +167,10 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
             val pinRests = remember(kinds, rows, state.agentDial) {
                 kinds.associateWith { k -> AgentDialPin.rest(state.agentDial.pending(k), rows.firstOrNull { it.kind == k }?.enabled == true) }
             }
+            val enabledAgentCount = if (managed) rows.count { it.enabled } else kinds.size
             DualProviderDial(kinds, rows.associateBy { it.kind }, statuses, pinRests, kind, label, dialProfiles, currentIndex, hostId, active,
                 managed, visualOn, canEdit && row != null && (write == null || queued), write, queued, sourceStatus, !connected,
+                enabledAgentCount = enabledAgentCount,
                 activeSessionCount = activeSessionCount, externalSubtitle = externalSubtitle, errorReason = errorReason,
                 autoNudge = canEdit && rows.isNotEmpty() && rows.none { it.enabled },
                 conflictId = visibleNotice?.takeIf { it.kind == kind && it.status == "conflict" }?.id,
@@ -346,12 +356,13 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
     pinRests: Map<String, Float>, kind: String, label: String,
     providers: List<AgentProvider>, selectedIndex: Int, hostId: String?, active: Boolean, managed: Boolean, on: Boolean,
     canEdit: Boolean, pending: AgentDialChoice?, queued: Boolean, status: AgentDialStatus, offline: Boolean,
+    enabledAgentCount: Int,
     activeSessionCount: Int, externalSubtitle: String?, errorReason: String?,
     autoNudge: Boolean, conflictId: String?,
     onToggle: (String, Boolean) -> Unit, onKind: (String) -> Unit, onBrowse: (Int) -> Unit, onMoving: (Boolean) -> Unit, modifier: Modifier = Modifier) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
-    var agentPosition by remember(hostId) { mutableFloatStateOf(kinds.indexOf(kind).toFloat()) }
+    var agentPosition by remember(hostId) { mutableFloatStateOf(kinds.indexOf(kind).coerceAtLeast(0).toFloat()) }
     // The pointer coroutine survives Agent changes; it must follow the replacement state
     // used by drawing and settling rather than keep the first Agent's position.
     val itemPosition by rememberUpdatedState(
@@ -370,6 +381,16 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
     // Keep its settle job alive across an Agent change until completion or the next touch.
     val currentOnMoving by rememberUpdatedState(onMoving)
     DisposableEffect(hostId, active) { onDispose { settleJob?.cancel(); currentOnMoving(false) } }
+    LaunchedEffect(hostId, kinds) {
+        if (settleTarget?.first == ProviderDialRing.Agent) {
+            settleJob?.cancel()
+            settleTarget = null
+            currentOnMoving(false)
+        }
+        if (grabbed != ProviderDialRing.Agent) {
+            agentPosition = kinds.indexOf(currentKind).coerceAtLeast(0).toFloat()
+        }
+    }
     LaunchedEffect(hostId, kinds, kind, selectedIndex) {
         if (grabbed == null && settleJob?.isActive != true) {
             agentPosition = kinds.indexOf(kind).coerceAtLeast(0).toFloat()
@@ -641,6 +662,26 @@ private fun DualProviderDial(kinds: List<String>, rows: Map<String, AgentEnablem
                 repeat(100) { index ->
                     val a = index * (2 * PI / 100).toFloat()
                     drawCircle(palette.faint.copy(alpha = 0.45f), 0.8.dp.toPx(), point(g.hubRadius - 6, a))
+                }
+                if (managed && enabledAgentCount in 1 until kinds.size) {
+                    val sepDistance = (enabledAgentCount - 0.5f) - agentPosition
+                    if (abs(sepDistance) < 3.1f) {
+                        val clearance = ((abs(sepDistance) - 0.28f) / 0.20f).coerceIn(0f, 1f)
+                        if (clearance > 0.01f) {
+                            val sepAngle = Math.toRadians((sepDistance * g.agentStep).toDouble()).toFloat()
+                            val inner = point(g.holeRadius + 10f, sepAngle)
+                            val outer = point(g.hubRadius - 14f, sepAngle)
+                            if (outer.x >= 20f * px) {
+                                drawLine(
+                                    color = palette.faint.copy(alpha = (if (offline) 0.30f else 0.55f) * clearance),
+                                    start = inner,
+                                    end = outer,
+                                    strokeWidth = 1.25.dp.toPx(),
+                                    cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                                )
+                            }
+                        }
+                    }
                 }
                 val pinColor = when (status.tone) { "success" -> palette.success; "warning" -> palette.warning; "error" -> palette.danger; else -> accent }
                 val pointer = Offset((g.cx + g.radius + 8) * px, g.cy * px)
