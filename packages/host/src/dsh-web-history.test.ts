@@ -80,4 +80,40 @@ describe("DSH Web phone send identity (ADR-0049)", () => {
     const answer = event(4, "assistant/message", { message: { id: "a1", source: { rpcId: "app-2" }, content: [{ type: "text", text: "回答" }] } });
     expect(dshWebMessage("s", answer, new Map())?.clientMessageId).toBeUndefined();
   });
+
+  it("keeps v0.4 surfaceOp replace events out of visible messages while labeling v0.4 tree events", () => {
+    const prunedTool: DshWebLogEvent = {
+      seq: 6,
+      time: 1006,
+      type: "tool/result",
+      surfaceOp: { op: "replace", startSeq: 3, endSeq: 3 },
+      data: { message: { id: "t1-pruned", toolCallId: "c1", content: [{ type: "text", text: "[pruned]" }] } },
+    };
+    const appendedTool: DshWebLogEvent = {
+      ...prunedTool,
+      seq: 7,
+      surfaceOp: "append",
+    };
+    expect(dshWebMessage("s", prunedTool, new Map([["c1", "bash"]]))).toBeUndefined();
+    expect(dshWebMessage("s", appendedTool, new Map([["c1", "bash"]]))).toMatchObject({
+      role: "tool",
+      toolCallId: "c1",
+      toolName: "bash",
+    });
+    const projected = dshWebEntries("s", [
+      event(0, "environment/change", { id: "env-multi" }),
+      event(1, "workspace-root/change", { cwd: "/repo/pkg-b" }),
+      event(2, "compaction/prune", { shadowedRange: { start: 0, end: 1 }, shadowedSeqs: [1], shadowedTokenCount: 42 }),
+      prunedTool,
+    ]);
+    expect(projected[3]).toMatchObject({ type: "custom", data: { dshEvent: "tool/result" } });
+    const tree = dshWebTreeOptions(projected);
+    expect(tree.map(item => item.label)).toEqual([
+      "工作区环境变更",
+      "工作目录变更",
+      "工具输出裁剪",
+      "tool/result",
+    ]);
+    expect(tree.every(item => item.tree?.defaultHidden === true)).toBe(true);
+  });
 });

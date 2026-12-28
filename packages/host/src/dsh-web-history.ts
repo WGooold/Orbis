@@ -4,7 +4,22 @@ import type { ChatMessage, RemoteSessionEntry, RuntimeSlashCommandOption } from 
 import { record, type JsonObject } from "./dsh-client.js";
 import { dshContent } from "./dsh-history.js";
 
-export type DshWebLogEvent = { seq: number; time: number; type: string; data: unknown };
+export type DshWebLogEvent = {
+  seq: number;
+  time: number;
+  type: string;
+  data: unknown;
+  surfaceOp?: unknown;
+};
+
+/**
+ * DSH v0.4+ records model-context compaction summaries and pruned tool outputs as
+ * `surfaceOp: { op: "replace", startSeq, endSeq }`. Those events rewrite model context
+ * in place and must not be appended as duplicate user/tool messages in chat history.
+ */
+export function isDshSurfaceReplacement(event: Pick<DshWebLogEvent, "surfaceOp">): boolean {
+  return event.surfaceOp !== undefined && event.surfaceOp !== "append";
+}
 export type DshStreamDecoder = (stream: unknown[]) => { time: number; chunk: JsonObject }[];
 
 export async function loadDshStreamDecoder(cliEntry: string): Promise<DshStreamDecoder> {
@@ -45,6 +60,7 @@ export function dshWebMessage(id: string, event: DshWebLogEvent, toolNames: Read
       content: [{ type: "text", text: dshErrorText(record(reason.error).message) }], isError: true };
   }
   if (!["user/message", "assistant/message", "tool/result"].includes(event.type)) return undefined;
+  if (isDshSurfaceReplacement(event)) return undefined;
   // ADR-0049 §2：`session/prompt` 的 requestId 就是手机的 messageId，原生日志以 rpcId 保存它。
   const clientMessageId = event.type === "user/message" && typeof source.rpcId === "string" &&
     source.rpcId.length > 0 && source.rpcId.length <= 256 ? source.rpcId : undefined;
@@ -78,6 +94,12 @@ const treeEventLabels: Record<string, string> = {
   "turn/end": "回合结束",
   "tool/call": "工具调用",
   "session/title": "会话标题",
+  "environment/change": "工作区环境变更",
+  "workspace-root/change": "工作目录变更",
+  "compaction/start": "上下文压缩开始",
+  "compaction/summary": "上下文压缩摘要",
+  "compaction/prune": "工具输出裁剪",
+  "compaction/end": "上下文压缩结束",
 };
 
 const entryMessage = (entry: RemoteSessionEntry): JsonObject | undefined => {

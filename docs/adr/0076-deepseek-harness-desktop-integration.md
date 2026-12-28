@@ -60,11 +60,11 @@ Desktop 与 Web 共享后端实现，Desktop 自己拥有后端进程、profile�
 
 | 用途 | Orbis 需要的接口 | 在接入中的作用 |
 | --- | --- | --- |
-| 发现与历史 | `session/list`、`session/page`、`session/follow` | 列出会话、读取有界历史、打开运行态和后续事件流。当前 Host 用 `session/page`；上游已标记 deprecated，保留兼容既有 Web consumer，后续接入应验证其支持版本，并评估改为 `session/events`。 |
-| Workspace 和归档 | `workspace/create`、`workspace/follow`、`workspace/archiveSession`、`workspace/unarchiveSession` | 先将工作目录绑定为 Workspace，再创建 / 恢复 Session；读取 Workspace、归档与顺序状态。 |
+| 发现与历史 | `session/list`、`session/events`（旧版回退 `session/page`）、`session/follow` | 列出会话、读取有界历史、打开运行态和后续事件流。`v0.3.0-rc.3+` / `v0.4.0-rc.1` 已移除 `session/page`，Host 优先调用 `session/events` 并在旧版不可用时自动回退 `session/page`；恢复已有会话通过 `session/follow({ activate: true })` 原位唤醒。 |
+| Workspace 和归档 | `workspace/create`、`workspace/follow`、`workspace/archiveSession`、`workspace/unarchiveSession` | 新建会话时将工作目录绑定为 Workspace；监听 `baseline` / `replace` / `archived` 同步归档集；归档运行中会话遇 `workspace/session-active` 时自动携带 `stopActivity: true`。 |
 | 生命周期与输入 | `session/create`、`session/prompt`、`session/cancel`、`session/updateQueue`、`session/fork`、`session/rename` | 创建或恢复、发送 / 排队 / steer、取消活动轮次、修改队列、派生会话和改名。 |
 | 原生状态与选项 | `session/control`、`session/projections`、`session/modelCatalog`、`session/selectModel`、`permissionPresets/catalog`、`skills/list`、`commands/execute` | 取得状态 baseline 与增量、历史投影、模型与权限目录，选择模型、列出 skills，及执行权限命令。 |
-| 用户等待 / 交互 | `userQuestions/attachWait`；Gateway `$events` 中的 `approval/request`、`user-questions/request` 和 `$events/result` | 保持问题等待订阅；把需要用户决策的 waterfall 显示给 Orbis，并将结果或取消回复给同一 Remote event。 |
+| 用户等待 / 交互 | `userQuestions/attachWait`、`userQuestions/watchTimeout`；Gateway `$events` 中的 `approval/request`、`user-questions/request` 和 `$events/result` | 保持限时问题等待订阅与阻塞问题超时倒计时同步（兼容 `intent.kind` 为 `approval` / `plan-review` 的固定动作卡）；把需要用户决策的 waterfall 显示给 Orbis，并将结果或取消回复给同一 Remote event。 |
 
 表中除 event source 外，四个 Remote stream 方法均由 Gateway mux 打开；完整调用集合及本机提取来源见 [接口清单](../../.artifacts/dsh-desktop-assessment-20261112/interface-inventory.json) 和 [dsh-web-runtime.ts](../../packages/host/src/dsh-web-runtime.ts)。普通浏览器方式以 `GET /?token=...` 换 Cookie，unary 为 `POST /api/{Remote 方法}`，流载体为 `WebSocket /api/remote.mux`。mux 上的 `$events` 用同一 Gateway 代际推送广播与 waterfall，响应走 `/api/$events/result`；Remote stream 自己的 `open` / `item` / `end` / `error` 由版本匹配的 Gateway stream protocol 解码。官方还提供 `GET /connect?token=...&interactions=answer` 作为 API 专用认证方式：它签发独立 owner Peer 和 API Cookie，并将该 Peer 生命周期绑到 mux socket。未来 Desktop 入口优先原型验证 API Peer，可避免借用 Electron 主窗口的浏览器 Peer；但现有 Orbis Web client 使用根路径浏览器 Cookie 流程，尚不支持此 API Peer 生命周期。[F11、F13、F16]
 
@@ -219,6 +219,8 @@ DSH-DESKTOP-10 回归（2026-11-13—14）：[生命周期测试](../../packages
 未构建安装包、未部署。用户验收需要装有 DeepSeek Harness Desktop 的 Windows 或 macOS 电脑及包含本次修改的候选版本，待用户验证。
 
 2026-11-12 交付为调查、ADR 和证据归档；2026-11-13 实现记录见上文。
+
+2026-12-27 跟进适配 `dsh-v0.4.0-rc.1`（`a27af8b2726eccfcbdbffc1c79b5100248bb81bc`）：基线版本升至 `0.4.0-rc.1`；历史分页切换为 `session/events`（兼容回退 `session/page`）；恢复已有会话改为 `session/follow({ activate: true })` 原位唤醒，修复非空会话或 v0.4 多目录工作区变更主目录后恢复产生空会话的问题；支持 `workingDirectory` 投影与 `workspace-root/change`、`workspace/follow` 的 `replace` 帧、`workspace/archiveSession` 的 `stopActivity: true` 重试、`surfaceOp: { op: 'replace' }` 上下文裁剪去重、`userQuestions/watchTimeout` 阻塞倒计时与 `approval` / `plan-review` 固定选项意图，以及 Windows `WOW6432Node` 卸载注册表发现；并在 Node `v22.23.2` 下验证了 `0.4.0-rc.1` ASAR 协议闭包提取与端到端运行。
 
 [up-desktop-cli]: https://github.com/deepseek-ai/deepseek-harness/blob/e8f7b93a344964de3dca1ace9e72b6e4d6de87cb/apps/desktop/README.zh.md#L64-L68
 [up-desktop-runtime]: https://github.com/deepseek-ai/deepseek-harness/blob/e8f7b93a344964de3dca1ace9e72b6e4d6de87cb/apps/desktop/README.zh.md#L136-L146

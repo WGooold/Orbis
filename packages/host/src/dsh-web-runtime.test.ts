@@ -26,7 +26,7 @@ function discoveryFixture(decoder?: ConstructorParameters<typeof DshWebRuntime>[
   const request = vi.fn<(method: string, args?: unknown) => Promise<unknown>>(async method => {
     if (method === "session/list") return { items };
     if (method === "workspace/create") return { workspace: { workspaceId: "workspace" } };
-    if (method === "session/page") return { records: [] };
+    if (method === "session/events") return { records: [] };
     return {};
   });
   const client: DshWebConnection = {
@@ -157,7 +157,7 @@ describe("DeepSeek Web runtime adapter", () => {
       expect(JSON.stringify(f.events)).not.toContain("PRIVATE_DSH_RESULT");
       const base = f.request.getMockImplementation()!;
       const native = vi.fn(async () => ({ records }));
-      f.request.mockImplementation((method, args) => method === "session/page" ? native() : base(method, args));
+      f.request.mockImplementation((method, args) => method === "session/events" ? native() : base(method, args));
       const request = { type: "session.tool.content.read" as const, requestId: "private", runtimeId: "dsh:tools", viewerId: "v", read: null, offset: 0, maxBytes: 16_384,
         locator: { projectionVersion: 1 as const, tool: { agent: { hostId: "host", agentKind: "dsh" as const, sessionId: "dsh:tools" }, toolCallId: "call" }, part: "result" as const } };
       const page = await f.runtime.toolContents.read("device:v", request);
@@ -198,7 +198,7 @@ describe("DeepSeek Web runtime adapter", () => {
         records.push({ event }); follow.frame({ type: "event", event });
       };
       follow.frame({ type: "snapshot", header: { createdAt: 1000 }, cursor: -1, records: [] });
-      f.request.mockImplementation(async method => method === "session/page" ? { records } : {});
+      f.request.mockImplementation(async method => method === "session/events" ? { records } : {});
       native("turn/start", { turn: 1 });
       const sync = async (syncId: string, range: "preview" | "catchup") => {
         f.runtime.dispatchCommand(agent.sessionId, syncId, { type: "session.sync", sessionId: agent.sessionId, syncId, range });
@@ -250,7 +250,7 @@ describe("DeepSeek Web runtime adapter", () => {
       await vi.waitFor(() => expect(f.events.some(({ event }) => event.type === "session.snapshot" && event.syncId === syncId)).toBe(true));
     }
     expect(model.hasBaseline(scope)).toBe(true);
-    f.request.mockImplementation(async method => method === "session/page" ? { records: Array.from({ length: 10 }, (_, seq) => record(seq)) } : {});
+    f.request.mockImplementation(async method => method === "session/events" ? { records: Array.from({ length: 10 }, (_, seq) => record(seq)) } : {});
     f.runtime.dispatchCommand("dsh:browser", "history", { type: "session.sync", sessionId: "dsh:browser", syncId: "history", range: "history", beforeEntryId: "dsh:browser:web:10" });
     await vi.waitFor(() => expect(f.events.some(({ event }) => event.type === "session.snapshot" && event.syncId === "history")).toBe(true));
     expect(rejected).toEqual([]);
@@ -288,7 +288,7 @@ describe("DeepSeek Web runtime adapter", () => {
     const f = discoveryFixture(); f.list([f.live("recover", true)]); await f.runtime.start();
     const baseline = deferred<unknown>();
     const baseRequest = f.request.getMockImplementation()!;
-    f.request.mockImplementation((method, args) => method === "session/page" ? baseline.promise : baseRequest(method, args));
+    f.request.mockImplementation((method, args) => method === "session/events" ? baseline.promise : baseRequest(method, args));
 
     // A preview starts the first source check and waits for its follow baseline.
     f.runtime.dispatchCommand("dsh:recover", "preview-after-gap", {
@@ -1281,7 +1281,7 @@ describe("DeepSeek Web runtime adapter", () => {
       data: { message: { id: "native", content: [{ type: "text", text }] } } } }];
     f.follows()[0]!.frame({ type: "snapshot", header: { createdAt: 1000 }, cursor: 0, records, assistantStream: { revision: 0 } });
     const base = f.request.getMockImplementation()!;
-    f.request.mockImplementation((method, args) => method === "session/page" ? Promise.resolve({ records }) : base(method, args));
+    f.request.mockImplementation((method, args) => method === "session/events" ? Promise.resolve({ records }) : base(method, args));
     f.runtime.dispatchCommand("dsh:browser", "detail-preview", { type: "session.sync", sessionId: "dsh:browser", syncId: "detail-preview", range: "preview" });
     await vi.waitFor(() => expect(f.events.some(({ event }) => event.type === "session.snapshot" && event.syncId === "detail-preview")).toBe(true));
     const page = f.events.find(({ event }) => event.type === "session.snapshot" && event.syncId === "detail-preview")!.event;
@@ -1301,18 +1301,18 @@ describe("DeepSeek Web runtime adapter", () => {
     const follow = f.follows()[0]!;
     follow.frame({ type: "snapshot", header: { createdAt: 1000 }, cursor: 0, records: [record(0)], assistantStream: { revision: 0 } });
     const base = f.request.getMockImplementation()!;
-    f.request.mockImplementation((method, args) => method === "session/page" ? Promise.resolve({ records: [record(0)] }) : base(method, args));
+    f.request.mockImplementation((method, args) => method === "session/events" ? Promise.resolve({ records: [record(0)] }) : base(method, args));
     f.runtime.dispatchCommand("dsh:browser", "initial", { type: "session.sync", sessionId: "dsh:browser", syncId: "initial", range: "preview" });
     await vi.waitFor(() => expect(f.events.some(({ event }) => event.type === "session.snapshot" && event.syncId === "initial")).toBe(true));
     follow.frame({ type: "snapshot", header: { createdAt: 1000 }, cursor: 4, records: [record(3), record(4)], assistantStream: { revision: 0 } });
-    f.request.mockImplementation((method, args) => method === "session/page" ? Promise.resolve({ records: [record(1), record(2)] }) : base(method, args));
+    f.request.mockImplementation((method, args) => method === "session/events" ? Promise.resolve({ records: [record(1), record(2)] }) : base(method, args));
     f.runtime.dispatchCommand("dsh:browser", "gap", { type: "session.sync", sessionId: "dsh:browser", syncId: "gap", range: "catchup", knownLeafId: "dsh:browser:web:0" });
     await vi.waitFor(() => expect(f.events.some(({ event }) => event.type === "session.snapshot" && event.syncId === "gap")).toBe(true));
     const recovered = f.events.find(({ event }) => event.type === "session.snapshot" && event.syncId === "gap")!.event;
     expect(recovered).toMatchObject({ mode: "append", rangeStatus: "complete", complete: true });
     if (recovered.type !== "session.snapshot") throw new Error("missing catchup");
     expect(recovered.entries.map(entry => entry.entryId)).toEqual([1, 2, 3, 4].map(seq => `dsh:browser:web:${seq}`));
-    expect(f.request).toHaveBeenCalledWith("session/page", { request: { address: { kind: "session", sessionId: "browser" }, throughSeq: 4, beforeSeq: 3, maxMessages: 2000 } });
+    expect(f.request).toHaveBeenCalledWith("session/events", { request: { address: { kind: "session", sessionId: "browser" }, throughSeq: 4, beforeSeq: 3, maxMessages: 2000 } });
   });
 
   it.each([1, 0])("advances catchup page boundaries and stops a non-progressing native page (page size %s)", async pageSize => {
@@ -1324,7 +1324,7 @@ describe("DeepSeek Web runtime adapter", () => {
     const boundaries: number[] = [];
     const base = f.request.getMockImplementation()!;
     f.request.mockImplementation((method, args) => {
-      if (method !== "session/page") return base(method, args);
+      if (method !== "session/events") return base(method, args);
       const boundary = (args as { request: { beforeSeq: number } }).request.beforeSeq;
       boundaries.push(boundary);
       return Promise.resolve({ records: pageSize ? [record(boundary - 1)] : [] });
@@ -1370,7 +1370,7 @@ describe("DeepSeek Web runtime adapter", () => {
     await vi.waitFor(() => expect(f.events.some(({ event }) => event.type === "session.snapshot" && event.syncId === "tail")).toBe(true));
     const tail = f.events.find(({ event }) => event.type === "session.snapshot" && event.syncId === "tail")!.event;
     expect(tail).toMatchObject({ entries: [expect.objectContaining({ entryId: "dsh:browser:web:10", parentId: "dsh:browser:web:9" }), expect.anything(), expect.anything()], hasOlder: true, complete: false, live: { complete: true } });
-    f.request.mockImplementation(async method => method === "session/page" ? { records: Array.from({ length: 10 }, (_, seq) => record(seq)) } : {});
+    f.request.mockImplementation(async method => method === "session/events" ? { records: Array.from({ length: 10 }, (_, seq) => record(seq)) } : {});
     f.runtime.dispatchCommand("dsh:browser", "history", { type: "session.sync", sessionId: "dsh:browser", syncId: "history", range: "history", beforeEntryId: "dsh:browser:web:10" });
     await vi.waitFor(() => expect(f.events.some(({ event }) => event.type === "session.snapshot" && event.syncId === "history")).toBe(true));
     const history = f.events.find(({ event }) => event.type === "session.snapshot" && event.syncId === "history")!.event;
@@ -1558,7 +1558,7 @@ describe("DeepSeek Web runtime adapter", () => {
     let follow: ((frame: unknown) => void) | undefined;
     const requestMock = vi.fn(async (method: string) => method === "workspace/create" ? { workspace: { workspaceId: "workspace-reconnect" } } : method === "session/create"
       ? { sessionId: "web-reconnect" }
-      : method === "session/page" ? { records: [] } : {});
+      : method === "session/events" ? { records: [] } : {});
     const client: DshWebConnection = {
       onEvent: undefined, onExit: undefined, onReconnect: undefined,
       request: requestMock as unknown as DshWebConnection["request"],
@@ -1587,7 +1587,7 @@ describe("DeepSeek Web runtime adapter", () => {
     let follow: ((frame: unknown) => void) | undefined;
     const requestMock = vi.fn(async (method: string) => method === "workspace/create" ? { workspace: { workspaceId: "workspace-empty" } } : method === "session/create"
       ? { sessionId: "web-empty" }
-      : method === "session/page" ? { records: [] } : {});
+      : method === "session/events" ? { records: [] } : {});
     const client: DshWebConnection = {
       onEvent: undefined, onExit: undefined, onReconnect: undefined,
       request: requestMock as unknown as DshWebConnection["request"],
@@ -1601,7 +1601,7 @@ describe("DeepSeek Web runtime adapter", () => {
     follow!({ type: "snapshot", header: { createdAt: 1_000, cwd }, cursor: -1, records: [], hasMore: false, projections: { asOfSeq: -1, values: {} }, assistantStream: { revision: 0 } });
     runtime.dispatchCommand("dsh:web-empty", "sync", { type: "session.sync", sessionId: "dsh:web-empty", syncId: "sync", range: "preview" });
     await vi.waitFor(() => expect(events.some(event => event.type === "session.snapshot" && event.syncId === "sync")).toBe(true));
-    expect(requestMock).toHaveBeenCalledWith("session/page", { request: expect.objectContaining({ throughSeq: -1 }) });
+    expect(requestMock).toHaveBeenCalledWith("session/events", { request: expect.objectContaining({ throughSeq: -1 }) });
   });
 
   it("presents DSH questions, replays once, and retains failed submissions for retry", async () => {
@@ -2012,7 +2012,8 @@ describe("DeepSeek Desktop flavor", () => {
     await vi.waitFor(() => expect(f.request).toHaveBeenCalledWith("agentPresets/composed", { agentId: "cold-session" }));
     // Cold lookup-not-found must NOT emit any dsh.agent-presets error notification!
     expect(f.events.some(item =>
-      item.event.type === "runtime.notification.upserted" && item.event.item.code === "dsh.agent-presets"
+      item.event.type === "notification.source" &&
+      item.event.notifications.some(note => note.code === "dsh.agent-presets"),
     )).toBe(false);
 
     // While running, switching /mode is cleanly blocked:
@@ -2066,5 +2067,226 @@ describe("DeepSeek Desktop flavor", () => {
       launchId: "recover-1",
       configuration: { permissions: { "agent-preset": "computer-use" } },
     })).resolves.toEqual({ sessionId: "dsh:cold-session", spawnMode: "headless" });
+  });
+
+  it("adapts to DSH v0.4.0-rc.1 contracts while keeping backward-compatible session/page fallback", async () => {
+    const f = discoveryFixture(undefined, { flavor: DSH_DESKTOP_FLAVOR });
+    let legacyServer = true;
+    let activeArchiveCalls = 0;
+    const base = f.request.getMockImplementation()!;
+    f.list([
+      {
+        sessionId: "multi-dir-session",
+        cwd: "/deleted/original-folder",
+        projections: {
+          kind: "cached",
+          asOfSeq: 2,
+          values: {
+            title: "Multi-folder Session",
+            workingDirectory: "/active/second-folder",
+          },
+        },
+        updatedAt: 2000,
+        agentAvailable: false,
+        running: false,
+      },
+    ]);
+    f.request.mockImplementation(async (method, args) => {
+      if (method === "workspace/create" || method === "session/create") {
+        throw new Error(`unexpected ${method} during v0.4 resume`);
+      }
+      if (method === "session/events") {
+        if (legacyServer) {
+          throw new DshWebRemoteError("gateway/invocation-unavailable", "session/events unavailable");
+        }
+        return {
+          records: [
+            { event: { seq: 0, time: 1000, type: "turn/start", data: { turn: 1 } } },
+            {
+              event: {
+                seq: 1,
+                time: 1001,
+                type: "user/message",
+                surfaceOp: "append",
+                data: { id: "u1", source: { kind: "user" }, content: [{ type: "text", text: "hi" }] },
+              },
+            },
+          ],
+        };
+      }
+      if (method === "session/page") {
+        return {
+          records: [
+            { event: { seq: 0, time: 1000, type: "turn/start", data: { turn: 1 } } },
+          ],
+        };
+      }
+      if (method === "workspace/archiveSession") {
+        activeArchiveCalls += 1;
+        const req = (args as { request: { sessionId: string; stopActivity?: boolean } }).request;
+        if (req.stopActivity !== true) {
+          throw new DshWebRemoteError("workspace/session-active", "session has active turn");
+        }
+        return {};
+      }
+      return base(method, args);
+    });
+
+    await f.runtime.start();
+
+    // 1. Catalog uses effective workingDirectory projection and tolerates workspace/follow `replace` frames:
+    const workspaceSub = f.subscriptions.find(item => item.method === "workspace/follow")!;
+    workspaceSub.frame({ type: "replace", value: { archivedSessionIds: [] } });
+    const rows = await f.runtime.catalog();
+    expect(rows).toEqual([
+      expect.objectContaining({
+        sessionId: "dsh-desktop:multi-dir-session",
+        cwd: "/active/second-folder",
+      }),
+    ]);
+
+    // 2. Resuming a non-blank cold session wakes via session/follow(activate: true) without session/create or workspace/create:
+    await expect(
+      f.runtime.activate({ type: "resume", sessionId: "dsh-desktop:multi-dir-session" }),
+    ).resolves.toEqual({
+      sessionId: "dsh-desktop:multi-dir-session",
+      spawnMode: "headless",
+    });
+    const follow = f.follows()[0]!;
+    expect(follow.args).toEqual({
+      request: {
+        address: { kind: "session", sessionId: "multi-dir-session" },
+        activate: true,
+        maxMessages: 2000,
+        assistantStream: true,
+      },
+    });
+    follow.frame({
+      type: "snapshot",
+      header: { createdAt: 1000, cwd: "/deleted/original-folder" },
+      cursor: 2,
+      projections: { asOfSeq: 2, values: { workingDirectory: "/active/second-folder" } },
+      records: [
+        { event: { seq: 0, time: 1000, type: "turn/start", data: { turn: 1 } } },
+        {
+          event: {
+            seq: 1,
+            time: 1001,
+            type: "tool/call",
+            data: { turn: 1, step: 1, callId: "c1", name: "bash", arguments: "{}" },
+          },
+        },
+        {
+          event: {
+            seq: 2,
+            time: 1002,
+            type: "tool/result",
+            surfaceOp: "append",
+            data: {
+              turn: 1,
+              step: 1,
+              message: { id: "r1", toolCallId: "c1", content: [{ type: "text", text: "full output" }] },
+            },
+          },
+        },
+      ],
+      assistantStream: { revision: 0 },
+    });
+    expect(f.runtime.directoryEntries()[0]?.cwd).toBe("/active/second-folder");
+
+    // 3. Live workspace-root/change updates runtime metadata cwd, and compaction/prune surfaceOp replace does not emit tool.finished:
+    const toolFinishedBefore = f.events.filter(({ event }) => event.type === "tool.finished").length;
+    follow.frame({
+      type: "event",
+      event: { seq: 3, time: 1003, type: "workspace-root/change", data: { cwd: "/active/third-folder" } },
+    });
+    follow.frame({
+      type: "event",
+      event: {
+        seq: 4,
+        time: 1004,
+        type: "tool/result",
+        surfaceOp: { op: "replace", startSeq: 2, endSeq: 2 },
+        data: {
+          turn: 1,
+          step: 1,
+          message: { id: "r1-pruned", toolCallId: "c1", content: [{ type: "text", text: "[pruned]" }] },
+        },
+      },
+    });
+    expect(f.runtime.directoryEntries()[0]?.cwd).toBe("/active/third-folder");
+    expect(f.events.filter(({ event }) => event.type === "tool.finished")).toHaveLength(toolFinishedBefore);
+
+    // 4. Legacy fallback to session/page works when session/events is unavailable, and resets after reconnect:
+    f.runtime.dispatchCommand("dsh-desktop:multi-dir-session", "sync-legacy", {
+      type: "session.sync",
+      sessionId: "dsh-desktop:multi-dir-session",
+      syncId: "sync-legacy",
+      range: "preview",
+    });
+    await vi.waitFor(() =>
+      expect(f.events.some(({ event }) => event.type === "session.snapshot" && event.syncId === "sync-legacy")).toBe(true),
+    );
+    expect(f.request).toHaveBeenCalledWith("session/page", expect.anything());
+    legacyServer = false;
+    f.client.onReconnect?.();
+    f.subscriptions
+      .filter(item => item.method === "workspace/follow")
+      .at(-1)!
+      .frame({ type: "replace", value: { archivedSessionIds: [] } });
+
+    // 5. Blocking user-questions/request with timeout.id subscribes to userQuestions/watchTimeout and tracks held deadlines:
+    f.client.onEvent?.({
+      type: "waterfall",
+      event: "user-questions/request",
+      eventId: "blocking-timeout-1",
+      agentId: "multi-dir-session",
+      request: {
+        timeout: { id: "timeout-handle-1" },
+        questions: [
+          {
+            id: "approve-cua",
+            question: "Allow click?",
+            options: [{ label: "Allow" }, { label: "Reject" }],
+            intent: { kind: "approval", approve: "Allow", reject: "Reject" },
+          },
+        ],
+      },
+    });
+    const watchSub = f.subscriptions.find(item => item.method === "userQuestions/watchTimeout")!;
+    expect(watchSub.args).toEqual({ agentId: "multi-dir-session", id: "timeout-handle-1" });
+    watchSub.frame({ remainingMs: 45_000 });
+    const timedSnapshot = f.events.filter(({ event }) => event.type === "interaction.snapshot").at(-1)?.event;
+    expect(timedSnapshot).toMatchObject({
+      type: "interaction.snapshot",
+      requests: [
+        expect.objectContaining({
+          requestId: "blocking-timeout-1",
+          expiresAt: expect.any(Number),
+        }),
+      ],
+    });
+    if (timedSnapshot?.type === "interaction.snapshot") {
+      expect(timedSnapshot.requests[0]!.expiresAt).toBeLessThan(Number.MAX_SAFE_INTEGER);
+    }
+    watchSub.frame({ held: true });
+    const heldSnapshot = f.events.filter(({ event }) => event.type === "interaction.snapshot").at(-1)?.event;
+    expect(heldSnapshot).toMatchObject({
+      type: "interaction.snapshot",
+      requests: [
+        expect.objectContaining({
+          requestId: "blocking-timeout-1",
+          expiresAt: Number.MAX_SAFE_INTEGER,
+        }),
+      ],
+    });
+
+    // 6. Archiving an active session retries workspace/archiveSession with stopActivity: true on workspace/session-active:
+    await f.runtime.setArchived("dsh-desktop:multi-dir-session", true);
+    expect(activeArchiveCalls).toBe(2);
+    expect(f.request).toHaveBeenLastCalledWith("workspace/archiveSession", {
+      request: { sessionId: "multi-dir-session", stopActivity: true },
+    });
+    expect(f.runtime.ownsRuntime("dsh-desktop:multi-dir-session")).toBe(false);
   });
 });

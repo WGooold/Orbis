@@ -4,7 +4,7 @@ Orbis 的 `dsh` 后端默认接入官方 Web 会话：Host 连接本机 `dsh web
 
 ## 已验证版本与资料
 
-2026-09-24 在 Windows Node.js 22.23.2 上验证了 `@deepseek-ai/dsh@0.1.7-rc.1`。查询时 npm 的 `next` 指向这个版本，`latest` 仍为 `0.1.5-rc.3`；重装采用已核对的明确版本。DSH 要求 Node.js 22.19+ 或受支持的更高版本。
+2026-12-27 已对照官方 GitHub tag `dsh-v0.4.0-rc.1`（`a27af8b2726eccfcbdbffc1c79b5100248bb81bc`）及 `@deepseek-ai/dsh@0.4.0-rc.1` 完成 Web / Desktop 协议与契约更新，并向下兼容 `0.2.2-rc.2` / `0.3.0-rc.x`（最早基线为 2026-09-24 在 Windows Node.js 22.23.2 上验证的 `@deepseek-ai/dsh@0.1.7-rc.1`）。Orbis Host 从所连 Desktop 的 `app.asar` 按需提取精确匹配的协议闭包，可在 Host 内置 Node.js 22.23.2 下连接 Desktop 自身运行时的后端。
 
 本次适配对照官方 GitHub tag `dsh-v0.1.7-rc.1`（`46a7f68b0922371ce7144b668b90e377d8e799f4`）：
 
@@ -67,7 +67,7 @@ Harness home 默认是 `~/.dsh`，可用 `DSH_HOME` 覆盖。Orbis 默认连接 
 
 Host 启动时读取原生会话目录，只对 `agentAvailable=true` 且 `running=true` 的普通、未归档会话建立 `session/follow`。空闲实例只出现在侧栏会话目录里，不占 APP 的在线卡片，也不产生逐会话的 follow、skills 与模型目录开销。之后持续处理 DSH 的会话新增、状态、活动和移除通知：某个实例从空闲变为正在工作，或在 APP 中打开该会话时，才建立订阅，因此网页里开始的 Agent 仍无需先在 APP 激活。已经接入的会话跑完变空闲后保持在线，直到 `/quit`（先中断当前 turn）、归档或原生实例移除。重连时先重新核对目录，再恢复仍在线实例的订阅，不通过重放旧订阅唤醒冷历史。APP 打开会话时会补发当前 turn 和已生成的回复前缀，后续消息继续使用同一个 DSH session ID。
 
-Web runtime 不读取本地 sessions 目录作为会话来源；会话目录和历史由 Web RPC（`session/list`、`session/page`、`session/follow`）提供。`$DSH_HOME/sessions` 以及 `ORBIS_DSH_SESSIONS_ROOT` 只供旧 ACP 兼容运行时读取；设置该变量只改变 Orbis 的历史读取位置，不会改写 dsh profile。仍使用 ACP 适配时，Orbis 从所选 CLI 安装位置加载同版本持久化库，并以只读 handle 读取日志。
+Web runtime 不读取本地 sessions 目录作为会话来源；会话目录和历史由 Web RPC（`session/list`、`session/events`［旧版自动回退 `session/page`］、`session/follow`）提供。`$DSH_HOME/sessions` 以及 `ORBIS_DSH_SESSIONS_ROOT` 只供旧 ACP 兼容运行时读取；设置该变量只改变 Orbis 的历史读取位置，不会改写 dsh profile。仍使用 ACP 适配时，Orbis 从所选 CLI 安装位置加载同版本持久化库，并以只读 handle 读取日志。
 
 ## 能力与边界
 
@@ -83,7 +83,7 @@ Web runtime 不读取本地 sessions 目录作为会话来源；会话目录和�
 - 同一活跃会话中的 `messageId` 重试不会重复执行；这份回执不跨 Host 重启。重启后先同步历史确认发送结果，避免盲目重发不确定请求。
 - Web transport 的请求超时只结束该 RPC；连接断开后会自动重连并恢复各会话的 follow/snapshot。Host 退出不会关闭 dsh Web 服务，浏览器仍可继续使用，手机需等待 Host 重新连接；`/quit` 会先中断该会话正在运行的 turn，再关闭手机当前的会话连接，不归档指定会话。
 - 网页归档和取消归档通过持续的 Workspace 订阅同步到 APP。取消归档只把会话放回目录，不自动接回在线卡片。`/quit` 之后该实例不占在线卡片；浏览器在那个会话里开始新一轮工作（空闲→运行）时重新接入，在 APP 中重新打开会话也重新接入。
-- Web 会话目录使用 dsh 返回的 session 元数据；未激活的会话不会预读完整历史，消息数会在激活并同步 `session/page` 后准确。归档和取消归档通过 Web RPC 完成，Host 不维护独立的历史目录。
+- Web 会话目录使用 dsh 返回的 session 元数据与 `workingDirectory` 投影（兼容 v0.4 多目录工作区与 worktree 目录切换）；未激活的会话不会预读完整历史，恢复时通过 `session/follow`（`activate: true`）原位唤醒会话而不调用 `session/create`，消息数会在激活并同步 `session/events`（旧版回退 `session/page`）后准确。归档正在运行的会话时若后端返回 `workspace/session-active`，会自动带 `stopActivity: true` 停止活动并完成归档；Host 不维护独立的历史目录。
 
 ## 验证
 

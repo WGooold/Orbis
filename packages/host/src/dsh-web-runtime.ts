@@ -15,7 +15,18 @@ import {
 } from "@orbis/protocol";
 import type { AgentActivateTarget, AgentActivateContext, AgentBackend, BackendActivation, CommandDispatch } from "./agent-backend.js";
 import { DshWebClient, DshWebRemoteError, DshWebUnconfirmedError, type DshWebConnection, type DshWebEvent, type DshWebTransportDiagnostic } from "./dsh-web-client.js";
-import { dshErrorText, dshWebEntries, dshWebEntryId, dshWebEntryText, dshWebIsUserMessage, dshWebMessage, dshWebTreeOptions, type DshStreamDecoder, type DshWebLogEvent } from "./dsh-web-history.js";
+import {
+  dshErrorText,
+  dshWebEntries,
+  dshWebEntryId,
+  dshWebEntryText,
+  dshWebIsUserMessage,
+  dshWebMessage,
+  dshWebTreeOptions,
+  isDshSurfaceReplacement,
+  type DshStreamDecoder,
+  type DshWebLogEvent,
+} from "./dsh-web-history.js";
 import { dshMediaContent } from "./dsh-history.js";
 import { localHostname } from "./sessions.js";
 import {
@@ -41,7 +52,7 @@ type Obj = Record<string, unknown>;
  * 实测 96 帧/秒，手机端每条都要落盘 + 全量重投影。100ms 与 Pi 扩展取同一值。
  */
 export const STREAM_COALESCE_MS = 100;
-/** 原生历史每页的消息数上限（与 `session/page` 自身的 2000 上限一致）。 */
+/** 原生历史每页的消息数上限（与 `session/events` 自身的 2000 上限一致）。 */
 const HISTORY_PAGE_MESSAGES = 2_000;
 type WorkspaceView = { workspaceId: string; path: string; title?: string; sessionIds?: string[] };
 const object = (value: unknown): Obj => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Obj : {};
@@ -72,6 +83,20 @@ const isAgentPresetsUnavailable = (error: unknown): boolean =>
   remoteErrorCode(error) === "gateway/invocation-unavailable" || /HTTP 404\b|invocation-unavailable/i.test(textOf(error));
 const isAgentLookupNotFound = (error: unknown): boolean =>
   remoteErrorCode(error) === "gateway/lookup-not-found" || /lookup-not-found/i.test(textOf(error));
+const isSessionEventsUnavailable = (error: unknown): boolean => {
+  const code = remoteErrorCode(error);
+  return (
+    code === "gateway/invocation-unavailable" ||
+    code === "gateway/method-unavailable" ||
+    code === "gateway/service-unavailable" ||
+    /HTTP 404\b|invocation-unavailable|method-unavailable/i.test(textOf(error))
+  );
+};
+const effectiveSessionCwd = (item: Obj): string | undefined => {
+  const projected = object(object(item.projections).values).workingDirectory;
+  if (typeof projected === "string" && projected.length > 0) return projected;
+  return typeof item.cwd === "string" && item.cwd.length > 0 ? item.cwd : undefined;
+};
 const webEntrySeq = (entryId: string): number => {
   const suffix = /:web:(\d+)$/.exec(entryId)?.[1];
   const seq = suffix === undefined ? Number.MAX_SAFE_INTEGER : Number(suffix);
@@ -178,6 +203,20 @@ export class DshWebRuntime implements AgentBackend {
     const producer = this.#toolProducer(session);
     return dshWebEntries(session.id, events).map(entry => producer.entry(entry, webEntrySeq(entry.entryId)));
   }
+  #legacySessionPage = false;
+
+  async #requestSessionEvents(request: Obj): Promise<Obj> {
+    if (!this.#legacySessionPage) {
+      try {
+        return object(await this.#client.request("session/events", { request }));
+      } catch (error) {
+        if (!isSessionEventsUnavailable(error)) throw error;
+        this.#legacySessionPage = true;
+      }
+    }
+    return object(await this.#client.request("session/page", { request }));
+  }
+
   // ADR-0045 §4：固定 throughSeq 的有界原生分页，只在设备显式读取时执行。
   async #nativeToolPart(session: WebSession, locator: ToolContentLocator, signal?: AbortSignal): Promise<NativeToolPart | undefined> {
     if (locator.part === "output") return undefined;
@@ -186,10 +225,12 @@ export class DshWebRuntime implements AgentBackend {
     for (let page = 0; page < 64; page++) {
       if (signal?.aborted) throw new ToolContentReadError("cancelled");
       if (Date.now() >= deadline) throw new ToolContentReadError("content_unavailable");
-      const result = object(await this.#client.request("session/page", { request: {
-        address: { kind: "session", sessionId: session.id }, throughSeq,
-        ...(beforeSeq === undefined ? {} : { beforeSeq }), maxMessages: 128,
-      } }));
+      const result = await this.#requestSessionEvents({
+        address: { kind: "session", sessionId: session.id },
+        throughSeq,
+        ...(beforeSeq === undefined ? {} : { beforeSeq }),
+        maxMessages: 128,
+      });
       const size = Buffer.byteLength(JSON.stringify(result), "utf8"); bytes += size;
       if (size > 32 * 1024 * 1024 || bytes > 64 * 1024 * 1024) throw new ToolContentReadError("content_unavailable");
       const records = arrayObjects(result.records);
@@ -309,6 +350,11 @@ export class DshWebRuntime implements AgentBackend {
             this.#deliveryProjection(session, baseline);
             this.#modelSelectionProjection(session, baseline);
             this.#agentPresetProjection(session, baseline);
+            const projectedCwd = object(object(baseline).values).workingDirectory;
+            if (typeof projectedCwd === "string" && projectedCwd.length > 0 && session.cwd !== projectedCwd) {
+              session.cwd = projectedCwd;
+              this.#publishMetadata(session);
+            }
           }
         }
       } else if (frame.type === "projection" && typeof frame.sessionId === "string") {
@@ -327,6 +373,10 @@ export class DshWebRuntime implements AgentBackend {
           if ("inbox" in values) this.#deliveryProjection(session, baseline);
           if ("modelSelection" in values) this.#modelSelectionProjection(session, baseline);
           if ("agentPreset" in values || "agentPresetSelectable" in values) this.#agentPresetProjection(session, baseline);
+          if (typeof values.workingDirectory === "string" && values.workingDirectory.length > 0 && session.cwd !== values.workingDirectory) {
+            session.cwd = values.workingDirectory;
+            this.#publishMetadata(session);
+          }
         }
       }
     }, () => {
@@ -422,10 +472,11 @@ export class DshWebRuntime implements AgentBackend {
     if (generation !== this.#discovery.titles.generation) return this.#catalogRows(archived, includeBlank);
     const items = Array.isArray(result.items) ? result.items : Array.isArray(result.sessions) ? result.sessions : [];
     return items.flatMap(raw => {
-      const item = object(raw); const id = typeof item.sessionId === "string" ? item.sessionId : typeof item.id === "string" ? item.id : undefined;
-      const cwd = typeof item.cwd === "string" ? item.cwd : undefined;
+      const item = object(raw);
+      const id = typeof item.sessionId === "string" ? item.sessionId : typeof item.id === "string" ? item.id : undefined;
+      const cwd = effectiveSessionCwd(item);
       // Subagent identities require their durable parent address and cannot be
-      // resumed through ordinary session/create. Blank sessions are browser drafts.
+      // resumed through ordinary session/follow. Blank sessions are browser drafts.
       if (!id || !cwd || archiveIds.has(id) !== archived || item.origin === "subagent" || item.origin === "side" || (!includeBlank && item.blank === true)) return [];
       const local = this.#sessions.get(this.#publicId(id));
       const title = this.#discovery.titles.read(id, item);
@@ -445,7 +496,9 @@ export class DshWebRuntime implements AgentBackend {
       const finish = (error?: Error, ids?: Set<string>) => { clearTimeout(timer); queueMicrotask(() => unsubscribe()); if (error) reject(error); else resolve(ids!); };
       unsubscribe = this.#client.subscribe("workspace/follow", {}, raw => {
         const frame = object(raw);
-        if (frame.type === "baseline") finish(undefined, new Set((object(frame.value).archivedSessionIds as string[] | undefined) ?? []));
+        if (frame.type === "baseline" || frame.type === "replace") {
+          finish(undefined, new Set((object(frame.value).archivedSessionIds as string[] | undefined) ?? []));
+        }
       }, error => finish(error));
     });
   }
@@ -454,7 +507,18 @@ export class DshWebRuntime implements AgentBackend {
     const nativeId = this.#nativeId(sessionId);
     if (nativeId === undefined) throw new Error(`不属于 ${this.#flavor.product} 的会话`);
     const runtimeId = sessionId;
-    await this.#client.request(archived ? "workspace/archiveSession" : "workspace/unarchiveSession", { request: { sessionId: nativeId } });
+    if (archived) {
+      try {
+        await this.#client.request("workspace/archiveSession", { request: { sessionId: nativeId } });
+      } catch (error) {
+        if (remoteErrorCode(error) !== "workspace/session-active") throw error;
+        await this.#client.request("workspace/archiveSession", {
+          request: { sessionId: nativeId, stopActivity: true },
+        });
+      }
+    } else {
+      await this.#client.request("workspace/unarchiveSession", { request: { sessionId: nativeId } });
+    }
     if (archived) {
       // Archiving is a sidebar/workspace operation. Once it succeeds, detach a
       // local runtime as well so the archived session cannot keep accepting
@@ -472,15 +536,17 @@ export class DshWebRuntime implements AgentBackend {
       this.#detached.delete(nativeId);
       const current = this.#sessions.get(target.sessionId);
       if (current && !current.closing) {
-        return this.#ensureWorkspace(current.cwd).then(async () => {
+        return (async () => {
           await this.#prepareModelCatalog(context?.deviceId !== "host:bot");
           if (context?.configuration) await this.#configureLaunch(current.id, context.configuration);
           return { sessionId: target.sessionId, spawnMode: "headless" as const };
-        });
+        })();
       }
-      const prior = this.#activating.get(target.sessionId); if (prior) return prior;
+      const prior = this.#activating.get(target.sessionId);
+      if (prior) return prior;
       const operation = this.#scheduleActivation(target, context).finally(() => this.#activating.delete(target.sessionId));
-      this.#activating.set(target.sessionId, operation); return operation;
+      this.#activating.set(target.sessionId, operation);
+      return operation;
     }
     return this.#scheduleActivation(target, context);
   }
@@ -512,10 +578,10 @@ export class DshWebRuntime implements AgentBackend {
       id = this.#nativeId(target.sessionId) ?? "";
       const item = (await this.#catalogRows(false, true)).find(value => value.sessionId === target.sessionId);
       if (!item) throw new ActivationError("session_not_found", `找不到这个 ${this.#flavor.product} 会话`);
-      cwd = item.cwd; createdAt = item.createdAt; title = item.name;
+      cwd = item.cwd;
+      createdAt = item.createdAt;
+      title = item.name;
       await this.#prepareModelCatalog(context?.deviceId !== "host:bot");
-      const workspaceId = await this.#ensureWorkspace(cwd);
-      await this.#client.request("session/create", { request: { sessionId: id, workspaceId } });
     }
     const selected = context?.configuration && await this.#configureLaunch(id, context.configuration, context.requireCurrent, {
       createdWithAgentPreset,
@@ -666,11 +732,27 @@ export class DshWebRuntime implements AgentBackend {
       this.#discovery.retry();
     };
     // Only follow a native live Agent (or an explicitly activated Session).
-    // The opening supplies a tail plus the current assistant prefix.
+    // Passing `activate: true` promotes cold ordinary Sessions on the backend
+    // without minting duplicate blank Sessions via `session/create`.
     try {
-      session.unsubscribe = this.#client.subscribe("session/follow", { request: { address: { kind: "session", sessionId: session.id }, maxMessages: 2_000, assistantStream: true } },
-        frame => { if (generation === session.followGeneration) this.#follow(session, frame); }, fail);
-    } catch (error) { fail(error); }
+      session.unsubscribe = this.#client.subscribe(
+        "session/follow",
+        {
+          request: {
+            address: { kind: "session", sessionId: session.id },
+            activate: true,
+            maxMessages: 2_000,
+            assistantStream: true,
+          },
+        },
+        frame => {
+          if (generation === session.followGeneration) this.#follow(session, frame);
+        },
+        fail,
+      );
+    } catch (error) {
+      fail(error);
+    }
   }
 
   dispatchCommand(runtimeId: string, commandId: string, command: RuntimeCommand): CommandDispatch {
@@ -1093,7 +1175,44 @@ export class DshWebRuntime implements AgentBackend {
     this.#approvals.set(event.eventId, pending);
     const wait = object(request.wait);
     if (wait.timed !== true || typeof wait.callId !== "string") {
-      if (!previous) this.#emit(session, { type: "interaction.requested", request: interaction });
+      if (!previous) this.#emit(session, { type: "interaction.requested", request: pending.interaction });
+      const timeoutId = object(request.timeout).id;
+      if (typeof timeoutId === "string" && timeoutId.length > 0) {
+        try {
+          pending.releaseWait = this.#client.subscribe(
+            "userQuestions/watchTimeout",
+            { agentId: session.id, id: timeoutId },
+            raw => {
+              if (this.#approvals.get(event.eventId) !== pending) return;
+              const frame = object(raw);
+              if (frame.held === true) {
+                pending.interaction = { ...pending.interaction, expiresAt: Number.MAX_SAFE_INTEGER };
+              } else if (
+                typeof frame.remainingMs === "number" &&
+                Number.isFinite(frame.remainingMs) &&
+                frame.remainingMs > 0
+              ) {
+                pending.interaction = {
+                  ...pending.interaction,
+                  expiresAt: Date.now() + Math.ceil(frame.remainingMs),
+                };
+              } else {
+                return;
+              }
+              const requests = [...this.#approvals.values()]
+                .filter(item => item.session === session)
+                .map(item => item.interaction);
+              this.#emit(session, { type: "interaction.snapshot", requests });
+            },
+            () => {
+              // Blocking deadlines are owned by DSH Host; a closed watch stream leaves the question answerable.
+            },
+          );
+          if (this.#approvals.get(event.eventId) !== pending) pending.releaseWait();
+        } catch {
+          // Older hosts without `watchTimeout` keep the blocking question open until answered or cancelled.
+        }
+      }
       return;
     }
     // A timed question requires a business-stream claim before exposing its
@@ -1134,7 +1253,17 @@ export class DshWebRuntime implements AgentBackend {
         || frame.records.some(record => { const event = object(object(record).event);
           return !Number.isSafeInteger(event.seq) || Number(event.seq) < 0 || !Number.isFinite(event.time) || typeof event.type !== "string";
         })) return;
-      const header = object(frame.header); const events = arrayObjects(frame.records).map(record => { const event = object(record.event); return { seq: Number(event.seq), time: Number(event.time), type: String(event.type), data: event.data }; });
+      const header = object(frame.header);
+      const events: DshWebLogEvent[] = arrayObjects(frame.records).map(record => {
+        const event = object(record.event);
+        return {
+          seq: Number(event.seq),
+          time: Number(event.time),
+          type: String(event.type),
+          data: event.data,
+          ...(event.surfaceOp === undefined ? {} : { surfaceOp: event.surfaceOp }),
+        };
+      });
       const attempt = object(object(frame.assistantStream).activeAttempt);
       const boundary = events.filter(event => event.type === "turn/start" || event.type === "turn/end").at(-1);
       const sameRunningTurn = session.running && (boundary === undefined
@@ -1175,7 +1304,14 @@ export class DshWebRuntime implements AgentBackend {
     session.preparer.invalidate();
         session.preparer.invalidate();
       }
-      session.lastSeq = Math.max(session.lastSeq, Number(frame.cursor ?? -1)); session.createdAt = Number(header.createdAt ?? session.createdAt); session.cwd = typeof header.cwd === "string" ? header.cwd : session.cwd;
+      session.lastSeq = Math.max(session.lastSeq, Number(frame.cursor ?? -1));
+      session.createdAt = Number(header.createdAt ?? session.createdAt);
+      const projectedCwd = object(object(frame.projections).values).workingDirectory;
+      if (typeof projectedCwd === "string" && projectedCwd.length > 0) {
+        session.cwd = projectedCwd;
+      } else if (typeof header.cwd === "string" && header.cwd.length > 0 && !session.cwd) {
+        session.cwd = header.cwd;
+      }
       session.historyComplete = this.#historyCovered(session);
       this.#syncSnapshotTurnState(session, events, Number(frame.cursor));
       // This bounded native window cannot confirm activity omitted before its first event.
@@ -1245,7 +1381,17 @@ export class DshWebRuntime implements AgentBackend {
       this.#publishCapabilities(session);
       return;
     }
-    if (frame.type === "event") { const event = object(frame.event); this.#applyEvent(session, { seq: Number(event.seq), time: Number(event.time), type: String(event.type), data: event.data }); return; }
+    if (frame.type === "event") {
+      const event = object(frame.event);
+      this.#applyEvent(session, {
+        seq: Number(event.seq),
+        time: Number(event.time),
+        type: String(event.type),
+        data: event.data,
+        ...(event.surfaceOp === undefined ? {} : { surfaceOp: event.surfaceOp }),
+      });
+      return;
+    }
     if (frame.type === "assistant-stream") this.#assistantFrame(session, object(frame.frame));
   }
   async #refreshPage(session: WebSession, maxMessages = 2_000, beforeSeq?: number): Promise<void> {
@@ -1253,16 +1399,23 @@ export class DshWebRuntime implements AgentBackend {
     // controller reject the page because it is past that Session's log.
     const generation = session.followGeneration;
     const throughSeq = session.lastSeq < 0 ? -1 : session.lastSeq;
-    const result = object(await this.#client.request("session/page", { request: {
+    const result = await this.#requestSessionEvents({
       address: { kind: "session", sessionId: session.id },
-      throughSeq, ...(beforeSeq === undefined ? {} : { beforeSeq }),
+      throughSeq,
+      ...(beforeSeq === undefined ? {} : { beforeSeq }),
       maxMessages: Math.min(2_000, Math.max(1, maxMessages)),
-    } }));
+    });
     if (generation !== session.followGeneration || session.closing || this.#sessions.get(this.#publicId(session.id)) !== session) throw new Error("session_source_changed");
     if (!Array.isArray(result.records)) return;
-    const events = arrayObjects(result.records).map(record => {
+    const events: DshWebLogEvent[] = arrayObjects(result.records).map(record => {
       const event = object(record.event);
-      return { seq: Number(event.seq), time: Number(event.time), type: String(event.type), data: event.data };
+      return {
+        seq: Number(event.seq),
+        time: Number(event.time),
+        type: String(event.type),
+        data: event.data,
+        ...(event.surfaceOp === undefined ? {} : { surfaceOp: event.surfaceOp }),
+      };
     }).filter(event => Number.isSafeInteger(event.seq));
     if (events.length === 0) return;
     this.#rememberTools(session, events);
@@ -1363,7 +1516,7 @@ export class DshWebRuntime implements AgentBackend {
       this.#reconcileSource(session);
     });
   }
-  #applyNativeEvent(session: WebSession, event: { seq: number; time: number; type: string; data: unknown }): void {
+  #applyNativeEvent(session: WebSession, event: DshWebLogEvent): void {
     if (!Number.isSafeInteger(event.seq) || event.seq <= session.lastSeq) return;
     if (session.lastSeq >= 0 && event.seq !== session.lastSeq + 1) {
       session.source.setAvailability(false, false);
@@ -1424,7 +1577,7 @@ export class DshWebRuntime implements AgentBackend {
       this.#publishCapabilities(session);
     }
     if (event.type === "request/header") this.#requestConfiguration(session, data);
-    if (event.type === "tool/result") {
+    if (event.type === "tool/result" && !isDshSurfaceReplacement(event)) {
       const message = existing;
       const toolCallId = message?.toolCallId ?? String(object(data.message).toolCallId ?? dshWebEntryId(session.id, event.seq));
       const toolName = session.tools.get(toolCallId) ?? "tool";
@@ -1580,6 +1733,7 @@ export class DshWebRuntime implements AgentBackend {
   }
 
   async #resyncAll(): Promise<void> {
+    this.#legacySessionPage = false;
     this.#discovery.titles.reconnect();
     for (const session of this.#sessions.values()) {
       session.unsubscribe(); session.following = false;
@@ -1841,6 +1995,13 @@ export class DshWebRuntime implements AgentBackend {
       session.agentPresetSelectableSeq = event.seq;
       this.#publishMetadata(session);
       this.#publishCapabilities(session);
+      return;
+    }
+    if (event.type === "workspace-root/change") {
+      if (typeof data.cwd === "string" && data.cwd.length > 0 && session.cwd !== data.cwd) {
+        session.cwd = data.cwd;
+        this.#publishMetadata(session);
+      }
       return;
     }
     if (event.type === "sandbox/mode" && event.seq > session.permissionSandboxSeq && ["read-only", "workspace-write", "danger-full-access"].includes(String(data.mode))) {

@@ -12,6 +12,15 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function localizedText(value: unknown): string | undefined {
+  if (!record(value)) return undefined;
+  for (const key of ["zh-CN", "zh", "en"]) {
+    const candidate = value[key];
+    if (typeof candidate === "string" && candidate.length > 0) return candidate;
+  }
+  return undefined;
+}
+
 /** Project DSH user-questions/request without losing question details or options. */
 export function dshUserQuestionInteraction(
   runtimeId: string,
@@ -32,16 +41,24 @@ export function dshUserQuestionInteraction(
       if (!record(option)) return undefined;
       options.push({ value: String(index), label: option.label, description: option.description });
     }
+    const intent = record(question.intent) ? question.intent : undefined;
+    const fixedOptions =
+      options.length > 0 &&
+      (intent?.kind === "approval" || intent?.kind === "plan-review");
+    const display = intent && record(intent.display) ? intent.display : undefined;
+    const questionText = localizedText(display?.question) ?? question.question;
+    const detailText =
+      question.detail !== undefined ? question.detail : localizedText(display?.detail);
     questions.push({
       id: question.id,
-      question: question.question,
+      question: questionText,
       header: question.header,
       options,
       multiSelect: question.multiSelect,
-      allowOther: true,
+      allowOther: !fixedOptions,
     });
-    if (question.detail !== undefined) {
-      details.push([question.header, question.question, question.detail]
+    if (detailText !== undefined) {
+      details.push([question.header, questionText, detailText]
         .filter((part) => part !== undefined && part !== "").join("\n\n"));
     }
   }

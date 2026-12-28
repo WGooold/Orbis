@@ -10,6 +10,11 @@ const row = (value: unknown): Row | undefined => {
   const item = object(value);
   return typeof item.sessionId === "string" && item.sessionId.length > 0 ? item as Row : undefined;
 };
+const effectiveCwd = (item: Record<string, unknown>): string | undefined => {
+  const projected = object(object(item.projections).values).workingDirectory;
+  if (typeof projected === "string" && projected.length > 0) return projected;
+  return typeof item.cwd === "string" && item.cwd.length > 0 ? item.cwd : undefined;
+};
 
 export type DshLiveSession = {
   sessionId: string; cwd: string; running: boolean; title?: string | null; createdAt: number;
@@ -78,7 +83,12 @@ export class DshWebDiscovery {
         try { this.#workspace = this.#client.subscribe("workspace/follow", {}, raw => {
           if (this.#closed) return;
           const frame = object(raw);
-          const values = frame.type === "baseline" ? object(frame.value).archivedSessionIds : frame.type === "archived" ? frame.archivedSessionIds : undefined;
+          const isBaselineOrReplace = frame.type === "baseline" || frame.type === "replace";
+          const values = isBaselineOrReplace
+            ? object(frame.value).archivedSessionIds
+            : frame.type === "archived"
+              ? frame.archivedSessionIds
+              : undefined;
           if (!Array.isArray(values)) return;
           const previous = this.#archives ?? new Set<string>();
           const next = new Set(values.filter((id): id is string => typeof id === "string"));
@@ -88,8 +98,13 @@ export class DshWebDiscovery {
             if (previous.has(id) !== next.has(id)) this.#callbacks.archived(id, next.has(id));
           }
           this.#publish();
-          if (!opened) { opened = true; finish(); resolve(); }
-          else if (frame.type === "baseline") void this.refresh().catch(() => {});
+          if (!opened) {
+            opened = true;
+            finish();
+            resolve();
+          } else if (isBaselineOrReplace) {
+            void this.refresh().catch(() => {});
+          }
         }, fail); } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
       });
     }
@@ -228,7 +243,7 @@ export class DshWebDiscovery {
     this.#changes?.push(change);
     this.#callbacks.changed();
     this.#publish();
-    if (this.#archives && [...this.#rows.values()].some(item => item.agentAvailable === true && typeof item.cwd !== "string")) {
+    if (this.#archives && [...this.#rows.values()].some(item => item.agentAvailable === true && !effectiveCwd(item))) {
       void this.refresh().catch(() => {});
     }
   }
@@ -237,12 +252,25 @@ export class DshWebDiscovery {
     if (!this.#workspaceReady || !this.#catalogReady || this.#archives === undefined || this.#closed) return;
     const live = new Set<string>();
     for (const item of this.#rows.values()) {
-      if (item.agentAvailable !== true || item.origin === "subagent" || item.origin === "side" || this.#archives.has(item.sessionId) || typeof item.cwd !== "string") continue;
+      const cwd = effectiveCwd(item);
+      if (
+        item.agentAvailable !== true ||
+        item.origin === "subagent" ||
+        item.origin === "side" ||
+        this.#archives.has(item.sessionId) ||
+        !cwd
+      ) {
+        continue;
+      }
       live.add(item.sessionId);
       const title = this.titles.read(item.sessionId, item);
-      this.#callbacks.live({ sessionId: item.sessionId, cwd: item.cwd, running: item.running === true,
+      this.#callbacks.live({
+        sessionId: item.sessionId,
+        cwd,
+        running: item.running === true,
         createdAt: Number(item.createdAt ?? item.updatedAt ?? Date.now()),
-        ...(title === undefined ? {} : { title }) });
+        ...(title === undefined ? {} : { title }),
+      });
       this.#callbacks.tasks?.(item.sessionId);
     }
     for (const id of this.#published) if (!live.has(id)) this.#callbacks.offline(id, false);

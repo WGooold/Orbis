@@ -137,7 +137,11 @@ async function windowsInstallLocations(env: NodeJS.ProcessEnv): Promise<string[]
   const script = String.raw`
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$roots = @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall')
+$roots = @(
+  'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+  'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+  'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+)
 $found = foreach ($root in $roots) {
   if (Test-Path $root) {
     Get-ChildItem $root | ForEach-Object { Get-ItemProperty $_.PSPath } |

@@ -153,7 +153,11 @@ try {
   assert.equal((await mobile.catalog()).some(item => item.sessionId === `dsh:${sessionId}`), false,
     "a blank draft is not a Session catalog row");
   assert.equal(mobile.ownsRuntime(`dsh:${coldId}`), false);
-  await first.request("session/page", { request: { address: { kind: "session", sessionId: coldId }, throughSeq: -1, maxMessages: 10 } });
+  await first.request("session/events", { request: { address: { kind: "session", sessionId: coldId }, throughSeq: -1, maxMessages: 10 } })
+    .catch(error => {
+      if (!/invocation-unavailable|method-unavailable|HTTP 404/i.test(String(error))) throw error;
+      return first.request("session/page", { request: { address: { kind: "session", sessionId: coldId }, throughSeq: -1, maxMessages: 10 } });
+    });
   assert.equal((await first.request("session/list", { _request: {} })).items.find(item => item.sessionId === coldId)?.agentAvailable, false,
     "automatic discovery and reading history must not revive a cold Agent");
   const frames = [];

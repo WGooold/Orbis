@@ -61,6 +61,54 @@ describe("dshUserQuestionInteraction", () => {
     expect(dshUserQuestionInteraction("runtime", "request", { questions: [question(extra)] })).toBeUndefined();
   });
 
+  it("disables free-text custom answers for v0.4 approval and plan-review intents and uses localized display copy", () => {
+    const approval = interaction([
+      question({
+        id: "cua-approval",
+        header: "桌面操控",
+        question: "Allow computer control?",
+        options: [{ label: "allow_once" }, { label: "deny" }],
+        intent: {
+          kind: "approval",
+          approve: "allow_once",
+          reject: "deny",
+          display: {
+            question: { en: "Allow computer control?", "zh-CN": "允许操控本地桌面吗？" },
+            detail: { en: " clicks and keyboard ", "zh-CN": "包含鼠标点击与键盘输入权限" },
+          },
+        },
+      }),
+      question({
+        id: "plan",
+        header: "计划审查",
+        question: "批准该计划？",
+        detail: "## 步骤 1",
+        options: [{ label: "批准" }, { label: "退回修改" }],
+        intent: { kind: "plan-review", approve: "批准" },
+      }),
+    ]);
+    expect(approval.questions[0]).toMatchObject({
+      id: "cua-approval",
+      question: "允许操控本地桌面吗？",
+      allowOther: false,
+    });
+    expect(approval.questions[1]).toMatchObject({
+      id: "plan",
+      question: "批准该计划？",
+      allowOther: false,
+    });
+    expect(approval.description).toContain("包含鼠标点击与键盘输入权限");
+    expect(() =>
+      dshUserQuestionAnswer(
+        approval,
+        response([
+          { id: "cua-approval", values: [], other: "自定义" },
+          { id: "plan", values: ["0"] },
+        ]),
+      ),
+    ).toThrow("回答包含无效自定义内容");
+  });
+
   it("accepts exact protocol capacities and rejects excess questions or missing envelope IDs", () => {
     const questions = Array.from({ length: 16 }, (_, index) => question({
       id: `${index}`.padEnd(256, "x"), header: "h".repeat(100), question: "q".repeat(4_000),
