@@ -87,16 +87,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Mouse
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
@@ -674,6 +680,10 @@ internal fun StageWorkspace(
     onBuildVoiceCallbacks: (RemoteDesktopVoiceAnchor) -> RemoteDesktopVoiceGestureCallbacks,
     onCancelVoice: () -> Unit,
     onToggleVirtualMic: () -> Unit = {},
+    onToggleVirtualCamera: () -> Unit = {},
+    onSwitchCameraFacing: () -> Unit = {},
+    onOpenBarcodeScanner: () -> Unit = {},
+    onOpenSignaturePad: () -> Unit = {},
     onFeedback: ((String) -> Unit)?,
 ) {
     val dark = LocalOrbisDarkTheme.current
@@ -712,6 +722,10 @@ internal fun StageWorkspace(
                 onBuildVoiceCallbacks = onBuildVoiceCallbacks,
                 onCancelVoice = onCancelVoice,
                 onToggleVirtualMic = onToggleVirtualMic,
+                onToggleVirtualCamera = onToggleVirtualCamera,
+                onSwitchCameraFacing = onSwitchCameraFacing,
+                onOpenBarcodeScanner = onOpenBarcodeScanner,
+                onOpenSignaturePad = onOpenSignaturePad,
                 onFeedback = onFeedback,
             )
         }
@@ -745,6 +759,10 @@ private fun StageWorkspaceContent(
     onBuildVoiceCallbacks: (RemoteDesktopVoiceAnchor) -> RemoteDesktopVoiceGestureCallbacks,
     onCancelVoice: () -> Unit,
     onToggleVirtualMic: () -> Unit,
+    onToggleVirtualCamera: () -> Unit,
+    onSwitchCameraFacing: () -> Unit,
+    onOpenBarcodeScanner: () -> Unit,
+    onOpenSignaturePad: () -> Unit,
     onFeedback: ((String) -> Unit)?,
 ) {
     val palette = LocalOrbisPalette.current
@@ -1997,6 +2015,8 @@ private fun StageWorkspaceContent(
                     controller?.toggleAudio()
                 },
                 onToggleVirtualMic = onToggleVirtualMic,
+                onToggleVirtualCamera = onToggleVirtualCamera,
+                onSwitchCameraFacing = onSwitchCameraFacing,
                 onTogglePrivacyCover = { next ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     controller?.setStagePrivacyCover(next)
@@ -2038,26 +2058,17 @@ private fun StageWorkspaceContent(
                         openWs()
                     }
                 },
-                onOpenClipboard = {
+                onOpenBarcodeScanner = {
                     moreSheetOpen = false
-                    onOpenClipboard()
+                    onOpenBarcodeScanner()
                 },
-                onQuickPasteClipboard = {
+                onOpenSignaturePad = {
                     moreSheetOpen = false
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }
-                        ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                    if (text.isNotEmpty()) {
-                        controller?.writeRemoteClipboard(text) { res ->
-                            res.onSuccess {
-                                onFeedback?.invoke(L10n.tr("已发送到电脑剪贴板"))
-                            }.onFailure { err ->
-                                transientNotice = err.message ?: L10n.tr("写入电脑剪贴板失败")
-                            }
-                        }
-                    } else {
-                        onOpenClipboard()
-                    }
+                    onOpenSignaturePad()
+                },
+                onToggleClipboardSync = { enabled ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    controller?.setClipboardSyncEnabled(enabled)
                 },
                 onSwitchToChat = onSwitchToChat?.let { switchChat ->
                     {
@@ -3563,6 +3574,8 @@ private fun StageMoreSheet(
     onSelectPointerMode: (RemoteDesktopPointerMode) -> Unit,
     onToggleAudio: () -> Unit,
     onToggleVirtualMic: () -> Unit = {},
+    onToggleVirtualCamera: () -> Unit = {},
+    onSwitchCameraFacing: () -> Unit = {},
     onTogglePrivacyCover: (Boolean) -> Unit,
     onUnsnapSecondary: (() -> Unit)? = null,
     onQuitActiveApp: (() -> Unit)? = null,
@@ -3570,8 +3583,9 @@ private fun StageMoreSheet(
     supportsSharedWorkspace: Boolean = false,
     activeDocumentPath: String? = null,
     onOpenSharedWorkspace: (() -> Unit)? = null,
-    onOpenClipboard: () -> Unit,
-    onQuickPasteClipboard: () -> Unit,
+    onOpenBarcodeScanner: () -> Unit = {},
+    onOpenSignaturePad: () -> Unit = {},
+    onToggleClipboardSync: (Boolean) -> Unit = {},
     onSwitchToChat: (() -> Unit)? = null,
     onDisconnect: () -> Unit,
     onDismiss: () -> Unit,
@@ -3991,28 +4005,100 @@ private fun StageMoreSheet(
                         )
                     }
 
-                    if (ui.controlEnabled || ui.micEnabled) {
-                        val micSupported = ui.hostState?.micSupported != false
-                        val micSub = when {
-                            !micSupported ->
-                                L10n.tr("电脑端内置虚拟麦克风未就绪，点击重新检测")
-                            ui.micEnabled && !ui.micDeviceName.isNullOrBlank() ->
-                                L10n.tr("正在实时传声至 {0}", ui.micDeviceName.orEmpty())
-                            !ui.micDeviceName.isNullOrBlank() ->
-                                ui.micDeviceName.orEmpty()
-                            else ->
-                                L10n.tr("电脑微信、会议、浏览器可直接收音")
+                    if (ui.controlEnabled || ui.micEnabled || ui.cameraEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
+                            val micSupported = ui.hostState?.micSupported != false
+                            StageMoreHardwareTile(
+                                icon = RemoteDesktopSymbols.VirtualMic,
+                                label = L10n.tr("手机麦克风"),
+                                statusText = when {
+                                    !micSupported -> L10n.tr("未就绪")
+                                    ui.micEnabled -> L10n.tr("收音中")
+                                    else -> L10n.tr("关")
+                                },
+                                checked = ui.micEnabled,
+                                activeTint = palette.success,
+                                rimBrush = cardRimBrush,
+                                onToggle = onToggleVirtualMic,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("stage-virtual-mic-toggle"),
+                            )
+                            StageMoreHardwareTile(
+                                icon = if (ui.cameraEnabled) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
+                                label = L10n.tr("手机摄像头"),
+                                statusText = when {
+                                    ui.cameraEnabled && ui.cameraFacing == "front" -> L10n.tr("前置中")
+                                    ui.cameraEnabled -> L10n.tr("后置中")
+                                    else -> L10n.tr("关")
+                                },
+                                checked = ui.cameraEnabled,
+                                activeTint = palette.accent,
+                                rimBrush = cardRimBrush,
+                                onToggle = onToggleVirtualCamera,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("stage-virtual-camera-toggle"),
+                            )
                         }
-                        StageMoreWideToggleTile(
-                            icon = RemoteDesktopSymbols.VirtualMic,
-                            title = L10n.tr("手机麦克风"),
-                            subtitle = micSub,
-                            checked = ui.micEnabled,
-                            activeTint = palette.success,
-                            rimBrush = cardRimBrush,
-                            onToggle = onToggleVirtualMic,
-                            modifier = Modifier.testTag("stage-virtual-mic-toggle"),
-                        )
+                        if (ui.cameraEnabled) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(palette.material.lift)
+                                    .border(0.7.dp, cardRimBrush, RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Videocam,
+                                    contentDescription = null,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = if (ui.cameraFacing == "front") {
+                                        L10n.tr("前置摄像头实时传画面至电脑")
+                                    } else {
+                                        L10n.tr("后置摄像头实时传画面至电脑")
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(palette.accent.copy(alpha = 0.14f))
+                                        .clickable(role = Role.Button, onClick = onSwitchCameraFacing)
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                        .testTag("stage-virtual-camera-flip"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Cameraswitch,
+                                        contentDescription = null,
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = L10n.tr("切镜头"),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = palette.accent,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -4169,41 +4255,37 @@ private fun StageMoreSheet(
                         )
                     }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Min),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                    if (ui.controlEnabled) {
                         Row(
                             modifier = Modifier
-                                .weight(if (ui.controlEnabled) 0.82f else 1f)
-                                .heightIn(min = 40.dp)
-                                .combinedClickable(
-                                    role = Role.Button,
-                                    onClick = onOpenClipboard,
-                                    onLongClick = onQuickPasteClipboard,
-                                )
-                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ContentPaste,
-                                contentDescription = null,
-                                tint = palette.muted,
-                                modifier = Modifier.size(15.dp),
-                            )
-                            Text(
-                                text = L10n.tr("剪贴板"),
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                                color = palette.ink,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-
-                        if (ui.controlEnabled) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 42.dp)
+                                    .clickable(role = Role.Button, onClick = onOpenBarcodeScanner)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    .testTag("stage-more-barcode-input"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.QrCodeScanner,
+                                    contentDescription = null,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = L10n.tr("扫码输入"),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = palette.ink,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
                             Box(
                                 Modifier
                                     .width(0.55.dp)
@@ -4213,29 +4295,96 @@ private fun StageMoreSheet(
                             )
                             Row(
                                 modifier = Modifier
-                                    .weight(1.18f)
-                                    .heightIn(min = 40.dp)
-                                    .clickable(role = Role.Button, onClick = onQuickPasteClipboard)
-                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                    .weight(1f)
+                                    .heightIn(min = 42.dp)
+                                    .clickable(role = Role.Button, onClick = onOpenSignaturePad)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    .testTag("stage-more-signature-input"),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                             ) {
                                 Icon(
-                                    imageVector = RemoteDesktopSymbols.ClipboardToPc,
+                                    imageVector = Icons.Rounded.Draw,
                                     contentDescription = null,
                                     tint = palette.accent,
                                     modifier = Modifier.size(15.dp),
                                 )
                                 Text(
-                                    text = L10n.tr("发送手机剪贴板"),
+                                    text = L10n.tr("手写签名"),
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
                                     color = palette.ink,
                                     maxLines = 1,
                                     softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
+
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp)
+                                .height(0.55.dp)
+                                .background(palette.hairline.copy(alpha = 0.55f)),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .clickable(
+                                role = Role.Switch,
+                                onClick = { onToggleClipboardSync(!ui.clipboardSyncEnabled) },
+                            )
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                            .testTag("stage-more-clipboard-sync-toggle"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentPaste,
+                            contentDescription = null,
+                            tint = if (ui.clipboardSyncEnabled) palette.accent else palette.muted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                        ) {
+                            Text(
+                                text = L10n.tr("同步电脑剪贴板"),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = palette.ink,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Text(
+                                text = if (ui.clipboardSyncEnabled) {
+                                    L10n.tr("电脑复制后自动同步到手机")
+                                } else {
+                                    L10n.tr("已关闭")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = if (ui.clipboardSyncEnabled) L10n.tr("开") else L10n.tr("关"),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (ui.clipboardSyncEnabled) palette.accent else palette.muted,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(
+                                    if (ui.clipboardSyncEnabled) {
+                                        palette.accent.copy(alpha = 0.14f)
+                                    } else {
+                                        palette.material.base
+                                    },
+                                )
+                                .padding(horizontal = 10.dp, vertical = 3.dp),
+                        )
                     }
                 }
 

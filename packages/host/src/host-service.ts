@@ -3086,13 +3086,28 @@ export class HostService {
     if (
       visObj.type === "host.desktop.state" &&
       !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE) &&
-      ("stage" in visObj || "micSupported" in visObj || "micEnabled" in visObj || "micDeviceName" in visObj)
+      (
+        "stage" in visObj ||
+        "micSupported" in visObj ||
+        "micEnabled" in visObj ||
+        "micDeviceName" in visObj ||
+        "cameraSupported" in visObj ||
+        "cameraEnabled" in visObj ||
+        "cameraFacing" in visObj ||
+        "cameraDeviceName" in visObj ||
+        "clipboardSyncEnabled" in visObj
+      )
     ) {
       const legacyDesktopState: Record<string, unknown> = { ...visObj };
       delete legacyDesktopState.stage;
       delete legacyDesktopState.micSupported;
       delete legacyDesktopState.micEnabled;
       delete legacyDesktopState.micDeviceName;
+      delete legacyDesktopState.cameraSupported;
+      delete legacyDesktopState.cameraEnabled;
+      delete legacyDesktopState.cameraFacing;
+      delete legacyDesktopState.cameraDeviceName;
+      delete legacyDesktopState.clipboardSyncEnabled;
       visObj = legacyDesktopState;
       visible = visObj;
     }
