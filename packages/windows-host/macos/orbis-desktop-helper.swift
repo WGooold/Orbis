@@ -5264,6 +5264,25 @@ private final class HelperServer: @unchecked Sendable {
         }
     }
 
+    private func scheduleStagePostTapFocusIfCleanLeftClick(_ events: [[String: Any]]) {
+        guard let tapEv = events.last(where: { ev in
+            guard (ev["kind"] as? String) == "mouse" else { return false }
+            let isBg = (ev["background"] as? Bool) ?? false
+            if isBg { return false }
+            let act = ((ev["action"] as? String) ?? "").lowercased()
+            guard act == "click" || act == "double_click" else { return false }
+            let btn = ((ev["button"] as? String) ?? "left").lowercased()
+            return btn == "left"
+        }),
+              let target = StageRuntime.shared.currentTarget(),
+              target.mode == "stage",
+              target.displayID != nil else {
+            return
+        }
+        let pt = StageInput.shared.resolveStageMousePoint(tapEv, target: target)
+        stageObserver.schedulePostTapTextFocusCheck(clickGlobalPoint: pt)
+    }
+
     private func handleInput(id: String, params: [String: Any]) {
         guard let events = params["events"] as? [[String: Any]] else {
             if !id.isEmpty {
@@ -5312,6 +5331,7 @@ private final class HelperServer: @unchecked Sendable {
                     self.flushPendingMoveOnInputQueue()
                     _ = self.inputInjector.apply(events: events)
                     self.scheduleCursorSampleIfPointer(events)
+                    self.scheduleStagePostTapFocusIfCleanLeftClick(events)
                 }
             }
             return
@@ -5324,6 +5344,7 @@ private final class HelperServer: @unchecked Sendable {
             switch self.inputInjector.apply(events: events) {
             case .success(let count):
                 self.scheduleCursorSampleIfPointer(events)
+                self.scheduleStagePostTapFocusIfCleanLeftClick(events)
                 self.writer.sendOk(id: id, result: ["applied": count])
             case .failure(let err):
                 self.writer.sendError(id: id, error: err.code)

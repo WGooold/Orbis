@@ -20,11 +20,14 @@ constexpr UINT kWmObsUpdateTarget = WM_USER + 201;
 constexpr UINT kWmObsStop = WM_USER + 202;
 constexpr UINT kWmObsScheduleCursor = WM_USER + 203;
 constexpr UINT kWmObsDrainEvents = WM_USER + 204;
+constexpr UINT kWmObsSchedulePostTap = WM_USER + 205;
 constexpr UINT_PTR kTimerTextFocus = 1;
 constexpr UINT_PTR kTimerLocation = 2;
 constexpr UINT_PTR kTimerCursorSample = 3;
 constexpr UINT_PTR kTimerAdoptCheck = 4;
 constexpr UINT_PTR kTimerTaskbarSweep = 5;
+constexpr UINT_PTR kTimerPostTapFocus = 6;
+constexpr PATTERNID kOrbisUiaTextEditPatternId = 10024;
 
 enum class DeferredObsEventKind : uint8_t {
     WindowClosed,
@@ -56,6 +59,11 @@ struct ObserverTargetConfig {
     StageRect physShownArea{};
 };
 
+struct PendingTapFocusCheck {
+    POINT clickPhysPt{0, 0};
+    bool cursorWasIBeam = false;
+};
+
 struct ObserverInternal {
     std::mutex lifecycleMu;
     std::mutex mu;
@@ -63,12 +71,14 @@ struct ObserverInternal {
     HWND pendingLocationHwnd = nullptr;
     std::deque<DeferredObsEvent> deferredEvents;
     std::vector<DelayedAdoptItem> pendingDelayedAdopts;
+    std::optional<PendingTapFocusCheck> pendingTapFocus;
     bool drainPosted = false;
     int taskbarSweepStep = 0;
 
     bool hasLastTextFocus = false;
     std::string lastTextFocusWindowId;
     bool lastTextFocused = false;
+    bool lastTextSecure = false;
     std::optional<StageNormRect> lastCaretNormRect;
 
     std::thread staThread;
@@ -108,7 +118,132 @@ std::optional<StageNormRect> normalizePhysRectToShownArea(const RECT& rc, const 
     };
 }
 
-void inspectAndEmitTextFocusOnSta(IUIAutomation* uia) {
+bool isClassicEditHwndReadOnly(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    wchar_t cls[64]{};
+    if (GetClassNameW(hwnd, cls, 63) <= 0) return false;
+    const bool isClassicEdit =
+        _wcsicmp(cls, L"Edit") == 0 ||
+        wcsstr(cls, L"RichEdit") != nullptr ||
+        wcsstr(cls, L"RICHEDIT") != nullptr;
+    if (!isClassicEdit) return false;
+    return (GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_READONLY) != 0;
+}
+
+bool isNonTextInteractiveControlType(CONTROLTYPEID ct) {
+    return ct == UIA_ButtonControlTypeId ||
+        ct == UIA_SplitButtonControlTypeId ||
+        ct == UIA_MenuItemControlTypeId ||
+        ct == UIA_MenuBarControlTypeId ||
+        ct == UIA_TabItemControlTypeId ||
+        ct == UIA_CheckBoxControlTypeId ||
+        ct == UIA_RadioButtonControlTypeId ||
+        ct == UIA_ScrollBarControlTypeId ||
+        ct == UIA_SliderControlTypeId ||
+        ct == UIA_HyperlinkControlTypeId ||
+        ct == UIA_TreeItemControlTypeId;
+}
+
+bool isPointOnNonTextInteractiveControlUia(
+    IUIAutomation* uia,
+    POINT clickPt,
+    IUIAutomationElement* focusedElem) {
+    if (!uia) return false;
+    IUIAutomationElement* hit = nullptr;
+    if (FAILED(uia->ElementFromPoint(clickPt, &hit)) || !hit) {
+        return false;
+    }
+    IUIAutomationTreeWalker* walker = nullptr;
+    uia->get_ControlViewWalker(&walker);
+
+    IUIAutomationElement* cur = hit;
+    bool vetoed = false;
+    for (int hop = 0; hop < 4 && cur; ++hop) {
+        if (focusedElem) {
+            BOOL same = FALSE;
+            if (SUCCEEDED(uia->CompareElements(cur, focusedElem, &same)) && same) {
+                break;
+            }
+        }
+        CONTROLTYPEID ct = 0;
+        cur->get_CurrentControlType(&ct);
+        if (ct == UIA_EditControlTypeId) {
+            break;
+        }
+        if (isNonTextInteractiveControlType(ct)) {
+            vetoed = true;
+            break;
+        }
+        if (ct == UIA_WindowControlTypeId ||
+            ct == UIA_PaneControlTypeId ||
+            ct == UIA_DocumentControlTypeId) {
+            break;
+        }
+        if (!walker) break;
+        IUIAutomationElement* parent = nullptr;
+        if (FAILED(walker->GetParentElement(cur, &parent)) || !parent) {
+            break;
+        }
+        cur->Release();
+        cur = parent;
+    }
+    if (cur) cur->Release();
+    if (walker) walker->Release();
+    return vetoed;
+}
+
+bool evaluateWinTapHitEditable(
+    IUIAutomation* uia,
+    const ObserverTargetConfig& cfg,
+    const PendingTapFocusCheck& tap,
+    IUIAutomationElement* focusedElem,
+    const std::optional<RECT>& elemPhysRect,
+    const std::optional<RECT>& caretPhysRect) {
+    // Step 1: Veto explicit non-text interactive controls (e.g. +, Send, Model buttons nested inside a composer).
+    if (isPointOnNonTextInteractiveControlUia(uia, tap.clickPhysPt, focusedElem)) {
+        return false;
+    }
+    const int dpiPct = std::max(100, cfg.display.dpiScalePercent);
+    const int padPx = std::max(8, (8 * dpiPct) / 100);
+    // Step 2: Normal-sized input box (> 8dp) -> direct bounds check with 8dp finger slop tolerance.
+    if (elemPhysRect.has_value()) {
+        const LONG w = elemPhysRect->right - elemPhysRect->left;
+        const LONG h = elemPhysRect->bottom - elemPhysRect->top;
+        if (w > padPx && h > padPx) {
+            RECT expanded = *elemPhysRect;
+            InflateRect(&expanded, padPx, padPx);
+            return PtInRect(&expanded, tap.clickPhysPt) != FALSE;
+        }
+    }
+    // Step 3: Hidden micro-proxy input (<= 8dp, e.g. Monaco / Canvas Docs 1x1 textarea) -> caret proximity or I-beam.
+    if (caretPhysRect.has_value()) {
+        RECT nearCaret = *caretPhysRect;
+        const int caretPadX = std::max(28, (28 * dpiPct) / 100);
+        const int caretPadY = std::max(20, (20 * dpiPct) / 100);
+        InflateRect(&nearCaret, caretPadX, caretPadY);
+        if (PtInRect(&nearCaret, tap.clickPhysPt) != FALSE) {
+            return true;
+        }
+    }
+    if (tap.cursorWasIBeam) {
+        return true;
+    }
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (GetCursorInfo(&ci) &&
+        ci.ptScreenPos.x >= cfg.physShownArea.x &&
+        ci.ptScreenPos.x < cfg.physShownArea.x + cfg.physShownArea.width &&
+        ci.ptScreenPos.y >= cfg.physShownArea.y &&
+        ci.ptScreenPos.y < cfg.physShownArea.y + cfg.physShownArea.height &&
+        ci.hCursor == LoadCursorW(nullptr, IDC_IBEAM)) {
+        return true;
+    }
+    return false;
+}
+
+void inspectAndEmitTextFocusOnSta(
+    IUIAutomation* uia,
+    const std::optional<PendingTapFocusCheck>& tapCheck = std::nullopt) {
     ObserverTargetConfig cfg;
     {
         auto& st = obsState();
@@ -118,9 +253,14 @@ void inspectAndEmitTextFocusOnSta(IUIAutomation* uia) {
     if (!cfg.active || !cfg.physShownArea.valid()) return;
 
     HWND fg = GetForegroundWindow();
-    if (!fg || (fg != cfg.primaryHwnd && fg != cfg.secondaryHwnd)) {
-        HWND rootOwner = fg ? GetAncestor(fg, GA_ROOTOWNER) : nullptr;
-        if (!rootOwner || (rootOwner != cfg.primaryHwnd && rootOwner != cfg.secondaryHwnd)) {
+    if (!fg) return;
+    if (fg != cfg.primaryHwnd && fg != cfg.secondaryHwnd) {
+        HWND rootOwner = GetAncestor(fg, GA_ROOTOWNER);
+        HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+        const bool onStage =
+            (rootOwner && (rootOwner == cfg.primaryHwnd || rootOwner == cfg.secondaryHwnd)) ||
+            (fgMon && StageDisplayManagerWin::instance().isOurVirtualMonitor(fgMon));
+        if (!onStage) {
             return;
         }
     }
@@ -130,45 +270,75 @@ void inspectAndEmitTextFocusOnSta(IUIAutomation* uia) {
 
     bool isTextFocused = false;
     bool isPassword = false;
+    bool explicitReadOnly = false;
+    bool hasWritableValue = false;
     std::optional<RECT> caretPhysRect;
+    std::optional<RECT> elemPhysRect;
+    IUIAutomationElement* focusedElem = nullptr;
 
     if (uia) {
         IUIAutomationElement* focused = nullptr;
         if (SUCCEEDED(uia->GetFocusedElement(&focused)) && focused) {
+            focusedElem = focused;
             CONTROLTYPEID ctrlType = 0;
             focused->get_CurrentControlType(&ctrlType);
+
+            RECT rawBounds{};
+            if (SUCCEEDED(focused->get_CurrentBoundingRectangle(&rawBounds)) &&
+                rawBounds.right > rawBounds.left && rawBounds.bottom > rawBounds.top) {
+                elemPhysRect = rawBounds;
+            }
+
+            UIA_HWND nativeUiaHwnd = nullptr;
+            if (SUCCEEDED(focused->get_CurrentNativeWindowHandle(&nativeUiaHwnd)) && nativeUiaHwnd) {
+                if (isClassicEditHwndReadOnly(reinterpret_cast<HWND>(nativeUiaHwnd))) {
+                    explicitReadOnly = true;
+                }
+            }
+
             BOOL pwd = FALSE;
             if (SUCCEEDED(focused->get_CurrentIsPassword(&pwd)) && pwd) {
                 isPassword = true;
                 isTextFocused = true;
             }
 
-            if (ctrlType == UIA_EditControlTypeId || ctrlType == UIA_DocumentControlTypeId) {
-                isTextFocused = true;
-            }
-
             IUIAutomationValuePattern* valPat = nullptr;
-            if (!isTextFocused &&
+            if (!isPassword &&
                 SUCCEEDED(focused->GetCurrentPatternAs(
                     UIA_ValuePatternId,
                     __uuidof(IUIAutomationValuePattern),
                     reinterpret_cast<void**>(&valPat))) &&
                 valPat) {
                 BOOL readOnly = TRUE;
-                if (SUCCEEDED(valPat->get_CurrentIsReadOnly(&readOnly)) && !readOnly) {
-                    isTextFocused = true;
+                if (SUCCEEDED(valPat->get_CurrentIsReadOnly(&readOnly))) {
+                    if (readOnly) {
+                        explicitReadOnly = true;
+                    } else {
+                        hasWritableValue = true;
+                    }
                 }
                 valPat->Release();
             }
 
-            if (!isPassword) {
+            if (!isPassword && !explicitReadOnly) {
+                if (ctrlType == UIA_EditControlTypeId || hasWritableValue) {
+                    isTextFocused = true;
+                }
+                if (!isTextFocused && ctrlType == UIA_DocumentControlTypeId) {
+                    IUnknown* textEditPat = nullptr;
+                    if (SUCCEEDED(focused->GetCurrentPattern(kOrbisUiaTextEditPatternId, &textEditPat)) &&
+                        textEditPat) {
+                        isTextFocused = true;
+                        textEditPat->Release();
+                    }
+                }
+
                 IUIAutomationTextPattern2* tp2 = nullptr;
                 if (SUCCEEDED(focused->GetCurrentPatternAs(
                         UIA_TextPattern2Id,
                         __uuidof(IUIAutomationTextPattern2),
                         reinterpret_cast<void**>(&tp2))) &&
                     tp2) {
-                    isTextFocused = true;
                     BOOL isActive = FALSE;
                     IUIAutomationTextRange* caretRange = nullptr;
                     if (SUCCEEDED(tp2->GetCaretRange(&isActive, &caretRange)) && caretRange) {
@@ -191,28 +361,31 @@ void inspectAndEmitTextFocusOnSta(IUIAutomation* uia) {
                             }
                             SafeArrayDestroy(rects);
                         }
+                        if (isActive && caretPhysRect.has_value()) {
+                            isTextFocused = true;
+                        }
                         caretRange->Release();
                     }
                     tp2->Release();
                 }
             }
 
-            if (isTextFocused && !caretPhysRect.has_value()) {
-                RECT elemRc{};
-                if (SUCCEEDED(focused->get_CurrentBoundingRectangle(&elemRc)) &&
-                    elemRc.right > elemRc.left && elemRc.bottom > elemRc.top) {
-                    caretPhysRect = elemRc;
+            if (isTextFocused && !caretPhysRect.has_value() && elemPhysRect.has_value()) {
+                const LONG elemH = elemPhysRect->bottom - elemPhysRect->top;
+                if (cfg.physShownArea.height > 0 && elemH <= (cfg.physShownArea.height * 26) / 100) {
+                    caretPhysRect = elemPhysRect;
                 }
             }
-            focused->Release();
         }
     }
 
     // Win32 GUITHREADINFO caret fallback (classic Edit, RichEdit, console, custom IME hosts)
-    if (fgTid != 0 && (!caretPhysRect.has_value() || !isTextFocused)) {
+    if (fgTid != 0 && !explicitReadOnly && (!caretPhysRect.has_value() || !isTextFocused)) {
         GUITHREADINFO gti{};
         gti.cbSize = sizeof(gti);
-        if (GetGUIThreadInfo(fgTid, &gti) && gti.hwndCaret &&
+        if (GetGUIThreadInfo(fgTid, &gti) &&
+            gti.hwndCaret &&
+            !isClassicEditHwndReadOnly(gti.hwndCaret) &&
             (gti.rcCaret.bottom > gti.rcCaret.top || gti.rcCaret.right > gti.rcCaret.left)) {
             POINT tl{gti.rcCaret.left, gti.rcCaret.top};
             POINT br{std::max<LONG>(gti.rcCaret.right, gti.rcCaret.left + 2),
@@ -220,8 +393,30 @@ void inspectAndEmitTextFocusOnSta(IUIAutomation* uia) {
             if (ClientToScreen(gti.hwndCaret, &tl) && ClientToScreen(gti.hwndCaret, &br)) {
                 isTextFocused = true;
                 caretPhysRect = RECT{tl.x, tl.y, br.x, br.y};
+                if (!elemPhysRect.has_value()) {
+                    RECT caretWndRc{};
+                    if (GetWindowRect(gti.hwndCaret, &caretWndRc)) {
+                        elemPhysRect = caretWndRc;
+                    }
+                }
             }
         }
+    }
+
+    const bool isTapSettlement = tapCheck.has_value();
+    bool tapHitEditable = false;
+    if (isTapSettlement && isTextFocused) {
+        tapHitEditable = evaluateWinTapHitEditable(
+            uia,
+            cfg,
+            *tapCheck,
+            focusedElem,
+            elemPhysRect,
+            caretPhysRect);
+    }
+    if (focusedElem) {
+        focusedElem->Release();
+        focusedElem = nullptr;
     }
 
     StageEventPayload ev{};
@@ -229,6 +424,13 @@ void inspectAndEmitTextFocusOnSta(IUIAutomation* uia) {
     ev.windowId = formatStageHwnd(fg);
     ev.pid = fgPid;
     ev.focused = isTextFocused;
+    if (isPassword || isTapSettlement) {
+        ev.secure = isPassword;
+    }
+    if (isTapSettlement) {
+        ev.tapTriggered = true;
+        ev.tapHitEditable = tapHitEditable;
+    }
     if (isTextFocused && caretPhysRect.has_value()) {
         ev.caretNormRect = normalizePhysRectToShownArea(*caretPhysRect, cfg.physShownArea);
     }
@@ -243,15 +445,18 @@ void inspectAndEmitTextFocusOnSta(IUIAutomation* uia) {
               std::abs(ev.caretNormRect->y - st.lastCaretNormRect->y) <= 2.0 &&
               std::abs(ev.caretNormRect->width - st.lastCaretNormRect->width) <= 2.0 &&
               std::abs(ev.caretNormRect->height - st.lastCaretNormRect->height) <= 2.0));
-        if (st.hasLastTextFocus &&
+        if (!isTapSettlement &&
+            st.hasLastTextFocus &&
             st.lastTextFocusWindowId == ev.windowId &&
             st.lastTextFocused == isTextFocused &&
+            st.lastTextSecure == isPassword &&
             sameCaret) {
             return;
         }
         st.hasLastTextFocus = true;
         st.lastTextFocusWindowId = ev.windowId;
         st.lastTextFocused = isTextFocused;
+        st.lastTextSecure = isPassword;
         st.lastCaretNormRect = ev.caretNormRect;
     }
 
@@ -575,6 +780,10 @@ void ensureObserverStaThreadStartedLocked(ObserverInternal& st) {
                 SetTimer(hwnd, kTimerCursorSample, delayMs, nullptr);
                 continue;
             }
+            if (msg.message == kWmObsSchedulePostTap) {
+                SetTimer(hwnd, kTimerPostTapFocus, 58, nullptr);
+                continue;
+            }
             if (msg.message == kWmObsDrainEvents) {
                 std::deque<DeferredObsEvent> batch;
                 {
@@ -624,6 +833,16 @@ void ensureObserverStaThreadStartedLocked(ObserverInternal& st) {
                 KillTimer(hwnd, msg.wParam);
                 if (msg.wParam == kTimerTextFocus) {
                     inspectAndEmitTextFocusOnSta(uia);
+                } else if (msg.wParam == kTimerPostTapFocus) {
+                    std::optional<PendingTapFocusCheck> tap;
+                    {
+                        std::lock_guard<std::mutex> lock(s.mu);
+                        tap = s.pendingTapFocus;
+                        s.pendingTapFocus.reset();
+                    }
+                    if (tap.has_value()) {
+                        inspectAndEmitTextFocusOnSta(uia, tap);
+                    }
                 } else if (msg.wParam == kTimerLocation) {
                     HWND targetHwnd = nullptr;
                     {
@@ -751,6 +970,7 @@ void StageObserverManagerWin::stopObserving() {
         st.pendingLocationHwnd = nullptr;
         st.deferredEvents.clear();
         st.pendingDelayedAdopts.clear();
+        st.pendingTapFocus.reset();
         st.drainPosted = false;
         st.hasLastTextFocus = false;
     }
@@ -778,6 +998,21 @@ void StageObserverManagerWin::scheduleDelayedCursorSample(UINT delayMs) {
         PostMessageW(mw, kWmObsScheduleCursor, static_cast<WPARAM>(delayMs), 0);
     } else if (DWORD tid = st.staThreadId.load(); tid != 0) {
         PostThreadMessageW(tid, kWmObsScheduleCursor, static_cast<WPARAM>(delayMs), 0);
+    }
+}
+
+void StageObserverManagerWin::schedulePostTapTextFocusCheck(POINT clickPhysPt, bool cursorWasIBeam) {
+    auto& st = obsState();
+    if (!st.running.load()) return;
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        if (!st.target.active) return;
+        st.pendingTapFocus = PendingTapFocusCheck{clickPhysPt, cursorWasIBeam};
+    }
+    if (HWND mw = st.msgHwnd.load(); mw && IsWindow(mw)) {
+        PostMessageW(mw, kWmObsSchedulePostTap, 0, 0);
+    } else if (DWORD tid = st.staThreadId.load(); tid != 0) {
+        PostThreadMessageW(tid, kWmObsSchedulePostTap, 0, 0);
     }
 }
 

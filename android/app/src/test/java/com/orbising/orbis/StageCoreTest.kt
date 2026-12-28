@@ -241,7 +241,7 @@ class StageCoreTest {
         assertEquals(1, filterStageLauncherApps(parsed.apps, "bwl").size)
         assertEquals(0, filterStageLauncherApps(parsed.apps, "nonexistent").size)
 
-        // text_focus event parsing
+        // text_focus event parsing (including ADR-0147 secure & tap settlement fields)
         val eventRaw = json.parseToJsonElement(
             """
             {
@@ -249,6 +249,9 @@ class StageCoreTest {
               "sessionId": "orbis-desktop:test-session-1234",
               "eventKind": "text_focus",
               "focused": true,
+              "secure": true,
+              "tapTriggered": true,
+              "tapHitEditable": true,
               "caretNormRect": { "x": 120, "y": 800, "width": 4, "height": 40 }
             }
             """.trimIndent(),
@@ -257,7 +260,31 @@ class StageCoreTest {
         assertNotNull(ev)
         assertEquals(StageEventKind.TextFocus, ev!!.eventKind)
         assertEquals(true, ev.focused)
+        assertEquals(true, ev.secure)
+        assertEquals(true, ev.tapTriggered)
+        assertEquals(true, ev.tapHitEditable)
         assertEquals(820f, ev.caretNormRect!!.centerYNorm, 0.01f)
+
+        assertEquals(
+            StageTapKeyboardAction.None,
+            resolveStageTapKeyboardAction(tapTriggered = false, focused = true, tapHitEditable = true, manualKeyboardOpen = false),
+        )
+        assertEquals(
+            StageTapKeyboardAction.OpenAuto,
+            resolveStageTapKeyboardAction(tapTriggered = true, focused = true, tapHitEditable = true, manualKeyboardOpen = false),
+        )
+        assertEquals(
+            StageTapKeyboardAction.None,
+            resolveStageTapKeyboardAction(tapTriggered = true, focused = true, tapHitEditable = false, manualKeyboardOpen = false),
+        )
+        assertEquals(
+            StageTapKeyboardAction.DismissAuto,
+            resolveStageTapKeyboardAction(tapTriggered = true, focused = false, tapHitEditable = false, manualKeyboardOpen = false),
+        )
+        assertEquals(
+            StageTapKeyboardAction.None,
+            resolveStageTapKeyboardAction(tapTriggered = true, focused = false, tapHitEditable = false, manualKeyboardOpen = true),
+        )
     }
 
     // ── 3. StageTextComposition `fence` Logic ──

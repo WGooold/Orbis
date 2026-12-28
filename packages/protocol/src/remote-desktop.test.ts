@@ -354,8 +354,14 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
       eventKind: "text_focus",
       focused: true,
       caretNormRect: { x: 200, y: 820, width: 4, height: 32 },
+      secure: true,
+      tapTriggered: true,
+      tapHitEditable: true,
     });
     expect(eventMsg.type === "host.desktop.stage.event" && eventMsg.eventKind).toBe("text_focus");
+    expect(eventMsg.type === "host.desktop.stage.event" && eventMsg.secure).toBe(true);
+    expect(eventMsg.type === "host.desktop.stage.event" && eventMsg.tapTriggered).toBe(true);
+    expect(eventMsg.type === "host.desktop.stage.event" && eventMsg.tapHitEditable).toBe(true);
 
     const scrollWithPhase = DeviceE2ePayloadSchema.parse({
       type: "host.desktop.input",

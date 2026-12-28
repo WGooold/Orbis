@@ -249,6 +249,9 @@ export const HostDesktopStageEventMessageSchema = z.strictObject({
   shownArea: RemoteDesktopStageRectSchema.optional(),
   focused: z.boolean().optional(),
   caretNormRect: RemoteDesktopStageNormRectSchema.optional(),
+  secure: z.boolean().optional(),
+  tapTriggered: z.boolean().optional(),
+  tapHitEditable: z.boolean().optional(),
   privacyCoverActive: z.boolean().optional(),
 });
 export type HostDesktopStageEventMessage = z.infer<typeof HostDesktopStageEventMessageSchema>;

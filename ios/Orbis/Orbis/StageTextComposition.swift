@@ -158,6 +158,7 @@ private final class StageDirectImeUITextField: UITextField {
 struct StageDirectImeProxy: UIViewRepresentable {
     @Binding var isFocused: Bool
     let resetToken: Int
+    var isSecureTextTarget: Bool = false
     let hasActiveCommandModifiers: Bool
     let onCommitDelta: (StageTextCommitDelta) -> Void
     let onPressCommandChar: (String) -> Void
@@ -169,12 +170,25 @@ struct StageDirectImeProxy: UIViewRepresentable {
         var parent: StageDirectImeProxy
         var composition = StageTextComposition()
         var appliedResetToken: Int
+        var appliedSecureMode: Bool
         var suppressDidEnd = false
         var syncingFieldText = false
 
         init(parent: StageDirectImeProxy) {
             self.parent = parent
             self.appliedResetToken = parent.resetToken
+            self.appliedSecureMode = parent.isSecureTextTarget
+        }
+
+        func applySecureKeyboardMode(_ secure: Bool, on field: UITextField, force: Bool = false) {
+            guard force || appliedSecureMode != secure else { return }
+            appliedSecureMode = secure
+            resetBuffer(on: field)
+            field.keyboardType = secure ? .asciiCapable : .default
+            field.autocorrectionType = secure ? .no : .default
+            if !force && field.isFirstResponder {
+                field.reloadInputViews()
+            }
         }
 
         func resetBuffer(on field: UITextField) {
@@ -298,7 +312,8 @@ struct StageDirectImeProxy: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UIView {
         let field = StageDirectImeUITextField(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-        field.autocorrectionType = .default
+        field.keyboardType = isSecureTextTarget ? .asciiCapable : .default
+        field.autocorrectionType = isSecureTextTarget ? .no : .default
         field.autocapitalizationType = .none
         field.spellCheckingType = .no
         field.smartQuotesType = .no
@@ -324,6 +339,7 @@ struct StageDirectImeProxy: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {
         guard let field = uiView as? StageDirectImeUITextField else { return }
         context.coordinator.parent = self
+        context.coordinator.applySecureKeyboardMode(isSecureTextTarget, on: field)
         if context.coordinator.appliedResetToken != resetToken {
             context.coordinator.appliedResetToken = resetToken
             context.coordinator.resetBuffer(on: field)

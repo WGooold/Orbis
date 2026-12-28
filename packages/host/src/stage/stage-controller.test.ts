@@ -410,7 +410,7 @@ describe("StageController", () => {
       appName: "Notes",
     });
 
-    // 1. text_focus -> directly forwarded without state push.
+    // 1. text_focus -> directly forwarded without state push (including ADR-0147 tap settlement & secure fields).
     const pushesBeforeText = stateSnapshots.length;
     helper.emitStageEvent({
       eventKind: "text_focus",
@@ -418,6 +418,9 @@ describe("StageController", () => {
       pid: 1002,
       focused: true,
       caretNormRect: { x: 100, y: 720, width: 2, height: 24 },
+      secure: true,
+      tapTriggered: true,
+      tapHitEditable: true,
     });
     expect(events.at(-1)).toMatchObject({
       type: "host.desktop.stage.event",
@@ -425,6 +428,9 @@ describe("StageController", () => {
       eventKind: "text_focus",
       focused: true,
       caretNormRect: { x: 100, y: 720, width: 2, height: 24 },
+      secure: true,
+      tapTriggered: true,
+      tapHitEditable: true,
     });
     expect(stateSnapshots.length).toBe(pushesBeforeText);
 
@@ -992,6 +998,9 @@ describe("RemoteDesktopHelperClient Stage IPC framing", () => {
           pid: 700,
           focused: true,
           caretNormRect: { x: 200, y: 650, width: 3, height: 22 },
+          secure: false,
+          tapTriggered: true,
+          tapHitEditable: false,
         }),
         "utf8",
       ),
@@ -1004,6 +1013,9 @@ describe("RemoteDesktopHelperClient Stage IPC framing", () => {
       pid: 700,
       focused: true,
       caretNormRect: { x: 200, y: 650, width: 3, height: 22 },
+      secure: false,
+      tapTriggered: true,
+      tapHitEditable: false,
     });
 
     await client.stop();

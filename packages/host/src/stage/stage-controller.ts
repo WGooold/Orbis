@@ -745,6 +745,9 @@ export class StageController {
         ...(event.pid !== undefined ? { pid: event.pid } : {}),
         ...(event.focused !== undefined ? { focused: event.focused } : {}),
         ...(event.caretNormRect !== undefined ? { caretNormRect: event.caretNormRect } : {}),
+        ...(event.secure !== undefined ? { secure: event.secure } : {}),
+        ...(event.tapTriggered !== undefined ? { tapTriggered: event.tapTriggered } : {}),
+        ...(event.tapHitEditable !== undefined ? { tapHitEditable: event.tapHitEditable } : {}),
       });
       return;
     }

@@ -5207,6 +5207,7 @@ internal data class RemoteDesktopUiState(
     val stageMenu: StageMenuStateUi = StageMenuStateUi(),
     val stagePrivacyCover: Boolean = false,
     val stageTextFocus: StageTextFocusUi = StageTextFocusUi(),
+    val stageTapFocusSettlement: StageTapFocusSettlementUi? = null,
     val stageNotice: String? = null,
     val stageLauncherRequestedOpen: Boolean = false,
 ) {
@@ -5977,6 +5978,7 @@ internal class RemoteDesktopController(
                 stageSwitchingTarget = null,
                 stageSwitchingOverlayVisible = false,
                 stageTextFocus = StageTextFocusUi(),
+                stageTapFocusSettlement = null,
                 stageLauncherRequestedOpen = false,
                 pointerMode = if (mode == RemoteDesktopStageMode.Stage && !userPickedPointerMode) {
                     RemoteDesktopPointerMode.DirectTouch
@@ -6043,6 +6045,7 @@ internal class RemoteDesktopController(
 
     private var latestStageMenuSearchReqId: String? = null
     private val pendingStageQuitNames = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val stageTapFocusSeq = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var desiredStagePrivacyCover: Boolean = false
 
     fun setStagePrivacyCover(enabled: Boolean) {
@@ -6177,6 +6180,7 @@ internal class RemoteDesktopController(
                     stageTargetWindowId = windowId ?: current.stageTargetWindowId,
                     stageLauncherRequestedOpen = false,
                     stageTextFocus = StageTextFocusUi(),
+                    stageTapFocusSettlement = null,
                     stageSwitchingOverlayVisible = false,
                     stageSwitchingTarget = StageSwitchingTargetUi(
                         appId = appId ?: bundleId,
@@ -9260,12 +9264,31 @@ internal class RemoteDesktopController(
                         }
                     }
                     StageEventKind.TextFocus -> {
+                        val tapTriggered = ev.tapTriggered == true
+                        val nextSeq = if (tapTriggered) stageTapFocusSeq.incrementAndGet() else 0
                         mutableUi.update { current ->
+                            val nextFocused = ev.focused ?: false
+                            val nextSecure = if (nextFocused) {
+                                ev.secure ?: current.stageTextFocus.secure
+                            } else {
+                                false
+                            }
                             current.copy(
                                 stageTextFocus = StageTextFocusUi(
-                                    focused = ev.focused ?: false,
+                                    focused = nextFocused,
                                     caretNormRect = ev.caretNormRect,
+                                    secure = nextSecure,
                                 ),
+                                stageTapFocusSettlement = if (tapTriggered) {
+                                    StageTapFocusSettlementUi(
+                                        seq = nextSeq,
+                                        focused = nextFocused,
+                                        tapHitEditable = ev.tapHitEditable == true,
+                                        secure = nextSecure,
+                                    )
+                                } else {
+                                    current.stageTapFocusSettlement
+                                },
                             )
                         }
                     }

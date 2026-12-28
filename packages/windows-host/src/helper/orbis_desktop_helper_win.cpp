@@ -6222,6 +6222,25 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 orbis_stage_win::StageCoordinatorWin::instance().ensureStageTargetActiveFast(hitPt);
             }
             sendInputWithDesktopRetry(batch);
+            if (targetsStageDisplay &&
+                (action == "click" || action == "double_click") &&
+                downFlag == MOUSEEVENTF_LEFTDOWN) {
+                bool cursorIsIBeam = false;
+                static const HCURSOR kWinIBeam = LoadCursorW(nullptr, IDC_IBEAM);
+                CURSORINFO ci{};
+                ci.cbSize = sizeof(ci);
+                if (GetCursorInfo(&ci) && ci.hCursor == kWinIBeam) {
+                    cursorIsIBeam = true;
+                } else if (HWND hitWnd = WindowFromPoint(hitPt)) {
+                    HCURSOR clsCur = reinterpret_cast<HCURSOR>(GetClassLongPtrW(hitWnd, GCLP_HCURSOR));
+                    if (clsCur == kWinIBeam) {
+                        cursorIsIBeam = true;
+                    }
+                }
+                orbis_stage_win::StageObserverManagerWin::instance().schedulePostTapTextFocusCheck(
+                    hitPt,
+                    cursorIsIBeam);
+            }
             if (preservePhysCursor) {
                 SetCursorPos(cur.x, cur.y);
             }
@@ -8643,6 +8662,9 @@ public:
                 cr["height"] = ev.caretNormRect->height;
                 obj["caretNormRect"] = JsonValue(std::move(cr));
             }
+            if (ev.secure.has_value()) obj["secure"] = *ev.secure;
+            if (ev.tapTriggered.has_value()) obj["tapTriggered"] = *ev.tapTriggered;
+            if (ev.tapHitEditable.has_value()) obj["tapHitEditable"] = *ev.tapHitEditable;
             if (ev.privacyCoverActive.has_value()) obj["privacyCoverActive"] = *ev.privacyCoverActive;
             if (!ev.restoredWindowIds.empty()) {
                 JsonValue::Array rw;

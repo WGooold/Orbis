@@ -474,6 +474,43 @@ struct StageCoreTests {
         ])
         #expect(store.remoteDesktop.stageTextFocus.focused)
         #expect(store.remoteDesktop.stageTextFocus.caretNormRect?.centerNormY == 710)
+        #expect(store.remoteDesktop.stageTapFocusSettlement == nil)
+
+        // ADR-0147: tap-driven settlement increments monotonic seq even on repeated identical taps
+        await transport.emit([
+            "type": "host.desktop.stage.event",
+            "protocolVersion": orbisProtocolVersion,
+            "sessionId": sid,
+            "eventKind": "text_focus",
+            "focused": true,
+            "secure": true,
+            "tapTriggered": true,
+            "tapHitEditable": true,
+            "caretNormRect": ["x": 100, "y": 700, "width": 2, "height": 20],
+        ])
+        #expect(store.remoteDesktop.stageTextFocus.secure)
+        #expect(store.remoteDesktop.stageTapFocusSettlement?.seq == 1)
+        #expect(store.remoteDesktop.stageTapFocusSettlement?.tapHitEditable == true)
+        #expect(store.remoteDesktop.stageTapFocusSettlement?.secure == true)
+
+        await transport.emit([
+            "type": "host.desktop.stage.event",
+            "protocolVersion": orbisProtocolVersion,
+            "sessionId": sid,
+            "eventKind": "text_focus",
+            "focused": true,
+            "secure": true,
+            "tapTriggered": true,
+            "tapHitEditable": true,
+            "caretNormRect": ["x": 100, "y": 700, "width": 2, "height": 20],
+        ])
+        #expect(store.remoteDesktop.stageTapFocusSettlement?.seq == 2)
+
+        #expect(resolveStageTapKeyboardAction(tapTriggered: false, focused: true, tapHitEditable: true, manualKeyboardOpen: false) == .none)
+        #expect(resolveStageTapKeyboardAction(tapTriggered: true, focused: true, tapHitEditable: true, manualKeyboardOpen: false) == .openAuto)
+        #expect(resolveStageTapKeyboardAction(tapTriggered: true, focused: true, tapHitEditable: false, manualKeyboardOpen: false) == .none)
+        #expect(resolveStageTapKeyboardAction(tapTriggered: true, focused: false, tapHitEditable: false, manualKeyboardOpen: false) == .dismissAuto)
+        #expect(resolveStageTapKeyboardAction(tapTriggered: true, focused: false, tapHitEditable: false, manualKeyboardOpen: true) == .none)
 
         // 5. Route window.action.result & text.commit.result without unknown_message errors
         await transport.emit([

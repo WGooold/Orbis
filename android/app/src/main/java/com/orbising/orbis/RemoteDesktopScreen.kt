@@ -4601,6 +4601,7 @@ internal fun RemoteDesktopViewport(
     gestureGuideOpen: Boolean,
     onToggleGestureGuide: () -> Unit,
     gestureResetEpoch: Int = 0,
+    exitWideOverviewToken: Int = 0,
     stageMode: Boolean = false,
     extraPanY: Float = 0f,
     onTapNormPosition: ((Float, Float) -> Unit)? = null,
@@ -4660,6 +4661,30 @@ internal fun RemoteDesktopViewport(
             stageState = stageState,
             viewportDensity = density.density,
         )
+    }
+
+    LaunchedEffect(exitWideOverviewToken) {
+        if (exitWideOverviewToken > 0 && zoomScale < 0.999f) {
+            zoomScale = 1f
+            val vw = viewportSize.width.toFloat()
+            val followed = if (vw > 0f && viewportSize.height > 0 && fitRect.width > vw + 1f) {
+                followDesktopPanToCursor(
+                    normX = localNormX,
+                    normY = localNormY,
+                    panX = ((fitRect.width - vw) / 2f).coerceAtLeast(0f),
+                    panY = 0f,
+                    viewportWidth = vw,
+                    viewportHeight = viewportSize.height.toFloat(),
+                    fitRect = fitRect,
+                    scale = 1f,
+                    edgeMarginPx = with(density) { 44.dp.toPx() },
+                ).first
+            } else {
+                0f
+            }
+            panX = followed
+            panY = 0f
+        }
     }
 
     LaunchedEffect(stageMode, stageState?.activeWindowId, fitRect, viewportSize) {

@@ -229,7 +229,33 @@ internal data class StageLauncherStateUi(
 internal data class StageTextFocusUi(
     val focused: Boolean = false,
     val caretNormRect: RemoteDesktopStageNormRect? = null,
+    val secure: Boolean = false,
 )
+
+internal data class StageTapFocusSettlementUi(
+    val seq: Int,
+    val focused: Boolean,
+    val tapHitEditable: Boolean,
+    val secure: Boolean = false,
+)
+
+internal enum class StageTapKeyboardAction {
+    None,
+    OpenAuto,
+    DismissAuto,
+}
+
+internal fun resolveStageTapKeyboardAction(
+    tapTriggered: Boolean,
+    focused: Boolean,
+    tapHitEditable: Boolean,
+    manualKeyboardOpen: Boolean,
+): StageTapKeyboardAction {
+    if (!tapTriggered) return StageTapKeyboardAction.None
+    if (tapHitEditable) return StageTapKeyboardAction.OpenAuto
+    if (!focused && !manualKeyboardOpen) return StageTapKeyboardAction.DismissAuto
+    return StageTapKeyboardAction.None
+}
 
 internal data class StageSwitchingTargetUi(
     val appId: String? = null,
@@ -279,6 +305,9 @@ internal data class HostDesktopStageEventUi(
     val shownArea: RemoteDesktopStageRect? = null,
     val focused: Boolean? = null,
     val caretNormRect: RemoteDesktopStageNormRect? = null,
+    val secure: Boolean? = null,
+    val tapTriggered: Boolean? = null,
+    val tapHitEditable: Boolean? = null,
     val privacyCoverActive: Boolean? = null,
 )
 
@@ -602,6 +631,9 @@ internal fun parseHostDesktopStageEvent(obj: JsonObject): HostDesktopStageEventU
         shownArea = parseRemoteDesktopStageRect(obj["shownArea"] as? JsonObject),
         focused = obj.stageBool("focused"),
         caretNormRect = parseRemoteDesktopStageNormRect(obj["caretNormRect"] as? JsonObject),
+        secure = obj.stageBool("secure"),
+        tapTriggered = obj.stageBool("tapTriggered"),
+        tapHitEditable = obj.stageBool("tapHitEditable"),
         privacyCoverActive = obj.stageBool("privacyCoverActive"),
     )
 }

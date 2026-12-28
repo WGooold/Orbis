@@ -332,10 +332,24 @@ private class StageDirectImeView(context: Context) : View(context) {
 
     private var composition = StageTextComposition()
     private var editor: StageImeEditor? = null
+    private var secureTarget: Boolean = false
 
     init {
         isFocusable = true
         isFocusableInTouchMode = true
+    }
+
+    fun setSecureTextTarget(secure: Boolean) {
+        if (secureTarget == secure) return
+        secureTarget = secure
+        val activeEditor = editor
+        activeEditor?.discardMarked()
+        composition = StageTextComposition()
+        onMarkedChanged?.invoke("")
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        if (imm?.isActive(this) == true) {
+            imm.restartInput(this)
+        }
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
@@ -532,7 +546,13 @@ private class StageDirectImeView(context: Context) : View(context) {
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+        outAttrs.inputType = if (secureTarget) {
+            InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        } else {
+            InputType.TYPE_CLASS_TEXT
+        }
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN or
             EditorInfo.IME_ACTION_SEND
@@ -791,6 +811,8 @@ private fun StageWorkspaceContent(
     var stageImeView by remember { mutableStateOf<StageDirectImeView?>(null) }
     var imeViewFocused by remember { mutableStateOf(false) }
     var imeRequested by remember { mutableStateOf(false) }
+    var manualKeyboardOpen by remember { mutableStateOf(false) }
+    var exitWideOverviewToken by remember { mutableStateOf(0) }
     var markedPreview by remember { mutableStateOf("") }
     var lastTapNormY by remember { mutableStateOf<Float?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
@@ -819,6 +841,9 @@ private fun StageWorkspaceContent(
 
     LaunchedEffect(ui.controlEnabled) {
         if (!ui.controlEnabled) {
+            manualKeyboardOpen = false
+            imeRequested = false
+            stageImeView?.hideKeyboard(hostActivity)
             armedMouseButton = null
             radialFanOpen = false
             radialEverEngaged = false
@@ -828,6 +853,7 @@ private fun StageWorkspaceContent(
     // Dismiss keyboard when Stage becomes hidden (e.g. switched to Chat)
     LaunchedEffect(stageActiveVisible) {
         if (!stageActiveVisible) {
+            manualKeyboardOpen = false
             imeRequested = false
             markedPreview = ""
             moreSheetOpen = false
@@ -850,6 +876,7 @@ private fun StageWorkspaceContent(
             imeRequested = true
         } else if (!systemImeVisible && hadSystemIme) {
             hadSystemIme = false
+            manualKeyboardOpen = false
             imeRequested = false
             markedPreview = ""
             stageImeView?.resetFenceAndMarked(restartImeIfActive = true)
@@ -857,10 +884,72 @@ private fun StageWorkspaceContent(
         }
     }
 
-    // Reset local text composition fence when active window changes
+    // Sync password / secure field ASCII keyboard mode on Android IME proxy (ADR-0147 §4.3)
+    LaunchedEffect(ui.stageTextFocus.secure, stageImeView) {
+        stageImeView?.setSecureTextTarget(ui.stageTextFocus.secure)
+    }
+
+    // Tap-driven auto keyboard expand/dismiss settlement (ADR-0147 §4.2)
+    LaunchedEffect(ui.stageTapFocusSettlement?.seq) {
+        val settlement = ui.stageTapFocusSettlement ?: return@LaunchedEffect
+        if (!stageActiveVisible ||
+            !ui.controlEnabled ||
+            !connected ||
+            !supported ||
+            launcherPresentation != StageLauncherPresentation.Hidden ||
+            moreSheetOpen ||
+            menuSheetOpen
+        ) {
+            return@LaunchedEffect
+        }
+        val action = resolveStageTapKeyboardAction(
+            tapTriggered = true,
+            focused = settlement.focused,
+            tapHitEditable = settlement.tapHitEditable,
+            manualKeyboardOpen = manualKeyboardOpen,
+        )
+        when (action) {
+            StageTapKeyboardAction.OpenAuto -> {
+                exitWideOverviewToken += 1
+                if (!imeOpen && !imeRequested) {
+                    manualKeyboardOpen = false
+                }
+                if (!imeOpen) {
+                    focusManager.clearFocus(force = true)
+                    imeRequested = true
+                    stageImeView?.showKeyboard(hostActivity)
+                }
+            }
+            StageTapKeyboardAction.DismissAuto -> {
+                if (imeOpen || imeRequested) {
+                    manualKeyboardOpen = false
+                    imeRequested = false
+                    hadSystemIme = false
+                    markedPreview = ""
+                    focusManager.clearFocus(force = true)
+                    softwareKeyboard?.hide()
+                    stageImeView?.hideKeyboard(hostActivity)
+                }
+            }
+            StageTapKeyboardAction.None -> Unit
+        }
+    }
+
+    // Reset local text composition fence when active window changes (and dismiss leftover auto keyboard across window jumps)
+    var lastObservedWindowId by remember { mutableStateOf(ui.activeStageWindowId) }
     LaunchedEffect(ui.activeStageWindowId) {
+        val prevId = lastObservedWindowId
+        val nextId = ui.activeStageWindowId
+        lastObservedWindowId = nextId
         stageImeView?.resetFenceAndMarked()
         markedPreview = ""
+        if (prevId != null && prevId != nextId && (imeOpen || imeRequested) && !manualKeyboardOpen) {
+            imeRequested = false
+            hadSystemIme = false
+            focusManager.clearFocus(force = true)
+            softwareKeyboard?.hide()
+            stageImeView?.hideKeyboard(hostActivity)
+        }
     }
 
     // Auto-open launcher if Host notifies active window closed with no replacement
@@ -894,6 +983,7 @@ private fun StageWorkspaceContent(
     val openLauncher: (StageLauncherPresentation) -> Unit = { target ->
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         if (imeOpen || imeRequested) {
+            manualKeyboardOpen = false
             imeRequested = false
             stageImeView?.hideKeyboard(hostActivity)
         }
@@ -905,6 +995,7 @@ private fun StageWorkspaceContent(
         if (ui.controlEnabled && connected && supported) {
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             if (imeOpen) {
+                manualKeyboardOpen = false
                 imeRequested = false
                 hadSystemIme = false
                 markedPreview = ""
@@ -916,6 +1007,7 @@ private fun StageWorkspaceContent(
                 moreSheetOpen = false
                 menuSheetOpen = false
                 focusManager.clearFocus(force = true)
+                manualKeyboardOpen = true
                 imeRequested = true
                 stageImeView?.showKeyboard(hostActivity)
             }
@@ -928,6 +1020,7 @@ private fun StageWorkspaceContent(
             moreSheetOpen -> moreSheetOpen = false
             launcherPresentation != StageLauncherPresentation.Hidden -> launcherPresentation = StageLauncherPresentation.Hidden
             imeOpen -> {
+                manualKeyboardOpen = false
                 imeRequested = false
                 stageImeView?.hideKeyboard(hostActivity)
             }
@@ -1164,14 +1257,17 @@ private fun StageWorkspaceContent(
                         }
                         v.onImeDismissRequested = {
                             hadSystemIme = false
+                            manualKeyboardOpen = false
                             imeRequested = false
                             markedPreview = ""
                         }
                         v.onFocusStateChanged = { focused -> imeViewFocused = focused }
+                        v.setSecureTextTarget(ui.stageTextFocus.secure)
                         stageImeView = v
                     }
                 },
                 update = { v ->
+                    v.setSecureTextTarget(ui.stageTextFocus.secure)
                     v.onMarkedChanged = { marked -> markedPreview = marked }
                     v.onFocusStateChanged = { focused -> imeViewFocused = focused }
                     v.onCommitDelta = { delta ->
@@ -1264,6 +1360,7 @@ private fun StageWorkspaceContent(
                     gestureGuideOpen = false,
                     onToggleGestureGuide = {},
                     gestureResetEpoch = foregroundResumeEpoch,
+                    exitWideOverviewToken = exitWideOverviewToken,
                     stageMode = true,
                     extraPanY = animatedImePanY,
                     onTapNormPosition = { _, ny ->
@@ -1431,6 +1528,7 @@ private fun StageWorkspaceContent(
                 sheetController = launcherSheetController,
                 onPrefetchLauncher = {
                     if (imeOpen || imeRequested) {
+                        manualKeyboardOpen = false
                         imeRequested = false
                         stageImeView?.hideKeyboard(hostActivity)
                     }
@@ -1463,6 +1561,7 @@ private fun StageWorkspaceContent(
                 onOpenSharedWorkspace = onOpenSharedWorkspace?.let { openWs ->
                     {
                         if (imeOpen || imeRequested) {
+                            manualKeyboardOpen = false
                             imeRequested = false
                             stageImeView?.hideKeyboard(hostActivity)
                         }
@@ -1599,6 +1698,7 @@ private fun StageWorkspaceContent(
                 onOpenSharedWorkspace = onOpenSharedWorkspace?.let { openWs ->
                     {
                         if (imeOpen || imeRequested) {
+                            manualKeyboardOpen = false
                             imeRequested = false
                             stageImeView?.hideKeyboard(hostActivity)
                         }

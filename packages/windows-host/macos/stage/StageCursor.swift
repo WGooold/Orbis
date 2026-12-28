@@ -90,6 +90,12 @@ final class StageCursor: @unchecked Sendable {
         return lastEmittedShape.isEmpty ? "arrow" : lastEmittedShape
     }
 
+    func sampleLiveShapeSync() -> String {
+        runOnMainSync {
+            self.currentShapeMain()
+        }
+    }
+
     var latestNormPosition: (normX: Double, normY: Double) {
         lock.lock()
         defer { lock.unlock() }

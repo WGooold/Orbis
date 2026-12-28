@@ -423,6 +423,9 @@ export interface DesktopHelperStageEvent {
   wasFullScreen?: boolean;
   focused?: boolean;
   caretNormRect?: RemoteDesktopStageNormRect;
+  secure?: boolean;
+  tapTriggered?: boolean;
+  tapHitEditable?: boolean;
   privacyCoverActive?: boolean;
   restoredWindowIds?: string[];
 }
@@ -1022,6 +1025,9 @@ function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent 
   const wasFullScreen = typeof raw.wasFullScreen === "boolean" ? raw.wasFullScreen : undefined;
   const focused = typeof raw.focused === "boolean" ? raw.focused : undefined;
   const caretNormRect = parseStageNormRect(raw.caretNormRect);
+  const secure = typeof raw.secure === "boolean" ? raw.secure : undefined;
+  const tapTriggered = typeof raw.tapTriggered === "boolean" ? raw.tapTriggered : undefined;
+  const tapHitEditable = typeof raw.tapHitEditable === "boolean" ? raw.tapHitEditable : undefined;
   const privacyCoverActive = typeof raw.privacyCoverActive === "boolean" ? raw.privacyCoverActive : undefined;
   const restoredWindowIds = parseStageRestoredWindowIds(raw.restoredWindowIds);
   return {
@@ -1041,6 +1047,9 @@ function parseStageEvent(raw: Record<string, unknown>): DesktopHelperStageEvent 
     ...(wasFullScreen !== undefined ? { wasFullScreen } : {}),
     ...(focused !== undefined ? { focused } : {}),
     ...(caretNormRect !== undefined ? { caretNormRect } : {}),
+    ...(secure !== undefined ? { secure } : {}),
+    ...(tapTriggered !== undefined ? { tapTriggered } : {}),
+    ...(tapHitEditable !== undefined ? { tapHitEditable } : {}),
     ...(privacyCoverActive !== undefined ? { privacyCoverActive } : {}),
     ...(restoredWindowIds !== undefined ? { restoredWindowIds } : {}),
   };

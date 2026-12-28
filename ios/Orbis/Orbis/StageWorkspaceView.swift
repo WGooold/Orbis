@@ -234,6 +234,7 @@ struct StageWorkspaceView: View {
     @State private var activeSheetDragHeightPt: CGFloat? = nil
     @State private var dragDetentZone: StageLauncherPresentation = .closed
     @State private var keyboardFocused = false
+    @State private var manualKeyboardOpen = false
     @State private var keyboardVisibleHeight: CGFloat = 0
     @State private var composingPreview = ""
     @State private var landscapeRailHidden = false
@@ -404,11 +405,13 @@ struct StageWorkspaceView: View {
                             set: { next in
                                 keyboardFocused = next
                                 if !next {
+                                    manualKeyboardOpen = false
                                     composingPreview = ""
                                 }
                             }
                         ),
                         resetToken: desktop.stageTextResetToken,
+                        isSecureTextTarget: desktop.stageTextFocus.secure,
                         hasActiveCommandModifiers: desktop.stickyModifiers.hasNonShiftArmed,
                         onCommitDelta: { delta in
                             desktop.sendStageTextCommit(text: delta.text, backspacesBefore: delta.backspacesBefore)
@@ -866,6 +869,8 @@ struct StageWorkspaceView: View {
                 }
                 .onChange(of: desktop.controlEnabled) { _, enabled in
                     if !enabled {
+                        manualKeyboardOpen = false
+                        keyboardFocused = false
                         armedMouseButton = nil
                         radialFanOpen = false
                         radialEverEngaged = false
@@ -920,6 +925,7 @@ struct StageWorkspaceView: View {
                 onOpenSharedWorkspace: onOpenSharedWorkspace.map { openWs in
                     {
                         moreSheetOpen = false
+                        manualKeyboardOpen = false
                         keyboardFocused = false
                         openWs()
                     }
@@ -927,6 +933,7 @@ struct StageWorkspaceView: View {
                 onOpenBarcodeScanner: onOpenBarcodeScanner.map { fn in
                     {
                         moreSheetOpen = false
+                        manualKeyboardOpen = false
                         keyboardFocused = false
                         fn()
                     }
@@ -934,12 +941,14 @@ struct StageWorkspaceView: View {
                 onOpenSignaturePad: onOpenSignaturePad.map { fn in
                     {
                         moreSheetOpen = false
+                        manualKeyboardOpen = false
                         keyboardFocused = false
                         fn()
                     }
                 },
                 onSwitchToChat: {
                     moreSheetOpen = false
+                    manualKeyboardOpen = false
                     keyboardFocused = false
                     onSwitchToChat()
                 },
@@ -971,6 +980,7 @@ struct StageWorkspaceView: View {
         }
         .onChange(of: isForegroundVisible) { _, visible in
             if !visible {
+                manualKeyboardOpen = false
                 keyboardFocused = false
                 keyboardVisibleHeight = 0
                 composingPreview = ""
@@ -979,14 +989,61 @@ struct StageWorkspaceView: View {
                 onVoicePressCancel()
             }
         }
+        .onChange(of: desktop.stageTapFocusSettlement) { _, settlement in
+            guard let settlement,
+                  isForegroundVisible,
+                  desktop.controlEnabled,
+                  launcherState == .closed,
+                  !moreSheetOpen,
+                  !menuSheetOpen else {
+                return
+            }
+            let action = resolveStageTapKeyboardAction(
+                tapTriggered: true,
+                focused: settlement.focused,
+                tapHitEditable: settlement.tapHitEditable,
+                manualKeyboardOpen: manualKeyboardOpen
+            )
+            switch action {
+            case .openAuto:
+                if wideViewportIndicator?.isOverview == true {
+                    toggleOverviewToken += 1
+                }
+                if !keyboardActive {
+                    manualKeyboardOpen = false
+                }
+                if !keyboardFocused {
+                    withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
+                        keyboardFocused = true
+                    }
+                }
+            case .dismissAuto:
+                if keyboardActive {
+                    manualKeyboardOpen = false
+                    withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
+                        keyboardFocused = false
+                    }
+                }
+            case .none:
+                break
+            }
+        }
         .onAppear {
             dockCustomState = StageDockStore.load(hostId: hostIdentityKey)
         }
         .onChange(of: hostIdentityKey) { _, nextHostId in
             dockCustomState = StageDockStore.load(hostId: nextHostId)
         }
+        .onChange(of: desktop.stageState?.activeWindowId) { prevId, nextId in
+            if prevId != nil, prevId != nextId, keyboardActive, !manualKeyboardOpen {
+                withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
+                    keyboardFocused = false
+                }
+            }
+        }
         .onChange(of: launcherState) { _, next in
             if next != .closed {
+                manualKeyboardOpen = false
                 keyboardFocused = false
                 desktop.requestStageLauncherList(includeThumbnails: true)
             } else {
@@ -1096,6 +1153,7 @@ struct StageWorkspaceView: View {
                     disabled: !desktop.controlEnabled
                 ) {
                     OrbisHaptics.selectionChanged()
+                    manualKeyboardOpen = false
                     keyboardFocused = false
                     desktop.requestStageMenuList()
                     menuSheetOpen = true
@@ -1119,6 +1177,7 @@ struct StageWorkspaceView: View {
                         sharedWorkspaceOpen: sharedWorkspaceOpen,
                         items: fileInputMenuItems,
                         onOpenSharedWorkspace: {
+                            manualKeyboardOpen = false
                             keyboardFocused = false
                             moreSheetOpen = false
                             menuSheetOpen = false
@@ -1160,6 +1219,7 @@ struct StageWorkspaceView: View {
                     if !isPullingBottomBar && up > 2 {
                         isPullingBottomBar = true
                         dragDetentZone = .closed
+                        manualKeyboardOpen = false
                         keyboardFocused = false
                         _ = desktop.requestStageLauncherList(includeThumbnails: true)
                     }
@@ -1297,7 +1357,13 @@ struct StageWorkspaceView: View {
             onShortTap: {
                 OrbisHaptics.selectionChanged()
                 withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
-                    keyboardFocused.toggle()
+                    if keyboardActive {
+                        manualKeyboardOpen = false
+                        keyboardFocused = false
+                    } else {
+                        manualKeyboardOpen = true
+                        keyboardFocused = true
+                    }
                 }
             },
             onFanOpen: { center, fingerPt in
@@ -1389,6 +1455,7 @@ struct StageWorkspaceView: View {
                         }
                     }
                     railButton(p: p, symbol: "menubar.rectangle", label: L10n.tr("应用菜单"), active: menuSheetOpen, disabled: !desktop.controlEnabled) {
+                        manualKeyboardOpen = false
                         keyboardFocused = false
                         desktop.requestStageMenuList()
                         menuSheetOpen = true
@@ -1410,6 +1477,7 @@ struct StageWorkspaceView: View {
                             sharedWorkspaceOpen: sharedWorkspaceOpen,
                             items: fileInputMenuItems,
                             onOpenSharedWorkspace: {
+                                manualKeyboardOpen = false
                                 keyboardFocused = false
                                 moreSheetOpen = false
                                 menuSheetOpen = false
@@ -1513,6 +1581,7 @@ struct StageWorkspaceView: View {
             Button {
                 OrbisHaptics.selectionChanged()
                 withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
+                    manualKeyboardOpen = false
                     keyboardFocused = false
                 }
             } label: {

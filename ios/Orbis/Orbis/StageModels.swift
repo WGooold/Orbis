@@ -274,12 +274,45 @@ struct StageEventMessage: Equatable, Sendable {
     let shownArea: RemoteDesktopStageRect?
     let focused: Bool?
     let caretNormRect: RemoteDesktopStageNormRect?
+    var secure: Bool? = nil
+    var tapTriggered: Bool? = nil
+    var tapHitEditable: Bool? = nil
     var privacyCoverActive: Bool? = nil
 }
 
 struct StageTextFocusState: Equatable, Sendable {
     let focused: Bool
     let caretNormRect: RemoteDesktopStageNormRect?
+    var secure: Bool = false
+}
+
+struct StageTapFocusSettlement: Equatable, Sendable {
+    let seq: Int
+    let focused: Bool
+    let tapHitEditable: Bool
+    let secure: Bool
+}
+
+enum StageTapKeyboardAction: Equatable, Sendable {
+    case none
+    case openAuto
+    case dismissAuto
+}
+
+func resolveStageTapKeyboardAction(
+    tapTriggered: Bool,
+    focused: Bool,
+    tapHitEditable: Bool,
+    manualKeyboardOpen: Bool
+) -> StageTapKeyboardAction {
+    guard tapTriggered else { return .none }
+    if tapHitEditable {
+        return .openAuto
+    }
+    if !focused && !manualKeyboardOpen {
+        return .dismissAuto
+    }
+    return .none
 }
 
 struct StageSwitchingTarget: Equatable, Sendable {
@@ -699,6 +732,9 @@ func parseHostDesktopStageEventMessage(_ raw: [String: Any]) -> StageEventMessag
         shownArea: (raw["shownArea"] as? [String: Any]).flatMap(parseRemoteDesktopStageRect),
         focused: raw["focused"] as? Bool,
         caretNormRect: (raw["caretNormRect"] as? [String: Any]).flatMap(parseRemoteDesktopStageNormRect),
+        secure: raw["secure"] as? Bool,
+        tapTriggered: raw["tapTriggered"] as? Bool,
+        tapHitEditable: raw["tapHitEditable"] as? Bool,
         privacyCoverActive: raw["privacyCoverActive"] as? Bool
     )
 }

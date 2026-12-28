@@ -167,6 +167,9 @@ struct StageEventPayload {
     std::optional<bool> wasFullScreen;
     std::optional<bool> focused;
     std::optional<StageNormRect> caretNormRect;
+    std::optional<bool> secure;
+    std::optional<bool> tapTriggered;
+    std::optional<bool> tapHitEditable;
     std::optional<bool> privacyCoverActive;
     std::vector<std::string> restoredWindowIds;
 };
@@ -346,6 +349,7 @@ public:
     void stopObserving();
     void sampleAndEmitCursorIfChanged();
     void scheduleDelayedCursorSample(UINT delayMs = 18);
+    void schedulePostTapTextFocusCheck(POINT clickPhysPt, bool cursorWasIBeam);
 
 private:
     StageObserverManagerWin() = default;

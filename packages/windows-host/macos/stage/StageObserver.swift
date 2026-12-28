@@ -56,10 +56,14 @@ final class StageObserver: @unchecked Sendable {
     private var lastTextFocusSignature: String = ""
     private var knownSameAppWindowIds: Set<CGWindowID> = []
     private var recentlyCreatedWindowTimestamps: [CGWindowID: UInt64] = [:]
+    private var cachedPtyCheckPid: pid_t = 0
+    private var cachedPtyCheckAtMs: UInt64 = 0
+    private var cachedPtyCheckResult: Bool = false
 
     private var layoutDebounceWork: DispatchWorkItem? = nil
     private var splitCollapseDebounceWork: DispatchWorkItem? = nil
     private var textDebounceWork: DispatchWorkItem? = nil
+    private var postTapFocusWork: DispatchWorkItem? = nil
     private var documentDebounceWork: DispatchWorkItem? = nil
     private var postInteractionOverhang65Work: DispatchWorkItem? = nil
     private var postInteractionOverhang220Work: DispatchWorkItem? = nil
@@ -119,6 +123,8 @@ final class StageObserver: @unchecked Sendable {
             self.splitCollapseDebounceWork = nil
             self.textDebounceWork?.cancel()
             self.textDebounceWork = nil
+            self.postTapFocusWork?.cancel()
+            self.postTapFocusWork = nil
             self.documentDebounceWork?.cancel()
             self.documentDebounceWork = nil
             self.postInteractionOverhang65Work?.cancel()
@@ -156,6 +162,9 @@ final class StageObserver: @unchecked Sendable {
         lastTextFocusSignature = ""
         knownSameAppWindowIds.removeAll()
         recentlyCreatedWindowTimestamps.removeAll()
+        cachedPtyCheckPid = 0
+        cachedPtyCheckAtMs = 0
+        cachedPtyCheckResult = false
         stateLock.unlock()
     }
 
@@ -1192,7 +1201,200 @@ final class StageObserver: @unchecked Sendable {
         return nil
     }
 
-    private func inspectAndEmitTextFocus() {
+    func schedulePostTapTextFocusCheck(clickGlobalPoint: CGPoint) {
+        observerQueue.async { [weak self] in
+            guard let self else { return }
+            self.postTapFocusWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.inspectAndEmitTextFocus(tapPoint: clickGlobalPoint)
+            }
+            self.postTapFocusWork = work
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(58), execute: work)
+        }
+    }
+
+    private static let nonTextInteractiveAxRoles: Set<String> = [
+        "AXButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXMenuItem",
+        "AXMenuBarItem",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXTabGroup",
+        "AXScrollBar",
+        "AXSlider",
+        "AXDisclosureTriangle",
+        "AXIncrementor",
+        "AXColorWell",
+    ]
+
+    private static let textControlAxRoles: Set<String> = [
+        "AXTextField",
+        "AXTextArea",
+        "AXComboBox",
+        "AXSearchField",
+    ]
+
+    private static let hitClimbStopAxRoles: Set<String> = [
+        "AXWindow",
+        "AXSheet",
+        "AXDialog",
+        "AXApplication",
+        "AXScrollArea",
+        "AXWebArea",
+        "AXSplitGroup",
+    ]
+
+    private func axIsAttributeSettable(_ element: AXUIElement, _ attribute: CFString) -> Bool {
+        var settable: DarwinBoolean = false
+        let err = AXUIElementIsAttributeSettable(element, attribute, &settable)
+        return err == .success && settable.boolValue
+    }
+
+    private func processHasControllingTtyDescendantCached(_ rootPid: pid_t) -> Bool {
+        guard rootPid > 0 else { return false }
+        let now = monotonicMillis()
+        stateLock.lock()
+        if cachedPtyCheckPid == rootPid && now >= cachedPtyCheckAtMs && (now - cachedPtyCheckAtMs) <= 1_500 {
+            let hit = cachedPtyCheckResult
+            stateLock.unlock()
+            return hit
+        }
+        stateLock.unlock()
+
+        let computed = Self.queryProcessHasControllingTtyDescendant(rootPid)
+        stateLock.lock()
+        cachedPtyCheckPid = rootPid
+        cachedPtyCheckAtMs = now
+        cachedPtyCheckResult = computed
+        stateLock.unlock()
+        return computed
+    }
+
+    private static func queryProcessHasControllingTtyDescendant(_ rootPid: pid_t) -> Bool {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size: Int = 0
+        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return false }
+        let count = size / MemoryLayout<kinfo_proc>.stride
+        guard count > 0 else { return false }
+        var procs = Array(repeating: kinfo_proc(), count: count)
+        var actualSize = size
+        guard sysctl(&mib, 4, &procs, &actualSize, nil, 0) == 0 else { return false }
+        let actualCount = actualSize / MemoryLayout<kinfo_proc>.stride
+
+        var childrenByParent: [pid_t: [Int]] = [:]
+        childrenByParent.reserveCapacity(actualCount / 2)
+        for i in 0..<actualCount {
+            let ppid = procs[i].kp_eproc.e_ppid
+            if ppid > 0 {
+                childrenByParent[ppid, default: []].append(i)
+            }
+        }
+        var queue: [pid_t] = [rootPid]
+        var visited: Set<pid_t> = [rootPid]
+        var idx = 0
+        while idx < queue.count && visited.count < 64 {
+            let cur = queue[idx]
+            idx += 1
+            for childIdx in (childrenByParent[cur] ?? []) {
+                let proc = procs[childIdx]
+                let childPid = proc.kp_proc.p_pid
+                let tdev = proc.kp_eproc.e_tdev
+                if tdev != -1 && tdev != 0 {
+                    return true
+                }
+                if childPid > 0 && visited.insert(childPid).inserted {
+                    queue.append(childPid)
+                }
+            }
+        }
+        return false
+    }
+
+    private func classifyEditableTextElement(_ elem: AXUIElement, pid: pid_t) -> (editable: Bool, secure: Bool) {
+        if isAxElementSecure(elem) {
+            return (true, true)
+        }
+        if let explicitEditable = axCopyBool(elem, "AXEditable") {
+            return (explicitEditable, false)
+        }
+        let role = stageAXRole(elem)
+        if Self.textControlAxRoles.contains(role) {
+            let writable = axIsAttributeSettable(elem, kAXValueAttribute as CFString) ||
+                axIsAttributeSettable(elem, kAXSelectedTextAttribute as CFString)
+            if writable {
+                return (true, false)
+            }
+            if role == "AXTextArea" && processHasControllingTtyDescendantCached(pid) {
+                return (true, false)
+            }
+        }
+        return (false, false)
+    }
+
+    private func isPointOnNonTextInteractiveControl(
+        appAx: AXUIElement,
+        point: CGPoint,
+        focusedTextElem: AXUIElement
+    ) -> Bool {
+        var hitRef: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(appAx, Float(point.x), Float(point.y), &hitRef)
+        guard err == .success, var cur = hitRef else { return false }
+
+        for _ in 0..<4 {
+            AXUIElementSetMessagingTimeout(cur, 0.03)
+            if CFEqual(cur, focusedTextElem) {
+                return false
+            }
+            let role = stageAXRole(cur)
+            if Self.textControlAxRoles.contains(role) || axCopyBool(cur, "AXEditable") == true {
+                return false
+            }
+            if Self.nonTextInteractiveAxRoles.contains(role) {
+                return true
+            }
+            if Self.hitClimbStopAxRoles.contains(role) {
+                break
+            }
+            guard let parent = stageAXElement(cur, kAXParentAttribute as String),
+                  !CFEqual(parent, cur) else {
+                break
+            }
+            cur = parent
+        }
+        return false
+    }
+
+    private func evaluateTapHitEditable(
+        appAx: AXUIElement,
+        point: CGPoint,
+        focusedTextElem: AXUIElement,
+        rawCaretRect: CGRect?
+    ) -> Bool {
+        // Step 1: Veto explicit non-text interactive controls (e.g. +, Send, Model buttons nested inside a composer).
+        if isPointOnNonTextInteractiveControl(appAx: appAx, point: point, focusedTextElem: focusedTextElem) {
+            return false
+        }
+        // Step 2: Normal-sized input box (> 8pt) -> direct bounds check with 8pt finger slop tolerance.
+        if let bounds = axCopyBounds(focusedTextElem),
+           bounds.width.isFinite,
+           bounds.height.isFinite,
+           bounds.width > 8.0,
+           bounds.height > 8.0 {
+            return bounds.insetBy(dx: -8.0, dy: -8.0).contains(point)
+        }
+        // Step 3: Hidden micro-proxy input (<= 8pt, e.g. Monaco / Canvas Docs 1x1 textarea) -> I-beam or caret proximity.
+        if let caret = rawCaretRect,
+           caret.width.isFinite,
+           caret.height.isFinite,
+           caret.insetBy(dx: -28.0, dy: -20.0).contains(point) {
+            return true
+        }
+        return StageCursor.shared.sampleLiveShapeSync() == "ibeam"
+    }
+
+    private func inspectAndEmitTextFocus(tapPoint: CGPoint? = nil) {
         guard AXIsProcessTrusted(),
               let target = StageRuntime.shared.currentTarget(),
               target.mode == "stage",
@@ -1202,49 +1404,64 @@ final class StageObserver: @unchecked Sendable {
 
         let appAx = stageAXApplication(pid)
         var focused = false
+        var secure = false
         var focusedTextElem: AXUIElement? = nil
+        var rawCaretRect: CGRect? = nil
         var caretNormRect: [String: Double]? = nil
 
         if let elem = stageAXElement(appAx, kAXFocusedUIElementAttribute as String) {
             AXUIElementSetMessagingTimeout(elem, 0.04)
-            if isAxElementSecure(elem) {
-                // Secure password field: report focused = true with element geometry only, NEVER read text!
+            let classified = classifyEditableTextElement(elem, pid: pid)
+            if classified.editable {
                 focused = true
+                secure = classified.secure
                 focusedTextElem = elem
-                if let bounds = axCopyBounds(elem),
-                   let norm = target.normalizeGlobalRect(bounds),
-                   (norm["height"] ?? 1000.0) <= Self.maxFallbackControlNormHeight {
-                    caretNormRect = norm
-                }
-            } else {
-                let role = stageAXRole(elem)
-                let isTextRole = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) ||
-                    (role == "AXWebArea" && axCopyBool(elem, "AXEditable") == true) ||
-                    (role == "AXGroup" && axCopyBool(elem, "AXEditable") == true)
-                if isTextRole {
-                    focused = true
-                    focusedTextElem = elem
-                    if let caretRect = axRangeBounds(elem),
-                       let norm = target.normalizeGlobalRect(caretRect) {
+                if secure {
+                    // Secure password field: report focused = true with element geometry only, NEVER read text!
+                    if let bounds = axCopyBounds(elem),
+                       let norm = target.normalizeGlobalRect(bounds),
+                       (norm["height"] ?? 1000.0) <= Self.maxFallbackControlNormHeight {
                         caretNormRect = norm
-                    } else if let bounds = axCopyBounds(elem),
-                              let norm = target.normalizeGlobalRect(bounds),
-                              (norm["height"] ?? 1000.0) <= Self.maxFallbackControlNormHeight {
+                    }
+                } else {
+                    if let caretRect = axRangeBounds(elem) {
+                        rawCaretRect = caretRect
+                        caretNormRect = target.normalizeGlobalRect(caretRect)
+                    }
+                    if caretNormRect == nil,
+                       let bounds = axCopyBounds(elem),
+                       let norm = target.normalizeGlobalRect(bounds),
+                       (norm["height"] ?? 1000.0) <= Self.maxFallbackControlNormHeight {
                         caretNormRect = norm
                     }
                 }
             }
         }
 
+        let isTapSettlement = (tapPoint != nil)
+        var tapHitEditable = false
+        if let clickPt = tapPoint, focused, let elem = focusedTextElem {
+            tapHitEditable = evaluateTapHitEditable(
+                appAx: appAx,
+                point: clickPt,
+                focusedTextElem: elem,
+                rawCaretRect: rawCaretRect
+            )
+        }
+
         stateLock.lock()
         axFocusedTextElement = focusedTextElem
         let sig: String
         if let r = caretNormRect {
-            sig = "\(focused):\(Int((r["x"] ?? 0) * 2)):\(Int((r["y"] ?? 0) * 2)):\(Int((r["width"] ?? 0) * 2)):\(Int((r["height"] ?? 0) * 2))"
+            let rx = Int((r["x"] ?? 0) * 2)
+            let ry = Int((r["y"] ?? 0) * 2)
+            let rw = Int((r["width"] ?? 0) * 2)
+            let rh = Int((r["height"] ?? 0) * 2)
+            sig = "\(focused):\(secure):\(rx):\(ry):\(rw):\(rh)"
         } else {
-            sig = "\(focused):none"
+            sig = "\(focused):\(secure):none"
         }
-        if sig == lastTextFocusSignature {
+        if !isTapSettlement && sig == lastTextFocusSignature {
             stateLock.unlock()
             return
         }
@@ -1256,6 +1473,13 @@ final class StageObserver: @unchecked Sendable {
             "eventKind": "text_focus",
             "focused": focused,
         ]
+        if secure || isTapSettlement {
+            payload["secure"] = secure
+        }
+        if isTapSettlement {
+            payload["tapTriggered"] = true
+            payload["tapHitEditable"] = tapHitEditable
+        }
         if let caretNormRect {
             payload["caretNormRect"] = caretNormRect
         }

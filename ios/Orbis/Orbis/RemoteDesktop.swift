@@ -6037,6 +6037,8 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var stageSwitchingOverlayVisible = false
     @Published private(set) var stageLayoutSettling = false
     @Published private(set) var stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+    @Published private(set) var stageTapFocusSettlement: StageTapFocusSettlement?
+    private var stageTapFocusSeq: Int = 0
     @Published private(set) var stageLastTapNormY: Double?
     @Published private(set) var stageNotice: String?
     @Published private(set) var stageTextResetToken: Int = 0
@@ -6892,6 +6894,7 @@ final class RemoteDesktopController: ObservableObject {
         lastStageLauncherRequestKey = nil
         latestStageActionRequestId = nil
         stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+        stageTapFocusSettlement = nil
         stageLastTapNormY = nil
         stageNotice = nil
         lastSentStageViewport = nil
@@ -8781,6 +8784,7 @@ final class RemoteDesktopController: ObservableObject {
             clearStageSwitchingState()
             clearStageLayoutSettling()
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+            stageTapFocusSettlement = nil
             stageLastTapNormY = nil
             lastSentStageViewport = nil
         }
@@ -8850,6 +8854,7 @@ final class RemoteDesktopController: ObservableObject {
         if mode == .desktop {
             clearStageLayoutSettling()
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+            stageTapFocusSettlement = nil
             desiredStagePrivacyCover = false
             stagePrivacyCover = false
             lastStageTargetWindowId = nil
@@ -8903,6 +8908,7 @@ final class RemoteDesktopController: ObservableObject {
         if stageLastTapNormY != clamped {
             stageLastTapNormY = clamped
         }
+        stageTextResetToken &+= 1
     }
 
     func showStageNotice(_ message: String) {
@@ -9054,6 +9060,7 @@ final class RemoteDesktopController: ObservableObject {
         stageSwitchingMinFrameCount = decodedFrameCount
         stageTextResetToken &+= 1
         stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+        stageTapFocusSettlement = nil
         // Opaque porcelain curtain covers unresized frames immediately; debounce icon badge by 220ms
         // so fast window hot-switches cut cleanly without a spinner flash.
         stageSwitchingOverlayDelayTask = Task { @MainActor [weak self] in
@@ -9574,6 +9581,7 @@ final class RemoteDesktopController: ObservableObject {
                         nativeTouch: prev?.nativeTouch
                     )
                     stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+                    stageTapFocusSettlement = nil
                     stageTextResetToken &+= 1
                     showStageNotice(L10n.tr("窗口已关闭"))
                     stageRequestedLauncherOpenToken &+= 1
@@ -9622,6 +9630,7 @@ final class RemoteDesktopController: ObservableObject {
                 nativeTouch: prev?.nativeTouch
             )
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
+            stageTapFocusSettlement = nil
             stageTextResetToken &+= 1
             confirmStageSwitchIfMatching(
                 windowId: event.windowId,
@@ -9655,10 +9664,22 @@ final class RemoteDesktopController: ObservableObject {
                 }
             }
         case .textFocus:
+            let nextFocused = event.focused ?? false
+            let nextSecure = nextFocused ? (event.secure ?? stageTextFocus.secure) : false
             stageTextFocus = StageTextFocusState(
-                focused: event.focused ?? false,
-                caretNormRect: event.caretNormRect
+                focused: nextFocused,
+                caretNormRect: event.caretNormRect,
+                secure: nextSecure
             )
+            if event.tapTriggered == true {
+                stageTapFocusSeq &+= 1
+                stageTapFocusSettlement = StageTapFocusSettlement(
+                    seq: stageTapFocusSeq,
+                    focused: nextFocused,
+                    tapHitEditable: event.tapHitEditable ?? false,
+                    secure: nextSecure
+                )
+            }
         case .privacyCoverChanged:
             let active = event.privacyCoverActive ?? false
             let wasActive = stagePrivacyCover
