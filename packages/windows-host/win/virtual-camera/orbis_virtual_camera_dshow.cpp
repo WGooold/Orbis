@@ -476,6 +476,13 @@ private:
     HANDLE shmHandle_ = nullptr;
     const void* shmPtr_ = nullptr;
     std::vector<uint8_t> localCopyBuf_;
+    std::vector<uint8_t> cachedOutBuf_;
+    uint64_t cachedSeq_ = UINT64_MAX;
+    bool cachedWasLive_ = false;
+    int cachedOutW_ = 0;
+    int cachedOutH_ = 0;
+    bool cachedOutYuy2_ = true;
+    bool cachedOutBottomUp_ = true;
 };
 
 // ── Filter (IBaseFilter + IAMFilterMiscFlags) ────────────────────────────────
@@ -1057,6 +1064,7 @@ void OrbisCamPin::WorkerLoop() {
 
             bool hasLive = false;
             int srcW = 0, srcH = 0, srcStride = 0;
+            uint64_t liveSeq = 0;
             if (shmPtr_) {
                 OrbisCamShmHeaderWin hdr{};
                 std::memcpy(&hdr, shmPtr_, sizeof(hdr));
@@ -1068,24 +1076,57 @@ void OrbisCamPin::WorkerLoop() {
                     hdr.strideBytes >= hdr.width * 4u &&
                     hdr.activeSlot <= 1u &&
                     (nowMs >= hdr.lastWriteMs ? (nowMs - hdr.lastWriteMs) < 3500 : true)) {
-                    const size_t copyBytes = static_cast<size_t>(hdr.strideBytes) * hdr.height;
-                    if (copyBytes <= kCamSlotBytes) {
-                        localCopyBuf_.resize(copyBytes);
-                        const auto* slotPtr = static_cast<const uint8_t*>(shmPtr_) +
-                                              kCamHeaderBytes +
-                                              static_cast<size_t>(hdr.activeSlot) * kCamSlotBytes;
-                        std::memcpy(localCopyBuf_.data(), slotPtr, copyBytes);
-                        srcW = static_cast<int>(hdr.width);
-                        srcH = static_cast<int>(hdr.height);
-                        srcStride = static_cast<int>(hdr.strideBytes);
-                        hasLive = true;
+                    liveSeq = hdr.seq;
+                    hasLive = true;
+                    const bool needReconvert = (cachedOutBuf_.size() != static_cast<size_t>(outBytes)) ||
+                                               !cachedWasLive_ ||
+                                               (cachedSeq_ != liveSeq) ||
+                                               (cachedOutW_ != dstW) || (cachedOutH_ != dstH) ||
+                                               (cachedOutYuy2_ != isYuy2) || (cachedOutBottomUp_ != bottomUp);
+                    if (needReconvert) {
+                        const size_t copyBytes = static_cast<size_t>(hdr.strideBytes) * hdr.height;
+                        if (copyBytes <= kCamSlotBytes) {
+                            localCopyBuf_.resize(copyBytes);
+                            const auto* slotPtr = static_cast<const uint8_t*>(shmPtr_) +
+                                                  kCamHeaderBytes +
+                                                  static_cast<size_t>(hdr.activeSlot) * kCamSlotBytes;
+                            std::memcpy(localCopyBuf_.data(), slotPtr, copyBytes);
+                            srcW = static_cast<int>(hdr.width);
+                            srcH = static_cast<int>(hdr.height);
+                            srcStride = static_cast<int>(hdr.strideBytes);
+                            cachedOutBuf_.resize(static_cast<size_t>(outBytes));
+                            RenderFrameToOutput(localCopyBuf_.data(), srcW, srcH, srcStride, true,
+                                                cachedOutBuf_.data(), dstW, dstH, isYuy2, bottomUp);
+                            cachedSeq_ = liveSeq;
+                            cachedWasLive_ = true;
+                            cachedOutW_ = dstW;
+                            cachedOutH_ = dstH;
+                            cachedOutYuy2_ = isYuy2;
+                            cachedOutBottomUp_ = bottomUp;
+                        }
                     }
                 }
             }
 
-            RenderFrameToOutput(hasLive ? localCopyBuf_.data() : nullptr,
-                                srcW, srcH, srcStride, hasLive,
-                                dstBuf, dstW, dstH, isYuy2, bottomUp);
+            if (!hasLive) {
+                const bool needStandby = (cachedOutBuf_.size() != static_cast<size_t>(outBytes)) ||
+                                         cachedWasLive_ ||
+                                         (cachedOutW_ != dstW) || (cachedOutH_ != dstH) ||
+                                         (cachedOutYuy2_ != isYuy2) || (cachedOutBottomUp_ != bottomUp);
+                if (needStandby) {
+                    cachedOutBuf_.resize(static_cast<size_t>(outBytes));
+                    RenderFrameToOutput(nullptr, 0, 0, 0, false,
+                                        cachedOutBuf_.data(), dstW, dstH, isYuy2, bottomUp);
+                    cachedSeq_ = UINT64_MAX;
+                    cachedWasLive_ = false;
+                    cachedOutW_ = dstW;
+                    cachedOutH_ = dstH;
+                    cachedOutYuy2_ = isYuy2;
+                    cachedOutBottomUp_ = bottomUp;
+                }
+            }
+
+            std::memcpy(dstBuf, cachedOutBuf_.data(), static_cast<size_t>(outBytes));
 
             REFERENCE_TIME rtStart = static_cast<REFERENCE_TIME>(frameIndex) * frameDur;
             REFERENCE_TIME rtEnd = rtStart + frameDur;

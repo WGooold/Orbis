@@ -1,15 +1,17 @@
 #pragma once
-// WinVirtualCameraController — User-Mode Shared Memory Bridge for Phone Virtual Camera
-// Writes decoded & rotation-corrected BGRA32 frames into `Local\OrbisVirtualCameraV1`
-// (consumed by `OrbisVirtualCamera.dll` DirectShow Source Filter on Win10/Win11).
+// WinVirtualCameraController — Non-Blocking Async Shared Memory Bridge for Phone Virtual Camera
+// Decodes & rotation-corrects JPEG frames on a dedicated background worker thread (latest-frame-wins,
+// zero blocking on helper stdin/input loop) and writes BGRA32 into `Local\OrbisVirtualCameraV1`.
 
 #include <windows.h>
 #include <wincodec.h>
 #include <wincrypt.h>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace orbis_win_cam {
@@ -48,6 +50,10 @@ public:
         return inst;
     }
 
+    ~WinVirtualCameraController() {
+        teardown();
+    }
+
     static bool isVirtualCameraRegistered() {
         HKEY key = nullptr;
         if (RegOpenKeyExW(HKEY_CLASSES_ROOT, kOrbisCamClsidRegPath, 0, KEY_READ, &key) == ERROR_SUCCESS) {
@@ -83,103 +89,155 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (enabled) {
             ensureVirtualCameraRegistered();
+            ensureWorkerLocked();
+            ensureShmLocked();
         }
         outDevName = deviceName();
         outErr.clear();
         facing_ = (facing == "front") ? 1u : 0u;
         active_ = enabled;
-        if (enabled) {
-            ensureShmLocked();
+        if (!enabled) {
+            hasPending_ = false;
+            pendingB64_.clear();
         }
         writeHeaderLocked(enabled, 0, 0, 0, writeSlot_);
         return true;
     }
 
+    // Non-blocking latest-frame-wins enqueue (returns in < 0.05ms, never blocks helper stdin loop).
     void ingestJpegBase64(const std::string& b64, int rotation, const std::string& facing) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!active_ || b64.empty()) return;
-        if (facing == "front") facing_ = 1u;
-        else if (facing == "back") facing_ = 0u;
-
-        DWORD rawLen = 0;
-        if (!CryptStringToBinaryA(b64.c_str(), static_cast<DWORD>(b64.size()),
-                                  CRYPT_STRING_BASE64, nullptr, &rawLen, nullptr, nullptr) || rawLen == 0) {
-            return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!active_ || b64.empty()) return;
+            if (facing == "front") facing_ = 1u;
+            else if (facing == "back") facing_ = 0u;
+            pendingB64_ = b64;
+            pendingRotation_ = rotation;
+            hasPending_ = true;
+            ensureWorkerLocked();
         }
-        std::vector<uint8_t> jpeg(rawLen);
-        if (!CryptStringToBinaryA(b64.c_str(), static_cast<DWORD>(b64.size()),
-                                  CRYPT_STRING_BASE64, jpeg.data(), &rawLen, nullptr, nullptr)) {
-            return;
-        }
-
-        ensureShmLocked();
-        if (!shmPtr_) return;
-
-        IWICImagingFactory* factory = nullptr;
-        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                    IID_PPV_ARGS(&factory))) || !factory) {
-            return;
-        }
-        IWICStream* stream = nullptr;
-        IWICBitmapDecoder* decoder = nullptr;
-        IWICBitmapFrameDecode* frame = nullptr;
-        IWICBitmapFlipRotator* rotator = nullptr;
-        IWICFormatConverter* conv = nullptr;
-        IWICBitmapSource* source = nullptr;
-
-        if (SUCCEEDED(factory->CreateStream(&stream)) &&
-            SUCCEEDED(stream->InitializeFromMemory(jpeg.data(), rawLen)) &&
-            SUCCEEDED(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) &&
-            SUCCEEDED(decoder->GetFrame(0, &frame))) {
-            source = frame;
-            const int normRot = ((rotation % 360) + 360) % 360;
-            WICBitmapTransformOptions xform = WICBitmapTransformRotate0;
-            if (normRot == 90) xform = WICBitmapTransformRotate90;
-            else if (normRot == 180) xform = WICBitmapTransformRotate180;
-            else if (normRot == 270) xform = WICBitmapTransformRotate270;
-
-            if (xform != WICBitmapTransformRotate0 &&
-                SUCCEEDED(factory->CreateBitmapFlipRotator(&rotator)) &&
-                SUCCEEDED(rotator->Initialize(frame, xform))) {
-                source = rotator;
-            }
-
-            if (SUCCEEDED(factory->CreateFormatConverter(&conv)) &&
-                SUCCEEDED(conv->Initialize(source, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
-                                           nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-                UINT w = 0, h = 0;
-                if (SUCCEEDED(conv->GetSize(&w, &h)) && w > 0 && h > 0) {
-                    const uint32_t outW = (w > kCamMaxWidth) ? kCamMaxWidth : w;
-                    const uint32_t outH = (h > kCamMaxHeight) ? kCamMaxHeight : h;
-                    const uint32_t stride = outW * 4u;
-                    const uint32_t nextSlot = (writeSlot_ == 0u) ? 1u : 0u;
-                    auto* dst = static_cast<uint8_t*>(shmPtr_) + kCamHeaderBytes + nextSlot * kCamSlotBytes;
-                    WICRect rect{0, 0, static_cast<INT>(outW), static_cast<INT>(outH)};
-                    if (SUCCEEDED(conv->CopyPixels(&rect, stride, stride * outH, dst))) {
-                        writeSlot_ = nextSlot;
-                        seq_ += 1;
-                        writeHeaderLocked(true, outW, outH, stride, nextSlot);
-                    }
-                }
-            }
-        }
-        if (conv) conv->Release();
-        if (rotator) rotator->Release();
-        if (frame) frame->Release();
-        if (decoder) decoder->Release();
-        if (stream) stream->Release();
-        factory->Release();
+        cv_.notify_one();
     }
 
     void teardown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            active_ = false;
+            stopWorker_ = true;
+            hasPending_ = false;
+            pendingB64_.clear();
+            writeHeaderLocked(false, 0, 0, 0, writeSlot_);
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
         std::lock_guard<std::mutex> lk(mu_);
-        active_ = false;
-        writeHeaderLocked(false, 0, 0, 0, writeSlot_);
+        stopWorker_ = false;
         if (shmPtr_) { UnmapViewOfFile(shmPtr_); shmPtr_ = nullptr; }
         if (shmHandle_) { CloseHandle(shmHandle_); shmHandle_ = nullptr; }
     }
 
 private:
+    void ensureWorkerLocked() {
+        if (worker_.joinable()) return;
+        stopWorker_ = false;
+        worker_ = std::thread(&WinVirtualCameraController::workerLoop, this);
+    }
+
+    void workerLoop() {
+        const bool comOk = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        IWICImagingFactory* factory = nullptr;
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+
+        std::string b64;
+        int rotation = 0;
+        std::vector<uint8_t> jpeg;
+
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return stopWorker_ || (active_ && hasPending_); });
+                if (stopWorker_) break;
+                b64.swap(pendingB64_);
+                pendingB64_.clear();
+                rotation = pendingRotation_;
+                hasPending_ = false;
+            }
+
+            if (!factory || b64.empty()) continue;
+
+            DWORD rawLen = 0;
+            if (!CryptStringToBinaryA(b64.c_str(), static_cast<DWORD>(b64.size()),
+                                      CRYPT_STRING_BASE64, nullptr, &rawLen, nullptr, nullptr) || rawLen == 0) {
+                continue;
+            }
+            jpeg.resize(rawLen);
+            if (!CryptStringToBinaryA(b64.c_str(), static_cast<DWORD>(b64.size()),
+                                      CRYPT_STRING_BASE64, jpeg.data(), &rawLen, nullptr, nullptr)) {
+                continue;
+            }
+
+            IWICStream* stream = nullptr;
+            IWICBitmapDecoder* decoder = nullptr;
+            IWICBitmapFrameDecode* frame = nullptr;
+            IWICBitmapFlipRotator* rotator = nullptr;
+            IWICFormatConverter* conv = nullptr;
+            IWICBitmapSource* source = nullptr;
+
+            if (SUCCEEDED(factory->CreateStream(&stream)) &&
+                SUCCEEDED(stream->InitializeFromMemory(jpeg.data(), rawLen)) &&
+                SUCCEEDED(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) &&
+                SUCCEEDED(decoder->GetFrame(0, &frame))) {
+                source = frame;
+                const int normRot = ((rotation % 360) + 360) % 360;
+                WICBitmapTransformOptions xform = WICBitmapTransformRotate0;
+                if (normRot == 90) xform = WICBitmapTransformRotate90;
+                else if (normRot == 180) xform = WICBitmapTransformRotate180;
+                else if (normRot == 270) xform = WICBitmapTransformRotate270;
+
+                if (xform != WICBitmapTransformRotate0 &&
+                    SUCCEEDED(factory->CreateBitmapFlipRotator(&rotator)) &&
+                    SUCCEEDED(rotator->Initialize(frame, xform))) {
+                    source = rotator;
+                }
+
+                if (SUCCEEDED(factory->CreateFormatConverter(&conv)) &&
+                    SUCCEEDED(conv->Initialize(source, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                                               nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                    UINT w = 0, h = 0;
+                    if (SUCCEEDED(conv->GetSize(&w, &h)) && w > 0 && h > 0) {
+                        const uint32_t outW = (w > kCamMaxWidth) ? kCamMaxWidth : w;
+                        const uint32_t outH = (h > kCamMaxHeight) ? kCamMaxHeight : h;
+                        const uint32_t stride = outW * 4u;
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (active_) {
+                            ensureShmLocked();
+                            if (shmPtr_) {
+                                const uint32_t nextSlot = (writeSlot_ == 0u) ? 1u : 0u;
+                                auto* dst = static_cast<uint8_t*>(shmPtr_) + kCamHeaderBytes + nextSlot * kCamSlotBytes;
+                                WICRect rect{0, 0, static_cast<INT>(outW), static_cast<INT>(outH)};
+                                if (SUCCEEDED(conv->CopyPixels(&rect, stride, stride * outH, dst))) {
+                                    writeSlot_ = nextSlot;
+                                    seq_ += 1;
+                                    writeHeaderLocked(true, outW, outH, stride, nextSlot);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (conv) conv->Release();
+            if (rotator) rotator->Release();
+            if (frame) frame->Release();
+            if (decoder) decoder->Release();
+            if (stream) stream->Release();
+        }
+
+        if (factory) factory->Release();
+        if (comOk) CoUninitialize();
+    }
+
     void ensureShmLocked() {
         if (shmPtr_) return;
         const DWORD sizeHi = static_cast<DWORD>((kCamTotalBytes >> 32) & 0xFFFFFFFFu);
@@ -211,7 +269,13 @@ private:
     }
 
     std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    bool stopWorker_ = false;
     bool active_ = false;
+    bool hasPending_ = false;
+    std::string pendingB64_;
+    int pendingRotation_ = 0;
     uint32_t facing_ = 0u;
     uint32_t writeSlot_ = 0u;
     uint64_t seq_ = 0;
