@@ -32,6 +32,7 @@ export const REMOTE_DESKTOP_UDP_KIND_CONTROL = 6 as const;
 export const REMOTE_DESKTOP_UDP_KIND_CONTROL_ACK = 7 as const;
 export const REMOTE_DESKTOP_UDP_KIND_KCP = 8 as const;
 export const REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO = 9 as const;
+export const REMOTE_DESKTOP_UDP_KIND_CAMERA_VIDEO = 10 as const;
 export const REMOTE_DESKTOP_UDP_CONTROL_FLAG_REQUIRES_ACK = 0x01 as const;
 export const REMOTE_DESKTOP_UDP_NACK_FLAG_WIDE_INDEX = 0x01 as const;
 
@@ -1740,6 +1741,8 @@ export interface RemoteDesktopUdpTransportOptions {
   onKcpPacket?: (compoundKcp: Buffer, peer: RemoteDesktopUdpPeerEndpoint) => void;
   /** Invoked when an authenticated `"ORBU"` `kind=9` uplink microphone `"ORBA"` audio packet arrives from the peer. */
   onMicAudioPacket?: (rawOrbaPacket: Buffer) => void;
+  /** Invoked when an authenticated `"ORBU"` `kind=10` uplink camera `"ORBC"` video frame finishes reassembly. */
+  onCameraPacket?: (rawOrbcPacket: Buffer) => void;
   /** Invoked when UDP liveness expires (4s with no valid ping or UDP frame ACK) or socket errors. */
   onFallback?: (reason: "liveness_timeout" | "socket_error") => void;
   /** Optional low-level outbound datagram router hook used by the packet-level Campus/ISP NAT Matrix Lab. */
@@ -1959,6 +1962,10 @@ export class RemoteDesktopUdpTransport {
   #firstUdpFrameSeq: number | null = null;
   #lastUdpAckedSeq = -1;
   readonly #penalizedPeers = new Map<string, { untilMs: number; strikes: number }>();
+  readonly #cameraAssemblies = new Map<
+    number,
+    { chunkCount: number; received: number; chunks: Array<Buffer | undefined>; createdAt: number }
+  >();
   #watchdogTimer: ReturnType<typeof setInterval> | undefined;
 
   private constructor(options: RemoteDesktopUdpTransportOptions) {
@@ -3024,6 +3031,7 @@ export class RemoteDesktopUdpTransport {
     this.#chunkCache.clear();
     this.#unackedUdpFrames.clear();
     this.#pendingStunTx.clear();
+    this.#cameraAssemblies.clear();
     for (const wake of this.#stunWaiters.splice(0)) wake();
     if (this.#watchdogTimer !== undefined) {
       clearInterval(this.#watchdogTimer);
@@ -3785,7 +3793,8 @@ export class RemoteDesktopUdpTransport {
       kind !== REMOTE_DESKTOP_UDP_KIND_NACK &&
       kind !== REMOTE_DESKTOP_UDP_KIND_CONTROL &&
       kind !== REMOTE_DESKTOP_UDP_KIND_KCP &&
-      kind !== REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO
+      kind !== REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO &&
+      kind !== REMOTE_DESKTOP_UDP_KIND_CAMERA_VIDEO
     ) {
       return;
     }
@@ -3793,7 +3802,8 @@ export class RemoteDesktopUdpTransport {
       (kind === REMOTE_DESKTOP_UDP_KIND_PING ||
         kind === REMOTE_DESKTOP_UDP_KIND_PONG ||
         kind === REMOTE_DESKTOP_UDP_KIND_KCP ||
-        kind === REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO) &&
+        kind === REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO ||
+        kind === REMOTE_DESKTOP_UDP_KIND_CAMERA_VIDEO) &&
       (msg[5] !== 0 || msg[6] !== 0 || msg[7] !== 0)
     ) {
       return;
@@ -3899,6 +3909,73 @@ export class RemoteDesktopUdpTransport {
         }
       }
       this.#options.onMicAudioPacket?.(orbaPayload);
+      return;
+    }
+
+    if (kind === REMOTE_DESKTOP_UDP_KIND_CAMERA_VIDEO) {
+      // Plaintext layout: [0..1] frameId (u16BE), [2..3] chunkIndex (u16BE), [4..5] chunkCount (u16BE), [6..] slice.
+      if (plaintext.length <= 6) return;
+      const frameId = plaintext.readUInt16BE(0);
+      const chunkIndex = plaintext.readUInt16BE(2);
+      const chunkCount = plaintext.readUInt16BE(4);
+      if (chunkCount < 1 || chunkCount > 256 || chunkIndex >= chunkCount) return;
+
+      const nowCam = this.#now();
+      const wasActive = this.#active;
+      const cleanAddr = rinfo.address.toLowerCase().startsWith("::ffff:")
+        ? rinfo.address.slice(7)
+        : rinfo.address;
+      const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
+      if (!this.#isPeerPenalized(cleanAddr, nowCam)) {
+        const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
+        this.#peer = { address: cleanAddr, port: rinfo.port, family };
+        if (rxSocket) this.#activePeerSocket = rxSocket;
+        this.#lastVerifiedAt = nowCam;
+        if (!wasActive || peerChanged) {
+          this.#lastMediaProgressAt = nowCam;
+        }
+        this.#active = true;
+        this.#clearPunchBurstTimers();
+        if (!wasActive || peerChanged) {
+          this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
+        }
+      }
+
+      const slice = plaintext.subarray(6);
+      if (chunkCount === 1) {
+        this.#options.onCameraPacket?.(Buffer.from(slice));
+        return;
+      }
+
+      // Prune stale incomplete frames (> 350ms) and cap active assemblies at 8.
+      for (const [id, entry] of this.#cameraAssemblies) {
+        if (nowCam - entry.createdAt > 350) {
+          this.#cameraAssemblies.delete(id);
+        }
+      }
+      let entry = this.#cameraAssemblies.get(frameId);
+      if (!entry || entry.chunkCount !== chunkCount) {
+        if (this.#cameraAssemblies.size >= 8) {
+          const oldestKey = this.#cameraAssemblies.keys().next().value;
+          if (oldestKey !== undefined) this.#cameraAssemblies.delete(oldestKey);
+        }
+        entry = {
+          chunkCount,
+          received: 0,
+          chunks: new Array<Buffer | undefined>(chunkCount),
+          createdAt: nowCam,
+        };
+        this.#cameraAssemblies.set(frameId, entry);
+      }
+      if (!entry.chunks[chunkIndex]) {
+        entry.chunks[chunkIndex] = Buffer.from(slice);
+        entry.received += 1;
+      }
+      if (entry.received === entry.chunkCount) {
+        this.#cameraAssemblies.delete(frameId);
+        const assembled = Buffer.concat(entry.chunks as Buffer[]);
+        this.#options.onCameraPacket?.(assembled);
+      }
       return;
     }
 

@@ -46,6 +46,9 @@ import {
   encodeDesktopHelperPacket,
   resolveDesktopHelperExecutable,
   type DesktopHelperCallbacks,
+  type DesktopHelperCameraConfigureParams,
+  type DesktopHelperCameraConfigureResult,
+  type DesktopHelperCameraFrameParams,
   type DesktopHelperClipboardParams,
   type DesktopHelperClipboardResult,
   type DesktopHelperDriver,
@@ -132,6 +135,9 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
   virtualMicDeviceName: string | undefined = undefined;
   micConfigurations: DesktopHelperMicConfigureParams[] = [];
   receivedMicPackets: Uint8Array[] = [];
+  virtualCameraDeviceName: string | undefined = undefined;
+  cameraConfigurations: DesktopHelperCameraConfigureParams[] = [];
+  receivedCameraFrames: DesktopHelperCameraFrameParams[] = [];
   notificationConfigurations: DesktopHelperNotificationsConfigureParams[] = [];
   stopStreamCalls = 0;
   stopCalls = 0;
@@ -149,6 +155,7 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
       supportedCodecs: ["h264", "jpeg"],
       ...(this.micCapabilities.length > 0 ? { capabilities: [...this.micCapabilities] } : {}),
       ...(this.virtualMicDeviceName ? { virtualMicDeviceName: this.virtualMicDeviceName } : {}),
+      ...(this.virtualCameraDeviceName ? { virtualCameraDeviceName: this.virtualCameraDeviceName } : {}),
     };
   }
 
@@ -163,6 +170,20 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
 
   sendMicAudioFast(rawOrbaPacket: Uint8Array): boolean {
     this.receivedMicPackets.push(Uint8Array.from(rawOrbaPacket));
+    return true;
+  }
+
+  async configureCamera(params: DesktopHelperCameraConfigureParams): Promise<DesktopHelperCameraConfigureResult> {
+    this.cameraConfigurations.push(params);
+    return {
+      ok: true,
+      active: params.enabled,
+      ...(this.virtualCameraDeviceName ? { deviceName: this.virtualCameraDeviceName } : {}),
+    };
+  }
+
+  sendCameraFrameFast(params: DesktopHelperCameraFrameParams): boolean {
+    this.receivedCameraFrames.push({ ...params });
     return true;
   }
 
@@ -3810,5 +3831,193 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       data: Uint8Array.from([0, 0, 0, 1, 0x67, 0x64]),
     });
     await vi.waitFor(() => expect(relayBinaries.length).toBeGreaterThan(binariesBeforePostNegotiate));
+  });
+
+  it("manages phone virtual camera lifecycle, front/back switching, JPEG frame forwarding, and view-only/disconnect teardown", async () => {
+    const helper = new MockDesktopHelperDriver();
+    helper.micCapabilities = ["virtual_camera"];
+    helper.virtualCameraDeviceName = "Orbis Camera";
+    const sent: Array<{ deviceId: string; message: RelayToDeviceMessage }> = [];
+    const manager = new RemoteDesktopManager({
+      helper,
+      udpOptions: false,
+      sendMessage: (deviceId, message) => sent.push({ deviceId, message }),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: () => true,
+    });
+
+    try {
+      const sessionId = "orbis-desktop:virtual-camera-1";
+      await manager.handleDeviceMessage("phone-cam", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "cam-start-1",
+        sessionId,
+        quality: "auto",
+        controlEnabled: true,
+        cameraEnabled: true,
+        cameraFacing: "back",
+      });
+
+      const startState = sent.find(
+        (e) => e.message.type === "host.desktop.state" && e.message.requestId === "cam-start-1",
+      )?.message;
+      expect(startState).toMatchObject({
+        type: "host.desktop.state",
+        cameraSupported: true,
+        cameraEnabled: true,
+        cameraFacing: "back",
+        cameraDeviceName: "Orbis Camera",
+      });
+      expect(helper.cameraConfigurations.at(-1)).toEqual({ enabled: true, facing: "back" });
+
+      // Forward a JPEG frame to the native helper
+      await manager.handleDeviceMessage("phone-cam", {
+        type: "host.desktop.camera.frame",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId,
+        dataBase64: Buffer.from("fake-jpeg-frame").toString("base64"),
+        width: 1280,
+        height: 720,
+        rotation: 90,
+        facing: "back",
+        seq: 1,
+      });
+      expect(helper.receivedCameraFrames).toHaveLength(1);
+      expect(helper.receivedCameraFrames[0]).toMatchObject({
+        width: 1280,
+        height: 720,
+        rotation: 90,
+        facing: "back",
+        seq: 1,
+      });
+
+      // Switch facing to front
+      await manager.handleDeviceMessage("phone-cam", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "cam-flip-1",
+        sessionId,
+        cameraFacing: "front",
+      });
+      expect(helper.cameraConfigurations.at(-1)).toEqual({ enabled: true, facing: "front" });
+
+      // Switching to view-only automatically disables virtual camera and drops frames
+      await manager.handleDeviceMessage("phone-cam", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "cam-view-only",
+        sessionId,
+        controlEnabled: false,
+      });
+      expect(helper.cameraConfigurations.at(-1)).toMatchObject({ enabled: false });
+
+      await manager.handleDeviceMessage("phone-cam", {
+        type: "host.desktop.camera.frame",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId,
+        dataBase64: Buffer.from("dropped-frame").toString("base64"),
+        width: 1280,
+        height: 720,
+        seq: 2,
+      });
+      expect(helper.receivedCameraFrames).toHaveLength(1);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it("auto-syncs new computer clipboard text to the phone when clipboardSyncEnabled is on, skips initial seed & phone writes, and stops when toggled off", async () => {
+    const helper = new MockDesktopHelperDriver();
+    helper.clipboardText = "stale-preexisting-text";
+    const sent: Array<{ deviceId: string; message: RelayToDeviceMessage }> = [];
+    const manager = new RemoteDesktopManager({
+      helper,
+      udpOptions: false,
+      sendMessage: (deviceId, message) => sent.push({ deviceId, message }),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: () => true,
+    });
+
+    try {
+      const sessionId = "orbis-desktop:clip-auto-sync-1";
+      await manager.handleDeviceMessage("phone-clip", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "clip-sync-start",
+        sessionId,
+        quality: "auto",
+        controlEnabled: true,
+        clipboardSyncEnabled: true,
+      });
+
+      const startState = sent.find(
+        (e) => e.message.type === "host.desktop.state" && e.message.requestId === "clip-sync-start",
+      )?.message;
+      expect(startState).toMatchObject({
+        type: "host.desktop.state",
+        clipboardSyncEnabled: true,
+      });
+
+      // Wait briefly for initial seed poll; stale pre-existing clipboard must NOT be pushed.
+      await new Promise((r) => setTimeout(r, 80));
+      expect(sent.filter((e) => e.message.type === "host.desktop.clipboard.result")).toHaveLength(0);
+
+      // User copies new text on the computer -> pushed automatically with autoSync: true!
+      helper.clipboardText = "copied-from-mac-123";
+      await vi.waitFor(
+        () => {
+          expect(
+            sent.some(
+              (e) =>
+                e.message.type === "host.desktop.clipboard.result" &&
+                e.message.autoSync === true &&
+                e.message.text === "copied-from-mac-123",
+            ),
+          ).toBe(true);
+        },
+        { timeout: 2_000 },
+      );
+
+      // Phone writes to computer clipboard -> must NOT echo back as autoSync!
+      const autoCountBeforeWrite = sent.filter(
+        (e) => e.message.type === "host.desktop.clipboard.result" && e.message.autoSync === true,
+      ).length;
+      await manager.handleDeviceMessage("phone-clip", {
+        type: "host.desktop.clipboard",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "clip-write-1",
+        sessionId,
+        action: "write",
+        text: "written-by-phone",
+      });
+      await new Promise((r) => setTimeout(r, 1_000));
+      const autoCountAfterWrite = sent.filter(
+        (e) => e.message.type === "host.desktop.clipboard.result" && e.message.autoSync === true,
+      ).length;
+      expect(autoCountAfterWrite).toBe(autoCountBeforeWrite);
+
+      // Turn off clipboardSyncEnabled -> subsequent computer copies are NOT pushed
+      await manager.handleDeviceMessage("phone-clip", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "clip-sync-off",
+        sessionId,
+        clipboardSyncEnabled: false,
+      });
+      helper.clipboardText = "copied-while-paused";
+      await new Promise((r) => setTimeout(r, 1_000));
+      expect(
+        sent.some(
+          (e) =>
+            e.message.type === "host.desktop.clipboard.result" &&
+            e.message.text === "copied-while-paused",
+        ),
+      ).toBe(false);
+    } finally {
+      await manager.close();
+    }
   });
 });

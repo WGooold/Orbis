@@ -183,6 +183,8 @@ private struct RemoteDesktopSessionContent: View {
     @State private var hudRailDimmed: Bool = false
     @State private var photoPickerOpen = false
     @State private var cameraPickerOpen = false
+    @State private var barcodeScannerOpen = false
+    @State private var signaturePadOpen = false
     @State private var pickedPhotoItems: [PhotosPickerItem] = []
     @State private var fileImporterOpen = false
     @State private var pendingFilePasteMode = "auto"
@@ -333,6 +335,15 @@ private struct RemoteDesktopSessionContent: View {
                     supportsSharedWorkspace: supportsSharedWorkspace,
                     sharedWorkspaceOpen: sharedWorkspaceState.isOpen,
                     onOpenSharedWorkspace: { sharedWorkspaceState.openHalf() },
+                    onOpenBarcodeScanner: {
+                        if desktop.cameraEnabled {
+                            desktop.setCameraEnabled(false)
+                        }
+                        barcodeScannerOpen = true
+                    },
+                    onOpenSignaturePad: {
+                        signaturePadOpen = true
+                    },
                     voiceActive: voiceController.isActive,
                     voiceLiveText: voiceController.liveDisplayText,
                     voiceHoldCancelArmed: voiceController.isActive && voiceController.holdIntent == .cancel,
@@ -459,6 +470,29 @@ private struct RemoteDesktopSessionContent: View {
                 }
             )
             .ignoresSafeArea()
+        }
+        .sheet(isPresented: $barcodeScannerOpen) {
+            PhoneBarcodeScannerSheet(
+                onTypeToCursor: { scanned in
+                    desktop.sendText(scanned)
+                    showTransientToast(L10n.tr("已输入扫码结果到电脑"))
+                },
+                onCopyToComputerClipboard: { scanned in
+                    _ = desktop.writeHostClipboard(scanned)
+                    showTransientToast(L10n.tr("已写入电脑剪贴板"))
+                },
+                onDismiss: { barcodeScannerOpen = false }
+            )
+            .presentationDetents([.large])
+        }
+        .sheet(isPresented: $signaturePadOpen) {
+            PhoneSignaturePadSheet(
+                onSendSignaturePng: { pngData in
+                    handleCapturedSignaturePng(pngData)
+                },
+                onDismiss: { signaturePadOpen = false }
+            )
+            .presentationDetents([.medium, .large])
         }
         .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)|\(isStageForegroundVisible)") {
             guard !previewMode else { return }
@@ -2211,6 +2245,35 @@ private struct RemoteDesktopSessionContent: View {
             } catch {
                 await MainActor.run {
                     showTransientToast(L10n.tr("无法读取所选照片"))
+                }
+            }
+        }
+    }
+
+    private func handleCapturedSignaturePng(_ data: Data) {
+        Task.detached(priority: .userInitiated) {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("orbis-rd-signature-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let filename = "signature_\(Int(Date().timeIntervalSince1970 * 1000)).png"
+                let dst = dir.appendingPathComponent(filename)
+                try data.write(to: dst, options: .atomic)
+                let staged = RemoteDesktopStagedInputFile(
+                    fileURL: dst,
+                    displayName: filename,
+                    cleanupURLs: [dir]
+                )
+                await MainActor.run {
+                    desktop.sendFilesToRemoteInput([staged], pasteMode: "auto") { res in
+                        if case .success = res {
+                            showTransientToast(L10n.tr("签名已粘贴到电脑"))
+                        }
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    showTransientToast(L10n.tr("导出签名失败"))
                 }
             }
         }

@@ -4,6 +4,7 @@ import Combine
 import CryptoKit
 import Network
 import CoreGraphics
+import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
 import CoreMedia
@@ -197,6 +198,11 @@ struct RemoteDesktopCursorState: Equatable, Sendable {
     let shape: RemoteDesktopCursorShape?
 }
 
+enum RemoteDesktopCameraFacing: String, Equatable, Sendable {
+    case front
+    case back
+}
+
 struct HostDesktopStateSnapshot: Equatable, Sendable {
     let requestId: String?
     let platform: String
@@ -212,6 +218,11 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
     let micSupported: Bool?
     let micDeviceName: String?
     let micEnabled: Bool?
+    let cameraSupported: Bool?
+    let cameraDeviceName: String?
+    let cameraEnabled: Bool?
+    let cameraFacing: RemoteDesktopCameraFacing?
+    let clipboardSyncEnabled: Bool?
     let transportMode: RemoteDesktopTransportMode?
     let targetBitrateKbps: Int?
     let targetFps: Int?
@@ -235,6 +246,11 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
         micSupported: Bool? = nil,
         micDeviceName: String? = nil,
         micEnabled: Bool? = nil,
+        cameraSupported: Bool? = nil,
+        cameraDeviceName: String? = nil,
+        cameraEnabled: Bool? = nil,
+        cameraFacing: RemoteDesktopCameraFacing? = nil,
+        clipboardSyncEnabled: Bool? = nil,
         transportMode: RemoteDesktopTransportMode? = nil,
         targetBitrateKbps: Int? = nil,
         targetFps: Int? = nil,
@@ -257,6 +273,11 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
         self.micSupported = micSupported
         self.micDeviceName = micDeviceName
         self.micEnabled = micEnabled
+        self.cameraSupported = cameraSupported
+        self.cameraDeviceName = cameraDeviceName
+        self.cameraEnabled = cameraEnabled
+        self.cameraFacing = cameraFacing
+        self.clipboardSyncEnabled = clipboardSyncEnabled
         self.transportMode = transportMode
         self.targetBitrateKbps = targetBitrateKbps
         self.targetFps = targetFps
@@ -295,6 +316,7 @@ struct HostDesktopClipboardResult: Equatable, Sendable {
     let text: String?
     let paths: [String]
     let pasted: Bool?
+    let autoSync: Bool
     let error: String?
 
     init(
@@ -304,6 +326,7 @@ struct HostDesktopClipboardResult: Equatable, Sendable {
         text: String? = nil,
         paths: [String] = [],
         pasted: Bool? = nil,
+        autoSync: Bool = false,
         error: String? = nil
     ) {
         self.requestId = requestId
@@ -312,6 +335,7 @@ struct HostDesktopClipboardResult: Equatable, Sendable {
         self.text = text
         self.paths = paths
         self.pasted = pasted
+        self.autoSync = autoSync
         self.error = error
     }
 }
@@ -1170,6 +1194,9 @@ func buildHostDesktopStartMessage(
     controlEnabled: Bool = true,
     audioEnabled: Bool? = nil,
     micEnabled: Bool? = nil,
+    cameraEnabled: Bool? = nil,
+    cameraFacing: RemoteDesktopCameraFacing? = nil,
+    clipboardSyncEnabled: Bool? = nil,
     udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
     udpNatKind: String? = nil,
     udpPortDelta: Int? = nil,
@@ -1192,6 +1219,12 @@ func buildHostDesktopStartMessage(
     if let micEnabled {
         msg["micEnabled"] = micEnabled
     }
+    if let cameraEnabled {
+        msg["cameraEnabled"] = cameraEnabled
+    }
+    if let cameraFacing {
+        msg["cameraFacing"] = cameraFacing.rawValue
+    }
     if let displayId, !displayId.isEmpty {
         msg["displayId"] = displayId
     }
@@ -1206,6 +1239,9 @@ func buildHostDesktopStartMessage(
     }
     if let preferredCodecs, !preferredCodecs.isEmpty {
         msg["preferredCodecs"] = Array(preferredCodecs.prefix(2)).map(\.rawValue)
+    }
+    if let clipboardSyncEnabled {
+        msg["clipboardSyncEnabled"] = clipboardSyncEnabled
     }
     if let udpCandidates, !udpCandidates.isEmpty {
         msg["udpCandidates"] = Array(udpCandidates.prefix(16)).map { $0.toWireObject() }
@@ -1243,6 +1279,9 @@ func buildHostDesktopConfigureMessage(
     controlEnabled: Bool? = nil,
     audioEnabled: Bool? = nil,
     micEnabled: Bool? = nil,
+    cameraEnabled: Bool? = nil,
+    cameraFacing: RemoteDesktopCameraFacing? = nil,
+    clipboardSyncEnabled: Bool? = nil,
     requestKeyframe: Bool? = nil,
     udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
     udpNatKind: String? = nil,
@@ -1266,6 +1305,9 @@ func buildHostDesktopConfigureMessage(
     if let controlEnabled { msg["controlEnabled"] = controlEnabled }
     if let audioEnabled { msg["audioEnabled"] = audioEnabled }
     if let micEnabled { msg["micEnabled"] = micEnabled }
+    if let cameraEnabled { msg["cameraEnabled"] = cameraEnabled }
+    if let cameraFacing { msg["cameraFacing"] = cameraFacing.rawValue }
+    if let clipboardSyncEnabled { msg["clipboardSyncEnabled"] = clipboardSyncEnabled }
     if let requestKeyframe { msg["requestKeyframe"] = requestKeyframe }
     if let udpCandidates, !udpCandidates.isEmpty {
         msg["udpCandidates"] = Array(udpCandidates.prefix(16)).map { $0.toWireObject() }
@@ -1289,6 +1331,29 @@ func buildHostDesktopConfigureMessage(
         msg["privacyCover"] = privacyCover
     }
     return msg
+}
+
+func buildHostDesktopCameraFrameMessage(
+    protocolVersion: Int = orbisProtocolVersion,
+    sessionId: String,
+    seq: Int,
+    width: Int,
+    height: Int,
+    rotation: Int,
+    facing: RemoteDesktopCameraFacing,
+    jpegBase64: String
+) -> [String: Any] {
+    [
+        "type": "host.desktop.camera.frame",
+        "protocolVersion": protocolVersion,
+        "sessionId": sessionId,
+        "seq": max(0, seq),
+        "width": max(64, width),
+        "height": max(64, height),
+        "rotation": rotation,
+        "facing": facing.rawValue,
+        "jpegBase64": jpegBase64,
+    ]
 }
 
 func buildHostDesktopStopMessage(
@@ -1543,6 +1608,10 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
     let micSupported = raw["micSupported"] as? Bool
     let micDeviceName = rdOptionalString(raw["micDeviceName"])
     let micEnabled = raw["micEnabled"] as? Bool
+    let cameraSupported = raw["cameraSupported"] as? Bool
+    let cameraDeviceName = rdOptionalString(raw["cameraDeviceName"])
+    let cameraEnabled = raw["cameraEnabled"] as? Bool
+    let cameraFacing = rdOptionalString(raw["cameraFacing"]).flatMap { RemoteDesktopCameraFacing(rawValue: $0) }
     let transportMode = rdOptionalString(raw["transportMode"]).flatMap { RemoteDesktopTransportMode(rawValue: $0) }
     let stage = (raw["stage"] as? [String: Any]).flatMap(parseRemoteDesktopStageState)
 
@@ -1561,6 +1630,11 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
         micSupported: micSupported,
         micDeviceName: micDeviceName,
         micEnabled: micEnabled,
+        cameraSupported: cameraSupported,
+        cameraDeviceName: cameraDeviceName,
+        cameraEnabled: cameraEnabled,
+        cameraFacing: cameraFacing,
+        clipboardSyncEnabled: raw["clipboardSyncEnabled"] as? Bool,
         transportMode: transportMode,
         targetBitrateKbps: rdOptionalInt(raw["targetBitrateKbps"]),
         targetFps: rdOptionalInt(raw["targetFps"]),
@@ -1615,6 +1689,7 @@ func parseHostDesktopClipboardResultMessage(_ raw: [String: Any]) -> HostDesktop
         text: raw["text"] as? String,
         paths: paths,
         pasted: raw["pasted"] as? Bool,
+        autoSync: raw["autoSync"] as? Bool ?? false,
         error: rdOptionalString(raw["error"])
     )
 }
@@ -5383,6 +5458,139 @@ final class RemoteDesktopAudioPlayer: @unchecked Sendable {
     }
 }
 
+// MARK: - Low-Latency Phone Virtual Camera Uplink Capturer ("手机摄像头")
+
+final class RemoteDesktopCameraCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.orbis.remote-desktop.camera", qos: .userInitiated)
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var session: AVCaptureSession?
+    private var currentFacing: RemoteDesktopCameraFacing = .front
+    private var running = false
+    private var lastSentNs: UInt64 = 0
+    private var onFrame: ((String, Int, Int, Int, RemoteDesktopCameraFacing) -> Void)?
+    private var onError: ((String) -> Void)?
+
+    func start(
+        facing: RemoteDesktopCameraFacing,
+        onFrame: @escaping (String, Int, Int, Int, RemoteDesktopCameraFacing) -> Void,
+        onError: @escaping (String) -> Void,
+        completion: @escaping (Bool) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else {
+                completion(false)
+                return
+            }
+            self.currentFacing = facing
+            self.onFrame = onFrame
+            self.onError = onError
+            let ok = self.configureAndStartOnQueue(facing: facing)
+            completion(ok)
+        }
+    }
+
+    func switchFacing(_ facing: RemoteDesktopCameraFacing) {
+        queue.async { [weak self] in
+            guard let self, self.running, self.currentFacing != facing else { return }
+            self.currentFacing = facing
+            _ = self.configureAndStartOnQueue(facing: facing)
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.running = false
+            self.session?.stopRunning()
+            self.session = nil
+            self.onFrame = nil
+            self.onError = nil
+        }
+    }
+
+    private func configureAndStartOnQueue(facing: RemoteDesktopCameraFacing) -> Bool {
+        session?.stopRunning()
+        session = nil
+
+        let cap = AVCaptureSession()
+        cap.beginConfiguration()
+        if cap.canSetSessionPreset(.hd1280x720) {
+            cap.sessionPreset = .hd1280x720
+        } else if cap.canSetSessionPreset(.medium) {
+            cap.sessionPreset = .medium
+        }
+        let position: AVCaptureDevice.Position = facing == .back ? .back : .front
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
+            ?? AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              cap.canAddInput(input) else {
+            cap.commitConfiguration()
+            return false
+        }
+        cap.addInput(input)
+
+        let output = AVCaptureVideoDataOutput()
+        output.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        ]
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(self, queue: queue)
+        guard cap.canAddOutput(output) else {
+            cap.commitConfiguration()
+            return false
+        }
+        cap.addOutput(output)
+        if let conn = output.connection(with: .video) {
+            if #available(iOS 17.0, *) {
+                if conn.isVideoRotationAngleSupported(0) {
+                    conn.videoRotationAngle = 0
+                }
+            } else if conn.isVideoOrientationSupported {
+                conn.videoOrientation = .landscapeRight
+            }
+            if facing == .front, conn.isVideoMirroringSupported {
+                conn.isVideoMirrored = true
+            }
+        }
+        cap.commitConfiguration()
+        cap.startRunning()
+        session = cap
+        running = true
+        lastSentNs = 0
+        return true
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        guard running, let onFrame else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if nowNs &- lastSentNs < 66_000_000 { // ~15 fps cap
+            return
+        }
+        lastSentNs = nowNs
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width >= 64, height >= 64 else { return }
+
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let jpegData = ciContext.jpegRepresentation(
+            of: ciImage,
+            colorSpace: colorSpace,
+            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.62]
+        ) else {
+            return
+        }
+        let b64 = jpegData.base64EncodedString()
+        guard b64.count <= 350_000 else { return }
+        onFrame(b64, width, height, 0, currentFacing)
+    }
+}
+
 // MARK: - Low-Latency 48kHz Mono IMA ADPCM Uplink Microphone Capturer ("手机作为电脑麦克风")
 
 final class RemoteDesktopMicCapturer: @unchecked Sendable {
@@ -5787,6 +5995,9 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var audioEnabled = true
     @Published private(set) var micEnabled = false
     @Published private(set) var micLevel: Double = 0
+    @Published private(set) var cameraEnabled = false
+    @Published private(set) var cameraFacing: RemoteDesktopCameraFacing = .front
+    @Published private(set) var clipboardSyncEnabled = true
     @Published private(set) var dragLocked = false
     @Published private(set) var quality: RemoteDesktopQualityPreset = .auto
     @Published private(set) var selectedMaxDimension: Int?
@@ -5842,6 +6053,9 @@ final class RemoteDesktopController: ObservableObject {
     private var pendingStageModeDeadlineNs: UInt64 = 0
     private var pendingMicRequestId: String?
     private var pendingMicDeadlineNs: UInt64 = 0
+    private var pendingCameraRequestId: String?
+    private var pendingCameraDeadlineNs: UInt64 = 0
+    private var cameraFrameSeq: Int = 0
     private var userPickedStageMode = false
 
     var isMicSupported: Bool {
@@ -5850,6 +6064,18 @@ final class RemoteDesktopController: ObservableObject {
 
     var micDeviceName: String? {
         guard let raw = stateSnapshot?.micDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    var isCameraSupported: Bool {
+        stateSnapshot?.cameraSupported == true
+    }
+
+    var cameraDeviceName: String? {
+        guard let raw = stateSnapshot?.cameraDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else {
             return nil
         }
@@ -6010,6 +6236,7 @@ final class RemoteDesktopController: ObservableObject {
     private let decoder = RemoteDesktopVideoDecoder()
     private let audioPlayer = RemoteDesktopAudioPlayer()
     private let micCapturer = RemoteDesktopMicCapturer()
+    private let cameraCapturer = RemoteDesktopCameraCapturer()
     private let udpClient = RemoteDesktopUdpClient()
     private let statsTracker = RemoteDesktopStatsTracker()
     private var pendingStateReadSentAtMs: [String: Int64] = [:]
@@ -6639,6 +6866,12 @@ final class RemoteDesktopController: ObservableObject {
         }
         audioPlayer.setMicPassthroughActive(false)
         micCapturer.stop()
+        pendingCameraRequestId = nil
+        pendingCameraDeadlineNs = 0
+        if cameraEnabled {
+            cameraEnabled = false
+        }
+        cameraCapturer.stop()
         audioPlayer.stop()
         udpClient.stop()
         udpDirectActive = false
@@ -6944,6 +7177,148 @@ final class RemoteDesktopController: ObservableObject {
         ))
     }
 
+    func toggleVirtualCamera() {
+        setCameraEnabled(!cameraEnabled)
+    }
+
+    func setClipboardSyncEnabled(_ enabled: Bool) {
+        guard clipboardSyncEnabled != enabled else { return }
+        clipboardSyncEnabled = enabled
+        guard let sessionId = activeSessionId, supportsDesktopStage else { return }
+        _ = send?(buildHostDesktopConfigureMessage(
+            requestId: "rd-clip-\(UUID().uuidString.prefix(8))",
+            sessionId: sessionId,
+            clipboardSyncEnabled: enabled
+        ))
+    }
+
+    func switchCameraFacing() {
+        let next: RemoteDesktopCameraFacing = cameraFacing == .front ? .back : .front
+        cameraFacing = next
+        if cameraEnabled {
+            cameraCapturer.switchFacing(next)
+            sendCameraConfigureIfSupported(enabled: true, facing: next)
+            emitMicNotice(next == .back ? L10n.tr("已切换至后置摄像头") : L10n.tr("已切换至前置摄像头"))
+        }
+    }
+
+    func setCameraEnabled(_ enabled: Bool) {
+        guard cameraEnabled != enabled else { return }
+        if !enabled {
+            cameraEnabled = false
+            cameraCapturer.stop()
+            sendCameraConfigureIfSupported(enabled: false, facing: cameraFacing)
+            emitMicNotice(L10n.tr("已关闭手机摄像头"))
+            return
+        }
+        guard controlEnabled, stateSnapshot?.policy.allowInput != false else {
+            emitMicNotice(L10n.tr("仅查看模式下无法开启手机摄像头"))
+            return
+        }
+        if let snap = stateSnapshot, snap.cameraSupported == false {
+            _ = readState()
+            emitMicNotice(L10n.tr("正在重新检测电脑端虚拟摄像头…"))
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let granted: Bool
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized:
+                granted = true
+            case .notDetermined:
+                granted = await withCheckedContinuation { cont in
+                    AVCaptureDevice.requestAccess(for: .video) { ok in
+                        cont.resume(returning: ok)
+                    }
+                }
+            default:
+                granted = false
+            }
+            guard granted else {
+                self.emitMicNotice(L10n.tr("请在系统设置中允许相机权限"))
+                return
+            }
+            guard self.controlEnabled, self.activeSessionId != nil else { return }
+            let facing = self.cameraFacing
+            self.cameraCapturer.start(
+                facing: facing,
+                onFrame: { [weak self] b64, w, h, rot, usedFacing in
+                    self?.forwardCapturedCameraFrame(
+                        jpegBase64: b64,
+                        width: w,
+                        height: h,
+                        rotation: rot,
+                        facing: usedFacing
+                    )
+                },
+                onError: { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.cameraEnabled = false
+                        self.cameraCapturer.stop()
+                        self.emitMicNotice(L10n.tr("手机摄像头启动失败，已自动关闭"))
+                    }
+                },
+                completion: { [weak self] ok in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        if ok {
+                            self.cameraEnabled = true
+                            self.sendCameraConfigureIfSupported(enabled: true, facing: facing)
+                            if let dev = self.cameraDeviceName {
+                                self.emitMicNotice(L10n.tr("手机已作为电脑摄像头（{0}）", dev))
+                            } else {
+                                self.emitMicNotice(L10n.tr("手机已作为电脑摄像头"))
+                            }
+                        } else {
+                            self.emitMicNotice(L10n.tr("无法启动手机摄像头"))
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    private func sendCameraConfigureIfSupported(enabled: Bool, facing: RemoteDesktopCameraFacing) {
+        guard let sessionId = activeSessionId,
+              (supportsDesktopStage || stateSnapshot?.cameraSupported != nil) else {
+            return
+        }
+        let reqId = "host-desktop:cfg:cam:" + UUID().uuidString
+        pendingCameraRequestId = reqId
+        pendingCameraDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ 4_000_000_000
+        _ = send?(buildHostDesktopConfigureMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            cameraEnabled: enabled,
+            cameraFacing: facing
+        ))
+    }
+
+    private func forwardCapturedCameraFrame(
+        jpegBase64: String,
+        width: Int,
+        height: Int,
+        rotation: Int,
+        facing: RemoteDesktopCameraFacing
+    ) {
+        Task { @MainActor [weak self] in
+            guard let self, self.cameraEnabled, let sessionId = self.activeSessionId else { return }
+            self.cameraFrameSeq &+= 1
+            let msg = buildHostDesktopCameraFrameMessage(
+                sessionId: sessionId,
+                seq: self.cameraFrameSeq,
+                width: width,
+                height: height,
+                rotation: rotation,
+                facing: facing,
+                jpegBase64: jpegBase64
+            )
+            _ = self.send?(msg)
+        }
+    }
+
     func sendRepeatedKeyPress(_ key: String, count: Int) {
         guard controlEnabled, let sessionId = activeSessionId, count > 0, !key.isEmpty else { return }
         _ = stickyModifiers.consume()
@@ -6998,6 +7373,13 @@ final class RemoteDesktopController: ObservableObject {
                 audioPlayer.setMicPassthroughActive(false)
                 micCapturer.stop()
             }
+            let wasCameraOn = cameraEnabled
+            if wasCameraOn {
+                cameraEnabled = false
+                pendingCameraRequestId = nil
+                pendingCameraDeadlineNs = 0
+                cameraCapturer.stop()
+            }
             stickyModifiers.clear()
             pendingMoveDeltaX = 0
             pendingMoveDeltaY = 0
@@ -7008,11 +7390,13 @@ final class RemoteDesktopController: ObservableObject {
             guard let sessionId = activeSessionId else { return }
             let reqId = "host-desktop:cfg:" + UUID().uuidString
             let sendMicOff = wasMicOn && (supportsDesktopStage || stateSnapshot?.micSupported != nil)
+            let sendCamOff = wasCameraOn && (supportsDesktopStage || stateSnapshot?.cameraSupported != nil)
             _ = send?(buildHostDesktopConfigureMessage(
                 requestId: reqId,
                 sessionId: sessionId,
                 controlEnabled: false,
-                micEnabled: sendMicOff ? false : nil
+                micEnabled: sendMicOff ? false : nil,
+                cameraEnabled: sendCamOff ? false : nil
             ))
             return
         }
@@ -8038,6 +8422,21 @@ final class RemoteDesktopController: ObservableObject {
                 micCapturer.stop()
             }
         }
+        if let pendingCam = pendingCameraRequestId,
+           snapshot.requestId == pendingCam || nowMicNs >= pendingCameraDeadlineNs {
+            pendingCameraRequestId = nil
+            pendingCameraDeadlineNs = 0
+        }
+        let camLocked = pendingCameraRequestId != nil && nowMicNs < pendingCameraDeadlineNs
+        if cameraEnabled {
+            let hostRejectedCam = !nextControl
+                || snapshot.cameraSupported == false
+                || (!camLocked && snapshot.activeSessionId == activeSessionId && snapshot.cameraEnabled == false)
+            if hostRejectedCam {
+                cameraEnabled = false
+                cameraCapturer.stop()
+            }
+        }
         if !snapshot.policy.allowInput || snapshot.controlEnabled == true {
             healedControlSessionId = nil
         }
@@ -8092,6 +8491,12 @@ final class RemoteDesktopController: ObservableObject {
         }
         audioPlayer.setMicPassthroughActive(false)
         micCapturer.stop()
+        pendingCameraRequestId = nil
+        pendingCameraDeadlineNs = 0
+        if cameraEnabled {
+            cameraEnabled = false
+        }
+        cameraCapturer.stop()
         audioPlayer.stop()
         udpClient.stop()
         udpDirectActive = false
@@ -8174,6 +8579,13 @@ final class RemoteDesktopController: ObservableObject {
             let errMsg = result.error ?? L10n.tr("剪贴板同步失败")
             showClipboardNotice(errMsg)
             fileCb?(.failure(NSError(domain: "OrbisRemoteDesktop", code: 13, userInfo: [NSLocalizedDescriptionKey: errMsg])))
+            return
+        }
+        if result.autoSync {
+            if clipboardSyncEnabled, let text = result.text, !text.isEmpty {
+                writeSystemClipboard?(text)
+                showClipboardNotice(L10n.tr("已复制到手机剪贴板"))
+            }
             return
         }
         if action == "read" {

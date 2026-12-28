@@ -109,6 +109,7 @@ if(APPLE)
     "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StagePrivacyCover.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageCursor.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageVirtualMic.swift"
+    "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageVirtualCamera.swift"
     "${CMAKE_CURRENT_SOURCE_DIR}/macos/stage/StageNotifications.swift")
   set(_orbis_helper_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/helper-bin")
   set(_orbis_helper_staged "${_orbis_helper_stage_dir}/orbis-desktop-helper")
@@ -194,7 +195,17 @@ elseif(WIN32)
   target_include_directories(orbis-desktop-helper PRIVATE src/helper)
   target_link_libraries(orbis-desktop-helper PRIVATE
     d3d11 dxgi mfplat mfuuid mf ole32 oleaut32 uuid gdiplus gdi32 user32 shcore wtsapi32 advapi32 winmm
-    crypt32 ncrypt setupapi cfgmgr32 newdev dwmapi shell32 imm32)
+    crypt32 ncrypt setupapi cfgmgr32 newdev dwmapi shell32 imm32 windowscodecs)
+  add_library(OrbisVirtualCamera SHARED
+    win/virtual-camera/orbis_virtual_camera_dshow.cpp
+    win/virtual-camera/orbis_virtual_camera_dshow.def)
+  target_link_libraries(OrbisVirtualCamera PRIVATE
+    strmiids ole32 oleaut32 uuid advapi32 winmm)
+  set_target_properties(OrbisVirtualCamera PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "OrbisVirtualCamera"
+    RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:orbis-desktop-helper>")
+  add_dependencies(OrbisHost OrbisVirtualCamera)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/drivers/vbcable/vbMmeCable64_win10.inf")
     add_custom_command(TARGET orbis-desktop-helper POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:orbis-desktop-helper>/drivers/vbcable"

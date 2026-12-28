@@ -9,6 +9,7 @@ import {
   HostDesktopFrameAckSchema,
   HostDesktopInputRequestSchema,
   HostDesktopMicFrameRequestSchema,
+  HostDesktopCameraFrameRequestSchema,
   HostDesktopStageTextCommitRequestSchema,
   PROTOCOL_VERSION,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
@@ -22,6 +23,8 @@ import {
   type HostDesktopFrameAck,
   type HostDesktopInputRequest,
   type HostDesktopMicFrameRequest,
+  type HostDesktopCameraFrameRequest,
+  type RemoteDesktopCameraFacing,
   type HostDesktopNotificationsSetRequest,
   type HostDesktopStageLauncherListRequest,
   type HostDesktopStageMenuInvokeRequest,
@@ -346,6 +349,9 @@ interface ActiveDesktopSession {
   controlEnabled: boolean;
   audioEnabled: boolean;
   micEnabled: boolean;
+  cameraEnabled: boolean;
+  cameraFacing: RemoteDesktopCameraFacing;
+  clipboardSyncEnabled: boolean;
   transportMode: RemoteDesktopTransportMode;
   ceilingProfile: StreamTargetProfile;
   currentMaxDimension: number;
@@ -650,6 +656,7 @@ export type HostDesktopDeviceRequest = Extract<
       | "host.desktop.frame.ack"
       | "host.desktop.input"
       | "host.desktop.mic.frame"
+      | "host.desktop.camera.frame"
       | "host.desktop.clipboard"
       | "host.desktop.stage.launcher.list"
       | "host.desktop.stage.window.action"
@@ -676,6 +683,7 @@ const HOST_DESKTOP_REQUEST_TYPES: ReadonlySet<string> = new Set([
   "host.desktop.frame.ack",
   "host.desktop.input",
   "host.desktop.mic.frame",
+  "host.desktop.camera.frame",
   "host.desktop.clipboard",
   ...HOST_DESKTOP_STAGE_REQUEST_TYPES,
 ]);
@@ -727,6 +735,15 @@ export class RemoteDesktopManager implements DesktopMcpController {
   #cachedMicSupported = false;
   #cachedMicDeviceName: string | undefined;
   #appliedHelperMicEnabled = false;
+  #cachedCameraSupported = false;
+  #cachedCameraDeviceName: string | undefined;
+  #appliedHelperCameraEnabled = false;
+  #appliedHelperCameraFacing: RemoteDesktopCameraFacing = "back";
+  #clipboardSyncTimer: ReturnType<typeof setInterval> | undefined;
+  #clipboardSyncInFlight = false;
+  #clipboardSyncSeeded = false;
+  #lastSyncedClipboardText: string | undefined;
+  #clipboardSyncSeq = 0;
   #appliedHelperNotificationsEnabled = false;
   #notificationsReconcileChain: Promise<void> = Promise.resolve();
   #notificationRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -763,6 +780,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#activeStreamCodec = undefined;
     this.#appliedHelperConfig = undefined;
     this.#appliedHelperMicEnabled = false;
+    this.#appliedHelperCameraEnabled = false;
     this.#pendingInitialFrame = undefined;
     this.#lastRawHelperSeq = undefined;
     this.#lastEmittedSeq = undefined;
@@ -819,6 +837,195 @@ export class RemoteDesktopManager implements DesktopMcpController {
       return;
     }
     this.#helper.sendMicAudioFast?.(rawOrba);
+  }
+
+  async #reconcileHelperCameraState(): Promise<void> {
+    if (!this.#helper.configureCamera) return;
+    let wantCamera = false;
+    let wantFacing: RemoteDesktopCameraFacing = "back";
+    if (this.#policy.enabled && this.#policy.allowInput && this.#cachedCameraSupported) {
+      for (const s of this.#sessions.values()) {
+        if (s.controlEnabled && s.cameraEnabled) {
+          wantCamera = true;
+          wantFacing = s.cameraFacing;
+          break;
+        }
+      }
+    }
+    if (
+      wantCamera === this.#appliedHelperCameraEnabled &&
+      (!wantCamera || (this.#helper.isRunning && wantFacing === this.#appliedHelperCameraFacing))
+    ) {
+      return;
+    }
+    this.#appliedHelperCameraEnabled = wantCamera;
+    this.#appliedHelperCameraFacing = wantFacing;
+    try {
+      const res = await this.#helper.configureCamera({ enabled: wantCamera, facing: wantFacing });
+      if (res.deviceName) {
+        this.#cachedCameraDeviceName = res.deviceName;
+      }
+      if (wantCamera && !res.active) {
+        this.#appliedHelperCameraEnabled = false;
+        for (const s of this.#sessions.values()) {
+          if (s.cameraEnabled) {
+            s.cameraEnabled = false;
+            this.#sendStateToDevice(s.deviceId, s, undefined, res.error ?? "virtual_camera_unavailable");
+          }
+        }
+      }
+    } catch {
+      if (wantCamera) {
+        this.#appliedHelperCameraEnabled = false;
+      }
+    }
+  }
+
+  #handleCameraFrame(deviceId: string, request: HostDesktopCameraFrameRequest): void {
+    const session = this.#sessions.get(deviceId);
+    if (
+      this.#closed ||
+      !this.#policy.enabled ||
+      !this.#policy.allowInput ||
+      !session ||
+      session.sessionId !== request.sessionId ||
+      !session.controlEnabled ||
+      !session.cameraEnabled
+    ) {
+      return;
+    }
+    this.#helper.sendCameraFrameFast?.({
+      dataBase64: request.dataBase64,
+      ...(request.codec ? { codec: request.codec } : {}),
+      ...(request.isKeyframe !== undefined ? { isKeyframe: request.isKeyframe } : {}),
+      width: request.width,
+      height: request.height,
+      ...(request.rotation !== undefined ? { rotation: request.rotation } : {}),
+      ...(request.facing ? { facing: request.facing } : { facing: session.cameraFacing }),
+      ...(request.seq !== undefined ? { seq: request.seq } : {}),
+    });
+  }
+
+  #forwardClientCameraPacket(session: ActiveDesktopSession, rawOrbc: Buffer): void {
+    // ORBC binary envelope (16-byte header + Annex-B H.264 / JPEG payload):
+    // [0..3] "ORBC", [4] version=1, [5] flags (bit0=isKeyframe, bit1=isFront, bits2..3=rotIdx),
+    // [6..7] width u16BE, [8..9] height u16BE, [10..13] seq u32BE, [14..15] codec u16BE (0=h264, 1=jpeg).
+    if (
+      this.#closed ||
+      !this.#policy.enabled ||
+      !this.#policy.allowInput ||
+      !session.controlEnabled ||
+      !session.cameraEnabled ||
+      rawOrbc.length <= 16
+    ) {
+      return;
+    }
+    if (
+      rawOrbc[0] !== 0x4f ||
+      rawOrbc[1] !== 0x52 ||
+      rawOrbc[2] !== 0x42 ||
+      rawOrbc[3] !== 0x43 ||
+      rawOrbc[4] !== 1
+    ) {
+      return;
+    }
+    const flags = rawOrbc[5]!;
+    const isKeyframe = (flags & 0x01) !== 0;
+    const facing: RemoteDesktopCameraFacing = (flags & 0x02) !== 0 ? "front" : "back";
+    const rotation = ((flags >> 2) & 0x03) * 90;
+    const width = rawOrbc.readUInt16BE(6);
+    const height = rawOrbc.readUInt16BE(8);
+    const seq = rawOrbc.readUInt32BE(10);
+    const codecCode = rawOrbc.readUInt16BE(14);
+    if (width <= 0 || width > 3840 || height <= 0 || height > 2160) return;
+    const payload = rawOrbc.subarray(16);
+    if (payload.length === 0 || payload.length > 262_144) return;
+    const codec: "h264" | "jpeg" = codecCode === 1 ? "jpeg" : "h264";
+    this.#helper.sendCameraFrameFast?.({
+      dataBase64: payload.toString("base64"),
+      codec,
+      isKeyframe,
+      width,
+      height,
+      rotation,
+      facing,
+      seq,
+    });
+  }
+
+  #reconcileClipboardSyncTimer(): void {
+    let wantSync = false;
+    if (!this.#closed && this.#policy.enabled) {
+      for (const s of this.#sessions.values()) {
+        if (s.clipboardSyncEnabled && this.#deviceSupportsStage(s.deviceId)) {
+          wantSync = true;
+          break;
+        }
+      }
+    }
+    if (!wantSync) {
+      if (this.#clipboardSyncTimer) {
+        clearInterval(this.#clipboardSyncTimer);
+        this.#clipboardSyncTimer = undefined;
+      }
+      this.#clipboardSyncSeeded = false;
+      this.#lastSyncedClipboardText = undefined;
+      return;
+    }
+    if (this.#clipboardSyncTimer) return;
+    this.#clipboardSyncSeeded = false;
+    void this.#pollClipboardSync();
+    this.#clipboardSyncTimer = setInterval(() => {
+      void this.#pollClipboardSync();
+    }, 850);
+    this.#clipboardSyncTimer.unref?.();
+  }
+
+  async #pollClipboardSync(): Promise<void> {
+    if (this.#closed || this.#clipboardSyncInFlight || !this.#helper.isRunning) return;
+    let hasRecipient = false;
+    for (const s of this.#sessions.values()) {
+      if (s.clipboardSyncEnabled && this.#deviceSupportsStage(s.deviceId)) {
+        hasRecipient = true;
+        break;
+      }
+    }
+    if (!hasRecipient) {
+      this.#reconcileClipboardSyncTimer();
+      return;
+    }
+    this.#clipboardSyncInFlight = true;
+    try {
+      const res = await this.#helper.clipboard({ action: "read", skipSensitive: true });
+      const text = typeof res.text === "string" ? res.text : "";
+      if (!this.#clipboardSyncSeeded) {
+        this.#clipboardSyncSeeded = true;
+        this.#lastSyncedClipboardText = text;
+        return;
+      }
+      if (!text || text.length > 65_536 || text === this.#lastSyncedClipboardText) {
+        return;
+      }
+      this.#lastSyncedClipboardText = text;
+      this.#clipboardSyncSeq += 1;
+      const reqId = `auto-sync:${this.#clipboardSyncSeq}`;
+      for (const s of this.#sessions.values()) {
+        if (!s.clipboardSyncEnabled || !this.#deviceSupportsStage(s.deviceId)) continue;
+        this.#sendToDevice(s.deviceId, {
+          type: "host.desktop.clipboard.result",
+          protocolVersion: PROTOCOL_VERSION,
+          requestId: reqId,
+          sessionId: s.sessionId,
+          ok: true,
+          text,
+          autoSync: true,
+        });
+      }
+    } catch {
+      // Transient clipboard read failures should not disrupt the desktop stream.
+    } finally {
+      this.#clipboardSyncInFlight = false;
+    }
   }
 
   #normalizeHelperFrame(
@@ -1465,10 +1672,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
       }
     } else if (!next.allowInput) {
       for (const session of this.#sessions.values()) {
-        if (session.controlEnabled || session.micEnabled) {
+        if (session.controlEnabled || session.micEnabled || session.cameraEnabled) {
           this.#releaseHeldButtonsForSession(session);
           session.controlEnabled = false;
           session.micEnabled = false;
+          session.cameraEnabled = false;
           this.#sendStateToDevice(session.deviceId, session);
         } else if (next.forwardNotifications !== prevForwardNotifications) {
           this.#sendStateToDevice(session.deviceId, session);
@@ -1482,6 +1690,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         }
       }
       void this.#reconcileHelperMicState();
+      void this.#reconcileHelperCameraState();
       this.#emitStatusChange();
     } else {
       for (const session of this.#sessions.values()) {
@@ -1529,6 +1738,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
 
     await this.#reconcileHelperMicState().catch(() => {});
+    await this.#reconcileHelperCameraState().catch(() => {});
+    this.#reconcileClipboardSyncTimer();
     await this.#helper.stopStream().catch(() => {});
     await this.#stageController.handleAllSessionsStopped().catch(() => {});
     if (reason === "disconnected" || !this.#policy.forwardNotifications || this.#notificationDevices.size === 0) {
@@ -1563,6 +1774,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#releaseHeldButtonsForSession(session);
     session.udp?.close();
     void this.#reconcileHelperMicState();
+    void this.#reconcileHelperCameraState();
+    this.#reconcileClipboardSyncTimer();
     if (this.#sessions.size === 0) {
       if (this.#startingStreamCount === 0) {
         this.#resetStreamTracking();
@@ -1637,6 +1850,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#reconcileClipboardSyncTimer();
     this.#clearNotificationRetryTimer();
     this.#notificationDevices.clear();
     this.#appliedHelperNotificationsEnabled = false;
@@ -1675,6 +1889,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
         return;
       case "host.desktop.mic.frame":
         this.#handleMicFrame(deviceId, message);
+        return;
+      case "host.desktop.camera.frame":
+        this.#handleCameraFrame(deviceId, message);
         return;
       case "host.desktop.clipboard":
         await this.#handleClipboard(deviceId, message);
@@ -1873,6 +2090,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
       controlEnabled: Boolean(requestedControl && this.#policy.allowInput),
       audioEnabled: Boolean(request.audioEnabled),
       micEnabled: Boolean(request.micEnabled && requestedControl && this.#policy.allowInput && this.#cachedMicSupported),
+      cameraEnabled: Boolean(
+        request.cameraEnabled && requestedControl && this.#policy.allowInput && this.#cachedCameraSupported,
+      ),
+      cameraFacing: request.cameraFacing ?? "back",
+      clipboardSyncEnabled: request.clipboardSyncEnabled !== false && this.#deviceSupportsStage(deviceId),
       transportMode: "e2ee",
       ceilingProfile: profile,
       currentMaxDimension: profile.maxDimension,
@@ -1908,6 +2130,17 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (earlyCfg.audioEnabled !== undefined) session.audioEnabled = earlyCfg.audioEnabled;
       if (earlyCfg.micEnabled !== undefined) {
         session.micEnabled = Boolean(earlyCfg.micEnabled && session.controlEnabled && this.#cachedMicSupported);
+      }
+      if (earlyCfg.cameraFacing !== undefined) {
+        session.cameraFacing = earlyCfg.cameraFacing;
+      }
+      if (earlyCfg.cameraEnabled !== undefined) {
+        session.cameraEnabled = Boolean(
+          earlyCfg.cameraEnabled && session.controlEnabled && this.#cachedCameraSupported,
+        );
+      }
+      if (earlyCfg.clipboardSyncEnabled !== undefined) {
+        session.clipboardSyncEnabled = Boolean(earlyCfg.clipboardSyncEnabled && this.#deviceSupportsStage(deviceId));
       }
       if (earlyCfg.quality !== undefined) {
         session.quality = earlyCfg.quality;
@@ -2057,11 +2290,19 @@ export class RemoteDesktopManager implements DesktopMcpController {
               const parsed = HostDesktopMicFrameRequestSchema.safeParse(cleanPayload);
               if (!parsed.success) return;
               this.#handleMicFrame(deviceId, parsed.data);
+            } else if (cleanPayload.type === "host.desktop.camera.frame") {
+              const parsed = HostDesktopCameraFrameRequestSchema.safeParse(cleanPayload);
+              if (!parsed.success) return;
+              this.#handleCameraFrame(deviceId, parsed.data);
             }
           },
           onMicAudioPacket: (rawOrba) => {
             if (this.#sessions.get(deviceId) !== session) return;
             this.#forwardClientMicPacket(session, rawOrba);
+          },
+          onCameraPacket: (rawOrbc) => {
+            if (this.#sessions.get(deviceId) !== session) return;
+            this.#forwardClientCameraPacket(session, rawOrbc);
           },
           onFallback: (reason) => {
             if (this.#sessions.get(deviceId) !== session) return;
@@ -2222,6 +2463,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (!session.controlEnabled || !this.#cachedMicSupported) {
       session.micEnabled = false;
     }
+    if (!session.controlEnabled || !this.#cachedCameraSupported) {
+      session.cameraEnabled = false;
+    }
 
     // Close any prior session owned by this device and any other device on a different displayId.
     const previous = this.#sessions.get(deviceId);
@@ -2247,6 +2491,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
       await this.#handleConfigure(deviceId, cfg);
     }
     await this.#reconcileHelperMicState();
+    await this.#reconcileHelperCameraState();
+    this.#reconcileClipboardSyncTimer();
     if (session.udp?.isActive && session.transportMode !== "udp_p2p") {
       session.transportMode = "udp_p2p";
       void this.#reconfigureHelperForActiveSessions(true);
@@ -2423,6 +2669,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (session.controlEnabled && !nextControl) {
         this.#releaseHeldButtonsForSession(session);
         session.micEnabled = false;
+        session.cameraEnabled = false;
       }
       session.controlEnabled = nextControl;
     }
@@ -2443,6 +2690,27 @@ export class RemoteDesktopManager implements DesktopMcpController {
         session.micEnabled = nextMic;
         micChanged = true;
       }
+    }
+    let cameraChanged = false;
+    if (request.cameraFacing !== undefined && request.cameraFacing !== session.cameraFacing) {
+      session.cameraFacing = request.cameraFacing;
+      cameraChanged = true;
+    }
+    if (request.cameraEnabled !== undefined) {
+      if (request.cameraEnabled && !this.#cachedCameraSupported) {
+        await this.#probeHelperSafe();
+      }
+      const nextCamera = Boolean(
+        request.cameraEnabled && session.controlEnabled && this.#policy.allowInput && this.#cachedCameraSupported,
+      );
+      if (nextCamera !== session.cameraEnabled) {
+        session.cameraEnabled = nextCamera;
+        cameraChanged = true;
+      }
+    }
+    if (request.clipboardSyncEnabled !== undefined) {
+      session.clipboardSyncEnabled = Boolean(request.clipboardSyncEnabled && this.#deviceSupportsStage(deviceId));
+      this.#reconcileClipboardSyncTimer();
     }
     let udpCandidatesUpdated = false;
     if (request.udpNatKind !== undefined) {
@@ -2496,6 +2764,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (micChanged || !session.controlEnabled) {
       await this.#reconcileHelperMicState();
     }
+    if (cameraChanged || !session.controlEnabled) {
+      await this.#reconcileHelperCameraState();
+    }
 
     this.#sendStateToDevice(deviceId, session, request.requestId, undefined, udpCandidatesUpdated);
     this.#emitStatusChange();
@@ -2511,6 +2782,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#releaseHeldButtonsForSession(session);
     session.udp?.close();
     await this.#reconcileHelperMicState().catch(() => {});
+    await this.#reconcileHelperCameraState().catch(() => {});
+    this.#reconcileClipboardSyncTimer();
     if (this.#sessions.size === 0) {
       if (this.#startingStreamCount === 0) {
         this.#resetStreamTracking();
@@ -2922,6 +3195,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
             }
           : {}),
       });
+      if (request.action === "write" && typeof request.text === "string") {
+        this.#lastSyncedClipboardText = request.text;
+        this.#clipboardSyncSeeded = true;
+      }
       this.#sendToDevice(deviceId, {
         type: "host.desktop.clipboard.result",
         protocolVersion: PROTOCOL_VERSION,
@@ -3494,6 +3771,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
       this.#cachedSupportedCodecs = probed.supportedCodecs.length > 0 ? probed.supportedCodecs : ["h264", "jpeg"];
       this.#cachedMicSupported = Boolean(probed.capabilities?.includes("virtual_mic"));
       this.#cachedMicDeviceName = probed.virtualMicDeviceName;
+      this.#cachedCameraSupported = Boolean(probed.capabilities?.includes("virtual_camera"));
+      this.#cachedCameraDeviceName = probed.virtualCameraDeviceName;
       this.#stageController.setHelperCapabilities(probed.capabilities);
       return undefined;
     } catch (err) {
@@ -3550,6 +3829,15 @@ export class RemoteDesktopManager implements DesktopMcpController {
             micSupported: this.#cachedMicSupported,
             ...(this.#cachedMicDeviceName ? { micDeviceName: this.#cachedMicDeviceName } : {}),
             ...(session ? { micEnabled: session.micEnabled } : {}),
+            cameraSupported: this.#cachedCameraSupported,
+            ...(this.#cachedCameraDeviceName ? { cameraDeviceName: this.#cachedCameraDeviceName } : {}),
+            ...(session
+              ? {
+                  cameraEnabled: session.cameraEnabled,
+                  cameraFacing: session.cameraFacing,
+                  clipboardSyncEnabled: session.clipboardSyncEnabled,
+                }
+              : {}),
           }
         : {}),
       ...(error ? { error: error.slice(0, 512) } : {}),

@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import AVFoundation
 import SwiftUI
 import UIKit
 
@@ -203,6 +204,8 @@ struct StageWorkspaceView: View {
     var supportsSharedWorkspace: Bool = false
     var sharedWorkspaceOpen: Bool = false
     var onOpenSharedWorkspace: (() -> Void)? = nil
+    var onOpenBarcodeScanner: (() -> Void)? = nil
+    var onOpenSignaturePad: (() -> Void)? = nil
     let voiceActive: Bool
     let voiceLiveText: String
     let voiceHoldCancelArmed: Bool
@@ -919,6 +922,20 @@ struct StageWorkspaceView: View {
                         moreSheetOpen = false
                         keyboardFocused = false
                         openWs()
+                    }
+                },
+                onOpenBarcodeScanner: onOpenBarcodeScanner.map { fn in
+                    {
+                        moreSheetOpen = false
+                        keyboardFocused = false
+                        fn()
+                    }
+                },
+                onOpenSignaturePad: onOpenSignaturePad.map { fn in
+                    {
+                        moreSheetOpen = false
+                        keyboardFocused = false
+                        fn()
                     }
                 },
                 onSwitchToChat: {
@@ -1816,6 +1833,8 @@ private struct StageMoreSheet: View {
     @ObservedObject var desktop: RemoteDesktopController
     var supportsSharedWorkspace: Bool = false
     var onOpenSharedWorkspace: (() -> Void)? = nil
+    var onOpenBarcodeScanner: (() -> Void)? = nil
+    var onOpenSignaturePad: (() -> Void)? = nil
     let onSwitchToChat: () -> Void
     let onDismiss: () -> Void
     let onDisconnect: () -> Void
@@ -1954,7 +1973,7 @@ private struct StageMoreSheet: View {
                     }
                     .orbisMicroStagger(index: 1)
 
-                    // 3. Hardware Control Tiles (2-Column Sound & Privacy + Full-Width Mic with Live Status)
+                    // 3. Hardware Control 2x2 Grid (Sound | Privacy, Mic | Camera + Live Flip Strip)
                     VStack(spacing: 8) {
                         if desktop.isStageModeActive {
                             HStack(spacing: 9) {
@@ -2003,34 +2022,94 @@ private struct StageMoreSheet: View {
                             )
                         }
 
-                        if desktop.controlEnabled || desktop.micEnabled {
+                        if desktop.controlEnabled || desktop.micEnabled || desktop.cameraEnabled {
                             let micSupported = desktop.stateSnapshot?.micSupported != false
-                            let micSubText: String = {
-                                if !micSupported {
-                                    return L10n.tr("电脑端内置虚拟麦克风未就绪，点击重新检测")
-                                }
-                                if desktop.micEnabled, let dev = desktop.micDeviceName {
-                                    return L10n.tr("正在实时传声至 {0}", dev)
-                                }
-                                if let dev = desktop.micDeviceName {
-                                    return dev
-                                }
-                                return L10n.tr("电脑微信、会议、浏览器可直接收音")
+                            let micStatus: String = {
+                                if !micSupported { return L10n.tr("待检测") }
+                                return desktop.micEnabled ? L10n.tr("收音中") : L10n.tr("关")
                             }()
-                            wideToggleTile(
-                                p: p,
-                                rim: cardRimGradient,
-                                symbol: "headphones",
-                                title: L10n.tr("手机麦克风"),
-                                subtitle: micSubText,
-                                isOn: Binding(
-                                    get: { desktop.micEnabled },
-                                    set: { desktop.setMicEnabled($0) }
-                                ),
-                                activeTint: p.success
-                            )
-                            .accessibilityElement(children: .contain)
-                            .accessibilityIdentifier("stage-virtual-mic-toggle")
+                            let camSupported = desktop.stateSnapshot?.cameraSupported != false
+                            let camStatus: String = {
+                                if !camSupported { return L10n.tr("待检测") }
+                                if desktop.cameraEnabled {
+                                    return desktop.cameraFacing == .back ? L10n.tr("后置") : L10n.tr("前置")
+                                }
+                                return L10n.tr("关")
+                            }()
+                            HStack(spacing: 9) {
+                                hardwareTile(
+                                    p: p,
+                                    rim: cardRimGradient,
+                                    symbol: desktop.micEnabled ? "mic.fill" : "mic",
+                                    title: L10n.tr("手机麦克风"),
+                                    statusText: micStatus,
+                                    isOn: Binding(
+                                        get: { desktop.micEnabled },
+                                        set: { desktop.setMicEnabled($0) }
+                                    ),
+                                    activeTint: p.success,
+                                    accessibilityLabel: L10n.tr("手机麦克风")
+                                )
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier("stage-virtual-mic-toggle")
+
+                                hardwareTile(
+                                    p: p,
+                                    rim: cardRimGradient,
+                                    symbol: desktop.cameraEnabled ? "video.fill" : "video",
+                                    title: L10n.tr("手机摄像头"),
+                                    statusText: camStatus,
+                                    isOn: Binding(
+                                        get: { desktop.cameraEnabled },
+                                        set: { desktop.setCameraEnabled($0) }
+                                    ),
+                                    activeTint: p.success,
+                                    accessibilityLabel: L10n.tr("手机摄像头")
+                                )
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier("stage-virtual-camera-toggle")
+                            }
+
+                            if desktop.cameraEnabled {
+                                let facingText = desktop.cameraFacing == .back
+                                    ? L10n.tr("正在传输后置画面")
+                                    : L10n.tr("正在传输前置画面")
+                                let devSuffix = desktop.cameraDeviceName.map { " · \($0)" } ?? ""
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(p.success)
+                                        .frame(width: 7, height: 7)
+                                    Text(facingText + devSuffix)
+                                        .font(.orbisCaption(.medium))
+                                        .foregroundStyle(p.text)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        OrbisHaptics.selectionChanged()
+                                        desktop.switchCameraFacing()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "arrow.triangle.2.circlepath.camera")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                            Text(L10n.tr("切换镜头"))
+                                                .font(.orbisCaption(.semibold))
+                                        }
+                                        .foregroundStyle(p.accent)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(p.base, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(p.outline.opacity(0.55), lineWidth: 0.6))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(p.lift, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(cardRimGradient, lineWidth: 0.7)
+                                )
+                            }
                         }
                     }
                     .orbisMicroStagger(index: 2)
@@ -2146,54 +2225,97 @@ private struct StageMoreSheet: View {
                                 .padding(.horizontal, 14)
                         }
 
-                        HStack(spacing: 0) {
-                            Button {
-                                OrbisHaptics.selectionChanged()
-                                _ = desktop.readHostClipboard()
-                                onDismiss()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(p.secondary)
-                                    Text(L10n.tr("读取电脑剪贴板"))
-                                        .font(.orbisLabel(.medium))
-                                        .foregroundStyle(p.text)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.86)
+                        if onOpenBarcodeScanner != nil || onOpenSignaturePad != nil {
+                            HStack(spacing: 0) {
+                                if let onOpenBarcodeScanner {
+                                    Button {
+                                        OrbisHaptics.selectionChanged()
+                                        onOpenBarcodeScanner()
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "qrcode.viewfinder")
+                                                .font(.system(size: 14, weight: .semibold))
+                                                .foregroundStyle(desktop.controlEnabled ? p.accent : p.faint)
+                                            Text(L10n.tr("扫码输入"))
+                                                .font(.orbisLabel(.medium))
+                                                .foregroundStyle(desktop.controlEnabled ? p.text : p.faint)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(maxWidth: .infinity, minHeight: 42)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(!desktop.controlEnabled)
                                 }
-                                .padding(.horizontal, 8)
-                                .frame(maxWidth: .infinity, minHeight: 40)
-                                .contentShape(Rectangle())
+
+                                if onOpenBarcodeScanner != nil && onOpenSignaturePad != nil {
+                                    Rectangle()
+                                        .fill(p.outline.opacity(0.55))
+                                        .frame(width: 0.55, height: 22)
+                                }
+
+                                if let onOpenSignaturePad {
+                                    Button {
+                                        OrbisHaptics.selectionChanged()
+                                        onOpenSignaturePad()
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "signature")
+                                                .font(.system(size: 14, weight: .semibold))
+                                                .foregroundStyle(desktop.controlEnabled ? p.accent : p.faint)
+                                            Text(L10n.tr("手写签名"))
+                                                .font(.orbisLabel(.medium))
+                                                .foregroundStyle(desktop.controlEnabled ? p.text : p.faint)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(maxWidth: .infinity, minHeight: 42)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(!desktop.controlEnabled)
+                                }
                             }
-                            .buttonStyle(.plain)
 
                             Rectangle()
                                 .fill(p.outline.opacity(0.55))
-                                .frame(width: 0.55, height: 20)
-
-                            Button {
-                                OrbisHaptics.selectionChanged()
-                                _ = desktop.writeHostClipboardFromSystem()
-                                onDismiss()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "doc.on.clipboard")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(desktop.controlEnabled ? p.accent : p.faint)
-                                    Text(L10n.tr("发送手机剪贴板"))
-                                        .font(.orbisLabel(.medium))
-                                        .foregroundStyle(desktop.controlEnabled ? p.text : p.faint)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.86)
-                                }
-                                .padding(.horizontal, 8)
-                                .frame(maxWidth: .infinity, minHeight: 40)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!desktop.controlEnabled)
+                                .frame(height: 0.55)
+                                .padding(.horizontal, 14)
                         }
+
+                        Button {
+                            OrbisHaptics.selectionChanged()
+                            desktop.setClipboardSyncEnabled(!desktop.clipboardSyncEnabled)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.on.clipboard")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(desktop.clipboardSyncEnabled ? p.accent : p.secondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(L10n.tr("同步电脑剪贴板"))
+                                        .font(.orbisLabel(.medium))
+                                        .foregroundStyle(p.text)
+                                        .lineLimit(1)
+                                    Text(desktop.clipboardSyncEnabled ? L10n.tr("电脑复制后自动同步到手机") : L10n.tr("已关闭"))
+                                        .font(.orbisCaption(.regular))
+                                        .foregroundStyle(p.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 8)
+                                Text(desktop.clipboardSyncEnabled ? L10n.tr("开") : L10n.tr("关"))
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(desktop.clipboardSyncEnabled ? p.accent : p.secondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        desktop.clipboardSyncEnabled ? p.accent.opacity(0.14) : p.base,
+                                        in: Capsule()
+                                    )
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                     .background(p.lift, in: cardShape)
                     .overlay(cardShape.strokeBorder(cardRimGradient, lineWidth: 0.7))
@@ -2490,6 +2612,520 @@ private struct StageMoreSheet: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+    }
+}
+
+// MARK: - Wireless Barcode & QR Scanner Sheet ("扫码输入")
+
+struct PhoneBarcodeScannerSheet: View {
+    let onTypeToCursor: (String) -> Void
+    let onCopyToComputerClipboard: (String) -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var torchEnabled = false
+    @State private var autoType = true
+    @State private var lastScanned: String? = nil
+    @State private var lastSentAt: TimeInterval = 0
+
+    var body: some View {
+        let p = stagePorcelainPalette(scheme)
+        NavigationStack {
+            VStack(spacing: 12) {
+                ZStack {
+                    PhoneBarcodeCameraView(
+                        torchEnabled: torchEnabled,
+                        onBarcode: { value in
+                            let now = Date().timeIntervalSinceReferenceDate
+                            if value == lastScanned && (now - lastSentAt) < 1.8 {
+                                return
+                            }
+                            lastScanned = value
+                            OrbisHaptics.selectionChanged()
+                            if autoType {
+                                lastSentAt = now
+                                onTypeToCursor(value)
+                            }
+                        }
+                    )
+                    .aspectRatio(1.35, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.82), lineWidth: 2)
+                        .frame(width: 210, height: 128)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        torchEnabled.toggle()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(torchEnabled ? L10n.tr("手电筒已开") : L10n.tr("手电筒"))
+                                .font(.orbisLabel(.medium))
+                        }
+                        .foregroundStyle(torchEnabled ? p.accent : p.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(p.lift, in: Capsule())
+                        .overlay(Capsule().strokeBorder(p.outline.opacity(0.55), lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Toggle(isOn: $autoType) {
+                        Text(L10n.tr("扫到直接输入"))
+                            .font(.orbisLabel(.medium))
+                            .foregroundStyle(p.text)
+                    }
+                    .labelsHidden()
+                    Text(L10n.tr("扫到直接输入"))
+                        .font(.orbisLabel(.medium))
+                        .foregroundStyle(p.text)
+                }
+
+                if let scanned = lastScanned, !scanned.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(scanned)
+                            .font(.orbisBody(.medium))
+                            .foregroundStyle(p.text)
+                            .lineLimit(3)
+                            .textSelection(.enabled)
+                        HStack(spacing: 10) {
+                            Button {
+                                OrbisHaptics.selectionChanged()
+                                lastSentAt = Date().timeIntervalSinceReferenceDate
+                                onTypeToCursor(scanned)
+                            } label: {
+                                Label(L10n.tr("输入到光标"), systemImage: "keyboard")
+                                    .font(.orbisLabel(.semibold))
+                                    .foregroundStyle(p.accent)
+                                    .frame(maxWidth: .infinity, minHeight: 38)
+                                    .background(p.base, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(p.outline.opacity(0.55), lineWidth: 0.7)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                OrbisHaptics.selectionChanged()
+                                onCopyToComputerClipboard(scanned)
+                            } label: {
+                                Label(L10n.tr("写电脑剪贴板"), systemImage: "doc.on.clipboard")
+                                    .font(.orbisLabel(.semibold))
+                                    .foregroundStyle(p.text)
+                                    .frame(maxWidth: .infinity, minHeight: 38)
+                                    .background(p.base, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(p.outline.opacity(0.55), lineWidth: 0.7)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(12)
+                    .background(p.lift, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(p.outline.opacity(0.55), lineWidth: 0.7)
+                    )
+                } else {
+                    Text(L10n.tr("对准二维码或条形码，识别后可直接输入到电脑光标处"))
+                        .font(.orbisCaption(.regular))
+                        .foregroundStyle(p.secondary)
+                        .multilineTextAlignment(.center)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .background(p.base.ignoresSafeArea())
+            .navigationTitle(L10n.tr("扫码输入"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.tr("完成")) { onDismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct PhoneBarcodeCameraView: UIViewRepresentable {
+    let torchEnabled: Bool
+    let onBarcode: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onBarcode: onBarcode)
+    }
+
+    func makeUIView(context: Context) -> PreviewContainerView {
+        let view = PreviewContainerView()
+        context.coordinator.start(in: view)
+        return view
+    }
+
+    func updateUIView(_ uiView: PreviewContainerView, context: Context) {
+        context.coordinator.onBarcode = onBarcode
+        context.coordinator.setTorch(torchEnabled)
+    }
+
+    static func dismantleUIView(_ uiView: PreviewContainerView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    final class PreviewContainerView: UIView {
+        var previewLayer: AVCaptureVideoPreviewLayer? {
+            didSet {
+                oldValue?.removeFromSuperlayer()
+                if let layer = previewLayer {
+                    layer.frame = bounds
+                    self.layer.addSublayer(layer)
+                }
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            previewLayer?.frame = bounds
+        }
+    }
+
+    final class Coordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate {
+        var onBarcode: (String) -> Void
+        private let queue = DispatchQueue(label: "com.orbis.barcode-scanner")
+        private var session: AVCaptureSession?
+        private var device: AVCaptureDevice?
+
+        init(onBarcode: @escaping (String) -> Void) {
+            self.onBarcode = onBarcode
+        }
+
+        func start(in view: PreviewContainerView) {
+            let cap = AVCaptureSession()
+            let preview = AVCaptureVideoPreviewLayer(session: cap)
+            preview.videoGravity = .resizeAspectFill
+            view.previewLayer = preview
+            session = cap
+
+            queue.async { [weak self] in
+                guard let self else { return }
+                cap.beginConfiguration()
+                guard let cam = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+                    ?? AVCaptureDevice.default(for: .video),
+                      let input = try? AVCaptureDeviceInput(device: cam),
+                      cap.canAddInput(input) else {
+                    cap.commitConfiguration()
+                    return
+                }
+                self.device = cam
+                cap.addInput(input)
+                let output = AVCaptureMetadataOutput()
+                if cap.canAddOutput(output) {
+                    cap.addOutput(output)
+                    output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+                    let desired: [AVMetadataObject.ObjectType] = [
+                        .qr, .ean13, .ean8, .code128, .code39, .code93, .upce, .pdf417, .dataMatrix, .aztec, .itf14,
+                    ]
+                    output.metadataObjectTypes = desired.filter { output.availableMetadataObjectTypes.contains($0) }
+                }
+                cap.commitConfiguration()
+                cap.startRunning()
+            }
+        }
+
+        func setTorch(_ enabled: Bool) {
+            queue.async { [weak self] in
+                guard let dev = self?.device, dev.hasTorch else { return }
+                do {
+                    try dev.lockForConfiguration()
+                    dev.torchMode = enabled ? .on : .off
+                    dev.unlockForConfiguration()
+                } catch {}
+            }
+        }
+
+        func stop() {
+            setTorch(false)
+            let cap = session
+            session = nil
+            queue.async {
+                cap?.stopRunning()
+            }
+        }
+
+        func metadataOutput(
+            _ output: AVCaptureMetadataOutput,
+            didOutput metadataObjects: [AVMetadataObject],
+            from connection: AVCaptureConnection
+        ) {
+            for obj in metadataObjects {
+                if let readable = obj as? AVMetadataMachineReadableCodeObject,
+                   let value = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !value.isEmpty {
+                    onBarcode(value)
+                    break
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Handwriting Signature Pad Sheet ("手写签名" -> Transparent PNG)
+
+private struct PhoneSignatureStroke {
+    let color: UIColor
+    let lineWidth: CGFloat
+    var points: [CGPoint]
+}
+
+struct PhoneSignaturePadSheet: View {
+    let onSendSignaturePng: (Data) -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var strokes: [PhoneSignatureStroke] = []
+    @State private var activePoints: [CGPoint] = []
+    @State private var selectedInkIndex = 0
+    @State private var canvasSize: CGSize = .zero
+
+    private let inkColors: [UIColor] = [
+        UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 1.0),
+        UIColor(red: 0.11, green: 0.31, blue: 0.85, alpha: 1.0),
+        UIColor(red: 0.86, green: 0.15, blue: 0.15, alpha: 1.0),
+    ]
+
+    var body: some View {
+        let p = stagePorcelainPalette(scheme)
+        NavigationStack {
+            VStack(spacing: 14) {
+                GeometryReader { geo in
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.white)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(p.outline.opacity(0.6), lineWidth: 1)
+                            )
+
+                        if strokes.isEmpty && activePoints.isEmpty {
+                            Text(L10n.tr("在此手写签名，发送后自动转为透明背景 PNG 粘贴到电脑"))
+                                .font(.orbisCaption(.regular))
+                                .foregroundStyle(Color.gray.opacity(0.7))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                        }
+
+                        Canvas { ctx, _ in
+                            for stroke in strokes {
+                                drawSignatureStroke(ctx: &ctx, points: stroke.points, color: Color(uiColor: stroke.color), width: stroke.lineWidth)
+                            }
+                            if !activePoints.isEmpty {
+                                drawSignatureStroke(
+                                    ctx: &ctx,
+                                    points: activePoints,
+                                    color: Color(uiColor: inkColors[selectedInkIndex]),
+                                    width: 3.4
+                                )
+                            }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    let pt = CGPoint(
+                                        x: max(0, min(geo.size.width, value.location.x)),
+                                        y: max(0, min(geo.size.height, value.location.y))
+                                    )
+                                    activePoints.append(pt)
+                                }
+                                .onEnded { _ in
+                                    if !activePoints.isEmpty {
+                                        strokes.append(PhoneSignatureStroke(
+                                            color: inkColors[selectedInkIndex],
+                                            lineWidth: 3.4,
+                                            points: activePoints
+                                        ))
+                                        activePoints = []
+                                    }
+                                }
+                        )
+                    }
+                    .onAppear { canvasSize = geo.size }
+                    .onChange(of: geo.size) { _, next in canvasSize = next }
+                }
+                .frame(height: 230)
+
+                HStack(spacing: 12) {
+                    HStack(spacing: 10) {
+                        ForEach(Array(inkColors.enumerated()), id: \.offset) { idx, uiColor in
+                            Button {
+                                OrbisHaptics.selectionChanged()
+                                selectedInkIndex = idx
+                            } label: {
+                                Circle()
+                                    .fill(Color(uiColor: uiColor))
+                                    .frame(width: 24, height: 24)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(selectedInkIndex == idx ? p.accent : Color.clear, lineWidth: 2.5)
+                                            .padding(-3)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Spacer()
+
+                    Button {
+                        if !strokes.isEmpty {
+                            OrbisHaptics.selectionChanged()
+                            strokes.removeLast()
+                        }
+                    } label: {
+                        Label(L10n.tr("撤销"), systemImage: "arrow.uturn.backward")
+                            .font(.orbisLabel(.medium))
+                            .foregroundStyle(strokes.isEmpty ? p.faint : p.text)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(strokes.isEmpty)
+
+                    Button {
+                        if !strokes.isEmpty {
+                            OrbisHaptics.selectionChanged()
+                            strokes.removeAll()
+                        }
+                    } label: {
+                        Label(L10n.tr("清空"), systemImage: "trash")
+                            .font(.orbisLabel(.medium))
+                            .foregroundStyle(strokes.isEmpty ? p.faint : p.error)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(strokes.isEmpty)
+                }
+
+                Button {
+                    guard let pngData = renderTransparentSignaturePng(strokes: strokes, canvasSize: canvasSize) else {
+                        return
+                    }
+                    OrbisHaptics.commit()
+                    onSendSignaturePng(pngData)
+                    onDismiss()
+                } label: {
+                    Label(L10n.tr("发送并粘贴到电脑"), systemImage: "checkmark.circle.fill")
+                        .font(.orbisBody(.semibold))
+                        .foregroundStyle(strokes.isEmpty ? p.faint : p.accent)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(p.lift, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(p.outline.opacity(0.6), lineWidth: 0.8)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(strokes.isEmpty)
+
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .background(p.base.ignoresSafeArea())
+            .navigationTitle(L10n.tr("手写签名"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.tr("关闭")) { onDismiss() }
+                }
+            }
+        }
+    }
+
+    private func drawSignatureStroke(ctx: inout GraphicsContext, points: [CGPoint], color: Color, width: CGFloat) {
+        guard let first = points.first else { return }
+        if points.count == 1 {
+            let dot = CGRect(x: first.x - width * 0.5, y: first.y - width * 0.5, width: width, height: width)
+            ctx.fill(Path(ellipseIn: dot), with: .color(color))
+            return
+        }
+        var path = Path()
+        path.move(to: first)
+        for i in 1..<points.count {
+            let prev = points[i - 1]
+            let cur = points[i]
+            let mid = CGPoint(x: (prev.x + cur.x) * 0.5, y: (prev.y + cur.y) * 0.5)
+            path.addQuadCurve(to: mid, control: prev)
+        }
+        if let last = points.last {
+            path.addLine(to: last)
+        }
+        ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round))
+    }
+
+    private func renderTransparentSignaturePng(strokes: [PhoneSignatureStroke], canvasSize: CGSize) -> Data? {
+        guard !strokes.isEmpty, canvasSize.width > 1, canvasSize.height > 1 else { return nil }
+        var minX = CGFloat.greatestFiniteMagnitude
+        var minY = CGFloat.greatestFiniteMagnitude
+        var maxX = CGFloat.leastNormalMagnitude
+        var maxY = CGFloat.leastNormalMagnitude
+        for s in strokes {
+            for pt in s.points {
+                minX = min(minX, pt.x)
+                minY = min(minY, pt.y)
+                maxX = max(maxX, pt.x)
+                maxY = max(maxY, pt.y)
+            }
+        }
+        guard minX <= maxX, minY <= maxY else { return nil }
+        let pad: CGFloat = 18
+        let cropX = max(0, minX - pad)
+        let cropY = max(0, minY - pad)
+        let cropW = min(canvasSize.width - cropX, (maxX - minX) + pad * 2)
+        let cropH = min(canvasSize.height - cropY, (maxY - minY) + pad * 2)
+        guard cropW >= 8, cropH >= 8 else { return nil }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = false
+        format.scale = 2.0
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: cropW, height: cropH), format: format)
+        let image = renderer.image { ctx in
+            let cg = ctx.cgContext
+            cg.translateBy(x: -cropX, y: -cropY)
+            cg.setLineCap(.round)
+            cg.setLineJoin(.round)
+            for s in strokes {
+                guard let first = s.points.first else { continue }
+                cg.setStrokeColor(s.color.cgColor)
+                cg.setFillColor(s.color.cgColor)
+                cg.setLineWidth(s.lineWidth)
+                if s.points.count == 1 {
+                    cg.fillEllipse(in: CGRect(x: first.x - s.lineWidth * 0.5, y: first.y - s.lineWidth * 0.5, width: s.lineWidth, height: s.lineWidth))
+                } else {
+                    let bezier = UIBezierPath()
+                    bezier.move(to: first)
+                    for i in 1..<s.points.count {
+                        let prev = s.points[i - 1]
+                        let cur = s.points[i]
+                        bezier.addQuadCurve(to: CGPoint(x: (prev.x + cur.x) * 0.5, y: (prev.y + cur.y) * 0.5), controlPoint: prev)
+                    }
+                    if let last = s.points.last {
+                        bezier.addLine(to: last)
+                    }
+                    bezier.lineWidth = s.lineWidth
+                    bezier.lineCapStyle = .round
+                    bezier.lineJoinStyle = .round
+                    s.color.setStroke()
+                    bezier.stroke()
+                }
+            }
+        }
+        return image.pngData()
     }
 }
 
