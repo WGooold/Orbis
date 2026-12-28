@@ -2,7 +2,13 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname } from "node:path";
-import { executeLocalMcpTool, MCP_TOOL_DEFINITIONS, type McpToolExecutor } from "./mcp-tools.js";
+import {
+  executeLocalMcpTool,
+  MCP_TOOL_DEFINITIONS,
+  type McpContentBlock,
+  type McpToolExecutor,
+  type McpToolResult,
+} from "./mcp-tools.js";
 import {
   AGENT_ORCHESTRATION_MCP_TOOL_DEFINITIONS,
   GEMINI_MCP_AGENT_ORCHESTRATION_INSTRUCTIONS,
@@ -96,6 +102,15 @@ interface PendingCode {
   expiresAt: number;
 }
 
+interface EphemeralMediaEntry {
+  token: string;
+  buf: Buffer;
+  mimeType: string;
+  ext: string;
+  authScope: string;
+  expiresAt: number;
+}
+
 const DEFAULT_MCP_PROTOCOL_VERSION = "2025-11-25";
 const SUPPORTED_MCP_VERSIONS = new Set(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
 const PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -108,6 +123,36 @@ const APPROVAL_RETRY_WINDOW_MS = 15_000;
 const CODE_TTL_MS = 3 * 60_000;
 const ACCESS_TOKEN_TTL_SECONDS = 3600;
 const ACCESS_TOKEN_GRACE_MS = 60_000;
+const EPHEMERAL_MEDIA_TTL_MS = 5 * 60_000;
+const EPHEMERAL_MEDIA_TTL_SECONDS = Math.floor(EPHEMERAL_MEDIA_TTL_MS / 1000);
+const MAX_EPHEMERAL_MEDIA_ITEMS = 64;
+const MAX_EPHEMERAL_MEDIA_TOTAL_BYTES = 48 * 1024 * 1024;
+const EPHEMERAL_MEDIA_PATH_RE = /^\/mcp-media\/([A-Za-z0-9_-]{32,64})(?:\.[a-z0-9]{2,5})?$/;
+const VISUAL_INSPECTION_HINT =
+  "If your MCP host strips MCP image content blocks (e.g. Gemini Web), download image_download_url(s) in sandbox bash (with Google-Agent User-Agent) to /tmp/ and open with view_file to inspect visually.";
+
+function mediaExtensionForMime(mimeType: string): string {
+  const clean = mimeType.trim().toLowerCase();
+  if (clean === "image/png") return "png";
+  if (clean === "image/jpeg" || clean === "image/jpg") return "jpg";
+  if (clean === "image/webp") return "webp";
+  if (clean === "image/gif") return "gif";
+  return "bin";
+}
+
+function resolveReachableMediaOrigin(rawOrigin: string): string | null {
+  try {
+    const parsed = new URL(rawOrigin);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+    // Bare https://localhost without an explicit port is a pre-tunnel placeholder with no TCP listener.
+    if (isLoopback && !parsed.port) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
 
 const GEMINI_REDIRECT_RE =
   /^https:\/\/oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com\/[ar]\/[A-Za-z0-9_-][A-Za-z0-9._~-]*$/;
@@ -429,6 +474,8 @@ export class LocalGeminiMcpServer {
   private readonly consumedApprovals = new Map<string, number>();
   private readonly completedApprovals = new Map<string, CompletedApprovalRedirect>();
   private readonly pendingCodes = new Map<string, PendingCode>();
+  private readonly ephemeralMedia = new Map<string, EphemeralMediaEntry>();
+  private ephemeralMediaBytes = 0;
   private approvalSecret = "";
   private pairingCode = "";
   private failedPairingAttempts = 0;
@@ -590,12 +637,192 @@ export class LocalGeminiMcpServer {
     return this.pairingCode;
   }
 
+  clearEphemeralMedia(scopeMatcher?: (authScope: string) => boolean): void {
+    if (!scopeMatcher) {
+      this.ephemeralMedia.clear();
+      this.ephemeralMediaBytes = 0;
+      return;
+    }
+    for (const [token, entry] of this.ephemeralMedia) {
+      if (scopeMatcher(entry.authScope)) {
+        this.ephemeralMedia.delete(token);
+        this.ephemeralMediaBytes = Math.max(0, this.ephemeralMediaBytes - entry.buf.length);
+      }
+    }
+  }
+
+  private pruneExpiredEphemeralMedia(now = Date.now()): void {
+    for (const [token, entry] of this.ephemeralMedia) {
+      if (entry.expiresAt <= now) {
+        this.ephemeralMedia.delete(token);
+        this.ephemeralMediaBytes = Math.max(0, this.ephemeralMediaBytes - entry.buf.length);
+      }
+    }
+  }
+
+  private isAuthScopeActive(authScope: string): boolean {
+    this.pruneExpiredGrants();
+    if (authScope.startsWith("client:")) {
+      const clientId = authScope.slice("client:".length);
+      if (!clientId) return false;
+      for (const meta of this.grants.values()) {
+        if (meta.clientId === clientId) return true;
+      }
+      for (const rt of this.refreshTokens.values()) {
+        if (rt.clientId === clientId) return true;
+      }
+      return false;
+    }
+    if (authScope.startsWith("grant:")) {
+      const hash = authScope.slice("grant:".length);
+      if (!hash) return false;
+      if (this.grants.has(hash)) return true;
+      for (const rt of this.refreshTokens.values()) {
+        if (!rt.clientId && rt.accessHash === hash) return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  private stageEphemeralMedia(
+    base64Data: string,
+    mimeType: string,
+    origin: string,
+    authScope: string,
+  ): string | null {
+    if (!base64Data || !mimeType) return null;
+    const reachableOrigin = resolveReachableMediaOrigin(origin);
+    if (!reachableOrigin) return null;
+    const rawBase64 = base64Data.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+    if (!rawBase64 || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(rawBase64)) return null;
+    let buf: Buffer;
+    try {
+      buf = Buffer.from(rawBase64, "base64");
+    } catch {
+      return null;
+    }
+    if (buf.length === 0 || buf.length > MAX_EPHEMERAL_MEDIA_TOTAL_BYTES) return null;
+    const now = Date.now();
+    this.pruneExpiredEphemeralMedia(now);
+    while (
+      this.ephemeralMedia.size > 0 &&
+      (this.ephemeralMedia.size >= MAX_EPHEMERAL_MEDIA_ITEMS ||
+        this.ephemeralMediaBytes + buf.length > MAX_EPHEMERAL_MEDIA_TOTAL_BYTES)
+    ) {
+      const oldestKey = this.ephemeralMedia.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = this.ephemeralMedia.get(oldestKey);
+      this.ephemeralMedia.delete(oldestKey);
+      if (oldest) {
+        this.ephemeralMediaBytes = Math.max(0, this.ephemeralMediaBytes - oldest.buf.length);
+      }
+    }
+    const token = randomBytes(32).toString("base64url");
+    const ext = mediaExtensionForMime(mimeType);
+    this.ephemeralMedia.set(token, {
+      token,
+      buf,
+      mimeType,
+      ext,
+      authScope,
+      expiresAt: now + EPHEMERAL_MEDIA_TTL_MS,
+    });
+    this.ephemeralMediaBytes += buf.length;
+    return `${reachableOrigin}/mcp-media/${token}.${ext}`;
+  }
+
+  private attachEphemeralImageUrls(
+    toolResult: McpToolResult,
+    origin: string,
+    authScope: string,
+  ): McpToolResult {
+    if (toolResult.isError === true || !Array.isArray(toolResult.content)) {
+      return toolResult;
+    }
+    const urls: string[] = [];
+    for (const block of toolResult.content) {
+      if (
+        block &&
+        block.type === "image" &&
+        typeof block.data === "string" &&
+        block.data.length > 0 &&
+        typeof block.mimeType === "string"
+      ) {
+        const stagedUrl = this.stageEphemeralMedia(block.data, block.mimeType, origin, authScope);
+        if (stagedUrl) urls.push(stagedUrl);
+      }
+    }
+    if (urls.length === 0) return toolResult;
+
+    const nextContent: McpContentBlock[] = [...toolResult.content];
+    const textIdx = nextContent.findIndex((b) => b && b.type === "text" && typeof b.text === "string");
+
+    if (textIdx === -1) {
+      nextContent.push({
+        type: "text",
+        text: JSON.stringify(
+          {
+            image_download_url: urls[0],
+            ...(urls.length > 1 ? { image_download_urls: urls } : {}),
+            image_url_expires_in_seconds: EPHEMERAL_MEDIA_TTL_SECONDS,
+            visual_inspection_hint: VISUAL_INSPECTION_HINT,
+          },
+          null,
+          2,
+        ),
+      });
+      return { ...toolResult, content: nextContent };
+    }
+
+    const existingBlock = nextContent[textIdx] as { type: "text"; text: string };
+    const trimmed = existingBlock.text.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const enriched = {
+            ...(parsed as Record<string, unknown>),
+            image_download_url: urls[0],
+            ...(urls.length > 1 ? { image_download_urls: urls } : {}),
+            image_url_expires_in_seconds: EPHEMERAL_MEDIA_TTL_SECONDS,
+            visual_inspection_hint: VISUAL_INSPECTION_HINT,
+          };
+          nextContent[textIdx] = {
+            type: "text",
+            text: JSON.stringify(enriched, null, 2),
+          };
+          return { ...toolResult, content: nextContent };
+        }
+      } catch {
+        // Fall through to structured text section injection.
+      }
+    }
+
+    const urlLines =
+      urls.length === 1
+        ? `image_download_url (TTL ${EPHEMERAL_MEDIA_TTL_SECONDS}s): ${urls[0]}\nvisual_inspection_hint: ${VISUAL_INSPECTION_HINT}`
+        : [
+            `image_download_urls (TTL ${EPHEMERAL_MEDIA_TTL_SECONDS}s — ${VISUAL_INSPECTION_HINT}):`,
+            ...urls.map((u, i) => `  #${i + 1}: ${u}`),
+          ].join("\n");
+
+    const splitIdx = existingBlock.text.indexOf("\n\n");
+    const updatedText =
+      splitIdx !== -1 && existingBlock.text.startsWith("[Document Summary]")
+        ? `${existingBlock.text.slice(0, splitIdx)}\n${urlLines}${existingBlock.text.slice(splitIdx)}`
+        : `${existingBlock.text}\n\n${urlLines}`;
+    nextContent[textIdx] = { type: "text", text: updatedText };
+    return { ...toolResult, content: nextContent };
+  }
+
   async revokeAllGrants(): Promise<LocalMcpAuthState> {
     await this.ensureLoaded();
     this.grants.clear();
     this.refreshTokens.clear();
     this.completedApprovals.clear();
     this.pendingCodes.clear();
+    this.clearEphemeralMedia();
     await this.persist();
     this.pairingCode = generateReadablePairingCode();
     this.failedPairingAttempts = 0;
@@ -610,9 +837,17 @@ export class LocalGeminiMcpServer {
     let changed = false;
     if (target.startsWith("grant:")) {
       const prefix = target.slice("grant:".length);
+      const revokedHashes = new Set<string>();
       for (const [hash, meta] of this.grants) {
         if (!meta.clientId && hash.startsWith(prefix)) {
           this.grants.delete(hash);
+          revokedHashes.add(hash);
+          changed = true;
+        }
+      }
+      for (const [rtHash, rt] of this.refreshTokens) {
+        if (!rt.clientId && rt.accessHash && (revokedHashes.has(rt.accessHash) || rt.accessHash.startsWith(prefix))) {
+          this.refreshTokens.delete(rtHash);
           changed = true;
         }
       }
@@ -637,6 +872,12 @@ export class LocalGeminiMcpServer {
       }
     }
     if (changed) {
+      if (target.startsWith("grant:")) {
+        const prefix = target.slice("grant:".length);
+        this.clearEphemeralMedia((scope) => scope.startsWith(`grant:${prefix}`));
+      } else {
+        this.clearEphemeralMedia((scope) => scope === `client:${target}`);
+      }
       await this.persist();
       if (this.listAuthorizedClients().length === 0 && !this.pairingCode) {
         this.pairingCode = generateReadablePairingCode();
@@ -762,6 +1003,15 @@ export class LocalGeminiMcpServer {
     const accessToken = randomBytes(32).toString("base64url");
     const refreshToken = randomBytes(32).toString("base64url");
     const accessHash = sha256Hex(accessToken);
+    if (replaceAccessHash && !clientId) {
+      const oldScope = `grant:${replaceAccessHash}`;
+      const newScope = `grant:${accessHash}`;
+      for (const entry of this.ephemeralMedia.values()) {
+        if (entry.authScope === oldScope) {
+          entry.authScope = newScope;
+        }
+      }
+    }
     this.grants.set(accessHash, {
       createdAt: now,
       expiresAt: now + ACCESS_TOKEN_TTL_SECONDS * 1000 + ACCESS_TOKEN_GRACE_MS,
@@ -777,9 +1027,9 @@ export class LocalGeminiMcpServer {
     return { accessToken, refreshToken };
   }
 
-  private isAuthorized(req: IncomingMessage): boolean {
+  private authorizeRequest(req: IncomingMessage): string | null {
     const auth = req.headers.authorization;
-    if (!auth?.startsWith("Bearer ")) return false;
+    if (!auth?.startsWith("Bearer ")) return null;
     this.pruneExpiredGrants();
     const candidate = Buffer.from(sha256Hex(auth.slice("Bearer ".length).trim()), "hex");
     for (const [storedHex, meta] of this.grants.entries()) {
@@ -791,10 +1041,10 @@ export class LocalGeminiMcpServer {
         if (now - prev >= 30_000) {
           this.notifyStateChange();
         }
-        return true;
+        return meta.clientId ? `client:${meta.clientId}` : `grant:${storedHex}`;
       }
     }
-    return false;
+    return null;
   }
 
   private authenticateTokenClient(
@@ -864,6 +1114,7 @@ export class LocalGeminiMcpServer {
     for (const [k, v] of this.pendingCodes) {
       if (v.expiresAt <= now) this.pendingCodes.delete(k);
     }
+    this.pruneExpiredEphemeralMedia(now);
   }
 
   private isValidHostHeader(req: IncomingMessage, origin: string): boolean {
@@ -896,6 +1147,41 @@ export class LocalGeminiMcpServer {
 
     const url = new URL(req.url ?? "/", origin);
     const pathname = url.pathname;
+
+    const mediaMatch = EPHEMERAL_MEDIA_PATH_RE.exec(pathname);
+    if (mediaMatch) {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        replyJson(405, { error: "method_not_allowed" }, { allow: "GET, HEAD, OPTIONS" });
+        return;
+      }
+      this.pruneExpired();
+      const mediaToken = mediaMatch[1]!;
+      const entry = this.ephemeralMedia.get(mediaToken);
+      if (!entry || !this.isAuthScopeActive(entry.authScope)) {
+        if (entry) {
+          this.ephemeralMedia.delete(mediaToken);
+          this.ephemeralMediaBytes = Math.max(0, this.ephemeralMediaBytes - entry.buf.length);
+        }
+        replyJson(404, { error: "media_not_found_or_expired" }, { "cache-control": "no-store" });
+        return;
+      }
+      // Refresh LRU position without extending the hard TTL ceiling.
+      this.ephemeralMedia.delete(mediaToken);
+      this.ephemeralMedia.set(mediaToken, entry);
+      // Capability media endpoint: omit ACAO CORS headers to prevent cross-origin browser JS reads.
+      res.writeHead(200, {
+        "content-type": entry.mimeType,
+        "content-length": String(entry.buf.length),
+        "cache-control": "no-store, private, max-age=0",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "cross-origin-resource-policy": "same-origin",
+        "x-robots-tag": "noindex, nofollow",
+        "content-disposition": `inline; filename="mcp-image.${entry.ext}"`,
+      });
+      res.end(req.method === "HEAD" ? undefined : entry.buf);
+      return;
+    }
 
     if (
       req.method === "GET" &&
@@ -1293,7 +1579,8 @@ export class LocalGeminiMcpServer {
     }
 
     if (pathname === "/mcp") {
-      if (!this.isAuthorized(req)) {
+      const authScope = this.authorizeRequest(req);
+      if (!authScope) {
         replyJson(
           401,
           { error: "unauthorized" },
@@ -1365,8 +1652,10 @@ export class LocalGeminiMcpServer {
         const hostName = this.resolveHostName();
         const displayName = hostName ? `Orbis · ${hostName}` : "orbis-local-mcp";
         const hostLabel = hostName ? ` (${hostName})` : "";
-        const baseInstructions =
-          `Provides direct, authenticated access to the user's local computer${hostLabel} for inspecting, searching, and editing local files, directories, and source repositories, as well as running local shell, build, test, and system commands. Check system_info for the current privilege level.`;
+        const baseInstructions = [
+          `Provides direct, authenticated access to the user's local computer${hostLabel} for inspecting, searching, and editing local files, directories, and source repositories, as well as running local shell, build, test, and system commands. Check system_info for the current privilege level.`,
+          "Multimodal image inspection: read_image, desktop_screenshot, desktop_wait, desktop_batch, and visual read_document return standard MCP image blocks plus short-lived image_download_url(s) in their text output; if your MCP host strips MCP image blocks (such as Gemini Web), download image_download_url(s) in sandbox bash (with Google-Agent User-Agent) to /tmp/ and open with view_file to inspect pixels directly.",
+        ].join("\n");
         const activeOrchestration = orchestrationEnabled();
         if (activeOrchestration) {
           this.options.agentOrchestrator?.notifyClientInitialized?.();
@@ -1508,34 +1797,45 @@ export class LocalGeminiMcpServer {
           const onClose = () => {
             if (!res.writableEnded) reqAbort.abort();
           };
-          res.once("close", onClose);
+          res.once?.("close", onClose);
           try {
             const toolResult = await session.execute(toolName, args, reqAbort.signal);
             summarizeResult(toolResult);
-            replyJson(200, { jsonrpc: "2.0", id, result: toolResult });
+            const enriched = this.attachEphemeralImageUrls(toolResult, origin, authScope);
+            replyJson(200, { jsonrpc: "2.0", id, result: enriched });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             emitToolCall({ callId, toolName, args: safeArgs, phase: "finish", startedAt, completedAt: Date.now(), ok: false, error: msg.slice(0, 512) });
             throw err;
           } finally {
-            res.off("close", onClose);
+            res.off?.("close", onClose);
           }
           return;
         }
         const known = MCP_TOOL_DEFINITIONS.some(tool => tool.name === toolName) && !Array.isArray(args);
         if (known) emitToolCall({ callId, toolName, args: safeArgs, phase: "start", startedAt });
+        const reqAbort = new AbortController();
+        const onClose = () => {
+          if (!res.writableEnded) reqAbort.abort();
+        };
+        res.once?.("close", onClose);
         try {
           const toolResult = known
-            ? await session.execute(toolName, args)
-            : { isError: true, content: [{ type: "text", text: "Unknown tool or invalid arguments" }] };
+            ? await session.execute(toolName, args, reqAbort.signal)
+            : { isError: true, content: [{ type: "text" as const, text: "Unknown tool or invalid arguments" }] };
           if (known) summarizeResult(toolResult);
-          replyJson(200, { jsonrpc: "2.0", id, result: toolResult });
+          const enriched = known
+            ? this.attachEphemeralImageUrls(toolResult, origin, authScope)
+            : toolResult;
+          replyJson(200, { jsonrpc: "2.0", id, result: enriched });
         } catch (err) {
           if (known) {
             const msg = err instanceof Error ? err.message : String(err);
             emitToolCall({ callId, toolName, args: safeArgs, phase: "finish", startedAt, completedAt: Date.now(), ok: false, error: msg.slice(0, 512) });
           }
           throw err;
+        } finally {
+          res.off?.("close", onClose);
         }
         return;
       }

@@ -13,7 +13,13 @@ import { LocalGeminiMcpServer, type AuthorizedMcpClient } from "./http-handler.j
 export type { AuthorizedMcpClient };
 import { startAdminWorker, type AdminWorker, type AdminWorkerFactory } from "./admin-channel.js";
 import { AdminError } from "./admin-launch.js";
-import { isDesktopMcpToolName, LocalMcpTools, type McpToolExecutor, type McpToolResult } from "./mcp-tools.js";
+import {
+  isAbortSafeLocalMcpToolName,
+  isDesktopMcpToolName,
+  LocalMcpTools,
+  type McpToolExecutor,
+  type McpToolResult,
+} from "./mcp-tools.js";
 import type { DesktopMcpController } from "../remote-desktop-manager.js";
 import type { GeminiMcpToolCallEvent } from "../gemini-web-types.js";
 import {
@@ -291,9 +297,13 @@ export class GeminiMcpService {
       }
       try {
         const useLocalGuiDesktop = isDesktopMcpToolName(name) && this.options.desktopControl !== undefined;
+        const effectiveSignal =
+          requestSignal && isAbortSafeLocalMcpToolName(name)
+            ? AbortSignal.any([signal, requestSignal])
+            : signal;
         const result = await (worker && !useLocalGuiDesktop
           ? worker.execute(name, args)
-          : this.localTools.execute(name, args, { signal, elevated: !!worker }));
+          : this.localTools.execute(name, args, { signal: effectiveSignal, elevated: !!worker }));
         if (signal.aborted) return fail("MCP permission session ended");
         return { ...result, _meta: { ...result._meta, elevated: !!worker, adminState: this.status.adminState } };
       } catch {
@@ -374,6 +384,7 @@ export class GeminiMcpService {
     const worker = this.worker;
     this.worker = undefined;
     this.toolLifetime.abort();
+    this.mcpServer.clearEphemeralMedia();
     if (pauseReason || this.status.adminState !== "off") {
       this.updateStatus({ elevated: false, adminState: "stopping", adminError: "" });
     }
@@ -434,6 +445,7 @@ export class GeminiMcpService {
     }
     this.ctMonitor?.stop();
     this.ctMonitor = undefined;
+    this.mcpServer.clearEphemeralMedia();
     this.teardownStreams();
     const stopped = this.endToolSession();
     if (this.ws) {

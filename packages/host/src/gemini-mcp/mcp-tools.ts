@@ -29,7 +29,9 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_CMD_TIMEOUT_MS = 120_000;
 const MAX_CMD_TIMEOUT_MS = 3_600_000;
 const DEFAULT_CMD_YIELD_MS = 15_000;
-const MAX_CMD_YIELD_MS = 55_000;
+// Clamp inline command waits <=20s so MCP hosts with ~25-30s RPC timeouts (e.g. Gemini Web) always receive jobId cleanly.
+const MAX_CMD_YIELD_MS = 20_000;
+const MAX_CMD_JOB_WAIT_MS = 20_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_FULL_READ_BYTES = 8 * 1024 * 1024;
 const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
@@ -42,6 +44,12 @@ const MAX_IMAGE_MAX_DIMENSION = 4096;
 const DEFAULT_IMAGE_QUALITY = 85;
 const MAX_RETAINED_JOBS = 48;
 const JOB_RETENTION_TTL_MS = 30 * 60_000;
+const DEFAULT_SEARCH_TIMEOUT_MS = 12_000;
+const MIN_SEARCH_TIMEOUT_MS = 200;
+const MAX_SEARCH_TIMEOUT_MS = 20_000;
+const DEFAULT_LIST_DIR_LIMIT = 1000;
+const MAX_LIST_DIR_LIMIT = 5000;
+const MAX_INLINE_IMAGE_BASE64_BYTES = 512 * 1024;
 
 const IGNORED_SEARCH_DIRS = new Set([
   ".git",
@@ -55,11 +63,95 @@ const IGNORED_SEARCH_DIRS = new Set([
   "target",
   "dist",
   "build",
+  ".build",
   ".next",
   ".turbo",
   ".gradle",
+  ".kotlin",
+  ".dart_tool",
+  ".cache",
+  ".parcel-cache",
+  "coverage",
+  "CMakeFiles",
   "Pods",
   "DerivedData",
+  "xcuserdata",
+  ".artifacts",
+  ".orbis-uploads",
+  ".worktrees",
+]);
+
+const BINARY_GREP_SKIP_EXTS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".heic",
+  ".heif",
+  ".bmp",
+  ".ico",
+  ".icns",
+  ".tiff",
+  ".tif",
+  ".avif",
+  ".mp4",
+  ".mov",
+  ".m4v",
+  ".avi",
+  ".mkv",
+  ".webm",
+  ".mp3",
+  ".wav",
+  ".m4a",
+  ".flac",
+  ".ogg",
+  ".aac",
+  ".zip",
+  ".tar",
+  ".gz",
+  ".tgz",
+  ".bz2",
+  ".xz",
+  ".7z",
+  ".rar",
+  ".zst",
+  ".dmg",
+  ".pkg",
+  ".iso",
+  ".apk",
+  ".aab",
+  ".ipa",
+  ".jar",
+  ".war",
+  ".class",
+  ".dex",
+  ".so",
+  ".dylib",
+  ".dll",
+  ".exe",
+  ".bin",
+  ".o",
+  ".a",
+  ".lib",
+  ".pdb",
+  ".wasm",
+  ".ttf",
+  ".otf",
+  ".woff",
+  ".woff2",
+  ".eot",
+  ".pdf",
+  ".docx",
+  ".xlsx",
+  ".pptx",
+  ".odt",
+  ".ods",
+  ".odp",
+  ".epub",
+  ".sqlite",
+  ".sqlite3",
+  ".db",
 ]);
 
 export const MCP_TOOL_DEFINITIONS = [
@@ -80,7 +172,7 @@ export const MCP_TOOL_DEFINITIONS = [
         command: { type: "string", description: "Shell command to execute" },
         cwd: { type: "string", description: "Working directory (defaults to user home directory)" },
         timeout_ms: { type: "number", description: "Total execution timeout in ms (default 120000, max 3600000)" },
-        yield_ms: { type: "number", description: "Max inline wait before returning jobId for polling (default 15000, max 55000)" },
+        yield_ms: { type: "number", description: "Max inline wait before returning jobId for polling (default 15000, max 20000)" },
         idempotency_key: { type: "string", description: "Optional key to deduplicate retried command submissions" },
       },
       required: ["command"],
@@ -101,7 +193,7 @@ export const MCP_TOOL_DEFINITIONS = [
       properties: {
         job_id: { type: "string", description: "Job ID returned by run_command" },
         action: { type: "string", enum: ["poll", "wait", "cancel"], description: "Operation to perform (default wait)" },
-        wait_ms: { type: "number", description: "Milliseconds to wait when action=wait (default 10000, max 30000)" },
+        wait_ms: { type: "number", description: "Milliseconds to wait when action=wait (default 10000, max 20000)" },
         stdout_offset: { type: "number", description: "Optional character offset for incremental stdout reading" },
         stderr_offset: { type: "number", description: "Optional character offset for incremental stderr reading" },
         output_offset: { type: "number", description: "Legacy alias for stdout_offset" },
@@ -197,7 +289,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "read_image",
     description:
-      "Read a local image file (PNG, JPEG, WebP, GIF, HEIC/HEIF) and return it as a standard MCP image content block with brief metadata. Images within max_dimension (default 1568) and <=2.5 MiB are passed through verbatim; larger images are auto-resized and JPEG-compressed. Platform note: macOS natively supports HEIC/HEIF transcoding; Windows (built-in System.Drawing) and Linux without image converters pass through WebP/GIF verbatim only when within thresholds—to resize/transcode HEIC/HEIF or WebP, convert to PNG/JPEG via run_command first, then call read_image.",
+      "Read a local image file (PNG, JPEG, WebP, GIF, HEIC/HEIF) and return it as a standard MCP image content block plus metadata (including a short-lived image_download_url over Gemini MCP HTTP for hosts that strip MCP image blocks). Images within max_dimension (default 1568) and <=2.5 MiB are passed through verbatim; larger images are auto-resized and JPEG-compressed. Platform note: macOS natively supports HEIC/HEIF transcoding; Windows (built-in System.Drawing) and Linux without image converters pass through WebP/GIF verbatim only when within thresholds—to resize/transcode HEIC/HEIF or WebP, convert to PNG/JPEG via run_command first, then call read_image.",
     annotations: {
       title: "Read Local Image",
       readOnlyHint: true,
@@ -216,6 +308,10 @@ export const MCP_TOOL_DEFINITIONS = [
         quality: {
           type: "number",
           description: "Optional JPEG quality (1-100, default 85) when converting HEIC/HEIF or compressing oversized images",
+        },
+        include_base64: {
+          type: "boolean",
+          description: "Optional offline fallback: include raw base64 in metadata JSON when output image is <=512 KiB (default false)",
         },
       },
       required: ["path"],
@@ -278,7 +374,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "list_directory",
-    description: "List files and subdirectories in any local directory.",
+    description: "List files and subdirectories in any local directory with optional offset/limit pagination for large directories.",
     annotations: {
       title: "List Local Directory",
       readOnlyHint: true,
@@ -290,13 +386,15 @@ export const MCP_TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         path: { type: "string", description: "Directory path (defaults to user home directory)" },
+        offset: { type: "number", description: "Optional 0-indexed entry offset for paginating large directories (default 0)" },
+        limit: { type: "number", description: "Optional max entries returned per call (default 1000, max 5000)" },
       },
     },
   },
   {
     name: "search_files",
     description:
-      "Search for files by filename substring and/or grep file contents (regex or substring), automatically skipping heavy build/cache directories.",
+      "Search for files by filename substring and/or grep file contents (regex or substring), automatically skipping heavy build/cache/artifact directories and returning partial matches cleanly if timeout_ms is reached.",
     annotations: {
       title: "Search Local Files",
       readOnlyHint: true,
@@ -311,6 +409,10 @@ export const MCP_TOOL_DEFINITIONS = [
         query: { type: "string", description: "Optional case-insensitive filename substring filter" },
         content_pattern: { type: "string", description: "Optional regex or text pattern to search inside UTF-8 files" },
         max_results: { type: "number", description: "Maximum results to return (default 100, max 1000)" },
+        timeout_ms: {
+          type: "number",
+          description: "Optional soft time budget in ms before returning partial matches (default 12000, range 200-20000)",
+        },
       },
     },
   },
@@ -865,6 +967,23 @@ export function isDesktopMcpToolName(name: string): boolean {
   return DESKTOP_MCP_TOOL_NAMES.has(name);
 }
 
+export const ABORT_SAFE_LOCAL_MCP_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "read_file",
+  "read_document",
+  "read_image",
+  "list_directory",
+  "search_files",
+  "system_info",
+  "desktop_list_displays",
+  "desktop_screenshot",
+  "desktop_inspect",
+  "desktop_wait",
+]);
+
+export function isAbortSafeLocalMcpToolName(name: string): boolean {
+  return ABORT_SAFE_LOCAL_MCP_TOOL_NAMES.has(name);
+}
+
 let defaultDesktopController: DesktopMcpController | undefined;
 function getFallbackDesktopController(): DesktopMcpController {
   defaultDesktopController ??= new RemoteDesktopManager();
@@ -1337,7 +1456,15 @@ async function searchFilesAndContents(opts: {
   query?: string;
   contentPattern?: string;
   maxResults: number;
-}, signal?: AbortSignal): Promise<{ matches: string[]; contentMatches?: ContentMatch[] }> {
+  timeoutMs?: number;
+}, signal?: AbortSignal): Promise<{
+  matches: string[];
+  contentMatches?: ContentMatch[];
+  truncated?: boolean;
+  timed_out?: boolean;
+  scanned_entries?: number;
+  hint?: string;
+}> {
   const needle = opts.query?.trim().toLowerCase() || "";
   const hasContentPattern = Boolean(opts.contentPattern && opts.contentPattern.trim().length > 0);
   let regex: RegExp | undefined;
@@ -1350,10 +1477,22 @@ async function searchFilesAndContents(opts: {
     }
   }
 
+  const budgetMs = Math.min(
+    Math.max(
+      typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
+        ? Math.floor(opts.timeoutMs)
+        : DEFAULT_SEARCH_TIMEOUT_MS,
+      MIN_SEARCH_TIMEOUT_MS,
+    ),
+    MAX_SEARCH_TIMEOUT_MS,
+  );
+  const deadline = Date.now() + budgetMs;
+
   const matches: string[] = [];
   const contentMatches: ContentMatch[] = [];
   const queue: string[] = [opts.root];
   let scanned = 0;
+  let timedOut = false;
 
   while (
     queue.length > 0 &&
@@ -1361,6 +1500,10 @@ async function searchFilesAndContents(opts: {
     contentMatches.length < opts.maxResults
   ) {
     signal?.throwIfAborted();
+    if (Date.now() >= deadline) {
+      timedOut = true;
+      break;
+    }
     if ((++scanned & 63) === 0) {
       await new Promise<void>(resolve => setImmediate(resolve));
       signal?.throwIfAborted();
@@ -1375,6 +1518,10 @@ async function searchFilesAndContents(opts: {
     for (const entry of entries) {
       signal?.throwIfAborted();
       if ((++scanned & 63) === 0) {
+        if (Date.now() >= deadline) {
+          timedOut = true;
+          break;
+        }
         await new Promise<void>(resolve => setImmediate(resolve));
         signal?.throwIfAborted();
       }
@@ -1395,10 +1542,14 @@ async function searchFilesAndContents(opts: {
         continue;
       }
 
+      if (BINARY_GREP_SKIP_EXTS.has(extname(entry.name).toLowerCase())) {
+        continue;
+      }
+
       try {
         const info = await stat(fullPath);
         if (info.size === 0 || info.size > MAX_GREP_FILE_BYTES) continue;
-        const buf = await readFile(fullPath);
+        const buf = await readFile(fullPath, signal ? { signal } : undefined);
         // Skip binary files containing NUL bytes in the initial prefix.
         if (buf.subarray(0, Math.min(buf.length, 4096)).includes(0)) continue;
         const lines = buf.toString("utf8").split("\n");
@@ -1418,13 +1569,23 @@ async function searchFilesAndContents(opts: {
             });
           }
         }
-      } catch {
+      } catch (err) {
+        if (signal?.aborted) throw err;
         continue;
       }
     }
+    if (timedOut) break;
   }
 
-  return hasContentPattern ? { matches, contentMatches } : { matches };
+  const base = hasContentPattern ? { matches, contentMatches } : { matches };
+  if (!timedOut) return base;
+  return {
+    ...base,
+    truncated: true,
+    timed_out: true,
+    scanned_entries: scanned,
+    hint: "Search reached soft time budget before scanning all subdirectories; narrow path or add a query filename filter.",
+  };
 }
 
 export interface McpToolContext {
@@ -1786,6 +1947,14 @@ async function readImageForMcp(
     );
   }
 
+  const includeBase64 = args.include_base64 === true;
+  if (includeBase64 && outBuf.length > MAX_INLINE_IMAGE_BASE64_BYTES) {
+    throw new Error(
+      `include_base64 requires output image <=${MAX_INLINE_IMAGE_BASE64_BYTES} bytes (got ${outBuf.length} bytes). Pass a smaller max_dimension or lower quality, or omit include_base64 and use image_download_url.`,
+    );
+  }
+  const encodedBase64 = outBuf.toString("base64");
+
   const meta = {
     path: target,
     sha256: originalSha,
@@ -1798,11 +1967,12 @@ async function readImageForMcp(
     resized,
     reencoded,
     max_dimension: maxDimension,
+    ...(includeBase64 ? { image_base64: encodedBase64 } : {}),
   };
 
   return {
     content: [
-      { type: "image", data: outBuf.toString("base64"), mimeType: outMime },
+      { type: "image", data: encodedBase64, mimeType: outMime },
       { type: "text", text: JSON.stringify(meta, null, 2) },
     ],
     _meta: meta,
@@ -1903,7 +2073,7 @@ export async function executeLocalMcpTool(
       }
 
       if (action === "wait" && job.running) {
-        const waitMs = Math.min(Math.max(typeof args.wait_ms === "number" ? args.wait_ms : 10_000, 50), 30_000);
+        const waitMs = Math.min(Math.max(typeof args.wait_ms === "number" ? args.wait_ms : 10_000, 50), MAX_CMD_JOB_WAIT_MS);
         await waitForJob(job, waitMs);
       }
 
@@ -2221,18 +2391,51 @@ export async function executeLocalMcpTool(
 
     if (name === "list_directory") {
       const target = resolveToolPath(paths, args.path);
+      const offset = Math.max(0, Math.floor(typeof args.offset === "number" && Number.isFinite(args.offset) ? args.offset : 0));
+      const limit = Math.min(
+        Math.max(
+          Math.floor(typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : DEFAULT_LIST_DIR_LIMIT),
+          1,
+        ),
+        MAX_LIST_DIR_LIMIT,
+      );
       const entries = await readdir(target, { withFileTypes: true });
-      const items = await Promise.all(entries.map(async (entry) => {
-        const full = join(target, entry.name);
-        let size = 0;
-        try { size = (await stat(full)).size; } catch { /* ignore */ }
-        return {
-          name: entry.name,
-          type: entry.isDirectory() ? "directory" : entry.isSymbolicLink() ? "symlink" : "file",
-          size,
-        };
-      }));
-      return { content: [{ type: "text", text: JSON.stringify({ path: target, entries: items }, null, 2) }] };
+      const sliced = entries.slice(offset, offset + limit);
+      const items: Array<{ name: string; type: "directory" | "symlink" | "file"; size: number }> = [];
+      for (let i = 0; i < sliced.length; i += 64) {
+        context.signal?.throwIfAborted();
+        const batch = sliced.slice(i, i + 64);
+        const resolvedBatch = await Promise.all(batch.map(async (entry) => {
+          const entryType: "directory" | "symlink" | "file" =
+            entry.isDirectory() ? "directory" : entry.isSymbolicLink() ? "symlink" : "file";
+          if (entryType === "directory") {
+            return { name: entry.name, type: entryType, size: 0 };
+          }
+          const full = join(target, entry.name);
+          let size = 0;
+          try {
+            const st = await stat(full);
+            size = st.isDirectory() ? 0 : st.size;
+          } catch {
+            /* ignore broken symlink or permission error */
+          }
+          return { name: entry.name, type: entryType, size };
+        }));
+        items.push(...resolvedBatch);
+      }
+      const nextOffset = offset + sliced.length;
+      const truncated = nextOffset < entries.length;
+      const payload = truncated || offset > 0
+        ? {
+            path: target,
+            entries: items,
+            total_entries: entries.length,
+            offset,
+            truncated,
+            ...(truncated ? { next_offset: nextOffset } : {}),
+          }
+        : { path: target, entries: items };
+      return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
     }
 
     if (name === "search_files") {
@@ -2243,11 +2446,13 @@ export async function executeLocalMcpTool(
         throw new Error("Provide query (filename filter) and/or content_pattern (content grep)");
       }
       const maxResults = Math.min(Math.max(typeof args.max_results === "number" ? args.max_results : 100, 1), 1000);
+      const timeoutMs = typeof args.timeout_ms === "number" ? args.timeout_ms : undefined;
       const found = await searchFilesAndContents({
         root,
         ...(query.trim() ? { query } : {}),
         ...(contentPattern.trim() ? { contentPattern } : {}),
         maxResults,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       }, context.signal);
       return { content: [{ type: "text", text: JSON.stringify({ root, ...found }, null, 2) }] };
     }

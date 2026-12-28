@@ -40,7 +40,8 @@ const execFileAsync = promisify(execFile);
 
 const VALID_MODES: ReadonlySet<string> = new Set(["auto", "toc", "text", "visual", "hybrid"]);
 const VALID_OCR_MODES: ReadonlySet<string> = new Set(["auto", "always", "off"]);
-const GLOBAL_READ_DOCUMENT_TIMEOUT_MS = 30_000;
+// Stay safely inside Gemini Web Custom MCP's ~25-30s HTTP RPC deadline.
+const GLOBAL_READ_DOCUMENT_TIMEOUT_MS = 22_000;
 const MAX_DOC_SERIALIZED_RESPONSE_BYTES = Math.floor(3.75 * 1024 * 1024);
 
 function clampMetaText(value: string | undefined, maxLen: number): string | undefined {
@@ -244,7 +245,7 @@ async function tryRenderOfficeVisualLayout(
           soffice,
           [`-env:UserInstallation=${profileUrl}`, "--headless", "--convert-to", "pdf", "--outdir", outDir, opts.path],
           {
-            timeout: 25_000,
+            timeout: 18_000,
             windowsHide: true,
             ...(opts.signal ? { signal: opts.signal } : {}),
           },
