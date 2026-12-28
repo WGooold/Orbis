@@ -1,8 +1,8 @@
 # ADR-0144：移动端短时后台保活宽限与前台 0ms 唤醒探针
 
 - 日期：2026-12-28
-- 状态：Accepted（已合入本地 `main`：`bf7eb8c4`、`04550241`）
-- 关联：[ADR-0120](0120-lightweight-remote-desktop-and-mcp.md)、[ADR-0122](0122-foreground-p2p-kcp-session-transport.md)、[ADR-0130](0130-remote-desktop-fullscreen-lifecycle-zoom-and-session-resume.md)、[ADR-0139](0139-orbis-stage-core-architecture.md)
+- 状态：Accepted（已合入本地 `main`：`bf7eb8c4`、`04550241`；其中 §2 的 `3.5s` 串行探活与跨路径重握手恢复架构由 [ADR-0146](0146-decoupled-session-lease-and-freshness-first-foreground-recovery.md) 演进取代）
+- 关联：[ADR-0120](0120-lightweight-remote-desktop-and-mcp.md)、[ADR-0122](0122-foreground-p2p-kcp-session-transport.md)、[ADR-0130](0130-remote-desktop-fullscreen-lifecycle-zoom-and-session-resume.md)、[ADR-0139](0139-orbis-stage-core-architecture.md)、[ADR-0146](0146-decoupled-session-lease-and-freshness-first-foreground-recovery.md)
 
 ## Context
 
