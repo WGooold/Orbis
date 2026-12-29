@@ -199,6 +199,7 @@ import { HostStateFacts, providerSwitchingFact } from "./host-state-facts.js";
 import { HostDownloadService, hostArtifactIndexPath } from "./artifact-download.js";
 import { normalizeDeviceRequest } from "./device-protocol.js";
 import { RemoteDesktopManager, isHostDesktopDeviceRequest, isHostDesktopStageDeviceRequest, sanitizeDesktopUploadFileName } from "./remote-desktop-manager.js";
+import { prewarmStunDnsCache } from "./remote-desktop-udp.js";
 import { SessionP2pManager, isHostP2pDeviceRequest, type SessionP2pManagerOptions } from "./session-p2p-manager.js";
 import { FieldTrafficMeter } from "./field-traffic-meter.js";
 import { SessionWireContent } from "./session-wire-content.js";
@@ -1252,9 +1253,24 @@ export class HostService {
           this.#sendToDevice(deviceId, message);
         }
       },
+      isRelayPeerOnline: (deviceId) => {
+        const link = this.#links.get(deviceId);
+        if (!link) return false;
+        return link.paths.includes("relay") && !link.isPeerAbsent("relay");
+      },
       getRelayUrl: () => this.#options.relayUrl,
       ...(options.sessionP2pUdpOptions === undefined ? {} : { udpOptions: options.sessionP2pUdpOptions }),
-      ...(options.log === undefined ? {} : { log: options.log }),
+      log: (line) => {
+        this.#options.log?.(line);
+        this.recordDiagnostic({
+          scope: "host",
+          agentKind: null,
+          sessionId: null,
+          category: "session.p2p",
+          severity: /\b(error|failed|stall|cooldown)\b/i.test(line) ? "warning" : "info",
+          message: line,
+        });
+      },
     });
     void this.#downloads.load().then(() => this.refreshHostFacts());
     this.#sessionSync = new SessionSyncTasks({
@@ -3563,6 +3579,7 @@ export class HostService {
     if (!this.#managedPolicy) void this.#startClaudeBridge();
     this.#modelLifecycle = "starting";
     this.refreshHostFacts();
+    prewarmStunDnsCache(this.#options.relayUrl);
     // Host 在 Relay 眼里就是一个普通 runtime，直接复用 v1 的身份空间。
     const runtime: RuntimeMetadata = {
       runtimeId: this.#identity.hostId,
@@ -6646,6 +6663,9 @@ export class HostService {
       // 见 #attachRelaySink）。这种事默认是无声的，而它恰好是「手机在等 HS2、Host 这边
       // 一点痕迹都没有」的成因，所以必须留一行日志。
       const link = this.#requireLink(deviceId);
+      if (path === "relay") {
+        this.#sessionP2pManager.noteRelayInbound(deviceId);
+      }
       if (path === "relay" && this.#relay?.state === "connected" && !link.hasSink("relay")) {
         this.#attachRelaySink(link);
       }

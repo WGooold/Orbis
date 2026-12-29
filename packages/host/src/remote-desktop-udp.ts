@@ -6,6 +6,22 @@ import { networkInterfaces } from "node:os";
 import {
   DEFAULT_CHINA_STUN_SERVERS,
   NAT_PMP_PORT,
+  REMOTE_DESKTOP_BIRTHDAY_AUX_SOCKETS,
+  REMOTE_DESKTOP_BIRTHDAY_OPENER_BATCH_INTERVAL_MS,
+  REMOTE_DESKTOP_BIRTHDAY_OPENER_BATCH_SIZE,
+  REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL,
+  REMOTE_DESKTOP_BIRTHDAY_OPENER_DELAY_MS,
+  REMOTE_DESKTOP_BIRTHDAY_OPENER_MAX_REFRESHES,
+  REMOTE_DESKTOP_BIRTHDAY_OPENER_REFRESH_MS,
+  REMOTE_DESKTOP_BIRTHDAY_OPENER_SHORT_TTL,
+  REMOTE_DESKTOP_BIRTHDAY_OPENER_WAVE2_DELAY_MS,
+  REMOTE_DESKTOP_BIRTHDAY_SCAN_BATCH_SIZE,
+  REMOTE_DESKTOP_BIRTHDAY_SCAN_DELAY_MS,
+  REMOTE_DESKTOP_BIRTHDAY_SCAN_INTERVAL_MS,
+  REMOTE_DESKTOP_BIRTHDAY_SCAN_MAX_PROBES,
+  REMOTE_DESKTOP_BIRTHDAY_UNKNOWN_OPENER_DELAY_MS,
+  REMOTE_DESKTOP_BIRTHDAY_UNKNOWN_SCAN_DELAY_MS,
+  buildBirthdayScanPorts,
   classifyDualStunSamples,
   decodeNatPmpExternalAddressResponse,
   decodeNatPmpUdpMappingResponse,
@@ -59,6 +75,9 @@ export const DEFAULT_REMOTE_DESKTOP_UDP_MEDIA_BLACKHOLE_TIMEOUT_MS = 1_500;
 export const REMOTE_DESKTOP_UDP_STALL_MIN_UNACKED_FRAMES = 4;
 export const REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS = 16;
 export const DEFAULT_REMOTE_DESKTOP_STUN_TIMEOUT_MS = 180;
+export const DEFAULT_REMOTE_DESKTOP_STUN_DNS_TIMEOUT_MS = 450;
+export const NON_FAKE_DNS_FRESH_TTL_MS = 10 * 60_000;
+export const NON_FAKE_DNS_STALE_TTL_MS = 24 * 60 * 60_000;
 export const REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES = 4 * 1024 * 1024;
 export const REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES = 4 * 1024 * 1024;
 
@@ -74,58 +93,139 @@ export interface DiscoverUdpCandidatesOptions {
   maxCandidates?: number;
 }
 
-const NON_FAKE_DNS_CACHE = new Map<string, { ip: string; expiresAt: number }>();
+interface NonFakeDnsCacheEntry {
+  ip: string;
+  freshUntil: number;
+  staleUntil: number;
+}
+
+const NON_FAKE_DNS_CACHE = new Map<string, NonFakeDnsCacheEntry>();
+const NON_FAKE_DNS_INFLIGHT = new Map<string, Promise<string | undefined>>();
 const ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS = new Set<number>();
 
-async function resolveStunHostIpv4(host: string): Promise<string | undefined> {
+function refreshStunHostIpv4(host: string, nowFn: () => number = Date.now): Promise<string | undefined> {
+  const existingInflight = NON_FAKE_DNS_INFLIGHT.get(host);
+  if (existingInflight) return existingInflight;
+
+  const task = (async (): Promise<string | undefined> => {
+    const storeResolved = (ip: string): string => {
+      const ts = nowFn();
+      NON_FAKE_DNS_CACHE.set(host, {
+        ip,
+        freshUntil: ts + NON_FAKE_DNS_FRESH_TTL_MS,
+        staleUntil: ts + NON_FAKE_DNS_STALE_TTL_MS,
+      });
+      return ip;
+    };
+
+    try {
+      const resolved = await lookup(host, { family: 4 });
+      if (
+        classifyUdpCandidateIpv4(resolved.address).usable &&
+        !resolved.address.startsWith("28.")
+      ) {
+        return storeResolved(resolved.address);
+      }
+    } catch {
+      // Fall through to DoH when OS DNS fails or returns Clash/Mihomo Fake-IP (198.18.0.0/15 or 28.0.0.0/8).
+    }
+    // OS `getaddrinfo` was hijacked by Clash / Mihomo / Surge / Sing-box `dns-hijack: any:53` (`198.18.0.0/15` Fake-IP)
+    // or failed on UDP:53. Race domestic (AliDNS `223.5.5.5`) and global (Cloudflare `1.1.1.1`) JSON DoH over TLS:443
+    // concurrently so Fake-IP users in both Mainland China and global regions resolve without sequential timeouts.
+    const queryOneDoh = async (dohHost: string): Promise<string> => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1_100);
+      timer.unref?.();
+      try {
+        const dohEndpoint = ["ht", "tps", ":", "/", "/", dohHost, "/resolve?name=", encodeURIComponent(host), "&type=1"].join("");
+        const resp = await fetch(dohEndpoint, {
+          headers: { accept: "application/dns-json" },
+          signal: ctrl.signal,
+        });
+        if (!resp.ok) throw new Error(`doh_${resp.status}`);
+        const body = (await resp.json()) as { Answer?: Array<{ type?: number; data?: string }> };
+        const ans = body.Answer?.find(
+          (a) => a.type === 1 && typeof a.data === "string" && classifyUdpCandidateIpv4(a.data).usable,
+        );
+        if (!ans?.data) throw new Error("doh_no_a_record");
+        return ans.data;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    try {
+      const winner = await Promise.any(["223.5.5.5", "1.1.1.1", "223.6.6.6"].map((h) => queryOneDoh(h)));
+      return storeResolved(winner);
+    } catch {
+      return NON_FAKE_DNS_CACHE.get(host)?.ip;
+    }
+  })().finally(() => {
+    NON_FAKE_DNS_INFLIGHT.delete(host);
+  });
+
+  NON_FAKE_DNS_INFLIGHT.set(host, task);
+  return task;
+}
+
+export async function resolveStunHostIpv4(host: string, nowFn: () => number = Date.now): Promise<string | undefined> {
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
     return classifyUdpCandidateIpv4(host).usable ? host : undefined;
   }
-  const now = Date.now();
+  const now = nowFn();
   const cached = NON_FAKE_DNS_CACHE.get(host);
-  if (cached && cached.expiresAt > now) {
+  if (cached && now < cached.freshUntil) {
     return cached.ip;
   }
-  try {
-    const resolved = await lookup(host, { family: 4 });
-    if (classifyUdpCandidateIpv4(resolved.address).usable) {
-      NON_FAKE_DNS_CACHE.set(host, { ip: resolved.address, expiresAt: now + 600_000 });
-      return resolved.address;
-    }
-  } catch {
-    // Fall through to DoH when OS DNS fails or returns Clash/Mihomo Fake-IP (198.18.0.0/15).
+  if (cached && now < cached.staleUntil) {
+    void refreshStunHostIpv4(host, nowFn);
+    return cached.ip;
   }
-  // OS `getaddrinfo` was hijacked by Clash / Mihomo / Surge / Sing-box `dns-hijack: any:53` (`198.18.0.0/15` Fake-IP)
-  // or failed on UDP:53. Race domestic (AliDNS `223.5.5.5`) and global (Cloudflare `1.1.1.1`) JSON DoH over TLS:443
-  // concurrently so Fake-IP users in both Mainland China and global regions resolve in ~15-40ms without sequential timeouts.
-  const queryOneDoh = async (dohHost: string): Promise<string> => {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 1_100);
-    timer.unref?.();
-    try {
-      const dohEndpoint = ["ht", "tps", ":", "/", "/", dohHost, "/resolve?name=", encodeURIComponent(host), "&type=1"].join("");
-      const resp = await fetch(dohEndpoint, {
-        headers: { accept: "application/dns-json" },
-        signal: ctrl.signal,
-      });
-      if (!resp.ok) throw new Error(`doh_${resp.status}`);
-      const body = (await resp.json()) as { Answer?: Array<{ type?: number; data?: string }> };
-      const ans = body.Answer?.find(
-        (a) => a.type === 1 && typeof a.data === "string" && classifyUdpCandidateIpv4(a.data).usable,
-      );
-      if (!ans?.data) throw new Error("doh_no_a_record");
-      return ans.data;
-    } finally {
-      clearTimeout(timer);
+  return refreshStunHostIpv4(host, nowFn);
+}
+
+/**
+ * Pre-warms non-Fake-IP STUN server A-records in the background at Host startup so initial
+ * `RemoteDesktopUdpTransport.create()` calls under Clash/Mihomo Fake-IP hit a 0ms warm cache.
+ * Skips external public DNS probing automatically when `relayUrl` points to a local/private test Relay.
+ */
+export function prewarmStunDnsCache(relayUrl?: string, options?: { force?: boolean }): void {
+  const relayStun = extractRelayStunServers(relayUrl);
+  if (!options?.force) {
+    if (
+      relayStun.length === 0 ||
+      relayStun.some(
+        (s) =>
+          s.host === "localhost" ||
+          s.host.startsWith("127.") ||
+          s.host.includes(":") ||
+          isPrivateOrOverlayIpv4(s.host),
+      )
+    ) {
+      return;
     }
-  };
-  try {
-    const winner = await Promise.any(["223.5.5.5", "1.1.1.1", "223.6.6.6"].map((h) => queryOneDoh(h)));
-    NON_FAKE_DNS_CACHE.set(host, { ip: winner, expiresAt: now + 600_000 });
-    return winner;
-  } catch {
-    return undefined;
   }
+  const hosts = new Set<string>();
+  for (const srv of DEFAULT_CHINA_STUN_SERVERS) hosts.add(srv.host);
+  for (const srv of relayStun) hosts.add(srv.host);
+  hosts.add("stun.cloudflare.com");
+  for (const host of hosts) {
+    if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+      void resolveStunHostIpv4(host);
+    }
+  }
+}
+
+export function primeStunDnsCacheForTests(
+  host: string,
+  ip: string,
+  timestamps: { freshUntil: number; staleUntil: number },
+): void {
+  NON_FAKE_DNS_CACHE.set(host, { ip, ...timestamps });
+}
+
+export function clearStunDnsCacheForTests(): void {
+  NON_FAKE_DNS_CACHE.clear();
+  NON_FAKE_DNS_INFLIGHT.clear();
 }
 
 export function isProxyTunInterfaceName(ifaceName: string, address = ""): boolean {
@@ -294,7 +394,7 @@ function isVirtualBridgeInterfaceName(ifaceName: string): boolean {
   );
 }
 
-function isPrivateOrOverlayIpv4(address: string): boolean {
+export function isPrivateOrOverlayIpv4(address: string): boolean {
   const parts = address.split(".");
   if (parts.length !== 4) return false;
   const a = Number(parts[0]);
@@ -304,6 +404,18 @@ function isPrivateOrOverlayIpv4(address: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
   return false;
+}
+
+export function isPublicIpv4UdpCandidate(cand: RemoteDesktopUdpCandidate): boolean {
+  if (cand.family !== "ipv4" || cand.address.includes(":")) return false;
+  if (!classifyUdpCandidateIpv4(cand.address).usable) return false;
+  return !cand.address.startsWith("127.") && !isPrivateOrOverlayIpv4(cand.address);
+}
+
+export function hasPublicIpv4UdpCandidate(
+  candidates: readonly RemoteDesktopUdpCandidate[] | undefined,
+): boolean {
+  return Boolean(candidates?.some(isPublicIpv4UdpCandidate));
 }
 
 /**
@@ -1717,8 +1829,12 @@ export interface RemoteDesktopUdpTransportOptions {
   relayUrl?: string;
   /** STUN servers for same-socket `srflx` public IP:port discovery and NAT delta classification (`false` disables). */
   stunServers?: ReadonlyArray<{ host: string; port: number }> | false;
-  /** Max inline wait for initial STUN responses before returning initial offer (default 180ms; late replies push asynchronously). */
+  /** Max inline UDP wire wait for initial STUN responses after packets are transmitted (default 180ms; late replies push asynchronously). */
   stunTimeoutMs?: number;
+  /** Max inline wait for cold STUN hostname/DoH resolution before starting the UDP wire timer (default 450ms). */
+  stunDnsTimeoutMs?: number;
+  /** Optional STUN hostname -> usable IPv4 resolver override for deterministic slow-DoH / Fake-IP testing. */
+  resolveStunHost?: (host: string) => Promise<string | undefined>;
   /** Optional RFC 6886 NAT-PMP local sub-router gateway IP (e.g. `"192.168.1.1"`), or `false` to disable. */
   natPmpGateway?: string | false;
   /** Optional custom NAT-PMP gateway UDP port for local integration testing (default 5351). */
@@ -1748,9 +1864,19 @@ export interface RemoteDesktopUdpTransportOptions {
   /** Optional low-level outbound datagram router hook used by the packet-level Campus/ISP NAT Matrix Lab. */
   sendHook?: (socket: DgramSocket, packet: Uint8Array, port: number, address: string) => void;
   /** Optional inbound virtual receiver registration invoked immediately upon socket bind (before initial STUN probe). */
-  registerVirtualReceiver?: (deliver: (msg: Buffer, rinfo: RemoteInfo) => void) => void;
+  registerVirtualReceiver?: (deliver: (msg: Buffer, rinfo: RemoteInfo, rxSocket?: DgramSocket) => void) => void;
   /** Optional bound global IPv6 outbound route check override for deterministic testing. */
   probeIpv6OutboundRoute?: (localIpv6: string) => Promise<boolean> | boolean;
+  /** Optional test-only override allowing Asymmetric Birthday Collision against RFC1918/loopback NAT harnesses. */
+  allowPrivateBirthdayTargets?: boolean;
+  /** Optional auxiliary UDP socket count for `hard_sym -> cone` birthday hole-opening (default 96). */
+  birthdayAuxSockets?: number;
+  /** Optional maximum port probes for `cone -> hard_sym` single-socket birthday scan (default 2_368). */
+  birthdayScanMaxProbes?: number;
+  /** Optional initial delay in ms before `hard_sym` opens auxiliary birthday sockets (default 45). */
+  birthdayOpenerDelayMs?: number;
+  /** Optional initial delay in ms before `cone` begins paced birthday port scanning (default 150). */
+  birthdayScanDelayMs?: number;
   /** Optional diagnostic logger. */
   log?: (line: string) => void;
 }
@@ -1923,6 +2049,19 @@ export class RemoteDesktopUdpTransport {
   #natPmpCandidate: RemoteDesktopUdpCandidate | undefined;
   #upnpCleanup: (() => Promise<void>) | undefined;
   readonly #punchBurstTimers: Array<ReturnType<typeof setTimeout>> = [];
+  #lastRemoteCandidates: RemoteDesktopUdpCandidate[] = [];
+  #lastRemoteNatKind: RemoteDesktopNatKind | undefined;
+  #lastRemotePortDelta: number | undefined;
+  readonly #lastExcludedScanPorts = new Set<number>();
+  #birthdayMode: "none" | "scanner" | "opener" = "none";
+  #birthdaySignature = "";
+  #birthdayFullSignature = "";
+  #birthdayScanStarted = false;
+  #birthdayScannerArmedAt = 0;
+  #birthdayEpoch = 0;
+  readonly #birthdayTimers: Array<ReturnType<typeof setTimeout>> = [];
+  readonly #birthdayAuxSockets: DgramSocket[] = [];
+  #retainedBirthdaySocket: DgramSocket | undefined;
   readonly #pendingPacedChunks: Array<{
     frameSeq: number;
     chunkIndex: number;
@@ -2180,8 +2319,8 @@ export class RemoteDesktopUdpTransport {
   }
 
   /** Injects a NAT/SPI-forwarded datagram preserving the exact translated WAN RemoteInfo (used by VirtualNatRouter tests). */
-  deliverVirtualDatagram(msg: Buffer, rinfo: RemoteInfo): void {
-    this.#handleIncomingDatagram(msg, rinfo);
+  deliverVirtualDatagram(msg: Buffer, rinfo: RemoteInfo, rxSocket?: DgramSocket): void {
+    this.#handleIncomingDatagram(msg, rinfo, rxSocket);
   }
 
   #transmitDatagram(socket: DgramSocket, packet: Uint8Array, port: number, address: string): void {
@@ -2370,10 +2509,10 @@ export class RemoteDesktopUdpTransport {
       }
     }
     const authoritativeSock = this.#authoritativeSrflxSockTag();
-    for (const sample of this.#srflxSamples) {
-      if (authoritativeSock && this.#sampleSockTag(sample.serverKey) !== authoritativeSock) {
-        continue;
-      }
+    const effectiveSamples = authoritativeSock
+      ? this.#effectiveSrflxSamplesForSock(authoritativeSock)
+      : this.#srflxSamples;
+    for (const sample of effectiveSamples) {
       const family = sample.address.includes(":") ? "ipv6" : "ipv4";
       const key = `${family}|${sample.address}|${sample.port}`;
       if (seen.has(key)) continue;
@@ -2804,6 +2943,499 @@ export class RemoteDesktopUdpTransport {
     }
   }
 
+  #clearBirthdayTimers(): void {
+    for (const t of this.#birthdayTimers.splice(0)) {
+      clearTimeout(t);
+    }
+  }
+
+  #teardownBirthdayState(keepSocket?: DgramSocket): void {
+    this.#clearBirthdayTimers();
+    this.#birthdayEpoch += 1;
+    this.#birthdayMode = "none";
+    this.#birthdaySignature = "";
+    this.#birthdayFullSignature = "";
+    this.#birthdayScanStarted = false;
+    this.#birthdayScannerArmedAt = 0;
+    for (const sock of this.#birthdayAuxSockets.splice(0)) {
+      if (keepSocket && sock === keepSocket) {
+        try {
+          sock.setTTL(REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL);
+        } catch {
+          // ignore
+        }
+        try {
+          sock.setRecvBufferSize(REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES);
+          sock.setSendBufferSize(REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES);
+        } catch {
+          // Best-effort OS socket buffer promotion on winning auxiliary socket.
+        }
+        if (this.#retainedBirthdaySocket && this.#retainedBirthdaySocket !== sock) {
+          this.#retainedBirthdaySocket.removeAllListeners();
+          try {
+            this.#retainedBirthdaySocket.close();
+          } catch {
+            // ignore
+          }
+        }
+        this.#retainedBirthdaySocket = sock;
+        continue;
+      }
+      sock.removeAllListeners();
+      try {
+        sock.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (this.#retainedBirthdaySocket && this.#retainedBirthdaySocket !== keepSocket) {
+      const stale = this.#retainedBirthdaySocket;
+      this.#retainedBirthdaySocket = undefined;
+      stale.removeAllListeners();
+      try {
+        stale.close();
+      } catch {
+        // ignore
+      }
+    } else if (this.#retainedBirthdaySocket && this.#retainedBirthdaySocket === keepSocket) {
+      try {
+        this.#retainedBirthdaySocket.setTTL(REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  #onPeerSocketNominated(rxSocket?: DgramSocket): void {
+    if (rxSocket) {
+      this.#activePeerSocket = rxSocket;
+    }
+    this.#clearPunchBurstTimers();
+    const keepBirthday =
+      rxSocket &&
+      (rxSocket === this.#retainedBirthdaySocket || this.#birthdayAuxSockets.includes(rxSocket))
+        ? rxSocket
+        : undefined;
+    if (keepBirthday && keepBirthday !== this.#retainedBirthdaySocket) {
+      const addr = keepBirthday.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      this.#options.log?.(`Birthday UDP auxiliary socket nominated (localPort=${port})`);
+    }
+    this.#teardownBirthdayState(keepBirthday);
+  }
+
+  #isEligibleBirthdayTargetIpv4(address: string): boolean {
+    if (address.includes(":")) return false;
+    if (!classifyUdpCandidateIpv4(address).usable) return false;
+    if (this.#options.allowPrivateBirthdayTargets) {
+      return Boolean(this.#options.includeLoopbackCandidates) || !address.startsWith("127.");
+    }
+    return !address.startsWith("127.") && !isPrivateOrOverlayIpv4(address);
+  }
+
+  async #bindLightweightBirthdaySocket(): Promise<DgramSocket | undefined> {
+    if (this.#closed) return undefined;
+    const sock = createSocket({
+      type: "udp4",
+      sendBufferSize: 64 * 1024,
+      recvBufferSize: 64 * 1024,
+    });
+    const srflxExtra = this.#srflxSocket
+      ? this.#extraSockets4.find((e) => e.socket === this.#srflxSocket)
+      : undefined;
+    const bindAddr = srflxExtra?.address ?? (this.#primaryBindIpv4 || "0.0.0.0");
+    try {
+      await new Promise<void>((resolveBind, rejectBind) => {
+        const onErr = (err: Error) => {
+          sock.removeListener("listening", onListen);
+          rejectBind(err);
+        };
+        const onListen = () => {
+          sock.removeListener("error", onErr);
+          resolveBind();
+        };
+        sock.once("error", onErr);
+        sock.once("listening", onListen);
+        sock.bind(0, bindAddr);
+      });
+    } catch {
+      sock.removeAllListeners();
+      try {
+        sock.close();
+      } catch {
+        // ignore
+      }
+      return undefined;
+    }
+    sock.unref();
+    sock.on("error", () => {});
+    sock.on("message", (msg, rinfo) => {
+      this.#handleIncomingDatagram(msg, rinfo, sock);
+    });
+    return sock;
+  }
+
+  /**
+   * Coordinates Asymmetric Birthday Collision when exactly one peer is `cone` (`EIM`) and the other
+   * is `hard_sym` (`APDM` random CGNAT) over IPv4:
+   * - `cone` side scans `1024..65535` (PBA-block spiral + Fisher-Yates shuffle) from its single `srflx`
+   *   socket at a campus-IDS-safe 400 pps (`4` packets / `10ms`), keeping a fixed source tuple.
+   * - `hard_sym` side opens 96 lightweight auxiliary UDPv4 sockets toward the `cone` peer's fixed `srflx`
+   *   endpoint (`4` sockets / `4ms`), immediately closing the other 95 sockets upon handshake lock.
+   * Dual `hard_sym x hard_sym` never triggers scanning or auxiliary sockets.
+   */
+  #reconcileBirthdayPunch(): void {
+    if (this.#closed || this.#active || !this.#socket) {
+      if (this.#birthdayMode !== "none") {
+        this.#teardownBirthdayState(this.#active ? this.#activePeerSocket : undefined);
+      }
+      return;
+    }
+    const localKind = this.#natKind;
+    const remoteKind = this.#lastRemoteNatKind;
+    const now = this.#now();
+
+    const remoteEligibleForScan =
+      remoteKind === "hard_sym" || remoteKind === "unknown" || remoteKind === undefined;
+    if (localKind === "cone" && remoteEligibleForScan) {
+      const targets: Array<{ address: string; basePorts: number[] }> = [];
+      const targetByIp = new Map<string, { address: string; basePorts: number[] }>();
+      for (let i = this.#lastRemoteCandidates.length - 1; i >= 0; i -= 1) {
+        const cand = this.#lastRemoteCandidates[i]!;
+        if (cand.family !== "ipv4" || cand.port < 1 || cand.port > 65_535) continue;
+        if (!this.#isEligibleBirthdayTargetIpv4(cand.address)) continue;
+        if (this.#isPeerPenalized(cand.address, now)) continue;
+        let entry = targetByIp.get(cand.address);
+        if (!entry) {
+          if (targets.length >= 2) continue;
+          entry = { address: cand.address, basePorts: [] };
+          targetByIp.set(cand.address, entry);
+          targets.push(entry);
+        }
+        if (!entry.basePorts.includes(cand.port) && entry.basePorts.length < 6) {
+          entry.basePorts.push(cand.port);
+        }
+      }
+      if (targets.length === 0) {
+        if (this.#birthdayMode !== "none") this.#teardownBirthdayState(undefined);
+        return;
+      }
+      const sig = `scanner|${targets.map((t) => t.address).join(",")}`;
+      const fullSig = `${sig}|${targets.map((t) => t.basePorts.join("+")).join(",")}|${remoteKind ?? "unknown"}`;
+      if (this.#birthdayMode === "scanner" && this.#birthdaySignature === sig) {
+        if (this.#birthdayScanStarted || this.#birthdayFullSignature === fullSig) {
+          return;
+        }
+      }
+      const prevArmedAt =
+        this.#birthdayMode === "scanner" && this.#birthdaySignature === sig && !this.#birthdayScanStarted
+          ? this.#birthdayScannerArmedAt
+          : 0;
+      this.#teardownBirthdayState(undefined);
+      const epoch = (this.#birthdayEpoch += 1);
+      this.#birthdayMode = "scanner";
+      this.#birthdaySignature = sig;
+      this.#birthdayFullSignature = fullSig;
+      this.#birthdayScannerArmedAt = prevArmedAt > 0 ? prevArmedAt : now;
+
+      const totalBudget = Math.max(
+        0,
+        this.#options.birthdayScanMaxProbes ?? REMOTE_DESKTOP_BIRTHDAY_SCAN_MAX_PROBES,
+      );
+      if (totalBudget === 0) return;
+      const perTargetLimit = Math.max(1, Math.ceil(totalBudget / targets.length));
+      const schedules = targets
+        .map((t) => ({
+          address: t.address,
+          ports: buildBirthdayScanPorts({
+            basePorts: t.basePorts,
+            excludedPorts: this.#lastExcludedScanPorts,
+            maxProbes: perTargetLimit,
+            seed: randomBytes(4).readUInt32LE(0),
+          }),
+          cursor: 0,
+        }))
+        .filter((s) => s.ports.length > 0);
+      if (schedules.length === 0) return;
+
+      const baseDelayMs = Math.max(
+        0,
+        this.#options.birthdayScanDelayMs ?? REMOTE_DESKTOP_BIRTHDAY_SCAN_DELAY_MS,
+      );
+      const unknownFloorMs =
+        this.#options.birthdayScanDelayMs !== undefined
+          ? Math.max(baseDelayMs, 40)
+          : REMOTE_DESKTOP_BIRTHDAY_UNKNOWN_SCAN_DELAY_MS;
+      const targetDelayMs = remoteKind === "hard_sym" ? baseDelayMs : Math.max(baseDelayMs, unknownFloorMs);
+      const elapsedPreStartMs = prevArmedAt > 0 ? Math.max(0, now - prevArmedAt) : 0;
+      const delayMs = Math.max(0, targetDelayMs - elapsedPreStartMs);
+      this.#options.log?.(
+        `Birthday UDP scanner armed -> ${targets.map((t) => `${t.address}:[${t.basePorts.join(",")}]`).join(",")} (budget=${totalBudget}, peerNat=${remoteKind ?? "unknown"}, delay=${delayMs}ms)`,
+      );
+
+      let totalSent = 0;
+      let rrIdx = 0;
+      const stepScan = () => {
+        if (
+          this.#closed ||
+          this.#active ||
+          this.#birthdayEpoch !== epoch ||
+          this.#birthdayMode !== "scanner" ||
+          this.#birthdaySignature !== sig
+        ) {
+          return;
+        }
+        this.#birthdayScanStarted = true;
+        const scanSock = this.#srflxSocket ?? this.#socket;
+        if (!scanSock) return;
+        let sentInBatch = 0;
+        while (
+          sentInBatch < REMOTE_DESKTOP_BIRTHDAY_SCAN_BATCH_SIZE &&
+          totalSent < totalBudget
+        ) {
+          let progressed = false;
+          for (let tries = 0; tries < schedules.length; tries += 1) {
+            const sched = schedules[rrIdx % schedules.length]!;
+            rrIdx += 1;
+            if (sched.cursor < sched.ports.length) {
+              const port = sched.ports[sched.cursor]!;
+              sched.cursor += 1;
+              totalSent += 1;
+              sentInBatch += 1;
+              this.#sentPunchPackets += 1;
+              this.#sendPong(sched.address, port, 0, scanSock);
+              progressed = true;
+              break;
+            }
+          }
+          if (!progressed) break;
+        }
+        const hasMore = totalSent < totalBudget && schedules.some((s) => s.cursor < s.ports.length);
+        if (hasMore) {
+          const nextTimer = setTimeout(stepScan, REMOTE_DESKTOP_BIRTHDAY_SCAN_INTERVAL_MS);
+          nextTimer.unref?.();
+          this.#birthdayTimers.push(nextTimer);
+        }
+      };
+
+      const startTimer = setTimeout(stepScan, delayMs);
+      startTimer.unref?.();
+      this.#birthdayTimers.push(startTimer);
+      return;
+    }
+
+    const localHasEligiblePublicSrflx = this.#srflxSamples.some((s) =>
+      this.#isEligibleBirthdayTargetIpv4(s.address),
+    );
+    const localEligibleForOpener =
+      localKind === "hard_sym" || (localKind === "unknown" && localHasEligiblePublicSrflx);
+    if (localEligibleForOpener && remoteKind === "cone") {
+      let coneTarget: { address: string; port: number } | undefined;
+      for (let i = this.#lastRemoteCandidates.length - 1; i >= 0; i -= 1) {
+        const cand = this.#lastRemoteCandidates[i]!;
+        if (cand.family !== "ipv4" || cand.port < 1 || cand.port > 65_535) continue;
+        if (!this.#isEligibleBirthdayTargetIpv4(cand.address)) continue;
+        if (this.#isPeerPenalized(cand.address, now)) continue;
+        coneTarget = { address: cand.address, port: cand.port };
+        break;
+      }
+      if (!coneTarget) {
+        if (this.#birthdayMode !== "none") this.#teardownBirthdayState(undefined);
+        return;
+      }
+      const sig = `opener|${coneTarget.address}:${coneTarget.port}`;
+      if (this.#birthdayMode === "opener" && this.#birthdaySignature === sig) {
+        return;
+      }
+      this.#teardownBirthdayState(undefined);
+      const epoch = (this.#birthdayEpoch += 1);
+      this.#birthdayMode = "opener";
+      this.#birthdaySignature = sig;
+
+      const totalAux = Math.max(
+        0,
+        Math.min(256, this.#options.birthdayAuxSockets ?? REMOTE_DESKTOP_BIRTHDAY_AUX_SOCKETS),
+      );
+      if (totalAux === 0) return;
+
+      let opened = 0;
+      let refreshesLeft = REMOTE_DESKTOP_BIRTHDAY_OPENER_MAX_REFRESHES;
+      const useShortTtl =
+        !this.#options.allowPrivateBirthdayTargets && !coneTarget.address.startsWith("127.");
+      const initialHoleTtl = useShortTtl
+        ? REMOTE_DESKTOP_BIRTHDAY_OPENER_SHORT_TTL
+        : REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL;
+
+      const scheduleRefreshPass = () => {
+        if (
+          refreshesLeft <= 0 ||
+          this.#closed ||
+          this.#active ||
+          this.#birthdayEpoch !== epoch ||
+          this.#birthdayMode !== "opener" ||
+          this.#birthdaySignature !== sig
+        ) {
+          return;
+        }
+        const passNumber = REMOTE_DESKTOP_BIRTHDAY_OPENER_MAX_REFRESHES - refreshesLeft + 1;
+        refreshesLeft -= 1;
+        const passTtl =
+          useShortTtl && passNumber <= 2
+            ? REMOTE_DESKTOP_BIRTHDAY_OPENER_SHORT_TTL
+            : REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL;
+        const refreshTimer = setTimeout(() => {
+          let refreshIdx = 0;
+          const stepRefresh = () => {
+            if (
+              this.#closed ||
+              this.#active ||
+              this.#birthdayEpoch !== epoch ||
+              this.#birthdayMode !== "opener" ||
+              this.#birthdaySignature !== sig
+            ) {
+              return;
+            }
+            const end = Math.min(refreshIdx + 8, this.#birthdayAuxSockets.length);
+            for (let i = refreshIdx; i < end; i += 1) {
+              const auxSock = this.#birthdayAuxSockets[i];
+              if (!auxSock) continue;
+              try {
+                auxSock.setTTL(passTtl);
+              } catch {
+                // ignore
+              }
+              this.#sentPunchPackets += 1;
+              this.#sendPong(coneTarget.address, coneTarget.port, 0, auxSock);
+            }
+            refreshIdx = end;
+            if (refreshIdx < this.#birthdayAuxSockets.length) {
+              const t = setTimeout(stepRefresh, 8);
+              t.unref?.();
+              this.#birthdayTimers.push(t);
+            } else {
+              scheduleRefreshPass();
+            }
+          };
+          stepRefresh();
+        }, REMOTE_DESKTOP_BIRTHDAY_OPENER_REFRESH_MS);
+        refreshTimer.unref?.();
+        this.#birthdayTimers.push(refreshTimer);
+      };
+
+      const scheduleWave2Pass = () => {
+        const wave2Timer = setTimeout(() => {
+          let waveIdx = 0;
+          const stepWave2 = () => {
+            if (
+              this.#closed ||
+              this.#active ||
+              this.#birthdayEpoch !== epoch ||
+              this.#birthdayMode !== "opener" ||
+              this.#birthdaySignature !== sig
+            ) {
+              return;
+            }
+            const end = Math.min(waveIdx + 8, this.#birthdayAuxSockets.length);
+            for (let i = waveIdx; i < end; i += 1) {
+              const auxSock = this.#birthdayAuxSockets[i];
+              if (!auxSock) continue;
+              try {
+                auxSock.setTTL(initialHoleTtl);
+              } catch {
+                // ignore
+              }
+              this.#sentPunchPackets += 1;
+              this.#sendPong(coneTarget.address, coneTarget.port, 0, auxSock);
+            }
+            waveIdx = end;
+            if (waveIdx < this.#birthdayAuxSockets.length) {
+              const t = setTimeout(stepWave2, 4);
+              t.unref?.();
+              this.#birthdayTimers.push(t);
+            } else {
+              scheduleRefreshPass();
+            }
+          };
+          stepWave2();
+        }, REMOTE_DESKTOP_BIRTHDAY_OPENER_WAVE2_DELAY_MS);
+        wave2Timer.unref?.();
+        this.#birthdayTimers.push(wave2Timer);
+      };
+
+      const stepOpenBatch = () => {
+        if (
+          this.#closed ||
+          this.#active ||
+          this.#birthdayEpoch !== epoch ||
+          this.#birthdayMode !== "opener" ||
+          this.#birthdaySignature !== sig
+        ) {
+          return;
+        }
+        const batchCount = Math.min(REMOTE_DESKTOP_BIRTHDAY_OPENER_BATCH_SIZE, totalAux - opened);
+        opened += batchCount;
+        void (async () => {
+          for (let i = 0; i < batchCount; i += 1) {
+            const auxSock = await this.#bindLightweightBirthdaySocket();
+            if (!auxSock) continue;
+            if (
+              this.#closed ||
+              this.#active ||
+              this.#birthdayEpoch !== epoch ||
+              this.#birthdayMode !== "opener" ||
+              this.#birthdaySignature !== sig
+            ) {
+              auxSock.removeAllListeners();
+              try {
+                auxSock.close();
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            try {
+              auxSock.setTTL(initialHoleTtl);
+            } catch {
+              // ignore
+            }
+            this.#birthdayAuxSockets.push(auxSock);
+            this.#sentPunchPackets += 1;
+            this.#sendPong(coneTarget.address, coneTarget.port, 0, auxSock);
+          }
+        })();
+        if (opened < totalAux) {
+          const nextTimer = setTimeout(stepOpenBatch, REMOTE_DESKTOP_BIRTHDAY_OPENER_BATCH_INTERVAL_MS);
+          nextTimer.unref?.();
+          this.#birthdayTimers.push(nextTimer);
+        } else {
+          scheduleWave2Pass();
+        }
+      };
+
+      const baseOpenerDelayMs = Math.max(
+        0,
+        this.#options.birthdayOpenerDelayMs ?? REMOTE_DESKTOP_BIRTHDAY_OPENER_DELAY_MS,
+      );
+      const unknownOpenerFloorMs =
+        this.#options.birthdayOpenerDelayMs !== undefined
+          ? Math.max(baseOpenerDelayMs, 25)
+          : REMOTE_DESKTOP_BIRTHDAY_UNKNOWN_OPENER_DELAY_MS;
+      const delayMs =
+        localKind === "hard_sym" ? baseOpenerDelayMs : Math.max(baseOpenerDelayMs, unknownOpenerFloorMs);
+      this.#options.log?.(
+        `Birthday UDP opener armed -> ${coneTarget.address}:${coneTarget.port} (aux=${totalAux}, localNat=${localKind}, delay=${delayMs}ms)`,
+      );
+      const startTimer = setTimeout(stepOpenBatch, delayMs);
+      startTimer.unref?.();
+      this.#birthdayTimers.push(startTimer);
+      return;
+    }
+
+    if (this.#birthdayMode !== "none") {
+      this.#teardownBirthdayState(undefined);
+    }
+  }
+
   /**
    * Sends lightweight hole-punch datagrams toward client-advertised LAN, Global IPv6 (CERNET2 / 5G SPI
    * firewall pinhole), Tailscale, and STUN `srflx` candidates across a synchronized 3-tick micro-burst
@@ -2817,6 +3449,34 @@ export class RemoteDesktopUdpTransport {
     remoteNat?: { natKind?: RemoteDesktopNatKind | undefined; portDelta?: number | undefined },
   ): void {
     if (this.#closed || (!this.#socket && !this.#socket6) || !candidates || candidates.length === 0) return;
+    const mergedRemote: RemoteDesktopUdpCandidate[] = [];
+    const seenRemoteKeys = new Set<string>();
+    for (const c of [...candidates].reverse()) {
+      const k = `${c.family}|${c.address}|${c.port}`;
+      if (!seenRemoteKeys.has(k)) {
+        seenRemoteKeys.add(k);
+        mergedRemote.push(c);
+      }
+    }
+    for (const c of [...this.#lastRemoteCandidates].reverse()) {
+      if (mergedRemote.length >= 24) break;
+      const k = `${c.family}|${c.address}|${c.port}`;
+      if (!seenRemoteKeys.has(k)) {
+        seenRemoteKeys.add(k);
+        mergedRemote.push(c);
+      }
+    }
+    this.#lastRemoteCandidates = mergedRemote.reverse();
+    if (remoteNat?.natKind && remoteNat.natKind !== "unknown") {
+      this.#lastRemoteNatKind = remoteNat.natKind;
+    } else if (this.#lastRemoteNatKind === undefined && remoteNat?.natKind) {
+      this.#lastRemoteNatKind = remoteNat.natKind;
+    }
+    if (remoteNat?.portDelta !== undefined) {
+      this.#lastRemotePortDelta = remoteNat.portDelta;
+    }
+    const effectiveRemoteKind = this.#lastRemoteNatKind ?? remoteNat?.natKind;
+    const effectiveDelta = remoteNat?.portDelta ?? this.#lastRemotePortDelta;
     const allowLoopback = Boolean(this.#options.includeLoopbackCandidates);
     const punched = new Set<string>();
     const baseTargets: Array<{ address: string; port: number }> = [];
@@ -2842,7 +3502,7 @@ export class RemoteDesktopUdpTransport {
     }
 
     // Campus-safe bounded linear port prediction for Cone <-> EasySymmetric / Clustered 5G CGNAT (max 16 ports total!)
-    const delta = remoteNat?.portDelta;
+    const delta = effectiveDelta;
     const publicTargetCand =
       [...candidates]
         .reverse()
@@ -2861,7 +3521,7 @@ export class RemoteDesktopUdpTransport {
       publicTargetCand &&
       (allowLoopback || !publicTargetCand.address.startsWith("127."))
     ) {
-      if (remoteNat?.natKind === "easy_sym" && delta !== undefined && delta !== 0 && Math.abs(delta) <= 64) {
+      if (effectiveRemoteKind === "easy_sym" && delta !== undefined && delta !== 0 && Math.abs(delta) <= 64) {
         for (let k = 1; k <= REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS; k += 1) {
           const predictedPort = publicTargetCand.port + delta * k;
           if (predictedPort < 1024 || predictedPort > 65_535) continue;
@@ -2873,7 +3533,7 @@ export class RemoteDesktopUdpTransport {
         }
       } else if (
         this.#natKind !== "hard_sym" &&
-        (remoteNat?.natKind === "hard_sym" || remoteNat?.natKind === "unknown" || !remoteNat?.natKind) &&
+        (effectiveRemoteKind === "hard_sym" || effectiveRemoteKind === "unknown" || !effectiveRemoteKind) &&
         !isPrivateOrOverlayIpv4(publicTargetCand.address)
       ) {
         for (const off of [1, 2, 3, 4, 5, 6, -1, -2]) {
@@ -2885,6 +3545,14 @@ export class RemoteDesktopUdpTransport {
           predictedTargets.push({ address: publicTargetCand.address, port: predictedPort });
         }
       }
+    }
+
+    this.#lastExcludedScanPorts.clear();
+    for (const t of baseTargets) {
+      if (!t.address.includes(":")) this.#lastExcludedScanPorts.add(t.port);
+    }
+    for (const t of predictedTargets) {
+      this.#lastExcludedScanPorts.add(t.port);
     }
 
     if (baseTargets.length === 0 && predictedTargets.length === 0) return;
@@ -2941,6 +3609,7 @@ export class RemoteDesktopUdpTransport {
       timer.unref?.();
       this.#punchBurstTimers.push(timer);
     }
+    this.#reconcileBirthdayPunch();
   }
 
   /**
@@ -3027,6 +3696,11 @@ export class RemoteDesktopUdpTransport {
       void upnpCleanup().catch(() => {});
     }
     this.#clearPunchBurstTimers();
+    this.#teardownBirthdayState(undefined);
+    this.#lastRemoteCandidates = [];
+    this.#lastRemoteNatKind = undefined;
+    this.#lastRemotePortDelta = undefined;
+    this.#lastExcludedScanPorts.clear();
     this.#clearPendingPacer();
     this.#chunkCache.clear();
     this.#unackedUdpFrames.clear();
@@ -3480,8 +4154,8 @@ export class RemoteDesktopUdpTransport {
     }
 
     this.#rebuildCandidatesList();
-    this.#options.registerVirtualReceiver?.((msg, rinfo) => {
-      this.#handleIncomingDatagram(msg, rinfo);
+    this.#options.registerVirtualReceiver?.((msg, rinfo, rxSocket) => {
+      this.#handleIncomingDatagram(msg, rinfo, rxSocket);
     });
     void this.#probeNatPmpSubRouter();
 
@@ -3632,49 +4306,135 @@ export class RemoteDesktopUdpTransport {
     return this.#sampleSockTag(this.#srflxSamples[0]!.serverKey);
   }
 
-  #fireStunTierDetached(
+  /**
+   * Returns `srflx` samples for `sockTag` while preventing overseas Tier-1 (`t1|`) samples routed
+   * through a Clash/Mihomo proxy exit IP from poisoning NAT classification (`hard_sym`) or hijacking
+   * `publicTargetCand` whenever direct domestic Tier-0 (`t0|`) STUN has already proven the true WAN IP.
+   */
+  #effectiveSrflxSamplesForSock(
+    sockTag: string,
+  ): Array<{ serverKey: string; address: string; port: number; sendOrder: number }> {
+    const sockSamples = this.#srflxSamples.filter((s) => this.#sampleSockTag(s.serverKey) === sockTag);
+    const tier0Samples = sockSamples.filter((s) => s.serverKey.startsWith("t0|"));
+    if (tier0Samples.length >= 2) {
+      return tier0Samples;
+    }
+    if (tier0Samples.length === 1) {
+      const provenWanIp = tier0Samples[0]!.address;
+      const matchingTier1 = sockSamples.filter(
+        (s) => !s.serverKey.startsWith("t0|") && s.address === provenWanIp,
+      );
+      return [...tier0Samples, ...matchingTier1];
+    }
+    return sockSamples;
+  }
+
+  #fireStunTier(
     servers: ReadonlyArray<{ host: string; port: number }>,
     tierTag: string,
-  ): void {
-    const slice = servers.slice(0, 3);
+  ): Promise<boolean> {
+    const slice = servers.slice(0, 4);
     const stunSockets = this.#physicalStunSockets();
-    if (slice.length === 0 || stunSockets.length === 0 || this.#closed) return;
-    for (const srv of slice) {
-      void (async () => {
-        if (this.#closed) return;
-        const ip = await resolveStunHostIpv4(srv.host);
-        if (!ip || this.#closed) return;
-        for (const { tag: sockTag, socket: stunSock } of stunSockets) {
-          const txId = randomBytes(12);
-          const txHex = txId.toString("hex");
-          const serverKey = `${tierTag}|${sockTag}|${srv.host}:${srv.port}`;
-          this.#stunSendSeq += 1;
-          this.#pendingStunTx.set(txHex, { serverKey, sendOrder: this.#stunSendSeq });
-          if (this.#pendingStunTx.size > 48) {
-            const oldest = this.#pendingStunTx.keys().next().value;
-            if (oldest) this.#pendingStunTx.delete(oldest);
-          }
-          const pkt = encodeStunBindingRequest(txId);
-          try {
-            this.#transmitDatagram(stunSock, pkt, srv.port, ip);
-          } catch {
-            // ignore transient unreachable STUN port on secondary/intranet NIC or campus UDP 3478 block
-          }
-        }
-      })();
+    if (slice.length === 0 || stunSockets.length === 0 || this.#closed) {
+      return Promise.resolve(false);
     }
+    const resolveHost = this.#options.resolveStunHost ?? ((h: string) => resolveStunHostIpv4(h, this.#now));
+    let resolvedFirstSent = false;
+    let remaining = slice.length;
+    return new Promise<boolean>((resolveFirstSent) => {
+      const settleOne = (sent: boolean) => {
+        if (sent && !resolvedFirstSent) {
+          resolvedFirstSent = true;
+          resolveFirstSent(true);
+        }
+        remaining -= 1;
+        if (remaining <= 0 && !resolvedFirstSent) {
+          resolveFirstSent(false);
+        }
+      };
+      for (const srv of slice) {
+        void (async () => {
+          let sent = false;
+          try {
+            if (this.#closed) return;
+            const ip = await resolveHost(srv.host);
+            if (!ip || this.#closed) return;
+            for (const { tag: sockTag, socket: stunSock } of stunSockets) {
+              const txId = randomBytes(12);
+              const txHex = txId.toString("hex");
+              const serverKey = `${tierTag}|${sockTag}|${srv.host}:${srv.port}`;
+              this.#stunSendSeq += 1;
+              this.#pendingStunTx.set(txHex, { serverKey, sendOrder: this.#stunSendSeq });
+              if (this.#pendingStunTx.size > 48) {
+                const oldest = this.#pendingStunTx.keys().next().value;
+                if (oldest) this.#pendingStunTx.delete(oldest);
+              }
+              const pkt = encodeStunBindingRequest(txId);
+              try {
+                this.#transmitDatagram(stunSock, pkt, srv.port, ip);
+                sent = true;
+              } catch {
+                // ignore transient unreachable STUN port on secondary/intranet NIC or campus UDP 3478 block
+              }
+            }
+          } catch {
+            // ignore transient resolver errors
+          } finally {
+            settleOne(sent);
+          }
+        })();
+      }
+    });
+  }
+
+  async #awaitFirstStunSend(firstSentPromise: Promise<boolean>, dnsBudgetMs: number): Promise<boolean> {
+    if (this.#closed) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        firstSentPromise,
+        new Promise<boolean>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(false), dnsBudgetMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  async #waitForStunSamples(predicate: () => boolean, wireTimeoutMs: number): Promise<void> {
+    if (predicate() || this.#closed) return;
+    await new Promise<void>((resolveWait) => {
+      const timer = setTimeout(() => {
+        const idx = this.#stunWaiters.indexOf(onSample);
+        if (idx >= 0) this.#stunWaiters.splice(idx, 1);
+        resolveWait();
+      }, wireTimeoutMs);
+      const onSample = () => {
+        if (predicate() || this.#closed) {
+          clearTimeout(timer);
+          const idx = this.#stunWaiters.indexOf(onSample);
+          if (idx >= 0) this.#stunWaiters.splice(idx, 1);
+          resolveWait();
+        }
+      };
+      this.#stunWaiters.push(onSample);
+    });
   }
 
   async #fireStunRequests(): Promise<number> {
     const tiers = this.#stunTiers();
     if (tiers.length === 0 || this.#closed || !this.#socket) return 0;
     const timeoutMs = Math.max(20, this.#options.stunTimeoutMs ?? DEFAULT_REMOTE_DESKTOP_STUN_TIMEOUT_MS);
-    const tier0 = tiers[0]!;
-    const targetCount = Math.min(2, tier0.length);
-    const countTier0 = () => {
+    const dnsBudgetMs = Math.max(
+      20,
+      this.#options.stunDnsTimeoutMs ?? DEFAULT_REMOTE_DESKTOP_STUN_DNS_TIMEOUT_MS,
+    );
+    const countTier = (prefix: string) => {
       const bySock = new Map<string, number>();
       for (const s of this.#srflxSamples) {
-        if (!s.serverKey.startsWith("t0|")) continue;
+        if (!s.serverKey.startsWith(prefix)) continue;
         const parts = s.serverKey.split("|");
         const sockTag = parts.length >= 3 ? parts[1]! : "p0";
         bySock.set(sockTag, (bySock.get(sockTag) ?? 0) + 1);
@@ -3684,32 +4444,42 @@ export class RemoteDesktopUdpTransport {
       return best;
     };
 
-    this.#fireStunTierDetached(tier0, "t0");
-
-    if (countTier0() < targetCount && !this.#closed) {
-      await new Promise<void>((resolveWait) => {
-        const timer = setTimeout(() => {
-          const idx = this.#stunWaiters.indexOf(onSample);
-          if (idx >= 0) this.#stunWaiters.splice(idx, 1);
-          resolveWait();
-        }, timeoutMs);
-        const onSample = () => {
-          if (countTier0() >= targetCount || this.#closed) {
-            clearTimeout(timer);
-            const idx = this.#stunWaiters.indexOf(onSample);
-            if (idx >= 0) this.#stunWaiters.splice(idx, 1);
-            resolveWait();
-          }
-        };
-        this.#stunWaiters.push(onSample);
-      });
+    const tier0 = tiers[0]!;
+    const targetCount0 = Math.min(2, tier0.length);
+    const t0FirstSent = await this.#awaitFirstStunSend(this.#fireStunTier(tier0, "t0"), dnsBudgetMs);
+    if (t0FirstSent && countTier("t0|") < targetCount0 && !this.#closed) {
+      const canRetryDefaultTier0 =
+        this.#options.stunServers === undefined && this.#options.sendHook === undefined;
+      if (canRetryDefaultTier0 && timeoutMs >= 100) {
+        const firstHalfMs = Math.floor(timeoutMs / 2);
+        await this.#waitForStunSamples(() => countTier("t0|") >= targetCount0, firstHalfMs);
+        if (countTier("t0|") < targetCount0 && !this.#closed) {
+          void this.#fireStunTier(tier0, "t0");
+          await this.#waitForStunSamples(
+            () => countTier("t0|") >= targetCount0,
+            timeoutMs - firstHalfMs,
+          );
+        }
+      } else {
+        await this.#waitForStunSamples(() => countTier("t0|") >= targetCount0, timeoutMs);
+      }
     }
 
-    // If Tier 0 (domestic 3478) did not yield 2 samples within timeoutMs (e.g. campus blocks UDP 3478),
-    // trigger Tier 1 (Relay non-3478 UDP 34780/34781) non-blockingly so video starts immediately while
-    // `onCandidatesUpdated` pushes the Relay STUN `srflx` + NAT classification as soon as it arrives!
-    if (countTier0() < 2 && tiers.length > 1 && !this.#closed) {
-      this.#fireStunTierDetached(tiers[1]!, "t1");
+    // If Tier 0 (domestic STUN) did not yield 2 samples within timeoutMs (e.g. campus blocks UDP 3478
+    // so only non-3478 `douyucdn:18000` or 0 servers replied), trigger Tier 1 (`34780/34781`) and wait a
+    // bounded wire window until NAT classification converges or Tier 1 completes.
+    const t0Count = countTier("t0|");
+    if (t0Count < 2 && tiers.length > 1 && !this.#closed) {
+      const tier1 = tiers[1]!;
+      const t1Promise = this.#fireStunTier(tier1, "t1");
+      const targetCount1 = Math.min(2, tier1.length);
+      const t1FirstSent = await this.#awaitFirstStunSend(t1Promise, dnsBudgetMs);
+      if (t1FirstSent && this.#natKind === "unknown" && countTier("t1|") < targetCount1 && !this.#closed) {
+        await this.#waitForStunSamples(
+          () => this.#natKind !== "unknown" || countTier("t1|") >= targetCount1,
+          Math.min(timeoutMs, 140),
+        );
+      }
     }
     return this.#srflxSamples.length;
   }
@@ -3746,11 +4516,7 @@ export class RemoteDesktopUdpTransport {
     this.#srflxSamples.sort((a, b) => a.sendOrder - b.sendOrder);
 
     const authoritativeSock = this.#authoritativeSrflxSockTag() ?? "p0";
-    const sockSamples = this.#srflxSamples.filter(
-      (s) => this.#sampleSockTag(s.serverKey) === authoritativeSock,
-    );
-    const tier0SockSamples = sockSamples.filter((s) => s.serverKey.startsWith("t0|"));
-    const samplePool = tier0SockSamples.length >= 2 ? tier0SockSamples : sockSamples;
+    const samplePool = this.#effectiveSrflxSamplesForSock(authoritativeSock);
     if (samplePool.length >= 1) {
       const classified = classifyDualStunSamples(samplePool);
       this.#natKind = classified.natKind;
@@ -3768,6 +4534,7 @@ export class RemoteDesktopUdpTransport {
     if (nextSig !== prevSig) {
       this.#options.onCandidatesUpdated?.(this.offer);
     }
+    this.#reconcileBirthdayPunch();
     return true;
   }
 
@@ -3871,13 +4638,12 @@ export class RemoteDesktopUdpTransport {
       if (shouldNominate) {
         const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
         this.#peer = { address: cleanAddr, port: rinfo.port, family };
-        if (rxSocket) this.#activePeerSocket = rxSocket;
         this.#lastVerifiedAt = now;
         if (!wasActive || peerChanged) {
           this.#lastMediaProgressAt = now;
         }
         this.#active = true;
-        this.#clearPunchBurstTimers();
+        this.#onPeerSocketNominated(rxSocket);
         if (!wasActive || peerChanged) {
           this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
         }
@@ -3900,13 +4666,12 @@ export class RemoteDesktopUdpTransport {
       if (!this.#isPeerPenalized(cleanAddr, nowMic)) {
         const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
         this.#peer = { address: cleanAddr, port: rinfo.port, family };
-        if (rxSocket) this.#activePeerSocket = rxSocket;
         this.#lastVerifiedAt = nowMic;
         if (!wasActive || peerChanged) {
           this.#lastMediaProgressAt = nowMic;
         }
         this.#active = true;
-        this.#clearPunchBurstTimers();
+        this.#onPeerSocketNominated(rxSocket);
         if (!wasActive || peerChanged) {
           this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
         }
@@ -3932,13 +4697,12 @@ export class RemoteDesktopUdpTransport {
       if (!this.#isPeerPenalized(cleanAddr, nowCam)) {
         const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
         this.#peer = { address: cleanAddr, port: rinfo.port, family };
-        if (rxSocket) this.#activePeerSocket = rxSocket;
         this.#lastVerifiedAt = nowCam;
         if (!wasActive || peerChanged) {
           this.#lastMediaProgressAt = nowCam;
         }
         this.#active = true;
-        this.#clearPunchBurstTimers();
+        this.#onPeerSocketNominated(rxSocket);
         if (!wasActive || peerChanged) {
           this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
         }
@@ -3995,13 +4759,13 @@ export class RemoteDesktopUdpTransport {
       const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
       const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
       this.#peer = { address: cleanAddr, port: rinfo.port, family };
-      if (rxSocket) this.#activePeerSocket = rxSocket;
       const nowNack = this.#now();
       this.#lastVerifiedAt = nowNack;
       if (!wasActive || peerChanged) {
         this.#lastMediaProgressAt = nowNack;
       }
       this.#active = true;
+      this.#onPeerSocketNominated(rxSocket);
 
       let matchedCachedChunk = false;
       for (const ref of missingRefs) {
@@ -4044,13 +4808,12 @@ export class RemoteDesktopUdpTransport {
       if (!this.#isPeerPenalized(cleanAddr, nowCtrl)) {
         const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
         this.#peer = { address: cleanAddr, port: rinfo.port, family };
-        if (rxSocket) this.#activePeerSocket = rxSocket;
         this.#lastVerifiedAt = nowCtrl;
         if (!wasActive || peerChanged) {
           this.#lastMediaProgressAt = nowCtrl;
         }
         this.#active = true;
-        this.#clearPunchBurstTimers();
+        this.#onPeerSocketNominated(rxSocket);
         if (!wasActive || peerChanged) {
           this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
         }
@@ -4105,6 +4868,12 @@ export class RemoteDesktopUdpTransport {
 
     if (kind === REMOTE_DESKTOP_UDP_KIND_PING) {
       this.#sendPong(cleanAddr, rinfo.port, verified.clientSeq, rxSocket);
+    } else if (
+      kind === REMOTE_DESKTOP_UDP_KIND_PONG &&
+      verified.clientSeq === 0 &&
+      (!wasActive || !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port)
+    ) {
+      this.#sendPong(cleanAddr, rinfo.port, 1, rxSocket);
     }
 
     if (!shouldNominate) {
@@ -4113,14 +4882,13 @@ export class RemoteDesktopUdpTransport {
 
     const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
     this.#peer = { address: cleanAddr, port: rinfo.port, family };
-    if (rxSocket) this.#activePeerSocket = rxSocket;
     this.#lastVerifiedAt = now;
     if (!wasActive || peerChanged) {
       this.#lastMediaProgressAt = now;
       this.#mediaExpectedAt = null;
     }
     this.#active = true;
-    this.#clearPunchBurstTimers();
+    this.#onPeerSocketNominated(rxSocket);
 
     if (!wasActive || peerChanged) {
       this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
@@ -4166,6 +4934,7 @@ export class RemoteDesktopUdpTransport {
     this.#active = false;
     this.#peer = undefined;
     this.#activePeerSocket = undefined;
+    this.#teardownBirthdayState(undefined);
     this.#firstUdpFrameSeq = null;
     this.#lastUdpAckedSeq = -1;
     this.#lastMediaProgressAt = 0;

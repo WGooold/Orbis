@@ -921,14 +921,14 @@ async function runInsideSimulatorLease(udid) {
         );
         const punchMs = Date.now() - t0;
 
-        // 9a. SpringBoard backgrounding -> immediate `p2p -> relay` (`reason="background"`)
+        // 9a. SpringBoard backgrounding -> `p2p -> relay` after backgroundGraceSeconds (28s)
         const tBg = Date.now();
         execFileSync("xcrun", ["simctl", "launch", udid, "com.apple.springboard"], { stdio: "ignore" });
         await waitForCondition(
           "S9 background sleep p2p -> relay",
           () => ctx.host.activePathOf(dev.deviceId) === "relay",
-          10_000,
-          50,
+          36_000,
+          100,
         );
         const bgSleepMs = Date.now() - tBg;
         await delay(350);

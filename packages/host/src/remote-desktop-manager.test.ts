@@ -26,10 +26,12 @@ import {
   decodeImaAdpcmPayload,
   decodeRemoteDesktopAudioPacket,
   decodeRemoteDesktopMediaFrame,
+  decodeStunBindingRequest,
   encodeImaAdpcmMono,
   encodeImaAdpcmStereo,
   encodeRemoteDesktopAudioPacket,
   encodeRemoteDesktopMediaFrame,
+  encodeStunBindingSuccessResponse,
   type EnvelopeV2,
   type RelayToDeviceMessage,
   type RemoteDesktopAudioPacket,
@@ -37,6 +39,7 @@ import {
   type RemoteDesktopDisplay,
   type RemoteDesktopMediaFrame,
   type RemoteDesktopPermissions,
+  type RemoteDesktopUdpOffer,
 } from "@orbis/protocol";
 import {
   DESKTOP_HELPER_PACKET_AUDIO,
@@ -4089,5 +4092,207 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       phoneUdp.close();
       await manager.close();
     }
+  });
+
+  it("punches outbound before advertising public srflx on legacy empty-udpCandidates starts (iOS v0.1.37) across both P2P and cold-Relay STUN delays", async () => {
+    const hostWanIp = "218.194.32.101";
+    const hostLanIp = "192.168.1.103";
+    const clientWanIp = "171.213.189.185";
+    const clientWanPort = 41_769;
+    const clientLanIp = "192.168.0.110";
+    const clientLanPort = 62_217;
+
+    // Simulates a Linux `nf_conntrack` + APDF NAT3 router pair:
+    // - If client (`171.213.189.185:41769`) sends an unsolicited probe to `218.194.32.101:P` BEFORE Host
+    //   (`192.168.1.103:P`) sends outbound to `171.213.189.185:41769`, `PREROUTING` creates an UNREPLIED
+    //   conntrack entry occupying `(218.194.32.101:P <-> 171.213.189.185:41769)` (`poisonedHostPorts`),
+    //   forcing Host's later outbound packets from `P` to be SNAT-remapped to a random port dropped by client APDF!
+    // - If Host sends outbound from `P` -> `171.213.189.185:41769` FIRST, `openHostPinholes` records `P`,
+    //   so the client's subsequent probe to `218.194.32.101:P` traverses cleanly and completes 1-RTT P2P!
+    const runScenario = async (slowClientStunDelayMs: number) => {
+      const helper = new MockDesktopHelperDriver();
+      let resolveStreamStart!: () => void;
+      const streamStartGate = new Promise<void>((r) => {
+        resolveStreamStart = r;
+      });
+      const origStartStream = helper.startStream.bind(helper);
+      helper.startStream = async (params) => {
+        await streamStartGate;
+        return origStartStream(params);
+      };
+
+      let deliverToHost:
+        | ((msg: Buffer, rinfo: { address: string; family: "IPv4"; port: number; size: number }, rxSocket?: unknown) => void)
+        | undefined;
+      const poisonedHostPorts = new Set<number>();
+      const openHostPinholes = new Set<number>();
+      const clientAllowedHostPorts = new Set<number>();
+      const sentToClient: RelayToDeviceMessage[] = [];
+
+      const simulateClientInboundOffer = (offer: RemoteDesktopUdpOffer) => {
+        for (const cand of offer.candidates) {
+          if (cand.family !== "ipv4") continue;
+          if (cand.address === hostWanIp) {
+            // Client opens its own APDF pinhole for `218.194.32.101:cand.port` and sends PING(seq=1)
+            clientAllowedHostPorts.add(cand.port);
+            if (!openHostPinholes.has(cand.port)) {
+              // Unsolicited inbound hit Host's Linux router BEFORE Host punched -> permanently poisons `cand.port`!
+              poisonedHostPorts.add(cand.port);
+            } else if (!poisonedHostPorts.has(cand.port)) {
+              const ping = encodeUdpHandshakePing(offer.sessionKey, offer.token, 1);
+              queueMicrotask(() => {
+                deliverToHost?.(ping, {
+                  address: clientWanIp,
+                  family: "IPv4",
+                  port: clientWanPort,
+                  size: ping.length,
+                });
+              });
+            }
+          }
+        }
+      };
+
+      const manager = new RemoteDesktopManager({
+        helper,
+        udpOptions: {
+          bindAddress: "127.0.0.1",
+          bindAddress6: false,
+          interfaces: {
+            en1: [
+              {
+                address: hostLanIp,
+                netmask: "255.255.255.0",
+                family: "IPv4",
+                mac: "aa:bb:cc:dd:ee:01",
+                internal: false,
+                cidr: `${hostLanIp}/24`,
+              },
+            ],
+          },
+          stunServers: [
+            { host: "203.0.113.10", port: 3478 },
+            { host: "203.0.113.11", port: 3478 },
+          ],
+          natPmpGateway: false,
+          registerVirtualReceiver: (deliver) => {
+            deliverToHost = deliver as typeof deliverToHost;
+          },
+          sendHook: (sock, pkt, dstPort, dstAddr) => {
+            const localAddr = sock.address();
+            const hostPort = typeof localAddr === "object" && localAddr ? localAddr.port : 0;
+            const stunTx = decodeStunBindingRequest(pkt);
+            if (stunTx) {
+              const resp = Buffer.from(encodeStunBindingSuccessResponse(stunTx, hostWanIp, hostPort));
+              queueMicrotask(() => {
+                deliverToHost?.(
+                  resp,
+                  { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length },
+                  sock,
+                );
+              });
+              return;
+            }
+            if (dstAddr === clientWanIp && dstPort === clientWanPort) {
+              if (!poisonedHostPorts.has(hostPort)) {
+                openHostPinholes.add(hostPort);
+                if (clientAllowedHostPorts.has(hostPort)) {
+                  // Client already opened APDF for `hostPort`? Deliver PONG -> client replies PING!
+                }
+              }
+            }
+          },
+        },
+        sendMessage: (_deviceId, message) => {
+          sentToClient.push(message);
+          if (message.type === "host.desktop.state" && message.udpOffer) {
+            simulateClientInboundOffer(message.udpOffer);
+          }
+        },
+        publishBinary: () => true,
+        canSendBulk: () => true,
+        hasDeviceFeature: () => true,
+      });
+
+      try {
+        const sessionId = `orbis-desktop:conntrack-${slowClientStunDelayMs}`;
+        const startPromise = manager.handleDeviceMessage("ipad-v0137", {
+          type: "host.desktop.start",
+          protocolVersion: PROTOCOL_VERSION,
+          requestId: "req-ipad-start",
+          sessionId,
+          quality: "auto",
+          controlEnabled: true,
+        });
+
+        // Wait for bootstrap Offer #1 (`UDP ready` while `startStream` is still gated!)
+        await vi.waitFor(() =>
+          expect(
+            sentToClient.some((m) => m.type === "host.desktop.state" && m.udpOffer !== undefined),
+          ).toBe(true),
+        );
+        const firstOfferMsg = sentToClient.find(
+          (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+            m.type === "host.desktop.state" && m.udpOffer !== undefined,
+        )!;
+        // Offer #1 MUST advertise LAN `192.168.1.103` (so iOS v0.1.37 binds `sock4`) while withholding `218.194.32.101`!
+        expect(firstOfferMsg.udpOffer!.candidates.some((c) => c.address === hostLanIp)).toBe(true);
+        expect(firstOfferMsg.udpOffer!.candidates.some((c) => c.address === hostWanIp)).toBe(false);
+        expect(poisonedHostPorts.size).toBe(0);
+
+        await new Promise((r) => setTimeout(r, slowClientStunDelayMs));
+
+        // Client sends early LAN-only configure, then STUN `srflx` configure (exact iOS v0.1.37 sequence)
+        await manager.handleDeviceMessage("ipad-v0137", {
+          type: "host.desktop.configure",
+          protocolVersion: PROTOCOL_VERSION,
+          requestId: "req-cfg-lan",
+          sessionId,
+          udpCandidates: [{ address: clientLanIp, port: clientLanPort, family: "ipv4" }],
+        });
+        await manager.handleDeviceMessage("ipad-v0137", {
+          type: "host.desktop.configure",
+          protocolVersion: PROTOCOL_VERSION,
+          requestId: "req-cfg-wan",
+          sessionId,
+          udpCandidates: [
+            { address: clientLanIp, port: clientLanPort, family: "ipv4" },
+            { address: clientWanIp, port: clientWanPort, family: "ipv4" },
+          ],
+        });
+
+        resolveStreamStart();
+        await startPromise;
+
+        await vi.waitFor(
+          () => expect(manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p"),
+          { timeout: 1_500 },
+        );
+        return {
+          poisonedCount: poisonedHostPorts.size,
+          openCount: openHostPinholes.size,
+          offers: sentToClient
+            .filter(
+              (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+                m.type === "host.desktop.state" && m.udpOffer !== undefined,
+            )
+            .map((m) => m.udpOffer!),
+        };
+      } finally {
+        resolveStreamStart();
+        await manager.close();
+      }
+    };
+
+    // Case A: 60ms iOS v0.1.37 STUN over SessionP2P -> 0 poisoned ports, instant P1 activation!
+    const fast = await runScenario(60);
+    expect(fast.poisonedCount).toBe(0);
+    expect(fast.openCount).toBe(1);
+
+    // Case B: 580ms cold-Relay + client STUN RTT -> still 0 poisoned ports, single-port P1 activation!
+    const coldRelay = await runScenario(580);
+    expect(coldRelay.poisonedCount).toBe(0);
+    expect(coldRelay.openCount).toBe(1);
+    expect(coldRelay.offers[coldRelay.offers.length - 1]!.sessionKey).toBe(coldRelay.offers[0]!.sessionKey);
   });
 });

@@ -658,6 +658,11 @@ export class DeviceLink {
     return true;
   }
 
+  /** 返回对端当前是否被标记为不在 `kind` 路径上（如中继刚回报 `device_offline` 且尚未收到新入站帧）。 */
+  isPeerAbsent(kind: PathKind): boolean {
+    return this.#absentPeers.has(kind);
+  }
+
   protocolVersion(kind: PathKind): DeviceProtocolVersion | undefined { return this.#sessions.get(kind)?.protocolVersion; }
   bindProtocolVersion(kind: PathKind, version: DeviceProtocolVersion): boolean {
     const session = this.#sessions.get(kind);

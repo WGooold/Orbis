@@ -1135,4 +1135,171 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       { timeout: 4_000 },
     );
   });
+
+  it("never triggers 120s blackhole cooldown on proven-MTU peer disconnects or peer-offline departures (both Ordering A and Ordering B)", async () => {
+    let nowMs = 10_000;
+    let relayOnline = true;
+    const hostId = "host-test-1";
+    const psk = randomBytes(32);
+    const signaling: Array<Record<string, unknown>> = [];
+    const hostSinks = new Map<string, (env: EnvelopeV2) => void>();
+
+    const manager = new SessionP2pManager({
+      now: () => nowMs,
+      udpOptions: {
+        bindAddress: "127.0.0.1",
+        bindAddress6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+        natPmpGateway: false,
+      },
+      resolveDevice: () => ({ deviceId: "phone-1" }),
+      isRelayPeerOnline: () => relayOnline,
+      sendSignaling: (_did, msg) => signaling.push(msg as unknown as Record<string, unknown>),
+      onEnvelope: (did, env, sink) => {
+        hostSinks.set(did, sink);
+        if (env.hdr.k === "hs") {
+          // Echo a minimal HS reply envelope so sink is wired
+          sink(env);
+        }
+      },
+      onDeviceOffline: (did) => {
+        hostSinks.delete(did);
+      },
+    });
+
+    const establishSession = async (sessionId: string, ackBytesToProve: number) => {
+      const clientUdp = createSocket("udp4");
+      udpSockets.push(clientUdp);
+      await new Promise<void>((r) => clientUdp.bind(0, "127.0.0.1", () => r()));
+      const clientPort = (clientUdp.address() as { port: number }).port;
+
+      signaling.length = 0;
+      await manager.handleOpen("phone-1", {
+        type: "host.p2p.open",
+        requestId: `req-${sessionId}`,
+        sessionId,
+        candidates: [{ address: "127.0.0.1", port: clientPort, family: "ipv4" }],
+      });
+      const offer = signaling.find((m) => m.type === "host.p2p.offer" && m.sessionId === sessionId) as
+        | { sessionKey: string; token: string; conv: number; candidates: Array<{ address: string; port: number }> }
+        | undefined;
+      expect(offer).toBeDefined();
+      const hostCand = offer!.candidates.find((c) => c.address === "127.0.0.1")!;
+
+      let dropUdp = false;
+      let sentHs = false;
+      const p2pHs = new DeviceHandshake(psk);
+      const clientKcp = new KcpSession({
+        conv: offer!.conv,
+        onOutput: (pkt) => {
+          if (!dropUdp) {
+            clientUdp.send(encodeUdpKcpDatagram(offer!.sessionKey, pkt), hostCand.port, hostCand.address);
+          }
+        },
+      });
+      clientUdp.on("message", (msg) => {
+        if (dropUdp) return;
+        if (msg.length >= 8 && msg[4] === 2) {
+          const pong = decodeUdpHandshakePong(msg, offer!.sessionKey, offer!.token);
+          if (pong.clientSeq >= 1 && !sentHs) {
+            sentHs = true;
+            const hsEnv = buildHandshakeEnvelope({
+              room: hostId,
+              from: "phone-1",
+              to: hostId,
+              body: p2pHs.start(),
+            });
+            const txt = JSON.stringify({ type: "v2.frame", protocolVersion: PROTOCOL_VERSION, envelope: hsEnv });
+            clientKcp.send(encodeLengthPrefixedFrame(txt), nowMs);
+          }
+        } else if (msg.length >= 8 && msg[4] === 8) {
+          const kcpBytes = decodeUdpKcpDatagram(msg, offer!.sessionKey);
+          clientKcp.input(kcpBytes, nowMs);
+          clientKcp.recv();
+          clientKcp.flush(nowMs);
+        }
+      });
+
+      clientUdp.send(encodeUdpHandshakePing(offer!.sessionKey, offer!.token, 1), hostCand.port, hostCand.address);
+      await vi.waitFor(() => expect(hostSinks.has("phone-1")).toBe(true));
+
+      if (ackBytesToProve > 0) {
+        const largeEnv: EnvelopeV2 = {
+          v: 2,
+          hdr: { k: "data", room: hostId, from: hostId, to: "phone-1", ch: "bulk", n: 1 },
+          ct: "A".repeat(ackBytesToProve),
+        };
+        hostSinks.get("phone-1")!(largeEnv);
+        for (let step = 0; step < 12; step += 1) {
+          nowMs += 25;
+          clientKcp.flush(nowMs);
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      }
+
+      return {
+        setDropUdp: (v: boolean) => {
+          dropUdp = v;
+        },
+        closeClient: () => clientUdp.close(),
+      };
+    };
+
+    try {
+      // 1. Proven full-MSS MTU (>= 4KB ACKed) + silent peer disconnect TWICE -> 0 cooldown!
+      for (const attempt of [1, 2]) {
+        const s = await establishSession(`proven-mtu-${attempt}`, 8_192);
+        s.setDropUdp(true);
+        const stalledEnv: EnvelopeV2 = {
+          v: 2,
+          hdr: { k: "data", room: hostId, from: hostId, to: "phone-1", ch: "ctl", n: 2 },
+          ct: "ping-after-lock",
+        };
+        hostSinks.get("phone-1")!(stalledEnv);
+        nowMs += 2_600;
+        await vi.waitFor(() => expect(manager.hasSession("phone-1")).toBe(false));
+        s.closeClient();
+      }
+
+      // 2. Ordering A (Relay already knows peer is offline BEFORE P2P 2.4s stall, with 0B full-MSS ACKed) -> 0 strikes!
+      {
+        const sA = await establishSession("offline-order-a", 0);
+        relayOnline = false;
+        sA.setDropUdp(true);
+        hostSinks.get("phone-1")!({
+          v: 2,
+          hdr: { k: "data", room: hostId, from: hostId, to: "phone-1", ch: "ctl", n: 3 },
+          ct: "stall-while-relay-offline",
+        });
+        nowMs += 2_600;
+        await vi.waitFor(() => expect(manager.hasSession("phone-1")).toBe(false));
+        sA.closeClient();
+        relayOnline = true;
+      }
+
+      // 3. Ordering B (P2P stalls at +2.4s FIRST with 0B full-MSS ACKed, then Relay reports device_offline 300ms later) TWICE -> rolled back, 0 cooldown!
+      for (const attempt of [1, 2]) {
+        const sB = await establishSession(`offline-order-b-${attempt}`, 0);
+        sB.setDropUdp(true);
+        hostSinks.get("phone-1")!({
+          v: 2,
+          hdr: { k: "data", room: hostId, from: hostId, to: "phone-1", ch: "ctl", n: 4 },
+          ct: "stall-before-relay-notice",
+        });
+        nowMs += 2_600;
+        await vi.waitFor(() => expect(manager.hasSession("phone-1")).toBe(false));
+        nowMs += 300;
+        manager.handleRelayPeerAbsent("phone-1");
+        sB.closeClient();
+      }
+
+      // Final verification: immediately opening a fresh P2P session succeeds with `host.p2p.offer` (NOT declined by cooldown)!
+      const finalSess = await establishSession("post-disconnect-reopen", 0);
+      expect(manager.hasSession("phone-1")).toBe(true);
+      finalSess.closeClient();
+    } finally {
+      manager.closeAll();
+    }
+  });
 });

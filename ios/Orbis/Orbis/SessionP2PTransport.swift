@@ -1159,7 +1159,7 @@ final class P2PSessionTransport {
         guard !closed else { return }
         openTimeoutTask?.cancel()
         openTimeoutTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: 9_600_000_000) } catch { return }
             guard let self, !self.closed, self.channel == nil else { return }
             self.close(sendCloseNotice: true, reason: "timeout")
         }
@@ -1247,7 +1247,7 @@ final class P2PSessionTransport {
         let candidates = decodeSessionP2PCandidates(message["candidates"])
         guard !candidates.isEmpty else { return }
         let merged = rankRemoteDesktopUdpCandidates(
-            candidates + base.candidates,
+            base.candidates + candidates,
             allowLoopback: true,
             maxCount: 16
         )

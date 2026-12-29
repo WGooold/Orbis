@@ -23,10 +23,11 @@ import {
 } from "./remote-desktop-udp.js";
 
 export const DEFAULT_SESSION_P2P_IDLE_LIVENESS_MS = 6_000;
-export const DEFAULT_SESSION_P2P_HANDSHAKE_TIMEOUT_MS = 10_000;
+export const DEFAULT_SESSION_P2P_HANDSHAKE_TIMEOUT_MS = 10_800;
 export const DEFAULT_SESSION_P2P_ACTIVE_STALL_MS = 2_400;
 export const DEFAULT_SESSION_P2P_STALL_WINDOW_MS = 60_000;
 export const DEFAULT_SESSION_P2P_STALL_COOLDOWN_MS = 120_000;
+export const DEFAULT_SESSION_P2P_OFFLINE_ROLLBACK_MS = 5_000;
 export const SESSION_P2P_SUSTAINED_ACK_BYTES = 4 * 1024;
 
 const P2pWireFrameSchema = V2FrameSchema.extend({
@@ -62,6 +63,12 @@ export interface SessionP2pManagerOptions {
   onDeviceOffline: (deviceId: string) => void;
   /** Send an E2EE `ctl` signaling message (`host.p2p.offer` / `host.p2p.candidates` / `host.p2p.close`) to the device. */
   sendSignaling: (deviceId: string, message: RelayToDeviceMessage) => void;
+  /**
+   * Optional check returning whether the device is currently online on Relay (`!isPeerAbsent("relay")`).
+   * Asymmetric VPN/TUN PMTU blackholes drop `>=500B` P2P segments while the device remains online on Relay;
+   * if the device is already offline on Relay, an outbound KCP timeout is a normal peer disconnect, not a blackhole.
+   */
+  isRelayPeerOnline?: (deviceId: string) => boolean;
   /** Optional current Relay URL for Tier-1 non-3478 dual-port STUN discovery (`34780/34781`). */
   getRelayUrl?: () => string | undefined;
   /** Optional overrides forwarded to underlying `RemoteDesktopUdpTransport` (for local tests / NAT Matrix Lab). */
@@ -98,10 +105,17 @@ interface ActiveSessionP2pEntry {
   closed: boolean;
 }
 
-interface DeviceP2pStallState {
+interface DeviceP2pStallSnapshot {
   consecutiveStalls: number;
   lastStallAt: number;
   cooldownUntil: number;
+}
+
+interface DeviceP2pStallState extends DeviceP2pStallSnapshot {
+  rollbackSnapshot?: {
+    prev: DeviceP2pStallSnapshot | undefined;
+    recordedAt: number;
+  };
 }
 
 /**
@@ -155,6 +169,7 @@ export class SessionP2pManager {
   async handleOpen(deviceId: string, request: HostP2pOpenRequest): Promise<void> {
     if (this.#closed || !this.#options.resolveDevice(deviceId)) return;
 
+    this.noteRelayInbound(deviceId);
     const stall = this.#stallState.get(deviceId);
     const now = this.#now();
     if (stall && now < stall.cooldownUntil) {
@@ -197,10 +212,14 @@ export class SessionP2pManager {
     try {
       udp = await RemoteDesktopUdpTransport.create({
         livenessTimeoutMs: DEFAULT_SESSION_P2P_IDLE_LIVENESS_MS,
+        birthdayScanDelayMs: 520,
         now: this.#now,
         ...(relayUrl ? { relayUrl } : {}),
         ...this.#options.udpOptions,
-        onActivated: () => {
+        onActivated: (peer) => {
+          this.#options.log?.(
+            `SessionP2P UDP activated for ${deviceId} (${request.sessionId}) -> ${peer.address}:${peer.port} (${peer.family ?? "ipv4"})`,
+          );
           if (entryRef && !entryRef.closed) {
             entryRef.lastKcpInboundAt = this.#now();
             this.#flushAndSyncTimer(entryRef);
@@ -208,6 +227,9 @@ export class SessionP2pManager {
         },
         onCandidatesUpdated: (offer) => {
           if (!entryRef || entryRef.closed) return;
+          this.#options.log?.(
+            `SessionP2P host UDP offer updated for ${deviceId} (${request.sessionId}): nat=${offer.natKind ?? "unknown"} candidates=${offer.candidates.map((c) => `${c.address}:${c.port}`).join(",")}`,
+          );
           this.#options.sendSignaling(deviceId, {
             type: "host.p2p.candidates",
             protocolVersion: PROTOCOL_VERSION,
@@ -352,6 +374,9 @@ export class SessionP2pManager {
     this.#sessions.set(deviceId, entry);
 
     const offer = udp.offer;
+    this.#options.log?.(
+      `SessionP2P open for ${deviceId} (${request.sessionId}): hostNat=${offer.natKind ?? "unknown"} hostCands=${offer.candidates.map((c) => `${c.address}:${c.port}`).join(",")} clientNat=${request.natKind ?? "unknown"} delta=${request.portDelta ?? 0} clientCands=${request.candidates.map((c) => `${c.address}:${c.port}`).join(",")}`,
+    );
     this.#options.sendSignaling(deviceId, {
       type: "host.p2p.offer",
       protocolVersion: PROTOCOL_VERSION,
@@ -386,6 +411,9 @@ export class SessionP2pManager {
     if (this.#closed) return;
     const entry = this.#sessions.get(deviceId);
     if (entry && !entry.closed && entry.sessionId === message.sessionId) {
+      this.#options.log?.(
+        `SessionP2P client UDP candidates for ${deviceId} (${message.sessionId}): nat=${message.natKind ?? "unknown"} delta=${message.portDelta ?? 0} cands=${message.candidates.map((c) => `${c.address}:${c.port}`).join(",")}`,
+      );
       entry.udp.punchCandidates(message.candidates, {
         ...(message.natKind ? { natKind: message.natKind } : {}),
         ...(message.portDelta !== undefined ? { portDelta: message.portDelta } : {}),
@@ -458,10 +486,39 @@ export class SessionP2pManager {
   }
 
   /**
+   * Marks that the device just proved live Relay reachability via an inbound Relay frame,
+   * locking in any pending PMTU blackhole stall strike so a later disconnect cannot roll it back.
+   */
+  noteRelayInbound(deviceId: string): void {
+    const stall = this.#stallState.get(deviceId);
+    if (stall?.rollbackSnapshot) {
+      delete stall.rollbackSnapshot;
+    }
+  }
+
+  /**
    * Cleans up un-established (`!firstHandshakeSeen`) P2P UDP sockets immediately when Relay reports
-   * `device_offline`, while preserving any already-established direct P2P session across Relay blips.
+   * `device_offline`, rolls back any false-positive outbound stall strike recorded seconds earlier when
+   * P2P noticed a silent peer departure just before Relay did, and preserves established direct P2P
+   * sessions across Relay-only blips (ADR-0146).
    */
   handleRelayPeerAbsent(deviceId: string): void {
+    const stall = this.#stallState.get(deviceId);
+    if (stall?.rollbackSnapshot) {
+      const elapsed = this.#now() - stall.rollbackSnapshot.recordedAt;
+      if (elapsed >= 0 && elapsed <= DEFAULT_SESSION_P2P_OFFLINE_ROLLBACK_MS) {
+        if (stall.rollbackSnapshot.prev) {
+          this.#stallState.set(deviceId, { ...stall.rollbackSnapshot.prev });
+        } else {
+          this.#stallState.delete(deviceId);
+        }
+        this.#options.log?.(
+          `SessionP2P rolled back stall strike on ${deviceId} (peer confirmed offline on Relay ${elapsed}ms after P2P timeout)`,
+        );
+      } else {
+        delete stall.rollbackSnapshot;
+      }
+    }
     const entry = this.#sessions.get(deviceId);
     if (entry && !entry.closed && !entry.firstHandshakeSeen) {
       this.#destroyEntry(deviceId, entry, true);
@@ -564,6 +621,9 @@ export class SessionP2pManager {
           clearTimeout(entry.handshakeTimer);
           entry.handshakeTimer = undefined;
         }
+        this.#options.log?.(
+          `SessionP2P KCP handshake established for ${entry.deviceId} (${entry.sessionId})`,
+        );
       } else if (envelope.hdr.from !== entry.deviceId) {
         this.#destroyEntry(entry.deviceId, entry, true);
         return;
@@ -668,6 +728,10 @@ export class SessionP2pManager {
     }
     if (current.closed) return;
     current.closed = true;
+    const punchSent = current.udp.sentPunchPackets;
+    this.#options.log?.(
+      `SessionP2P closed for ${deviceId} (${current.sessionId}): reason=${remoteCloseReason ?? (notifyOffline ? "peer_close" : "replaced")} established=${current.firstHandshakeSeen} punchSent=${punchSent}`,
+    );
     current.drainListener = undefined;
     if (current.handshakeTimer !== undefined) {
       clearTimeout(current.handshakeTimer);
@@ -686,13 +750,30 @@ export class SessionP2pManager {
         `SessionP2P UDP socket close error for ${deviceId}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    if (recordActiveStall) {
+    const shouldRecordBlackholeStall =
+      recordActiveStall &&
+      current.firstHandshakeSeen &&
+      current.kcp.fullMssAckedBytes < SESSION_P2P_SUSTAINED_ACK_BYTES &&
+      this.#options.isRelayPeerOnline?.(deviceId) !== false;
+    if (shouldRecordBlackholeStall) {
       const now = this.#now();
       const prev = this.#stallState.get(deviceId);
+      const prevSnap: DeviceP2pStallSnapshot | undefined = prev
+        ? {
+            consecutiveStalls: prev.consecutiveStalls,
+            lastStallAt: prev.lastStallAt,
+            cooldownUntil: prev.cooldownUntil,
+          }
+        : undefined;
       const recent = prev !== undefined && now - prev.lastStallAt <= DEFAULT_SESSION_P2P_STALL_WINDOW_MS;
       const consecutiveStalls = (recent ? prev.consecutiveStalls : 0) + 1;
       const cooldownUntil = consecutiveStalls >= 2 ? now + DEFAULT_SESSION_P2P_STALL_COOLDOWN_MS : 0;
-      this.#stallState.set(deviceId, { consecutiveStalls, lastStallAt: now, cooldownUntil });
+      this.#stallState.set(deviceId, {
+        consecutiveStalls,
+        lastStallAt: now,
+        cooldownUntil,
+        rollbackSnapshot: { prev: prevSnap, recordedAt: now },
+      });
       this.#options.log?.(
         `SessionP2P active outbound stall #${consecutiveStalls} on ${deviceId} (fullMssAcked=${current.kcp.fullMssAckedBytes}B)${
           cooldownUntil > 0 ? `; entering ${DEFAULT_SESSION_P2P_STALL_COOLDOWN_MS}ms Relay cooldown` : ""

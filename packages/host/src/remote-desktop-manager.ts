@@ -49,6 +49,7 @@ import {
   type RemoteDesktopStageViewport,
   type RemoteDesktopTransportMode,
   type RemoteDesktopUdpCandidate,
+  type RemoteDesktopUdpOffer,
 } from "@orbis/protocol";
 import {
   RemoteDesktopHelperClient,
@@ -99,11 +100,14 @@ export type {
 } from "./desktop-mcp-runtime.js";
 import {
   RemoteDesktopUdpTransport,
+  hasPublicIpv4UdpCandidate,
+  isPublicIpv4UdpCandidate,
   type RemoteDesktopUdpTransportOptions,
 } from "./remote-desktop-udp.js";
 import { StageController } from "./stage/stage-controller.js";
 
 export const REMOTE_DESKTOP_POLICY_FILE = "remote-desktop-policy.json";
+export const REMOTE_DESKTOP_UDP_BOOTSTRAP_RELEASE_MS = 1_200;
 export const REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT = 48;
 export const REMOTE_DESKTOP_UDP_MAX_IN_FLIGHT = 96;
 export const REMOTE_DESKTOP_E2EE_MIN_IN_FLIGHT_BYTES = 256 * 1024;
@@ -369,6 +373,8 @@ interface ActiveDesktopSession {
   remoteUdpCandidates?: RemoteDesktopUdpCandidate[] | undefined;
   remoteUdpNatKind?: RemoteDesktopNatKind | undefined;
   remoteUdpPortDelta?: number | undefined;
+  udpPublicOfferReleased: boolean;
+  udpPublicOfferReleaseTimer?: ReturnType<typeof setTimeout> | undefined;
   lastUdpMoveSeq?: number | undefined;
   inFlightFrames: InFlightFrameEntry[];
   lastAckedSeq: number;
@@ -1182,12 +1188,45 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
   }
 
+  #clearSessionUdpTimers(session: ActiveDesktopSession): void {
+    if (session.udpPublicOfferReleaseTimer !== undefined) {
+      clearTimeout(session.udpPublicOfferReleaseTimer);
+      session.udpPublicOfferReleaseTimer = undefined;
+    }
+  }
+
+  #closeSessionUdp(session: ActiveDesktopSession): void {
+    this.#clearSessionUdpTimers(session);
+    session.udp?.close();
+  }
+
+  #effectiveUdpOfferForSession(session: ActiveDesktopSession): RemoteDesktopUdpOffer | undefined {
+    const udp = session.udp;
+    if (!udp) return undefined;
+    const rawOffer = udp.offer;
+    if (!session.udpPublicOfferReleased && !udp.isActive) {
+      if (hasPublicIpv4UdpCandidate(session.remoteUdpCandidates)) {
+        session.udpPublicOfferReleased = true;
+      } else {
+        const bootstrapCandidates = rawOffer.candidates.filter((c) => !isPublicIpv4UdpCandidate(c));
+        if (bootstrapCandidates.length > 0) {
+          return {
+            ...rawOffer,
+            candidates: bootstrapCandidates,
+          };
+        }
+        session.udpPublicOfferReleased = true;
+      }
+    }
+    return rawOffer;
+  }
+
   #closeConflictingDisplaySessions(keepDeviceId: string, displayId: string): void {
     for (const [otherId, otherSession] of [...this.#sessions.entries()]) {
       if (otherId === keepDeviceId || otherSession.displayId === displayId) continue;
       this.#sessions.delete(otherId);
       this.#releaseHeldButtonsForSession(otherSession);
-      otherSession.udp?.close();
+      this.#closeSessionUdp(otherSession);
       this.#sendToDevice(otherId, {
         type: "host.desktop.ended",
         protocolVersion: PROTOCOL_VERSION,
@@ -1726,7 +1765,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
     for (const session of entries) {
       this.#releaseHeldButtonsForSession(session);
-      session.udp?.close();
+      this.#closeSessionUdp(session);
       if (reason !== "disconnected") {
         this.#sendToDevice(session.deviceId, {
           type: "host.desktop.ended",
@@ -1772,7 +1811,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
     this.#sessions.delete(deviceId);
     this.#releaseHeldButtonsForSession(session);
-    session.udp?.close();
+    this.#closeSessionUdp(session);
     void this.#reconcileHelperMicState();
     void this.#reconcileHelperCameraState();
     this.#reconcileClipboardSyncTimer();
@@ -1985,8 +2024,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
       await this.#handleStartInner(deviceId, request, deviceGen, globalGen, pendingKey);
     } finally {
       this.#pendingStartConfigures.delete(pendingKey);
-      if (this.#startingSessions.get(pendingKey)?.sessionId === request.sessionId) {
+      const lingeringStarting = this.#startingSessions.get(pendingKey);
+      if (lingeringStarting?.sessionId === request.sessionId) {
         this.#startingSessions.delete(pendingKey);
+        if (this.#sessions.get(deviceId) !== lingeringStarting) {
+          this.#closeSessionUdp(lingeringStarting);
+        }
       }
       if (this.#inFlightStarts.get(deviceId) === inFlightEntry) {
         this.#inFlightStarts.delete(deviceId);
@@ -2027,6 +2070,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
       this.#options.log?.(
         `RemoteDesktop UDP P2P activated for ${session.sessionId} -> ${peer.address}:${peer.port} (${peer.family})`,
       );
+      this.#clearSessionUdpTimers(session);
+      session.udpPublicOfferReleased = true;
       session.transportMode = "udp_p2p";
       session.inFlightFrames.length = 0;
       const directProfile = selectDesktopStreamProfile({
@@ -2088,6 +2133,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
                   const session = earlySessionRef;
                   if (
                     !session ||
+                    !session.udp ||
                     (this.#sessions.get(deviceId) !== session && this.#startingSessions.get(pendingKey) !== session)
                   ) {
                     return;
@@ -2166,6 +2212,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
                   const session = earlySessionRef;
                   if (!session || this.#sessions.get(deviceId) !== session) return;
                   this.#options.log?.(`RemoteDesktop UDP fallback (${reason}) for ${session.sessionId} -> E2EE`);
+                  this.#clearSessionUdpTimers(session);
+                  session.udpPublicOfferReleased = true;
                   session.transportMode = "e2ee";
                   // Drop stale un-ACKed UDP in-flight accounting immediately so Relay E2EE emits IDR with 0ms delay.
                   session.inFlightFrames.length = 0;
@@ -2314,6 +2362,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       remoteUdpCandidates: request.udpCandidates,
       remoteUdpNatKind: request.udpNatKind,
       remoteUdpPortDelta: request.udpPortDelta,
+      udpPublicOfferReleased: hasPublicIpv4UdpCandidate(request.udpCandidates),
       inFlightFrames: [],
       lastAckedSeq: -1,
       needsKeyframe: true,
@@ -2365,6 +2414,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (earlyCfg.targetWindowId !== undefined) session.stageTargetWindowId = earlyCfg.targetWindowId;
       if (earlyCfg.privacyCover !== undefined) session.stagePrivacyCover = earlyCfg.privacyCover;
     }
+    if (hasPublicIpv4UdpCandidate(session.remoteUdpCandidates)) {
+      session.udpPublicOfferReleased = true;
+    }
 
     const wantsStageSetup = Boolean(this.#deviceSupportsStage(deviceId) && session.stageMode === "stage");
     stageSetupInFlight = wantsStageSetup;
@@ -2378,6 +2430,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
         return;
       }
       session.udp = createdUdp;
+      if (hasPublicIpv4UdpCandidate(session.remoteUdpCandidates)) {
+        session.udpPublicOfferReleased = true;
+      }
       if (earlyActivatedPeer) {
         applyUdpActivation(session, earlyActivatedPeer);
         earlyActivatedPeer = undefined;
@@ -2391,6 +2446,28 @@ export class RemoteDesktopManager implements DesktopMcpController {
         portDelta: session.remoteUdpPortDelta,
       });
       this.#sendStateToDevice(deviceId, session, undefined, undefined, true, stageSetupInFlight);
+      if (
+        !session.udpPublicOfferReleased &&
+        !createdUdp.isActive &&
+        hasPublicIpv4UdpCandidate(initialOffer.candidates)
+      ) {
+        const releaseTimer = setTimeout(() => {
+          session.udpPublicOfferReleaseTimer = undefined;
+          if (
+            this.#closed ||
+            session.udpPublicOfferReleased ||
+            (this.#startingSessions.get(pendingKey) !== session && this.#sessions.get(deviceId) !== session)
+          ) {
+            return;
+          }
+          session.udpPublicOfferReleased = true;
+          if (!session.udp?.isActive) {
+            this.#sendStateToDevice(deviceId, session, undefined, undefined, true, stageSetupInFlight);
+          }
+        }, REMOTE_DESKTOP_UDP_BOOTSTRAP_RELEASE_MS);
+        releaseTimer.unref?.();
+        session.udpPublicOfferReleaseTimer = releaseTimer;
+      }
     });
 
     if (wantsStageSetup) {
@@ -2406,7 +2483,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         });
         if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
           closeEarlyUdp();
-          session.udp?.close();
+          this.#closeSessionUdp(session);
           await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
           return;
         }
@@ -2416,7 +2493,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
             await this.#probeHelperSafe();
             if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
               closeEarlyUdp();
-              session.udp?.close();
+              this.#closeSessionUdp(session);
               await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
               return;
             }
@@ -2431,7 +2508,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
     await udpAttachPromise;
     if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
-      session.udp?.close();
+      this.#closeSessionUdp(session);
       if (wantsStageSetup) {
         await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
       }
@@ -2512,12 +2589,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
         return undefined;
       });
       if (startOutcome === "cancelled") {
-        session.udp?.close();
+        this.#closeSessionUdp(session);
         await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
         return;
       }
     } catch (err) {
-      session.udp?.close();
+      this.#closeSessionUdp(session);
       await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
       if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
         return;
@@ -2551,7 +2628,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (previous) {
       this.#sessions.delete(deviceId);
       this.#releaseHeldButtonsForSession(previous);
-      previous.udp?.close();
+      this.#closeSessionUdp(previous);
       if (previous.sessionId !== request.sessionId) {
         this.#sendToDevice(deviceId, {
           type: "host.desktop.ended",
@@ -2593,7 +2670,6 @@ export class RemoteDesktopManager implements DesktopMcpController {
       const pendingKey = `${deviceId}|${request.sessionId}`;
       const pendingQueue = this.#pendingStartConfigures.get(pendingKey);
       if (pendingQueue) {
-        pendingQueue.push(request);
         const inFlight = this.#inFlightStarts.get(deviceId);
         if (inFlight && inFlight.sessionId === request.sessionId && request.controlEnabled !== undefined) {
           inFlight.requestedControl = Boolean(request.controlEnabled);
@@ -2623,11 +2699,50 @@ export class RemoteDesktopManager implements DesktopMcpController {
             this.#options.log?.(
               `RemoteDesktop early client UDP candidates during start for ${starting.sessionId}: nat=${starting.remoteUdpNatKind ?? "unknown"} cands=${request.udpCandidates.map((c) => `${c.address}:${c.port}`).join(",")}`,
             );
+            // Always punch outbound FIRST so Host NAT (`nf_conntrack`) opens the tuple before client probes it.
             starting.udp?.punchCandidates(starting.remoteUdpCandidates, {
               natKind: starting.remoteUdpNatKind,
               portDelta: starting.remoteUdpPortDelta,
             });
+            if (hasPublicIpv4UdpCandidate(starting.remoteUdpCandidates) && !starting.udpPublicOfferReleased) {
+              starting.udpPublicOfferReleased = true;
+              if (starting.udpPublicOfferReleaseTimer !== undefined) {
+                clearTimeout(starting.udpPublicOfferReleaseTimer);
+                starting.udpPublicOfferReleaseTimer = undefined;
+              }
+              if (starting.udp) {
+                this.#sendStateToDevice(deviceId, starting, request.requestId, undefined, true, true);
+              }
+            }
           }
+          const hasNonUdpFields =
+            request.displayId !== undefined ||
+            request.stageMode !== undefined ||
+            request.viewportPoints !== undefined ||
+            request.targetWindowId !== undefined ||
+            request.privacyCover !== undefined ||
+            request.quality !== undefined ||
+            request.maxDimension !== undefined ||
+            request.maxFps !== undefined ||
+            request.clientMaxFps !== undefined ||
+            request.controlEnabled !== undefined ||
+            request.audioEnabled !== undefined ||
+            request.micEnabled !== undefined ||
+            request.cameraEnabled !== undefined ||
+            request.cameraFacing !== undefined ||
+            request.clipboardSyncEnabled !== undefined ||
+            request.requestKeyframe !== undefined;
+          if (hasNonUdpFields) {
+            const {
+              udpCandidates: _c,
+              udpNatKind: _k,
+              udpPortDelta: _d,
+              ...nonUdpConfigure
+            } = request;
+            pendingQueue.push(nonUdpConfigure);
+          }
+        } else {
+          pendingQueue.push(request);
         }
         return;
       }
@@ -2803,11 +2918,20 @@ export class RemoteDesktopManager implements DesktopMcpController {
       this.#options.log?.(
         `RemoteDesktop client UDP candidates configured for ${session.sessionId}: nat=${session.remoteUdpNatKind ?? "unknown"} delta=${session.remoteUdpPortDelta ?? 0} cands=${request.udpCandidates.map((c) => `${c.address}:${c.port}`).join(",")}`,
       );
-      session.udp?.refreshCandidates();
+      if (this.#now() - session.startedAt >= 5_000) {
+        session.udp?.refreshCandidates();
+      }
       session.udp?.punchCandidates(session.remoteUdpCandidates, {
         natKind: session.remoteUdpNatKind,
         portDelta: session.remoteUdpPortDelta,
       });
+      if (hasPublicIpv4UdpCandidate(session.remoteUdpCandidates) && !session.udpPublicOfferReleased) {
+        session.udpPublicOfferReleased = true;
+        if (session.udpPublicOfferReleaseTimer !== undefined) {
+          clearTimeout(session.udpPublicOfferReleaseTimer);
+          session.udpPublicOfferReleaseTimer = undefined;
+        }
+      }
       udpCandidatesUpdated = true;
     }
 
@@ -2859,7 +2983,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
     this.#sessions.delete(deviceId);
     this.#releaseHeldButtonsForSession(session);
-    session.udp?.close();
+    this.#closeSessionUdp(session);
     await this.#reconcileHelperMicState().catch(() => {});
     await this.#reconcileHelperCameraState().catch(() => {});
     this.#reconcileClipboardSyncTimer();
@@ -3830,7 +3954,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#resetStreamTracking();
     const safeError = reason.slice(0, 512);
     for (const session of active) {
-      session.udp?.close();
+      this.#closeSessionUdp(session);
       this.#sendToDevice(session.deviceId, {
         type: "host.desktop.ended",
         protocolVersion: PROTOCOL_VERSION,
@@ -3902,7 +4026,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
         targetBitrateKbps: this.#effectiveEncoderBitrateKbpsFor(session),
         targetFps: this.#effectiveEncoderFpsFor(session),
       } : {}),
-      ...(includeUdpOffer && session?.udp ? { udpOffer: session.udp.offer } : {}),
+      ...(includeUdpOffer && session?.udp
+        ? (() => {
+            const effectiveOffer = this.#effectiveUdpOfferForSession(session);
+            return effectiveOffer ? { udpOffer: effectiveOffer } : {};
+          })()
+        : {}),
       ...(this.#deviceSupportsStage(deviceId)
         ? {
             ...(omitStageState

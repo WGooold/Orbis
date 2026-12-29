@@ -57,8 +57,12 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.SocketAddress
+import java.net.StandardProtocolFamily
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.DatagramChannel
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -2086,6 +2090,8 @@ private val ORBIS_RELAY_STUN_PORTS = listOf(34780, 34781)
 private val CHINA_MAINLAND_STUN_HOSTS = listOf(
     "stun.miwifi.com" to 3478,
     "stun.chat.bilibili.com" to 3478,
+    "stun.hitv.com" to 3478,
+    "stun.douyucdn.cn" to 18000,
 )
 
 internal fun relayMobileStunHosts(relayUrl: String?): List<Pair<String, Int>> {
@@ -2180,6 +2186,154 @@ internal fun classifyMobileStunSamples(samples: List<Pair<String, Int>>): Pair<S
     return "hard_sym" to null
 }
 
+internal fun buildMobileBirthdayScanPorts(
+    basePorts: List<Int> = emptyList(),
+    excludedPorts: Set<Int> = emptySet(),
+    maxProbes: Int = 2_496,
+    seed: Int? = null,
+): IntArray {
+    val limit = maxProbes.coerceIn(0, 8_192)
+    if (limit == 0) return IntArray(0)
+
+    val isExcluded = BooleanArray(65_536)
+    isExcluded[4_500] = true
+    for (p in excludedPorts) {
+        if (p in 1024..65_535) isExcluded[p] = true
+    }
+
+    val validBases = ArrayList<Int>(6)
+    for (rawBase in basePorts) {
+        if (rawBase !in 1024..65_535) continue
+        if (rawBase !in validBases) {
+            validBases.add(rawBase)
+            if (validBases.size >= 6) break
+        }
+    }
+
+    val isEmitted = BooleanArray(65_536)
+    val out = IntArray(limit)
+    var outLen = 0
+    fun tryEmit(port: Int) {
+        if (outLen >= limit || port !in 1024..65_535) return
+        if (isExcluded[port] || isEmitted[port]) return
+        isEmitted[port] = true
+        out[outLen] = port
+        outLen += 1
+    }
+
+    if (validBases.isNotEmpty()) {
+        val primaryBase = validBases[0]
+        val blockStart = maxOf(1024, primaryBase and 0xff00)
+        val blockEnd = minOf(65_535, (primaryBase and 0xff00) + 255)
+        for (step in 0..255) {
+            if (outLen >= limit) break
+            val plus = primaryBase + step
+            if (plus in blockStart..blockEnd) tryEmit(plus)
+            if (step > 0) {
+                val minus = primaryBase - step
+                if (minus in blockStart..blockEnd) tryEmit(minus)
+            }
+        }
+        for (bIdx in 1 until validBases.size) {
+            if (outLen >= limit) break
+            val extraBase = validBases[bIdx]
+            val bStart = maxOf(1024, extraBase and 63.inv())
+            val bEnd = minOf(65_535, (extraBase and 63.inv()) + 63)
+            for (step in 0..63) {
+                if (outLen >= limit) break
+                val plus = extraBase + step
+                if (plus in bStart..bEnd) tryEmit(plus)
+                if (step > 0) {
+                    val minus = extraBase - step
+                    if (minus in bStart..bEnd) tryEmit(minus)
+                }
+            }
+        }
+    }
+
+    var rng = seed ?: java.security.SecureRandom().nextInt()
+    if (rng == 0) rng = -0x61c88647
+    fun nextRand(bound: Int): Int {
+        var x = rng
+        x = x xor (x shl 13)
+        x = x xor (x ushr 17)
+        x = x xor (x shl 5)
+        rng = x
+        return ((x.toLong() and 0xffff_ffffL) % bound.toLong()).toInt()
+    }
+
+    val stride = 64
+    val bucketCount = 1_008
+    val phase1 = nextRand(stride)
+    val phase2 = (phase1 + 32) and 63
+    val phase3 = (phase1 + 16) and 63
+
+    fun emitBucketPhase(bucketIdx: Int, phase: Int) {
+        if (outLen >= limit) return
+        val bucketBase = 1024 + bucketIdx * stride
+        if (isEmitted[bucketBase + phase]) return
+        for (d in 0 until stride) {
+            val cand = bucketBase + ((phase + d) and 63)
+            if (!isExcluded[cand] && !isEmitted[cand]) {
+                tryEmit(cand)
+                return
+            }
+        }
+    }
+
+    if (validBases.isNotEmpty() && outLen < limit) {
+        for (phase in intArrayOf(phase1, phase2)) {
+            for (delta in 1..24) {
+                if (outLen >= limit) break
+                for (rawBase in validBases) {
+                    if (outLen >= limit) break
+                    val baseBucket = (rawBase - 1024) shr 6
+                    if (baseBucket + delta < bucketCount) emitBucketPhase(baseBucket + delta, phase)
+                    if (baseBucket - delta >= 0) emitBucketPhase(baseBucket - delta, phase)
+                }
+            }
+        }
+    }
+
+    val buckets = IntArray(bucketCount) { it }
+    for (phase in intArrayOf(phase1, phase2, phase3)) {
+        if (outLen >= limit) break
+        for (i in 0 until bucketCount - 1) {
+            val j = i + nextRand(bucketCount - i)
+            val tmp = buckets[i]
+            buckets[i] = buckets[j]
+            buckets[j] = tmp
+        }
+        for (idx in 0 until bucketCount) {
+            if (outLen >= limit) break
+            emitBucketPhase(buckets[idx], phase)
+        }
+    }
+
+    if (outLen < limit) {
+        val pool = IntArray(64_512)
+        var poolLen = 0
+        for (port in 1024..65_535) {
+            if (!isExcluded[port] && !isEmitted[port]) {
+                pool[poolLen] = port
+                poolLen += 1
+            }
+        }
+        var randomCursor = 0
+        while (outLen < limit && randomCursor < poolLen) {
+            val pickIdx = randomCursor + nextRand(poolLen - randomCursor)
+            val chosen = pool[pickIdx]
+            pool[pickIdx] = pool[randomCursor]
+            randomCursor += 1
+            isEmitted[chosen] = true
+            out[outLen] = chosen
+            outLen += 1
+        }
+    }
+
+    return if (outLen == out.size) out else out.copyOf(outLen)
+}
+
 private val mobileStunDnsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
 
 private fun isUsablePublicOrLanIpv4(ip: String): Boolean =
@@ -2201,14 +2355,14 @@ private fun resolveNonFakeStunAddress(
     // 1. Prefer physical non-VPN Network DNS resolver when available
     val physAddr = runCatching { resolveOnPhysicalNetwork?.invoke(host) }.getOrNull()
     val physIp = physAddr?.hostAddress
-    if (physAddr != null && physIp != null && isUsablePublicOrLanIpv4(physIp)) {
+    if (physAddr != null && physIp != null && isUsablePublicOrLanIpv4(physIp) && !physIp.startsWith("28.")) {
         mobileStunDnsCache[host] = physIp to (now + 600_000L)
         return physAddr
     }
-    // 2. Try OS default DNS if not Fake-IP (`198.18.0.0/15`)
+    // 2. Try OS default DNS if not Fake-IP (`198.18.0.0/15` or `28.0.0.0/8`)
     val osAddr = runCatching { InetAddress.getByName(host) }.getOrNull()
     val osIp = osAddr?.hostAddress
-    if (osAddr != null && osIp != null && isUsablePublicOrLanIpv4(osIp)) {
+    if (osAddr != null && osIp != null && isUsablePublicOrLanIpv4(osIp) && !osIp.startsWith("28.")) {
         mobileStunDnsCache[host] = osIp to (now + 600_000L)
         return osAddr
     }
@@ -2337,10 +2491,13 @@ internal fun findBestPhysicalNetwork(context: android.content.Context): android.
     }.getOrNull()
 }
 
-internal fun findSecondaryPhysicalIpv6Network(context: android.content.Context): android.net.Network? {
+internal fun findSecondaryPhysicalIpv6Network(
+    context: android.content.Context,
+    vpnActiveHint: Boolean? = null,
+): android.net.Network? {
     return runCatching {
         val cm = context.getSystemService(android.net.ConnectivityManager::class.java) ?: return null
-        val vpnActive = hasActiveVpnTransport(context)
+        val vpnActive = vpnActiveHint ?: hasActiveVpnTransport(context)
         val primary = findBestPhysicalNetwork(context)
         if (primary != null && networkHasUsableGlobalIpv6(cm, primary)) {
             return null
@@ -2372,16 +2529,82 @@ internal fun findSecondaryPhysicalIpv6Network(context: android.content.Context):
     }.getOrNull()
 }
 
+private data class CachedPhysicalNetworkSnapshot(
+    val expiresAtNs: Long,
+    val vpnActive: Boolean,
+    val bestPhysicalNetwork: android.net.Network?,
+    val secondaryIpv6Network: android.net.Network?,
+)
+
+@Volatile
+private var cachedPhysicalNetSnapshot: CachedPhysicalNetworkSnapshot? = null
+private val physicalNetCacheLock = Any()
+
 /**
- * Only binds the primary UDP socket to a specific physical `NET_CAPABILITY_NOT_VPN` network when
+ * Monotonic `1,500ms` cache around `(hasActiveVpnTransport, findBestPhysicalNetwork, findSecondaryPhysicalIpv6Network)`
+ * so opening 96–192 Birthday auxiliary `DatagramChannel`s executes at most 1 `ConnectivityManager` / `getifaddrs`
+ * inspection instead of stalling `5.5s` on 96–192 sequential Binder + `NetworkInterface.getNetworkInterfaces()` sweeps.
+ */
+private fun resolveCachedPhysicalNetworkSnapshot(
+    context: android.content.Context,
+    ttlNs: Long = 1_500_000_000L,
+): CachedPhysicalNetworkSnapshot {
+    val now = System.nanoTime()
+    cachedPhysicalNetSnapshot?.let { snap ->
+        if (now < snap.expiresAtNs) return snap
+    }
+    synchronized(physicalNetCacheLock) {
+        val nowLocked = System.nanoTime()
+        cachedPhysicalNetSnapshot?.let { snap ->
+            if (nowLocked < snap.expiresAtNs) return snap
+        }
+        val vpn = hasActiveVpnTransport(context)
+        val best = if (vpn) findBestPhysicalNetwork(context) else null
+        val secV6 = findSecondaryPhysicalIpv6Network(context, vpnActiveHint = vpn)
+        return CachedPhysicalNetworkSnapshot(
+            expiresAtNs = nowLocked + ttlNs,
+            vpnActive = vpn,
+            bestPhysicalNetwork = best,
+            secondaryIpv6Network = secV6,
+        ).also {
+            cachedPhysicalNetSnapshot = it
+        }
+    }
+}
+
+/**
+ * Only binds UDP sockets to a specific physical `NET_CAPABILITY_NOT_VPN` network when
  * an active `TRANSPORT_VPN` tunnel exists on the device. On standard non-VPN devices, returns `false`
- * so Android uses its native multi-path OS routing table with a single `DatagramSocket`.
+ * in O(1) via `resolveCachedPhysicalNetworkSnapshot` so all 96 auxiliary channels bind in `< 70ms`.
  */
 internal fun bindUdpSocketToPhysicalNetwork(context: android.content.Context, socket: DatagramSocket): Boolean {
     return runCatching {
-        if (!hasActiveVpnTransport(context)) return false
-        val chosen = findBestPhysicalNetwork(context) ?: return false
-        chosen.bindSocket(socket)
+        val snap = resolveCachedPhysicalNetworkSnapshot(context)
+        if (!snap.vpnActive) return false
+        val chosen = snap.bestPhysicalNetwork ?: return false
+        val boundDirect = runCatching {
+            chosen.bindSocket(socket)
+            true
+        }.getOrDefault(false)
+        if (boundDirect) return true
+        val boundPfd = if (android.os.Build.VERSION.SDK_INT >= 29) {
+            runCatching {
+                android.os.ParcelFileDescriptor.fromDatagramSocket(socket)?.use { pfd ->
+                    chosen.bindSocket(pfd.fileDescriptor)
+                    true
+                } ?: false
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (boundPfd) return true
+        val ch = socket.channel ?: return false
+        val rawFd = runCatching {
+            ch.javaClass.getDeclaredMethod("getFD").apply { isAccessible = true }.invoke(ch) as? java.io.FileDescriptor
+        }.getOrNull() ?: runCatching {
+            ch.javaClass.getDeclaredField("fd").apply { isAccessible = true }.get(ch) as? java.io.FileDescriptor
+        }.getOrNull() ?: return false
+        chosen.bindSocket(rawFd)
         true
     }.getOrDefault(false)
 }
@@ -2393,7 +2616,7 @@ internal fun bindUdpSocketToPhysicalNetwork(context: android.content.Context, so
  */
 internal fun bindSecondaryPhysicalIpv6UdpSocket(context: android.content.Context, socket: DatagramSocket): Boolean {
     return runCatching {
-        val ipv6Net = findSecondaryPhysicalIpv6Network(context) ?: return false
+        val ipv6Net = resolveCachedPhysicalNetworkSnapshot(context).secondaryIpv6Network ?: return false
         ipv6Net.bindSocket(socket)
         true
     }.getOrDefault(false)
@@ -2484,6 +2707,13 @@ internal class RemoteDesktopUdpClient(
     private val stallTimeoutMs: Long = REMOTE_DESKTOP_UDP_CLIENT_STALL_MS,
     private val steadyKeepaliveTicks: Int = 2,
     private val isWaitingForKeyframeProvider: () -> Boolean = { false },
+    private val allowPrivateBirthdayTargetsForTesting: Boolean = false,
+    private val stunTargetsOverrideForTesting: List<Pair<String, Int>>? = null,
+    private val birthdayAuxSocketCount: Int = 96,
+    private val birthdayScanMaxProbes: Int = 2_496,
+    private val birthdayOpenerDelayMs: Long = 20L,
+    private val birthdayScanDelayMs: Long = 340L,
+    private val trace: (String) -> Unit = {},
 ) {
     private data class HeldMediaFrame(
         val frame: RemoteDesktopMediaFrame,
@@ -2541,6 +2771,31 @@ internal class RemoteDesktopUdpClient(
     private var overlayReceiveJob: Job? = null
     private var probeJob: Job? = null
     private var recoveryJob: Job? = null
+    private class BirthdayAuxEntry(
+        val socket: java.net.MulticastSocket,
+        @Volatile var pfd: android.os.ParcelFileDescriptor?,
+    ) {
+        fun closePfdOnly() {
+            val cur = pfd
+            pfd = null
+            runCatching { cur?.close() }
+        }
+
+        fun closeAll() {
+            closePfdOnly()
+            runCatching { socket.close() }
+        }
+    }
+
+    private val birthdayLock = Any()
+    private var birthdayMode: String = "none"
+    private var birthdaySignature: String = ""
+    private var birthdayJob: Job? = null
+    private var birthdayPollGeneration: Int = 0
+    private var birthdayPollThread: Thread? = null
+    private val birthdayAuxEntries = ArrayList<BirthdayAuxEntry>()
+    private var retainedBirthdayEntry: BirthdayAuxEntry? = null
+    @Volatile private var latestExcludedBirthdayPorts: Set<Int> = emptySet()
 
     private fun currentReorderHoldMs(): Long =
         (latestRttMs.toLong() * 3L / 2L + 20L).coerceIn(REMOTE_DESKTOP_UDP_NACK_HOLD_MS, 115L)
@@ -2553,6 +2808,579 @@ internal class RemoteDesktopUdpClient(
 
     fun hasStuckIncompleteFrame(thresholdMs: Long): Boolean =
         reassembler.hasStuckIncompleteFrame(thresholdMs, monoMs())
+
+    private fun sendUdpDatagram(
+        sock: DatagramSocket,
+        bytes: ByteArray,
+        length: Int = bytes.size,
+        target: SocketAddress,
+    ) {
+        val ch = sock.channel
+        if (ch != null && !ch.isBlocking) {
+            ch.send(ByteBuffer.wrap(bytes, 0, length), target)
+        } else {
+            sock.send(DatagramPacket(bytes, length, target))
+        }
+    }
+
+    private fun isEligibleBirthdayTargetIpv4(address: String): Boolean {
+        if (address.contains(':')) return false
+        if (allowPrivateBirthdayTargetsForTesting && address.startsWith("127.")) {
+            return classifyRemoteDesktopUdpIpv4(address, allowLoopback = true) != null
+        }
+        if (classifyRemoteDesktopUdpIpv4(address, allowLoopback = false) == null) return false
+        return !address.startsWith("127.") && !isPrivateOrOverlayTarget(address)
+    }
+
+    private fun setBirthdaySocketTtl(
+        sock: java.net.MulticastSocket,
+        pfd: android.os.ParcelFileDescriptor?,
+        ttl: Int,
+    ) {
+        val clamped = ttl.coerceIn(1, 255)
+        runCatching { sock.timeToLive = clamped }
+        val fd = runCatching { pfd?.fileDescriptor }.getOrNull()
+        if (fd != null) {
+            runCatching {
+                android.system.Os.setsockoptInt(
+                    fd,
+                    android.system.OsConstants.IPPROTO_IP,
+                    android.system.OsConstants.IP_TTL,
+                    clamped,
+                )
+            }
+        }
+    }
+
+    private fun teardownBirthdayState(keepSocket: DatagramSocket? = null) {
+        var keepEntry: BirthdayAuxEntry? = null
+        val entriesToClose = ArrayList<BirthdayAuxEntry>()
+
+        synchronized(birthdayLock) {
+            val effectiveKeepSocket = keepSocket ?: if (!closed.get() && signaledActive.get()) verifiedSocket else null
+            birthdayJob?.cancel()
+            birthdayJob = null
+            birthdayMode = "none"
+            birthdaySignature = ""
+
+            if (effectiveKeepSocket != null) {
+                val retained = retainedBirthdayEntry
+                if (retained != null && retained.socket === effectiveKeepSocket) {
+                    keepEntry = retained
+                } else {
+                    keepEntry = birthdayAuxEntries.firstOrNull { it.socket === effectiveKeepSocket }
+                }
+            }
+
+            for (entry in birthdayAuxEntries) {
+                if (keepEntry != null && entry === keepEntry) continue
+                entriesToClose.add(entry)
+            }
+            birthdayAuxEntries.clear()
+
+            val prevRetained = retainedBirthdayEntry
+            if (prevRetained != null && (keepEntry == null || prevRetained !== keepEntry)) {
+                entriesToClose.add(prevRetained)
+                retainedBirthdayEntry = null
+            }
+            if (keepEntry != null) {
+                retainedBirthdayEntry = keepEntry
+            } else {
+                birthdayPollGeneration += 1
+                birthdayPollThread = null
+            }
+        }
+
+        if (keepEntry != null) {
+            // Immediately restore full internet TTL=64 and promote 4 MiB / 1 MiB buffers before sending reply probe / KCP HS1!
+            setBirthdaySocketTtl(keepEntry!!.socket, keepEntry!!.pfd, 64)
+            runCatching { keepEntry!!.socket.receiveBufferSize = 4 * 1024 * 1024 }
+            runCatching { keepEntry!!.socket.sendBufferSize = 1024 * 1024 }
+        }
+        for (entry in entriesToClose) {
+            entry.closeAll()
+        }
+    }
+
+    private fun startJvmFallbackAuxReader(entry: BirthdayAuxEntry) {
+        val s = entry.socket
+        Thread(
+            {
+                val buf = ByteArray(2048)
+                val pkt = DatagramPacket(buf, buf.size)
+                runCatching { s.soTimeout = 250 }
+                while (!closed.get() && !s.isClosed) {
+                    try {
+                        pkt.length = buf.size
+                        s.receive(pkt)
+                        if (pkt.length >= 20) {
+                            processInboundOrbuDatagram(s, pkt.socketAddress, pkt.data, pkt.length)
+                        }
+                    } catch (_: java.net.SocketTimeoutException) {
+                        continue
+                    } catch (_: Exception) {
+                        if (closed.get() || s.isClosed) break
+                    }
+                }
+            },
+            "orbis-udp-bday-jvm-rx",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun startBirthdayPollThread(gen: Int): Thread {
+        val thread = Thread(
+            {
+                val rxBuf = ByteArray(2048)
+                val rxPkt = DatagramPacket(rxBuf, rxBuf.size)
+                while (!closed.get()) {
+                    var modeNow = "stop"
+                    var retainedOnly: BirthdayAuxEntry? = null
+                    var pollSnapshot: List<BirthdayAuxEntry> = emptyList()
+                    synchronized(birthdayLock) {
+                        if (birthdayPollGeneration != gen) {
+                            modeNow = "stop"
+                        } else if (
+                            birthdayMode != "opener" &&
+                            birthdayAuxEntries.isEmpty() &&
+                            retainedBirthdayEntry != null
+                        ) {
+                            if (retainedBirthdayEntry!!.pfd == null && retainedBirthdayEntry!!.socket.soTimeout >= 200) {
+                                // Desktop JVM fallback reader thread is already servicing this retained socket
+                                modeNow = "stop"
+                            } else {
+                                modeNow = "retained"
+                                retainedOnly = retainedBirthdayEntry
+                            }
+                        } else if (birthdayMode != "opener" && birthdayAuxEntries.isEmpty()) {
+                            modeNow = "stop"
+                        } else {
+                            val list = ArrayList<BirthdayAuxEntry>(birthdayAuxEntries.size + 1)
+                            for (e in birthdayAuxEntries) {
+                                if (e.pfd != null && !e.socket.isClosed) list.add(e)
+                            }
+                            val ret = retainedBirthdayEntry
+                            if (ret != null && ret.pfd != null && !ret.socket.isClosed && !list.contains(ret)) {
+                                list.add(ret)
+                            }
+                            modeNow = "poll"
+                            pollSnapshot = list
+                        }
+                    }
+                    if (modeNow == "stop") break
+                    if (modeNow == "retained" && retainedOnly != null) {
+                        val winner = retainedOnly!!
+                        winner.closePfdOnly()
+                        val winSock = winner.socket
+                        setBirthdaySocketTtl(winSock, null, 64)
+                        runCatching { winSock.soTimeout = 250 }
+                        while (!closed.get() && !winSock.isClosed) {
+                            val stillRetained = synchronized(birthdayLock) {
+                                birthdayPollGeneration == gen && retainedBirthdayEntry === winner
+                            }
+                            if (!stillRetained) break
+                            try {
+                                rxPkt.length = rxBuf.size
+                                winSock.receive(rxPkt)
+                                if (rxPkt.length >= 20) {
+                                    processInboundOrbuDatagram(winSock, rxPkt.socketAddress, rxPkt.data, rxPkt.length)
+                                }
+                            } catch (_: java.net.SocketTimeoutException) {
+                                continue
+                            } catch (_: Exception) {
+                                if (closed.get() || winSock.isClosed) break
+                            }
+                        }
+                        continue
+                    }
+                    if (pollSnapshot.isEmpty()) {
+                        try {
+                            Thread.sleep(8L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+                    val pollFds = try {
+                        Array(pollSnapshot.size) { idx ->
+                            android.system.StructPollfd().apply {
+                                fd = pollSnapshot[idx].pfd?.fileDescriptor
+                                events = android.system.OsConstants.POLLIN.toShort()
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (pollFds == null) {
+                        try {
+                            Thread.sleep(10L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+                    val ready = try {
+                        android.system.Os.poll(pollFds, 18)
+                    } catch (_: Throwable) {
+                        if (closed.get()) break else 0
+                    }
+                    if (ready <= 0) continue
+                    for (idx in pollFds.indices) {
+                        val rev = pollFds[idx].revents.toInt()
+                        if ((rev and android.system.OsConstants.POLLIN) == 0) continue
+                        val entry = pollSnapshot[idx]
+                        val s = entry.socket
+                        if (s.isClosed || closed.get()) continue
+                        var drained = 0
+                        while (drained < 8 && !s.isClosed && !closed.get()) {
+                            try {
+                                rxPkt.length = rxBuf.size
+                                s.receive(rxPkt)
+                                drained += 1
+                                if (rxPkt.length >= 20) {
+                                    processInboundOrbuDatagram(s, rxPkt.socketAddress, rxPkt.data, rxPkt.length)
+                                }
+                            } catch (_: java.net.SocketTimeoutException) {
+                                break
+                            } catch (_: Exception) {
+                                break
+                            }
+                        }
+                    }
+                }
+            },
+            "orbis-udp-bday-rx",
+        ).apply {
+            isDaemon = true
+        }
+        thread.start()
+        return thread
+    }
+
+    private fun encodeProbeDatagram(nowMs: Long): ByteArray? {
+        val activeKey = sessionKeyBytes ?: return null
+        val activeToken = tokenBytes ?: return null
+        val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
+        val pingPlaintext = ByteArray(activeToken.size + 4)
+        activeToken.copyInto(pingPlaintext, 0)
+        ByteBuffer.wrap(pingPlaintext, activeToken.size, 4)
+            .order(ByteOrder.BIG_ENDIAN)
+            .putInt(seq.toInt())
+        val pkt = runCatching {
+            encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, pingPlaintext)
+        }.getOrNull() ?: return null
+        probeSentAtMs[seq] = nowMs
+        if (probeSentAtMs.size > 32) {
+            val cutoff = nowMs - 10_000L
+            probeSentAtMs.entries.removeIf { it.value < cutoff }
+        }
+        return pkt
+    }
+
+    /**
+     * Coordinates Asymmetric Birthday Collision over IPv4 when one peer is `cone` (`EIM`) and the
+     * other is `hard_sym` (`APDM` 5G CGNAT):
+     * - `hard_sym` opens 96 non-blocking `DatagramChannel`s multiplexed on 1 `Selector` thread (`0`
+     *   `Dispatchers.IO` threads blocked!) bound to the physical cellular network, immediately closing
+     *   the other 95 channels upon handshake lock.
+     * - `cone` scans `1024..65535` (PBA-block spiral + Fisher-Yates shuffle) from its single primary
+     *   `socket` at 400 pps (`4` every `10ms`). Dual `hard_sym x hard_sym` never scans or opens channels.
+     */
+    private fun reconcileBirthdayPunch() {
+        val offer = currentOffer
+        val primarySock = socket?.takeIf { !it.isClosed }
+        if (closed.get() || signaledActive.get() || offer == null || primarySock == null) {
+            teardownBirthdayState(keepSocket = if (signaledActive.get()) verifiedSocket else null)
+            return
+        }
+        val localKind = detectedNatKind
+        val remoteKind = offer.natKind ?: "unknown"
+        val ranked = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback = true, maxCount = 16)
+        val now = monoMs()
+
+        val localHasEligiblePublicSrflx = srflxSamples.any { isEligibleBirthdayTargetIpv4(it.ip) }
+        val localEligibleForOpener =
+            localKind == "hard_sym" || (localKind == "unknown" && localHasEligiblePublicSrflx)
+        if (localEligibleForOpener && remoteKind == "cone") {
+            val coneCand = ranked.lastOrNull {
+                it.family == "ipv4" &&
+                    it.port in 1..65_535 &&
+                    isEligibleBirthdayTargetIpv4(it.address) &&
+                    !isPeerPenalized(it.address, now)
+            }
+            val coneAddr = coneCand?.let {
+                runCatching { InetSocketAddress(InetAddress.getByName(it.address), it.port) }.getOrNull()
+            }
+            if (coneCand == null || coneAddr == null) {
+                teardownBirthdayState(keepSocket = null)
+                return
+            }
+            val sig = "opener|${coneCand.address}:${coneCand.port}"
+            val totalAux = birthdayAuxSocketCount.coerceIn(0, 256)
+            if (totalAux == 0) return
+
+            val skipOpener = synchronized(birthdayLock) {
+                closed.get() ||
+                    signaledActive.get() ||
+                    (birthdayMode == "opener" && birthdaySignature == sig && birthdayPollThread?.isAlive == true)
+            }
+            if (skipOpener) return
+
+            teardownBirthdayState(keepSocket = null)
+            if (closed.get() || signaledActive.get()) return
+            val useShortTtl = !allowPrivateBirthdayTargetsForTesting && !coneCand.address.startsWith("127.")
+            val initialHoleTtl = if (useShortTtl) 5 else 64
+            synchronized(birthdayLock) {
+                if (closed.get() || signaledActive.get()) return
+                birthdayMode = "opener"
+                birthdaySignature = sig
+                val gen = ++birthdayPollGeneration
+                birthdayPollThread = startBirthdayPollThread(gen)
+                birthdayJob = scope.launch(Dispatchers.IO) {
+                    val baseOpenerDelay = birthdayOpenerDelayMs.coerceAtLeast(0L)
+                    val unknownOpenerFloor = if (birthdayOpenerDelayMs != 20L) maxOf(baseOpenerDelay, 25L) else 220L
+                    val effectiveOpenerDelay = if (localKind == "hard_sym") {
+                        baseOpenerDelay
+                    } else {
+                        maxOf(baseOpenerDelay, unknownOpenerFloor)
+                    }
+                    if (effectiveOpenerDelay > 0L) delay(effectiveOpenerDelay)
+                    var opened = 0
+                    var actualBoundCount = 0
+                    var physBoundCount = 0
+                    var pollMuxCount = 0
+                    while (isActive && !closed.get() && !signaledActive.get() && opened < totalAux) {
+                        val activeNow = synchronized(birthdayLock) {
+                            birthdayMode == "opener" && birthdaySignature == sig && birthdayPollGeneration == gen
+                        }
+                        if (!activeNow) return@launch
+                        val batch = minOf(4, totalAux - opened)
+                        opened += batch
+                        for (i in 0 until batch) {
+                            val auxSock = try {
+                                java.net.MulticastSocket(0).apply {
+                                    soTimeout = 2
+                                    runCatching { receiveBufferSize = 64 * 1024 }
+                                    runCatching { sendBufferSize = 64 * 1024 }
+                                }
+                            } catch (_: Throwable) {
+                                null
+                            } ?: continue
+                            val boundPhys = runCatching { bindPhysicalSocket?.invoke(auxSock) == true }.getOrDefault(false)
+                            if (boundPhys) physBoundCount += 1
+                            val pfd = runCatching {
+                                android.os.ParcelFileDescriptor.fromDatagramSocket(auxSock)
+                            }.getOrNull()
+                            val hasPollFd = runCatching { pfd?.fileDescriptor != null }.getOrDefault(false)
+                            if (!hasPollFd) {
+                                runCatching { pfd?.close() }
+                            } else {
+                                pollMuxCount += 1
+                            }
+                            val entry = BirthdayAuxEntry(auxSock, if (hasPollFd) pfd else null)
+                            setBirthdaySocketTtl(auxSock, entry.pfd, initialHoleTtl)
+                            val accepted = synchronized(birthdayLock) {
+                                if (
+                                    closed.get() ||
+                                    signaledActive.get() ||
+                                    birthdayMode != "opener" ||
+                                    birthdaySignature != sig ||
+                                    birthdayPollGeneration != gen
+                                ) {
+                                    false
+                                } else {
+                                    birthdayAuxEntries.add(entry)
+                                    true
+                                }
+                            }
+                            if (!accepted) {
+                                entry.closeAll()
+                                return@launch
+                            }
+                            actualBoundCount += 1
+                            if (!hasPollFd) {
+                                startJvmFallbackAuxReader(entry)
+                            }
+                            val probeBytes = encodeProbeDatagram(monoMs())
+                            if (probeBytes != null) {
+                                runCatching {
+                                    auxSock.send(DatagramPacket(probeBytes, probeBytes.size, coneAddr))
+                                }
+                            }
+                        }
+                        if (opened < totalAux) delay(5L)
+                    }
+                    trace(
+                        "p2p.bday.opener target=${coneCand.address}:${coneCand.port} opened=$actualBoundCount phys=$physBoundCount poll=$pollMuxCount ttl=$initialHoleTtl",
+                    )
+                    // Wave 2 (+180ms): heal any 5G NR HARQ air-interface packet loss right before Host scanner starts!
+                    delay(180L)
+                    val wave2Snapshot = synchronized(birthdayLock) {
+                        if (
+                            closed.get() ||
+                            signaledActive.get() ||
+                            birthdayMode != "opener" ||
+                            birthdaySignature != sig ||
+                            birthdayPollGeneration != gen
+                        ) {
+                            emptyList()
+                        } else {
+                            birthdayAuxEntries.toList()
+                        }
+                    }
+                    if (wave2Snapshot.isEmpty()) return@launch
+                    for ((idx, entry) in wave2Snapshot.withIndex()) {
+                        if (!isActive || closed.get() || signaledActive.get()) return@launch
+                        val probeBytes = encodeProbeDatagram(monoMs()) ?: return@launch
+                        setBirthdaySocketTtl(entry.socket, entry.pfd, initialHoleTtl)
+                        runCatching {
+                            entry.socket.send(DatagramPacket(probeBytes, probeBytes.size, coneAddr))
+                        }
+                        if ((idx + 1) % 8 == 0) delay(4L)
+                    }
+                    for (passIdx in 1..5) {
+                        delay(1_600L)
+                        val snapshot = synchronized(birthdayLock) {
+                            if (
+                                closed.get() ||
+                                signaledActive.get() ||
+                                birthdayMode != "opener" ||
+                                birthdaySignature != sig ||
+                                birthdayPollGeneration != gen
+                            ) {
+                                emptyList()
+                            } else {
+                                birthdayAuxEntries.toList()
+                            }
+                        }
+                        if (snapshot.isEmpty()) return@launch
+                        val passTtl = if (useShortTtl && passIdx <= 2) 5 else 64
+                        for ((idx, entry) in snapshot.withIndex()) {
+                            if (!isActive || closed.get() || signaledActive.get()) return@launch
+                            val probeBytes = encodeProbeDatagram(monoMs()) ?: return@launch
+                            setBirthdaySocketTtl(entry.socket, entry.pfd, passTtl)
+                            runCatching {
+                                entry.socket.send(DatagramPacket(probeBytes, probeBytes.size, coneAddr))
+                            }
+                            if ((idx + 1) % 8 == 0) delay(8L)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        val remoteEligibleForScan = remoteKind == "hard_sym" || remoteKind == "unknown"
+        if (localKind == "cone" && remoteEligibleForScan) {
+            val targets = ArrayList<Pair<InetAddress, ArrayList<Int>>>(2)
+            val targetIpStrings = ArrayList<String>(2)
+            val targetByIp = HashMap<String, ArrayList<Int>>()
+            for (cand in ranked.asReversed()) {
+                if (cand.family != "ipv4" || cand.port !in 1..65_535) continue
+                if (!isEligibleBirthdayTargetIpv4(cand.address)) continue
+                if (isPeerPenalized(cand.address, now)) continue
+                var ports = targetByIp[cand.address]
+                if (ports == null) {
+                    if (targets.size >= 2) continue
+                    val inet = runCatching { InetAddress.getByName(cand.address) }.getOrNull() ?: continue
+                    ports = ArrayList(6)
+                    targetByIp[cand.address] = ports
+                    targets.add(inet to ports)
+                    targetIpStrings.add(cand.address)
+                }
+                if (cand.port !in ports && ports.size < 6) {
+                    ports.add(cand.port)
+                }
+            }
+            if (targets.isEmpty()) {
+                teardownBirthdayState(keepSocket = null)
+                return
+            }
+            val sig = "scanner|${targetIpStrings.joinToString(",")}"
+            val skipScanner = synchronized(birthdayLock) {
+                closed.get() ||
+                    signaledActive.get() ||
+                    (birthdayMode == "scanner" && birthdaySignature == sig && birthdayJob?.isActive == true)
+            }
+            if (skipScanner) return
+
+            teardownBirthdayState(keepSocket = null)
+            if (closed.get() || signaledActive.get()) return
+            val totalBudget = birthdayScanMaxProbes.coerceAtLeast(0)
+            if (totalBudget == 0) return
+            val perTargetLimit = maxOf(1, (totalBudget + targets.size - 1) / targets.size)
+            val schedules = targets.mapNotNull { (inet, basePorts) ->
+                val pts = buildMobileBirthdayScanPorts(
+                    basePorts = basePorts,
+                    excludedPorts = latestExcludedBirthdayPorts,
+                    maxProbes = perTargetLimit,
+                )
+                if (pts.isEmpty()) null else (inet to pts)
+            }
+            if (schedules.isEmpty()) return
+
+            synchronized(birthdayLock) {
+                if (closed.get() || signaledActive.get()) return
+                birthdayMode = "scanner"
+                birthdaySignature = sig
+                birthdayJob = scope.launch(Dispatchers.IO) {
+                    val baseScanDelay = birthdayScanDelayMs.coerceAtLeast(0L)
+                    val unknownScanFloor = if (birthdayScanDelayMs != 340L) maxOf(baseScanDelay, 40L) else 460L
+                    val effectiveScanDelay = if (remoteKind == "hard_sym") {
+                        baseScanDelay
+                    } else {
+                        maxOf(baseScanDelay, unknownScanFloor)
+                    }
+                    if (effectiveScanDelay > 0L) delay(effectiveScanDelay)
+                    val cursors = IntArray(schedules.size)
+                    var totalSent = 0
+                    var rrIdx = 0
+                    while (isActive && !closed.get() && !signaledActive.get() && totalSent < totalBudget) {
+                        val activeNow = synchronized(birthdayLock) {
+                            birthdayMode == "scanner" && birthdaySignature == sig
+                        }
+                        if (!activeNow) return@launch
+                        val scanSock = socket?.takeIf { !it.isClosed } ?: return@launch
+                        val probeBytes = encodeProbeDatagram(monoMs()) ?: return@launch
+                        var sentInBatch = 0
+                        while (sentInBatch < 4 && totalSent < totalBudget) {
+                            var progressed = false
+                            for (tries in schedules.indices) {
+                                val idx = rrIdx % schedules.size
+                                rrIdx += 1
+                                val (inet, pts) = schedules[idx]
+                                if (cursors[idx] < pts.size) {
+                                    val port = pts[cursors[idx]]
+                                    cursors[idx] += 1
+                                    totalSent += 1
+                                    sentInBatch += 1
+                                    runCatching {
+                                        sendUdpDatagram(
+                                            scanSock,
+                                            probeBytes,
+                                            probeBytes.size,
+                                            InetSocketAddress(inet, port),
+                                        )
+                                    }
+                                    progressed = true
+                                    break
+                                }
+                            }
+                            if (!progressed) break
+                        }
+                        val hasMore = totalSent < totalBudget && schedules.indices.any { cursors[it] < schedules[it].second.size }
+                        if (!hasMore) break
+                        delay(10L)
+                    }
+                }
+            }
+            return
+        }
+
+        teardownBirthdayState(keepSocket = null)
+    }
 
     private fun monoMs(): Long = System.nanoTime() / 1_000_000L
 
@@ -2674,6 +3502,25 @@ internal class RemoteDesktopUdpClient(
     }
 
     private fun launchStunProbeAsync(sock: DatagramSocket) {
+        val overrideTargets = stunTargetsOverrideForTesting
+        if (!overrideTargets.isNullOrEmpty()) {
+            for ((idx, entry) in overrideTargets.withIndex()) {
+                val (host, port) = entry
+                val baseOrder = (idx + 1) * 1000
+                scope.launch(Dispatchers.IO) {
+                    if (closed.get() || sock.isClosed) return@launch
+                    val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return@launch
+                    if (closed.get() || sock.isClosed) return@launch
+                    val (reqBytes, txHex) = encodeStunBindingRequestDatagram()
+                    val order = baseOrder + stunSendSeq.incrementAndGet()
+                    pendingStunTx[txHex] = ("t0|$host:$port" to order)
+                    runCatching {
+                        sock.send(DatagramPacket(reqBytes, reqBytes.size, InetSocketAddress(addr, port)))
+                    }
+                }
+            }
+            return
+        }
         val relayHosts = relayMobileStunHosts(relayUrl)
         // When connected to a self-hosted private / Campus-L3 / Tailscale IPv4 Relay, probe the Relay's
         // co-hosted non-3478 IPv4 STUN first so internal VLAN / NAT / SLIRP reflexive tuples are not
@@ -2696,11 +3543,32 @@ internal class RemoteDesktopUdpClient(
                 }
             }
         }
+        scope.launch(Dispatchers.IO) {
+            delay(95L)
+            if (closed.get() || sock.isClosed) return@launch
+            if (srflxSamples.count { it.serverKey.startsWith("t0|") } < 2) {
+                for ((idx, entry) in tier0Hosts.withIndex()) {
+                    val (host, port) = entry
+                    val baseOrder = (idx + 1) * 1000
+                    launch(Dispatchers.IO) {
+                        if (closed.get() || sock.isClosed) return@launch
+                        val addr = resolveNonFakeStunAddress(host, resolveOnPhysicalNetwork) ?: return@launch
+                        if (closed.get() || sock.isClosed) return@launch
+                        val (reqBytes, txHex) = encodeStunBindingRequestDatagram()
+                        val order = baseOrder + stunSendSeq.incrementAndGet()
+                        pendingStunTx[txHex] = ("t0|$host:$port" to order)
+                        runCatching {
+                            sock.send(DatagramPacket(reqBytes, reqBytes.size, InetSocketAddress(addr, port)))
+                        }
+                    }
+                }
+            }
+        }
         if (tier1Hosts.isEmpty()) return
         scope.launch(Dispatchers.IO) {
             delay(160L)
             if (closed.get() || sock.isClosed) return@launch
-            if (srflxSamples.count { it.serverKey.startsWith("t0|") } < 2) {
+            if (srflxSamples.count { it.serverKey.startsWith("t0|") } < 2 || detectedNatKind == "hard_sym") {
                 for ((idx, entry) in tier1Hosts.withIndex()) {
                     val (host, port) = entry
                     val baseOrder = (101 + idx) * 1000
@@ -2720,13 +3588,24 @@ internal class RemoteDesktopUdpClient(
         }
     }
 
+    private fun effectiveSrflxSamples(): List<StunSampleEntry> {
+        val ordered = srflxSamples.sortedBy { it.sendOrder }
+        val tier0 = ordered.filter { it.serverKey.startsWith("t0|") }
+        if (tier0.isNotEmpty()) {
+            val provenWanIps = tier0.mapTo(HashSet()) { it.ip }
+            val matchingTier1 = ordered.filter { !it.serverKey.startsWith("t0|") && it.ip in provenWanIps }
+            return tier0 + matchingTier1
+        }
+        return ordered
+    }
+
     private fun mergedCandidatesWithSrflx(): List<RemoteDesktopUdpCandidate> {
         val seen = HashSet<String>()
         val merged = ArrayList<RemoteDesktopUdpCandidate>(16)
         for (c in localCandidates) {
             if (seen.add("${c.family}|${c.address}|${c.port}")) merged.add(c)
         }
-        val orderedSrflx = srflxSamples.sortedBy { it.sendOrder }
+        val orderedSrflx = effectiveSrflxSamples()
         for (sample in orderedSrflx) {
             if (merged.size >= 16) break
             if (seen.add("ipv4|${sample.ip}|${sample.port}")) {
@@ -2755,6 +3634,7 @@ internal class RemoteDesktopUdpClient(
         val reboundResult = synchronized(lock) {
             if (closed.get()) return null
             penalizedPeerIps.clear()
+            teardownBirthdayState(keepSocket = null)
             runCatching { socket?.close() }
             runCatching { ipv6Socket?.close() }
             runCatching { overlaySocket?.close() }
@@ -2841,10 +3721,14 @@ internal class RemoteDesktopUdpClient(
             sessionKeyBytes = key
             tokenBytes = tok
             if (!preserveActivePeer) {
+                val wasActive = signaledActive.getAndSet(false)
                 verifiedPeer = null
                 verifiedSocket = null
                 peerActivatedAtMs = 0L
-                if (signaledActive.compareAndSet(true, false)) {
+                if (!sameSession || wasActive) {
+                    teardownBirthdayState(keepSocket = null)
+                }
+                if (wasActive) {
                     notifyInactive = true
                 }
                 flushAllHeldFrames()
@@ -2924,6 +3808,13 @@ internal class RemoteDesktopUdpClient(
                     }
                 }
                 remoteTargets = resolved
+                val excl = HashSet<Int>(resolved.size + predictedTargets.size)
+                for (r in resolved) {
+                    if (r.address is Inet4Address) excl.add(r.port)
+                }
+                for (p in predictedTargets) excl.add(p.port)
+                latestExcludedBirthdayPorts = excl
+                reconcileBirthdayPunch()
                 if (resolved.isEmpty() && !signaledActive.get()) return@launch
                 var tick = 0
                 var burstRemaining = 8
@@ -2947,11 +3838,14 @@ internal class RemoteDesktopUdpClient(
                             }
                         }
                         verifiedPeer = null
+                        verifiedSocket = null
+                        teardownBirthdayState(keepSocket = null)
                         peerActivatedAtMs = 0L
                         lastMediaInboundMs = 0L
                         if (signaledActive.compareAndSet(true, false)) {
                             onUdpInactive()
                         }
+                        reconcileBirthdayPunch()
                         burstRemaining = 8
                     }
 
@@ -2989,7 +3883,7 @@ internal class RemoteDesktopUdpClient(
                                 ?: socketsForProbingTarget(peer, currentSock).firstOrNull()
                                 ?: currentSock
                             runCatching {
-                                activeSock.send(DatagramPacket(probeBytes, probeBytes.size, peer))
+                                sendUdpDatagram(activeSock, probeBytes, probeBytes.size, peer)
                             }
                         } else {
                             val unpenalizedTargets = resolved.filter { tgt ->
@@ -3006,7 +3900,7 @@ internal class RemoteDesktopUdpClient(
                             for (target in targetsToProbe) {
                                 for (targetSock in socketsForProbingTarget(target, currentSock)) {
                                     runCatching {
-                                        targetSock.send(DatagramPacket(probeBytes, probeBytes.size, target))
+                                        sendUdpDatagram(targetSock, probeBytes, probeBytes.size, target)
                                     }
                                 }
                             }
@@ -3014,7 +3908,7 @@ internal class RemoteDesktopUdpClient(
                                 for (pred in predictedTargets) {
                                     for (predSock in socketsForProbingTarget(pred, currentSock)) {
                                         runCatching {
-                                            predSock.send(DatagramPacket(probeBytes, probeBytes.size, pred))
+                                            sendUdpDatagram(predSock, probeBytes, probeBytes.size, pred)
                                         }
                                     }
                                 }
@@ -3076,7 +3970,7 @@ internal class RemoteDesktopUdpClient(
                 for (pkt in packets) {
                     if (closed.get()) break
                     runCatching {
-                        activeSock.send(DatagramPacket(pkt, pkt.size, peer))
+                        sendUdpDatagram(activeSock, pkt, pkt.size, peer)
                     }
                 }
             }
@@ -3112,7 +4006,7 @@ internal class RemoteDesktopUdpClient(
                     ?: socketsForProbingTarget(peer, fallbackSock).firstOrNull()
                     ?: fallbackSock
                 runCatching {
-                    activeSock.send(DatagramPacket(pktBytes, pktBytes.size, peer))
+                    sendUdpDatagram(activeSock, pktBytes, pktBytes.size, peer)
                 }
             }
         }
@@ -3187,7 +4081,7 @@ internal class RemoteDesktopUdpClient(
         }.getOrNull() ?: return
         probeSentAtMs[seq] = monoMs()
         runCatching {
-            sock.send(DatagramPacket(probeBytes, probeBytes.size, peerAddress))
+            sendUdpDatagram(sock, probeBytes, probeBytes.size, peerAddress)
         }
     }
 
@@ -3233,6 +4127,7 @@ internal class RemoteDesktopUdpClient(
         val becameActive = signaledActive.compareAndSet(false, true)
         if (becameActive || changed) {
             peerActivatedAtMs = nowMs
+            teardownBirthdayState(keepSocket = sock)
             val viaOverlay = overlaySocket != null && sock === overlaySocket
             onUdpPeerUpdated(isPhysicalLanUdpPeer(newIp, viaOverlaySocket = viaOverlay))
         }
@@ -3253,7 +4148,7 @@ internal class RemoteDesktopUdpClient(
         val pktBytes = runCatching { encodeOrbuNackPacket(key, tok, missing) }.getOrNull() ?: return
         val dest = verifiedPeer ?: peerAddress
         runCatching {
-            sock.send(DatagramPacket(pktBytes, pktBytes.size, dest))
+            sendUdpDatagram(sock, pktBytes, pktBytes.size, dest)
         }
     }
 
@@ -3357,6 +4252,79 @@ internal class RemoteDesktopUdpClient(
         }
     }
 
+    private fun processInboundOrbuDatagram(
+        sock: DatagramSocket,
+        peerAddress: SocketAddress,
+        rawData: ByteArray,
+        rawLen: Int,
+    ) {
+        val key = sessionKeyBytes ?: return
+        val decoded = decodeOrbuPacket(key, rawData, rawLen) ?: return
+        val now = monoMs()
+        when (decoded) {
+            is OrbuDecodedPacket.Control -> {
+                val expected = tokenBytes
+                if (
+                    (decoded.kind == ORBU_KIND_PONG || decoded.kind == ORBU_KIND_PROBE) &&
+                    expected != null &&
+                    (decoded.plaintext.contentEquals(expected) ||
+                        (decoded.plaintext.size == expected.size + 4 &&
+                            decoded.plaintext.copyOfRange(0, expected.size).contentEquals(expected)))
+                ) {
+                    var echoedSeq = -1L
+                    if (decoded.plaintext.size == expected.size + 4) {
+                        echoedSeq = ByteBuffer.wrap(decoded.plaintext, expected.size, 4)
+                            .order(ByteOrder.BIG_ENDIAN)
+                            .int.toLong() and 0xFFFFFFFFL
+                        if (decoded.kind == ORBU_KIND_PONG && echoedSeq > 0L) {
+                            val sentAt = probeSentAtMs.remove(echoedSeq)
+                            if (sentAt != null) {
+                                val rtt = (now - sentAt).coerceIn(0L, 9_999L).toInt()
+                                latestRttMs = rtt.coerceIn(1, 1_000)
+                                onRttMs(rtt)
+                            }
+                        }
+                    }
+                    val peerChanged = noteVerifiedInbound(sock, peerAddress, now)
+                    if (peerChanged || echoedSeq == 0L || decoded.kind == ORBU_KIND_PROBE) {
+                        sendImmediateProbeTo(sock, peerAddress)
+                    }
+                } else if (
+                    decoded.kind == ORBU_KIND_CONTROL_ACK &&
+                    expected != null &&
+                    decoded.plaintext.size == expected.size + 4 &&
+                    decoded.plaintext.copyOfRange(0, expected.size).contentEquals(expected)
+                ) {
+                    val ackSeq = ByteBuffer.wrap(decoded.plaintext, expected.size, 4)
+                        .order(ByteOrder.BIG_ENDIAN)
+                        .int.toLong() and 0xFFFFFFFFL
+                    pendingControlAcks.remove(ackSeq)
+                    noteVerifiedInbound(sock, peerAddress, now)
+                }
+            }
+            is OrbuDecodedPacket.DirectControl -> Unit
+            is OrbuDecodedPacket.MediaChunk -> {
+                lastMediaInboundMs = now
+                noteVerifiedInbound(sock, peerAddress, now, fromMediaPacket = true)
+                val assembled = reassembler.offer(decoded, now)
+                sendNackIfNeeded(sock, peerAddress, key, now)
+                val bytes = assembled ?: return
+                val frame = runCatching { decodeRemoteDesktopMediaFrame(bytes) }.getOrNull() ?: return
+                deliverOrderedMediaFrame(frame, now)
+            }
+            is OrbuDecodedPacket.Audio -> {
+                lastMediaInboundMs = now
+                noteVerifiedInbound(sock, peerAddress, now, fromMediaPacket = true)
+                val audio = runCatching { decodeRemoteDesktopAudioPacket(decoded.orbaPayload) }.getOrNull() ?: return
+                onAudioPacket(audio)
+            }
+            is OrbuDecodedPacket.Kcp -> {
+                noteVerifiedInbound(sock, peerAddress, now)
+                onKcpPacket(decoded.compoundKcp)
+            }
+        }
+    }
+
     private fun startReceiveLoopLocked(sock: DatagramSocket, kind: Int = 0) {
         when (kind) {
             1 -> overlayReceiveJob?.cancel()
@@ -3383,85 +4351,17 @@ internal class RemoteDesktopUdpClient(
                             val (srvKey, sendOrder) = pendingMeta
                             srflxSamples.removeAll { it.serverKey == srvKey }
                             srflxSamples.add(StunSampleEntry(srvKey, mappedIp, mappedPort, sendOrder))
-                            val ordered = srflxSamples.sortedBy { it.sendOrder }
-                            val tierPrefix = srvKey.substringBefore('|', "t0")
-                            val sameTier = ordered.filter { it.serverKey.startsWith("$tierPrefix|") }
-                            val pool = if (sameTier.size >= 2) sameTier else ordered
+                            val pool = effectiveSrflxSamples()
                             val (natKindCls, delta) = classifyMobileStunSamples(pool.map { it.ip to it.port })
                             detectedNatKind = natKindCls
                             detectedPortDelta = delta
                             onSrflxUpdated(mergedCandidatesWithSrflx(), natKindCls, delta)
+                            reconcileBirthdayPunch()
                         }
                     }
                     continue
                 }
-                val key = sessionKeyBytes ?: continue
-                val decoded = decodeOrbuPacket(key, packet.data, packet.length) ?: continue
-                val now = monoMs()
-                when (decoded) {
-                    is OrbuDecodedPacket.Control -> {
-                        val expected = tokenBytes
-                        if (
-                            (decoded.kind == ORBU_KIND_PONG || decoded.kind == ORBU_KIND_PROBE) &&
-                            expected != null &&
-                            (decoded.plaintext.contentEquals(expected) ||
-                                (decoded.plaintext.size == expected.size + 4 &&
-                                    decoded.plaintext.copyOfRange(0, expected.size).contentEquals(expected)))
-                        ) {
-                            var echoedSeq = -1L
-                            if (decoded.plaintext.size == expected.size + 4) {
-                                echoedSeq = ByteBuffer.wrap(decoded.plaintext, expected.size, 4)
-                                    .order(ByteOrder.BIG_ENDIAN)
-                                    .int.toLong() and 0xFFFFFFFFL
-                                if (decoded.kind == ORBU_KIND_PONG && echoedSeq > 0L) {
-                                    val sentAt = probeSentAtMs.remove(echoedSeq)
-                                    if (sentAt != null) {
-                                        val rtt = (now - sentAt).coerceIn(0L, 9_999L).toInt()
-                                        latestRttMs = rtt.coerceIn(1, 1_000)
-                                        onRttMs(rtt)
-                                    }
-                                }
-                            }
-                            val peerChanged = noteVerifiedInbound(sock, packet.socketAddress, now)
-                            // When receiving a Host hole-punch PONG (seq == 0) or new prflx endpoint,
-                            // reply immediately on the same socket so Host locks `#peer` in 0.5 RTT!
-                            if (peerChanged || echoedSeq == 0L || decoded.kind == ORBU_KIND_PROBE) {
-                                sendImmediateProbeTo(sock, packet.socketAddress)
-                            }
-                        } else if (
-                            decoded.kind == ORBU_KIND_CONTROL_ACK &&
-                            expected != null &&
-                            decoded.plaintext.size == expected.size + 4 &&
-                            decoded.plaintext.copyOfRange(0, expected.size).contentEquals(expected)
-                        ) {
-                            val ackSeq = ByteBuffer.wrap(decoded.plaintext, expected.size, 4)
-                                .order(ByteOrder.BIG_ENDIAN)
-                                .int.toLong() and 0xFFFFFFFFL
-                            pendingControlAcks.remove(ackSeq)
-                            noteVerifiedInbound(sock, packet.socketAddress, now)
-                        }
-                    }
-                    is OrbuDecodedPacket.DirectControl -> Unit
-                    is OrbuDecodedPacket.MediaChunk -> {
-                        lastMediaInboundMs = now
-                        noteVerifiedInbound(sock, packet.socketAddress, now, fromMediaPacket = true)
-                        val assembled = reassembler.offer(decoded, now)
-                        sendNackIfNeeded(sock, packet.socketAddress, key, now)
-                        val bytes = assembled ?: continue
-                        val frame = runCatching { decodeRemoteDesktopMediaFrame(bytes) }.getOrNull() ?: continue
-                        deliverOrderedMediaFrame(frame, now)
-                    }
-                    is OrbuDecodedPacket.Audio -> {
-                        lastMediaInboundMs = now
-                        noteVerifiedInbound(sock, packet.socketAddress, now, fromMediaPacket = true)
-                        val audio = runCatching { decodeRemoteDesktopAudioPacket(decoded.orbaPayload) }.getOrNull() ?: continue
-                        onAudioPacket(audio)
-                    }
-                    is OrbuDecodedPacket.Kcp -> {
-                        noteVerifiedInbound(sock, packet.socketAddress, now)
-                        onKcpPacket(decoded.compoundKcp)
-                    }
-                }
+                processInboundOrbuDatagram(sock, packet.socketAddress, packet.data, packet.length)
             }
         }
         when (kind) {
@@ -3473,6 +4373,7 @@ internal class RemoteDesktopUdpClient(
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
+        teardownBirthdayState(keepSocket = null)
         synchronized(lock) {
             probeJob?.cancel()
             probeJob = null

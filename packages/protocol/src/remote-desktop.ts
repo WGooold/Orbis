@@ -726,6 +726,7 @@ export const DEFAULT_CHINA_STUN_SERVERS: ReadonlyArray<{ host: string; port: num
   { host: "stun.miwifi.com", port: 3478 },
   { host: "stun.chat.bilibili.com", port: 3478 },
   { host: "stun.hitv.com", port: 3478 },
+  { host: "stun.douyucdn.cn", port: 18000 },
 ]);
 
 export interface StunMappedEndpoint {
@@ -1019,6 +1020,185 @@ export function classifyDualStunSamples(
     return { natKind: "easy_sym", portDelta: delta };
   }
   return { natKind: "hard_sym" };
+}
+
+export const REMOTE_DESKTOP_BIRTHDAY_AUX_SOCKETS = 96;
+export const REMOTE_DESKTOP_BIRTHDAY_OPENER_DELAY_MS = 20;
+export const REMOTE_DESKTOP_BIRTHDAY_UNKNOWN_OPENER_DELAY_MS = 220;
+export const REMOTE_DESKTOP_BIRTHDAY_OPENER_BATCH_SIZE = 4;
+export const REMOTE_DESKTOP_BIRTHDAY_OPENER_BATCH_INTERVAL_MS = 5;
+export const REMOTE_DESKTOP_BIRTHDAY_OPENER_WAVE2_DELAY_MS = 180;
+export const REMOTE_DESKTOP_BIRTHDAY_OPENER_SHORT_TTL = 5;
+export const REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL = 64;
+export const REMOTE_DESKTOP_BIRTHDAY_OPENER_REFRESH_MS = 1_600;
+export const REMOTE_DESKTOP_BIRTHDAY_OPENER_MAX_REFRESHES = 5;
+export const REMOTE_DESKTOP_BIRTHDAY_SCAN_DELAY_MS = 340;
+export const REMOTE_DESKTOP_BIRTHDAY_UNKNOWN_SCAN_DELAY_MS = 460;
+export const REMOTE_DESKTOP_BIRTHDAY_SCAN_BATCH_SIZE = 4;
+export const REMOTE_DESKTOP_BIRTHDAY_SCAN_INTERVAL_MS = 10;
+export const REMOTE_DESKTOP_BIRTHDAY_SCAN_MAX_PROBES = 2_496;
+
+export interface BuildBirthdayScanPortsOptions {
+  basePorts?: readonly number[];
+  excludedPorts?: Iterable<number>;
+  maxProbes?: number;
+  seed?: number;
+}
+
+/**
+ * Builds a campus-IDS-safe UDP port scan schedule across `1024..65535` (excluding IPSec NAT-T `4500`)
+ * for Asymmetric Birthday Collision (`cone` single-socket scanner <-> `hard_sym` 96-socket opener):
+ * 1. Spirals the 256-aligned PBA block of `basePorts[0]` plus the 64-aligned PBA blocks of additional
+ *    observed STUN `basePorts[1..3]`, then probes 2 mod-64 lattice offsets (`phase1`, `phase1 + 32`)
+ *    across the `±24` neighboring 64-port PBA blocks around every observed STUN port (hitting China Mobile
+ *    Huawei/ZTE 64-port PBA block jumps in `< 0.9s`).
+ * 2. Sweeps a 64-aligned Three-Phase Shifted Lattice across all `1,008` hardware 64-port PBA blocks
+ *    (`1024 + b * 64 = 64 * (b + 16)` covering `1024..65535` with zero mod-64 phase drift), guaranteeing
+ *    100% deterministic pigeonhole collision against 96 sequential-within-64-block CGNAT ports while
+ *    preserving distinct uniform coverage against pure-random 64K CGNATs.
+ */
+export function buildBirthdayScanPorts(
+  options: BuildBirthdayScanPortsOptions = {},
+): Uint16Array {
+  const maxProbes = Math.max(0, Math.min(8_192, options.maxProbes ?? REMOTE_DESKTOP_BIRTHDAY_SCAN_MAX_PROBES));
+  if (maxProbes === 0) return new Uint16Array(0);
+
+  const isExcluded = new Uint8Array(65_536);
+  isExcluded[4_500] = 1;
+  if (options.excludedPorts) {
+    for (const p of options.excludedPorts) {
+      if (Number.isInteger(p) && p >= 1024 && p <= 65_535) {
+        isExcluded[p] = 1;
+      }
+    }
+  }
+
+  const validBases: number[] = [];
+  for (const rawBase of options.basePorts ?? []) {
+    if (!Number.isInteger(rawBase) || rawBase < 1024 || rawBase > 65_535) continue;
+    if (!validBases.includes(rawBase)) {
+      validBases.push(rawBase);
+      if (validBases.length >= 6) break;
+    }
+  }
+
+  const isEmitted = new Uint8Array(65_536);
+  const out: number[] = [];
+  const tryEmit = (port: number): void => {
+    if (out.length >= maxProbes || port < 1024 || port > 65_535) return;
+    if (isExcluded[port] || isEmitted[port]) return;
+    isEmitted[port] = 1;
+    out.push(port);
+  };
+
+  if (validBases.length > 0) {
+    const primaryBase = validBases[0]!;
+    const blockStart = Math.max(1024, primaryBase & ~0xff);
+    const blockEnd = Math.min(65_535, (primaryBase & ~0xff) + 255);
+    for (let step = 0; step <= 255 && out.length < maxProbes; step += 1) {
+      const plus = primaryBase + step;
+      if (plus >= blockStart && plus <= blockEnd) tryEmit(plus);
+      if (step > 0) {
+        const minus = primaryBase - step;
+        if (minus >= blockStart && minus <= blockEnd) tryEmit(minus);
+      }
+    }
+    for (let bIdx = 1; bIdx < validBases.length && out.length < maxProbes; bIdx += 1) {
+      const extraBase = validBases[bIdx]!;
+      const bStart = Math.max(1024, extraBase & ~63);
+      const bEnd = Math.min(65_535, (extraBase & ~63) + 63);
+      for (let step = 0; step <= 63 && out.length < maxProbes; step += 1) {
+        const plus = extraBase + step;
+        if (plus >= bStart && plus <= bEnd) tryEmit(plus);
+        if (step > 0) {
+          const minus = extraBase - step;
+          if (minus >= bStart && minus <= bEnd) tryEmit(minus);
+        }
+      }
+    }
+  }
+
+  let rng = ((options.seed ?? ((Math.random() * 0xffff_ffff) >>> 0)) || 0x9e37_79b9) >>> 0;
+  const nextRand = (limit: number): number => {
+    let x = rng | 0;
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    rng = x >>> 0;
+    return rng % limit;
+  };
+
+  // 64-aligned 1,008-bucket lattice (`stride = 64`, `1024 + b * 64` covering `1024..65535` exact):
+  // zero mod-64 drift across PBA block jumps; `[r..63] U [0..min(63, 31+r)] = [0..63]` guarantees
+  // Pass 1 (`phase1`) + Pass 2 (`phase1 + 32`) deterministically hit 96 PBA-allocated 5G CGNAT ports.
+  const stride = 64;
+  const bucketCount = 1_008;
+  const phase1 = nextRand(stride);
+  const phase2 = (phase1 + 32) & 63;
+  const phase3 = (phase1 + 16) & 63;
+
+  const emitBucketPhase = (bucketIdx: number, phase: number): void => {
+    if (out.length >= maxProbes) return;
+    const bucketBase = 1024 + bucketIdx * stride;
+    if (isEmitted[bucketBase + phase]) return;
+    for (let d = 0; d < stride; d += 1) {
+      const cand = bucketBase + ((phase + d) & 63);
+      if (!isExcluded[cand] && !isEmitted[cand]) {
+        tryEmit(cand);
+        return;
+      }
+    }
+  };
+
+  if (validBases.length > 0 && out.length < maxProbes) {
+    for (const phase of [phase1, phase2]) {
+      for (let delta = 1; delta <= 24 && out.length < maxProbes; delta += 1) {
+        for (const rawBase of validBases) {
+          if (out.length >= maxProbes) break;
+          const baseBucket = (rawBase - 1024) >> 6;
+          if (baseBucket + delta < bucketCount) emitBucketPhase(baseBucket + delta, phase);
+          if (baseBucket - delta >= 0) emitBucketPhase(baseBucket - delta, phase);
+        }
+      }
+    }
+  }
+
+  const buckets = new Uint16Array(bucketCount);
+  for (let i = 0; i < bucketCount; i += 1) buckets[i] = i;
+  for (const phase of [phase1, phase2, phase3]) {
+    if (out.length >= maxProbes) break;
+    for (let i = 0; i < bucketCount - 1; i += 1) {
+      const j = i + nextRand(bucketCount - i);
+      const tmp = buckets[i]!;
+      buckets[i] = buckets[j]!;
+      buckets[j] = tmp;
+    }
+    for (let i = 0; i < bucketCount && out.length < maxProbes; i += 1) {
+      emitBucketPhase(buckets[i]!, phase);
+    }
+  }
+
+  if (out.length < maxProbes) {
+    const pool = new Uint16Array(64_512);
+    let poolLen = 0;
+    for (let port = 1024; port <= 65_535; port += 1) {
+      if (!isExcluded[port] && !isEmitted[port]) {
+        pool[poolLen] = port;
+        poolLen += 1;
+      }
+    }
+    let randomCursor = 0;
+    while (out.length < maxProbes && randomCursor < poolLen) {
+      const pickIdx = randomCursor + nextRand(bucketCount > 0 ? poolLen - randomCursor : 1);
+      const chosen = pool[pickIdx]!;
+      pool[pickIdx] = pool[randomCursor]!;
+      randomCursor += 1;
+      isEmitted[chosen] = 1;
+      out.push(chosen);
+    }
+  }
+
+  return Uint16Array.from(out);
 }
 
 /**

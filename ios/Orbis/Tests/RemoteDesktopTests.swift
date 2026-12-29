@@ -1276,6 +1276,327 @@ struct RemoteDesktopTests {
         #expect(deliveredFrame == expectedFrame)
     }
 
+    @Test("Asymmetric Birthday Collision: 5G Hard-Symmetric iOS client opens auxiliary FDs against Campus Cone APDF Host and promotes winning FD")
+    func asymmetricBirthdayCollisionHardSymClientToCampusConeHost() async throws {
+        // 1. Verify PBA 256-block spiral + 4500 exclusion in Swift port schedule
+        let schedule = RemoteDesktopStunCodec.buildBirthdayScanPorts(
+            basePorts: [40_970],
+            excludedPorts: [40_970, 40_971],
+            maxProbes: 1_200,
+            seed: 0x2468_ace1
+        )
+        #expect(schedule.count == 1_200)
+        #expect(!schedule.contains(4_500))
+        #expect(!schedule.contains(40_970))
+        #expect(!schedule.contains(40_971))
+        let pbaPrefix = Set(schedule.prefix(254))
+        #expect(pbaPrefix.count == 254)
+        for p in pbaPrefix {
+            #expect((40_960...41_215).contains(Int(p)))
+        }
+
+        // 2. Bind two local STUN responder sockets returning >30,000-delta ports so client classifies `hard_sym`
+        func bindLocalUdp() -> (fd: Int32, port: Int) {
+            let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            var sin = sockaddr_in()
+            sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sin.sin_family = sa_family_t(AF_INET)
+            sin.sin_port = 0
+            _ = "127.0.0.1".withCString { inet_pton(AF_INET, $0, &sin.sin_addr) }
+            _ = withUnsafePointer(to: &sin) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            var actual = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &actual) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(fd, $0, &len)
+                }
+            }
+            var tv = timeval(tv_sec: 0, tv_usec: 150_000)
+            _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            return (fd, Int(UInt16(bigEndian: actual.sin_port)))
+        }
+
+        let stunA = bindLocalUdp()
+        let stunB = bindLocalUdp()
+        let campusHost = bindLocalUdp()
+        defer {
+            Darwin.close(campusHost.fd)
+        }
+
+        final class StopFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stopped = false
+            func stop() { lock.withLock { stopped = true } }
+            var isStopped: Bool { lock.withLock { stopped } }
+        }
+        let stunStop = StopFlag()
+        let stunAFd = stunA.fd
+        let stunBFd = stunB.fd
+        let stunResponderTask = Task.detached {
+            defer {
+                Darwin.close(stunAFd)
+                Darwin.close(stunBFd)
+            }
+            func makeStunSuccess(txId: Data, ip: [UInt8], port: UInt16) -> Data {
+                var pkt = Data()
+                pkt.append(contentsOf: [0x01, 0x01, 0x00, 0x0c])
+                pkt.append(contentsOf: [0x21, 0x12, 0xa4, 0x42])
+                pkt.append(txId)
+                pkt.append(contentsOf: [0x00, 0x20, 0x00, 0x08, 0x00, 0x01])
+                let xPort = port ^ 0x2112
+                pkt.append(UInt8((xPort >> 8) & 0xff))
+                pkt.append(UInt8(xPort & 0xff))
+                let cookie: [UInt8] = [0x21, 0x12, 0xa4, 0x42]
+                for i in 0..<4 {
+                    pkt.append(ip[i] ^ cookie[i])
+                }
+                return pkt
+            }
+            var buf = [UInt8](repeating: 0, count: 512)
+            while !stunStop.isStopped {
+                for (fd, fakePort) in [(stunAFd, UInt16(19_100)), (stunBFd, UInt16(53_840))] {
+                    var peer = sockaddr_storage()
+                    var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                    let n = withUnsafeMutablePointer(to: &peer) { p in
+                        p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.recvfrom(fd, &buf, buf.count, MSG_DONTWAIT, $0, &peerLen)
+                        }
+                    }
+                    if n >= 20 && buf[0] == 0x00 && buf[1] == 0x01 {
+                        let txId = Data(buf[8..<20])
+                        let resp = makeStunSuccess(txId: txId, ip: [223, 104, 64, 18], port: fakePort)
+                        withUnsafePointer(to: &peer) { p in
+                            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                                resp.withUnsafeBytes { raw in
+                                    if let base = raw.baseAddress {
+                                        _ = Darwin.sendto(fd, base, resp.count, 0, sa, peerLen)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        defer {
+            stunStop.stop()
+            stunResponderTask.cancel()
+        }
+
+        let rawKey = Data((0..<32).map { UInt8(($0 * 11 + 5) & 0xff) })
+        let keyB64 = Base64URL.encode(rawKey)
+        let key = try RemoteDesktopUdpPacket.symmetricKey(fromBase64URL: keyB64)
+        let token = "bday_ios_5g_token_202612"
+
+        final class StateBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var natKind = "unknown"
+            var active = false
+            var frame: RemoteDesktopMediaFrame?
+            var kcp: Data?
+            func setNat(_ k: String) { lock.withLock { natKind = k } }
+            func setActive(_ v: Bool) { lock.withLock { if v { active = true } } }
+            func setFrame(_ f: RemoteDesktopMediaFrame) { lock.withLock { frame = f } }
+            func setKcp(_ d: Data) { lock.withLock { kcp = d } }
+            func snapshot() -> (String, Bool, RemoteDesktopMediaFrame?, Data?) {
+                lock.withLock { (natKind, active, frame, kcp) }
+            }
+        }
+        let state = StateBox()
+        let client = RemoteDesktopUdpClient()
+        defer { client.stop() }
+        client.allowPrivateBirthdayTargetsForTesting = true
+        client.stunTargetsOverrideForTesting = [
+            ("127.0.0.1", UInt16(stunA.port)),
+            ("127.0.0.1", UInt16(stunB.port)),
+        ]
+        client.birthdayAuxSocketCount = 20
+        client.birthdayOpenerDelayMs = 10
+        client.onActiveChanged = { state.setActive($0) }
+        client.onMediaFrame = { state.setFrame($0) }
+        client.onKcpPacket = { state.setKcp($0) }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            client.prepareInitialCandidates(maxWaitMs: 300) { _, kind, _ in
+                state.setNat(kind)
+                cont.resume()
+            }
+        }
+        #expect(state.snapshot().0 == "hard_sym")
+
+        client.connect(offer: RemoteDesktopUdpOffer(
+            sessionKey: keyB64,
+            token: token,
+            candidates: [RemoteDesktopUdpCandidate(address: "127.0.0.1", port: campusHost.port, family: "ipv4")],
+            natKind: "cone"
+        ))
+
+        // Campus Host observes >= 12 distinct local auxiliary UDP ports opened by `client`'s birthday opener!
+        var seenAuxPorts: [UInt16] = []
+        var seenAuxAddrs: [UInt16: (sockaddr_storage, socklen_t)] = [:]
+        var rxBuf = [UInt8](repeating: 0, count: 512)
+        let deadline = Date().addingTimeInterval(2.5)
+        while seenAuxPorts.count < 12 && Date() < deadline {
+            var peer = sockaddr_storage()
+            var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let n = withUnsafeMutablePointer(to: &peer) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.recvfrom(campusHost.fd, &rxBuf, rxBuf.count, MSG_DONTWAIT, $0, &peerLen)
+                }
+            }
+            if n < 0 {
+                try await Task.sleep(for: .milliseconds(5))
+                continue
+            }
+            if n >= 28 {
+                let pkt = Data(bytes: rxBuf, count: n)
+                if (try? RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
+                    pkt,
+                    expectedType: RemoteDesktopUdpPacket.pingType,
+                    key: key,
+                    expectedToken: token
+                )) != nil {
+                    let sin = withUnsafePointer(to: &peer) { p in
+                        p.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    }
+                    let srcPort = UInt16(bigEndian: sin.sin_port)
+                    if seenAuxAddrs[srcPort] == nil {
+                        seenAuxPorts.append(srcPort)
+                        seenAuxAddrs[srcPort] = (peer, peerLen)
+                    }
+                }
+            }
+        }
+        #expect(seenAuxPorts.count >= 12)
+
+        // Reply ONLY to the 10th auxiliary socket (simulating Campus Host's birthday scan hitting pinhole #10!)
+        let winningPort = seenAuxPorts[9]
+        var (winPeer, winLen) = seenAuxAddrs[winningPort]!
+        let pong = try RemoteDesktopUdpPacket.encodePing(
+            token: token,
+            key: key,
+            clientSeq: 0,
+            packetType: RemoteDesktopUdpPacket.pongType
+        )
+        let expectedFrame = RemoteDesktopMediaFrame(
+            codec: .jpeg,
+            keyframe: true,
+            width: 1280,
+            height: 720,
+            scalePercent: 100,
+            seq: 88,
+            timestampMs: 910,
+            data: Data((0..<1300).map { UInt8(($0 * 3) & 0xff) })
+        )
+        let orbd = try expectedFrame.encode()
+        let c0 = try RemoteDesktopUdpPacket.encodeMediaChunk(frameSeq: 88, chunkIndex: 0, chunkCount: 2, payload: orbd.subdata(in: 0..<700), key: key)
+        let c1 = try RemoteDesktopUdpPacket.encodeMediaChunk(frameSeq: 88, chunkIndex: 1, chunkCount: 2, payload: orbd.subdata(in: 700..<orbd.count), key: key)
+        let kcpSample = Data((0..<28).map { UInt8($0 + 1) })
+        let kcpPkt = try RemoteDesktopUdpPacket.encodeKcpDatagram(kcpSample, key: key)
+
+        withUnsafePointer(to: &winPeer) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                for outPkt in [pong, c0, c1, kcpPkt] {
+                    outPkt.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            _ = Darwin.sendto(campusHost.fd, base, outPkt.count, 0, sa, winLen)
+                        }
+                    }
+                }
+            }
+        }
+
+        for _ in 0..<80 {
+            let snap = state.snapshot()
+            if snap.1 && snap.2 != nil && snap.3 != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let finalSnap = state.snapshot()
+        #expect(finalSnap.1)
+        #expect(finalSnap.2 == expectedFrame)
+        #expect(finalSnap.3 == kcpSample)
+
+        // 3. Also verify empirical 96 x 2368 birthday collision hit rate >= 90% across 200 trials off @MainActor
+        let hits = await Task.detached { () -> Int in
+            var count = 0
+            for trial in 0..<200 {
+                var symPorts = Set<UInt16>()
+                var sRng = UInt32(0x1357_9bdf &+ UInt32(trial * 977))
+                while symPorts.count < 96 {
+                    sRng ^= sRng << 13
+                    sRng ^= sRng >> 17
+                    sRng ^= sRng << 5
+                    let p = UInt16(1024 + Int(sRng % 64_512))
+                    if p != 4_500 { symPorts.insert(p) }
+                }
+                let scan = RemoteDesktopStunCodec.buildBirthdayScanPorts(
+                    basePorts: [35_000],
+                    excludedPorts: [35_000],
+                    maxProbes: 2_368,
+                    seed: UInt32(0x9e37_79b9 &+ UInt32(trial * 31))
+                )
+                if scan.contains(where: { symPorts.contains($0) }) {
+                    count += 1
+                }
+            }
+            return count
+        }.value
+        #expect(hits >= 180)
+        // 4. Single-STUN-sample 5G fallback (`natKind == "unknown"` with 1 public `srflx` sample `39.144.137.197:34334`)
+        //    still opens auxiliary birthday sockets against a verified `cone` Host!
+        let singleClient = RemoteDesktopUdpClient()
+        defer { singleClient.stop() }
+        singleClient.allowPrivateBirthdayTargetsForTesting = true
+        singleClient.stunTargetsOverrideForTesting = [
+            ("127.0.0.1", UInt16(stunA.port)),
+        ]
+        singleClient.birthdayAuxSocketCount = 12
+        singleClient.birthdayOpenerDelayMs = 10
+        var singleNat = "unknown"
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            singleClient.prepareInitialCandidates(maxWaitMs: 120) { _, kind, _ in
+                singleNat = kind
+                cont.resume()
+            }
+        }
+        #expect(singleNat == "unknown")
+        let campusHost2 = bindLocalUdp()
+        defer { Darwin.close(campusHost2.fd) }
+        singleClient.connect(offer: RemoteDesktopUdpOffer(
+            sessionKey: keyB64,
+            token: token,
+            candidates: [RemoteDesktopUdpCandidate(address: "127.0.0.1", port: campusHost2.port, family: "ipv4")],
+            natKind: "cone"
+        ))
+        var seenSingleAux = Set<UInt16>()
+        let singleDeadline = Date().addingTimeInterval(2.0)
+        while seenSingleAux.count < 6 && Date() < singleDeadline {
+            var peer = sockaddr_storage()
+            var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let n = withUnsafeMutablePointer(to: &peer) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.recvfrom(campusHost2.fd, &rxBuf, rxBuf.count, MSG_DONTWAIT, $0, &peerLen)
+                }
+            }
+            if n < 0 {
+                try await Task.sleep(for: .milliseconds(5))
+                continue
+            }
+            if n >= 28 {
+                let sin = withUnsafePointer(to: &peer) { p in
+                    p.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                }
+                seenSingleAux.insert(UInt16(bigEndian: sin.sin_port))
+            }
+        }
+        #expect(seenSingleAux.count >= 6)
+    }
+
     @Test("12-bit ORBU media chunks (> 255 slices) and 16-bit wide NACK round-trip for 4K/120fps P2P frames")
     func wide12BitOrbuAnd16BitNackRoundTrip() throws {
         let keyBytes = Data((0..<32).map { UInt8(($0 * 19 + 7) & 0xff) })

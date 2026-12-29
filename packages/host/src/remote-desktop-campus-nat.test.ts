@@ -3,6 +3,7 @@ import type { RemoteInfo, Socket as DgramSocket } from "node:dgram";
 import type { NetworkInterfaceInfo } from "node:os";
 import { describe, expect, it } from "vitest";
 import {
+  buildBirthdayScanPorts,
   classifyDualStunSamples,
   decodeRemoteDesktopMediaFrame,
   decodeStunBindingRequest,
@@ -1366,6 +1367,587 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
     } finally {
       ssdpSock.close();
       await new Promise<void>((r) => httpSrv.close(() => r()));
+    }
+  });
+
+  it("16. Decouples cold Clash Fake-IP DoH DNS latency from STUN wire timeout, serves 0ms stale-while-revalidate DNS cache, rescues blocked-3478 initial offers via Tier-1 34780/34781, and rejects proxied Tier-1 exit IPs when Tier-0 succeeds", async () => {
+    const {
+       decodeStunBindingRequest,
+      encodeStunBindingSuccessResponse,
+    } = await import("@orbis/protocol");
+    const {
+      clearStunDnsCacheForTests,
+      primeStunDnsCacheForTests,
+      resolveStunHostIpv4,
+    } = await import("./remote-desktop-udp.js");
+
+    try {
+      // (A) Stale-while-revalidate NON_FAKE_DNS_CACHE: past 10-min freshUntil, within 24h staleUntil -> 0ms instant hit!
+      clearStunDnsCacheForTests();
+      const baseNow = 1_000_000;
+      primeStunDnsCacheForTests("stun-swr.invalid", "111.206.174.3", {
+        freshUntil: baseNow - 5_000,
+        staleUntil: baseNow + 3_600_000,
+      });
+      const t0Swr = Date.now();
+      const swrIp = await resolveStunHostIpv4("stun-swr.invalid", () => baseNow);
+      expect(swrIp).toBe("111.206.174.3");
+      expect(Date.now() - t0Swr).toBeLessThan(25);
+
+      // (B) Slow cold DoH (220ms > 180ms stunTimeoutMs!) + 35ms UDP STUN RTT -> initial `offer` STILL captures srflx + natKind!
+      let deliverSlowDoh: ((msg: Buffer, rinfo: { address: string; family: "IPv4"; port: number; size: number }) => void) | undefined;
+      const slowDohTransport = await RemoteDesktopUdpTransport.create({
+        bindAddress: "127.0.0.1",
+        enableIpv6: false,
+        natPmpGateway: false,
+        stunServers: [
+          { host: "stun1.slow-doh.test", port: 3478 },
+          { host: "stun2.slow-doh.test", port: 3478 },
+        ],
+        stunTimeoutMs: 180,
+        stunDnsTimeoutMs: 450,
+        resolveStunHost: async (host) => {
+          await new Promise((r) => setTimeout(r, 220));
+          return host.startsWith("stun1.") ? "111.206.174.3" : "120.92.100.2";
+        },
+        registerVirtualReceiver: (cb) => {
+          deliverSlowDoh = cb as typeof deliverSlowDoh;
+        },
+        sendHook: (_sock, pkt, dstPort, dstAddr) => {
+          const txId = decodeStunBindingRequest(pkt);
+          if (!txId) return;
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(txId, "218.194.32.101", 36_916));
+          setTimeout(() => {
+            deliverSlowDoh?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length });
+          }, 35);
+        },
+      });
+      try {
+        expect(slowDohTransport.offer.natKind).toBe("cone");
+        expect(
+          slowDohTransport.offer.candidates.some((c) => c.address === "218.194.32.101" && c.port === 36_916),
+        ).toBe(true);
+      } finally {
+        slowDohTransport.close();
+      }
+
+      // (C) Multi-tier production STUN (`stunServers: undefined`, `relayUrl: wss://relay.example.test/relay`):
+      //     When campus firewall drops all UDP 3478 (Tier-0), Tier-1 (`34780/34781`) rescues the INITIAL `offer`!
+      const fakeLanIfaces = {
+        en0: [
+          {
+            address: "192.168.1.101",
+            netmask: "255.255.255.0",
+            family: "IPv4" as const,
+            mac: "aa:bb:cc:11:22:33",
+            internal: false,
+            cidr: "192.168.1.101/24",
+          },
+        ],
+      };
+      let deliverBlocked3478: ((msg: Buffer, rinfo: { address: string; family: "IPv4"; port: number; size: number }) => void) | undefined;
+      const blocked3478Transport = await RemoteDesktopUdpTransport.create({
+        bindAddress: "0.0.0.0",
+        enableIpv6: false,
+        natPmpGateway: false,
+        interfaces: fakeLanIfaces,
+        relayUrl: "wss://relay.example.test/relay",
+        stunTimeoutMs: 50,
+        resolveStunHost: async (host) => (host === "relay.example.test" ? "154.12.85.97" : "111.206.174.3"),
+        registerVirtualReceiver: (cb) => {
+          deliverBlocked3478 = cb as typeof deliverBlocked3478;
+        },
+        sendHook: (_sock, pkt, dstPort, dstAddr) => {
+          if (dstPort === 3478) return; // Campus border firewall blocks all UDP 3478!
+          const txId = decodeStunBindingRequest(pkt);
+          if (!txId) return;
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(txId, "218.194.32.101", 41_200));
+          setTimeout(() => {
+            deliverBlocked3478?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length });
+          }, 8);
+        },
+      });
+      try {
+        expect(blocked3478Transport.offer.natKind).toBe("cone");
+        expect(
+          blocked3478Transport.offer.candidates.some((c) => c.address === "218.194.32.101" && c.port === 41_200),
+        ).toBe(true);
+      } finally {
+        blocked3478Transport.close();
+      }
+
+      // (D) Clash TUN protection: Tier-0 domestic 3478 returns 1 direct sample (`218.194.32.101:36916`),
+      //     while Tier-1 overseas 34780/34781 returns 2 Clash proxy exit samples (`45.76.100.20:51234/51235`).
+      //     Proxy exit IP MUST NOT pollute candidates or falsely classify NAT as `hard_sym`!
+      let deliverClashSplit: ((msg: Buffer, rinfo: { address: string; family: "IPv4"; port: number; size: number }) => void) | undefined;
+      let t0RepliedOnce = false;
+      const clashSplitTransport = await RemoteDesktopUdpTransport.create({
+        bindAddress: "0.0.0.0",
+        enableIpv6: false,
+        natPmpGateway: false,
+        interfaces: fakeLanIfaces,
+        relayUrl: "wss://relay.example.test/relay",
+        stunTimeoutMs: 50,
+        resolveStunHost: async (host) => (host === "relay.example.test" ? "154.12.85.97" : "111.206.174.3"),
+        registerVirtualReceiver: (cb) => {
+          deliverClashSplit = cb as typeof deliverClashSplit;
+        },
+        sendHook: (_sock, pkt, dstPort, dstAddr) => {
+          const txId = decodeStunBindingRequest(pkt);
+          if (!txId) return;
+          if (dstAddr === "111.206.174.3") {
+            if (t0RepliedOnce) return; // Simulate remaining domestic Tier-0 UDP packets dropped so Tier-1 fires!
+            t0RepliedOnce = true;
+            const resp = Buffer.from(encodeStunBindingSuccessResponse(txId, "218.194.32.101", 36_916));
+            queueMicrotask(() => {
+              deliverClashSplit?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length });
+            });
+            return;
+          }
+          // Overseas Tier-1 (34780/34781) routed through Clash proxy exit 45.76.100.20!
+          const proxyPort = dstPort === 34780 ? 51_234 : 51_235;
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(txId, "45.76.100.20", proxyPort));
+          queueMicrotask(() => {
+            deliverClashSplit?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length });
+          });
+        },
+      });
+      try {
+        await new Promise((r) => setTimeout(r, 20));
+        expect(
+          clashSplitTransport.offer.candidates.some((c) => c.address === "218.194.32.101" && c.port === 36_916),
+        ).toBe(true);
+        expect(clashSplitTransport.offer.candidates.some((c) => c.address === "45.76.100.20")).toBe(false);
+        expect(clashSplitTransport.offer.natKind).not.toBe("hard_sym");
+      } finally {
+        clashSplitTransport.close();
+      }
+    } finally {
+      clearStunDnsCacheForTests();
+    }
+  });
+
+  it("17. Asymmetric Birthday Collision punches IPv4-only Campus Cone NAT3 (EIM+APDF) x 5G Random Hard-Sym CGNAT (APDM+APDF) in both directions while guarding Hard-Sym x Hard-Sym", async () => {
+    const schedule = buildBirthdayScanPorts({
+      basePorts: [32_810],
+      excludedPorts: [32_810, 32_811],
+      maxProbes: 2_368,
+      seed: 0x1234_5678,
+    });
+    expect(schedule.length).toBe(2_368);
+    expect(schedule.includes(4_500)).toBe(false);
+    expect(schedule.includes(32_810)).toBe(false);
+    expect(schedule.includes(32_811)).toBe(false);
+    const firstBlock = new Set(Array.from(schedule.subarray(0, 254)));
+    expect(firstBlock.size).toBe(254);
+    for (const p of firstBlock) {
+      expect(p).toBeGreaterThanOrEqual(32_768);
+      expect(p).toBeLessThanOrEqual(33_023);
+    }
+
+    // (B) Direction 1: Campus Host (`218.194.32.101`, EIM + strict APDF) x 5G Phone (`223.104.64.18`, 96 random 64K ports + strict APDF)
+    const campusWanIp = "218.194.32.101";
+    const mobile5gWanIp = "223.104.64.18";
+    const campusWanPort = 61_674;
+    const campusApdfConntrack = new Set<string>();
+    const mobileCgnatPinholes = new Map<number, number>();
+
+    let rng = 0x5f37_59df;
+    const mobileAllocatedPorts: number[] = [];
+    const used5gPorts = new Set<number>([18_421, 51_903, 4_500]);
+    while (mobileAllocatedPorts.length < 96) {
+      rng ^= rng << 13;
+      rng ^= rng >>> 17;
+      rng ^= rng << 5;
+      const p = 2_000 + ((rng >>> 0) % 62_000);
+      if (!used5gPorts.has(p)) {
+        used5gPorts.add(p);
+        mobileAllocatedPorts.push(p);
+      }
+    }
+
+    let deliverToCampusHost:
+      | ((msg: Buffer, rinfo: { address: string; family: "IPv4"; port: number; size: number }, rxSocket?: DgramSocket) => void)
+      | undefined;
+    let collided5gPort: number | undefined;
+
+    const campusHost = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      enableIpv6: false,
+      natPmpGateway: false,
+      stunServers: [
+        { host: "111.206.174.3", port: 3478 },
+        { host: "120.92.113.105", port: 3478 },
+      ],
+      stunTimeoutMs: 40,
+      birthdayScanDelayMs: 10,
+      birthdayScanMaxProbes: 3_200,
+      registerVirtualReceiver: (cb) => {
+        deliverToCampusHost = cb as typeof deliverToCampusHost;
+      },
+      sendHook: (_sock, pkt, dstPort, dstAddr) => {
+        const stunTx = decodeStunBindingRequest(pkt);
+        if (stunTx) {
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(stunTx, campusWanIp, campusWanPort));
+          queueMicrotask(() => {
+            deliverToCampusHost?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length });
+          });
+          return;
+        }
+        campusApdfConntrack.add(`${dstAddr}:${dstPort}`);
+
+        if (dstAddr === mobile5gWanIp && mobileCgnatPinholes.has(dstPort)) {
+          const pong = decodeUdpHandshakePong(pkt, campusHost.offer.sessionKey, campusHost.offer.token);
+          if (pong.clientSeq === 0) {
+            if (collided5gPort === undefined) {
+              collided5gPort = dstPort;
+            }
+            const replyPing = encodeUdpHandshakePing(campusHost.offer.sessionKey, campusHost.offer.token, 1);
+            queueMicrotask(() => {
+              if (campusApdfConntrack.has(`${mobile5gWanIp}:${dstPort}`)) {
+                deliverToCampusHost?.(replyPing, {
+                  address: mobile5gWanIp,
+                  family: "IPv4",
+                  port: dstPort,
+                  size: replyPing.length,
+                });
+              }
+            });
+          }
+        }
+      },
+    });
+
+    try {
+      expect(campusHost.natKind).toBe("cone");
+
+      let droppedInitialByCampusApdf = 0;
+      for (let idx = 0; idx < mobileAllocatedPorts.length; idx += 1) {
+        const ext5gPort = mobileAllocatedPorts[idx]!;
+        mobileCgnatPinholes.set(ext5gPort, idx);
+        if (!campusApdfConntrack.has(`${mobile5gWanIp}:${ext5gPort}`)) {
+          droppedInitialByCampusApdf += 1;
+        }
+      }
+      expect(droppedInitialByCampusApdf).toBe(96);
+
+      campusHost.punchCandidates(
+        [
+          { address: "10.89.12.4", port: 44_120, family: "ipv4" },
+          { address: mobile5gWanIp, port: 18_421, family: "ipv4" },
+          { address: mobile5gWanIp, port: 51_903, family: "ipv4" },
+        ],
+        { natKind: "hard_sym" },
+      );
+
+      const deadline = Date.now() + 4_500;
+      while (!campusHost.isActive && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(campusHost.isActive).toBe(true);
+      expect(collided5gPort).toBeDefined();
+      expect(campusHost.peer).toEqual({
+        address: mobile5gWanIp,
+        port: collided5gPort,
+        family: "ipv4",
+      });
+
+      const sentAtLock = campusHost.sentPunchPackets;
+      await new Promise((r) => setTimeout(r, 60));
+      expect(campusHost.sentPunchPackets).toBe(sentAtLock);
+    } finally {
+      campusHost.close();
+    }
+
+    // (C) Direction 2: Symmetric Campus Host (`hard_sym` Opener, 32 aux sockets) x Home Cone Wi-Fi Phone (`cone` Scanner)
+    let deliverToSymHost:
+      | ((msg: Buffer, rinfo: { address: string; family: "IPv4"; port: number; size: number }, rxSocket?: DgramSocket) => void)
+      | undefined;
+    let symStunCount = 0;
+    const symHostSocketsByExtPort = new Map<number, DgramSocket>();
+    const homeConeIp = "114.247.50.8";
+    const homeConePort = 49_200;
+    let nextSymExtPort = 24_000;
+
+    const symHost = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      enableIpv6: false,
+      natPmpGateway: false,
+      stunServers: [
+        { host: "111.206.174.3", port: 3478 },
+        { host: "120.92.113.105", port: 3478 },
+      ],
+      stunTimeoutMs: 40,
+      birthdayAuxSockets: 32,
+      birthdayOpenerDelayMs: 5,
+      registerVirtualReceiver: (cb) => {
+        deliverToSymHost = cb as typeof deliverToSymHost;
+      },
+      sendHook: (sock, pkt, dstPort, dstAddr) => {
+        const stunTx = decodeStunBindingRequest(pkt);
+        if (stunTx) {
+          symStunCount += 1;
+          const mappedPort = symStunCount === 1 ? 21_100 : 48_777;
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(stunTx, "202.114.88.9", mappedPort));
+          queueMicrotask(() => {
+            deliverToSymHost?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length }, sock);
+          });
+          return;
+        }
+        if (dstAddr === homeConeIp && dstPort === homeConePort) {
+          nextSymExtPort += 613;
+          symHostSocketsByExtPort.set(nextSymExtPort, sock);
+        }
+      },
+    });
+
+    try {
+      expect(symHost.natKind).toBe("hard_sym");
+      symHost.punchCandidates([{ address: homeConeIp, port: homeConePort, family: "ipv4" }], {
+        natKind: "cone",
+      });
+
+      const waitAuxDeadline = Date.now() + 1_500;
+      while (symHostSocketsByExtPort.size < 16 && Date.now() < waitAuxDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(symHostSocketsByExtPort.size).toBeGreaterThanOrEqual(16);
+
+      const entries = Array.from(symHostSocketsByExtPort.entries());
+      const [hitExtPort, hitAuxSocket] = entries[9]!;
+      const probePing = encodeUdpHandshakePing(symHost.offer.sessionKey, symHost.offer.token, 7);
+      deliverToSymHost?.(
+        probePing,
+        { address: homeConeIp, family: "IPv4", port: homeConePort, size: probePing.length },
+        hitAuxSocket,
+      );
+
+      expect(symHost.isActive).toBe(true);
+      expect(symHost.peer).toEqual({ address: homeConeIp, port: homeConePort, family: "ipv4" });
+      expect(hitExtPort).toBeGreaterThan(24_000);
+    } finally {
+      symHost.close();
+    }
+
+    // (D) Double `hard_sym x hard_sym` guard: must NOT run port scan or open auxiliary sockets
+    let sym2Stun = 0;
+    let deliverSym2:
+      | ((msg: Buffer, rinfo: { address: string; family: "IPv4"; port: number; size: number }) => void)
+      | undefined;
+    const dualSymHost = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      enableIpv6: false,
+      natPmpGateway: false,
+      stunServers: [
+        { host: "111.206.174.3", port: 3478 },
+        { host: "120.92.113.105", port: 3478 },
+      ],
+      stunTimeoutMs: 40,
+      birthdayOpenerDelayMs: 5,
+      birthdayScanDelayMs: 5,
+      registerVirtualReceiver: (cb) => {
+        deliverSym2 = cb as typeof deliverSym2;
+      },
+      sendHook: (_sock, pkt, dstPort, dstAddr) => {
+        const stunTx = decodeStunBindingRequest(pkt);
+        if (stunTx) {
+          sym2Stun += 1;
+          const resp = Buffer.from(
+            encodeStunBindingSuccessResponse(stunTx, "202.114.88.10", sym2Stun === 1 ? 15_000 : 49_000),
+          );
+          queueMicrotask(() => {
+            deliverSym2?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length });
+          });
+        }
+      },
+    });
+    try {
+      expect(dualSymHost.natKind).toBe("hard_sym");
+      dualSymHost.punchCandidates([{ address: mobile5gWanIp, port: 40_123, family: "ipv4" }], {
+        natKind: "hard_sym",
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(dualSymHost.sentPunchPackets).toBeLessThanOrEqual(6);
+    } finally {
+      dualSymHost.close();
+    }
+
+    // (E) 2-IP CGNAT Pool (`223.104.64.18` + `223.104.64.19`): per-target PBA schedules probe BOTH IPs' PBA blocks!
+    let deliverPoolHost:
+      | ((msg: Buffer, rinfo: { address: string; family: "IPv4"; port: number; size: number }) => void)
+      | undefined;
+    const poolConntrack = new Set<string>();
+    const targetSecondIp = "223.104.64.19";
+    const targetSecondIpPbaPort = 48_213; // Inside 256-port PBA block of 48150 ([48128..48383])!
+    const poolHost = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      enableIpv6: false,
+      natPmpGateway: false,
+      stunServers: [
+        { host: "111.206.174.3", port: 3478 },
+        { host: "120.92.113.105", port: 3478 },
+      ],
+      stunTimeoutMs: 40,
+      birthdayScanDelayMs: 5,
+      birthdayScanMaxProbes: 600,
+      registerVirtualReceiver: (cb) => {
+        deliverPoolHost = cb as typeof deliverPoolHost;
+      },
+      sendHook: (_sock, pkt, dstPort, dstAddr) => {
+        const stunTx = decodeStunBindingRequest(pkt);
+        if (stunTx) {
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(stunTx, campusWanIp, 61_675));
+          queueMicrotask(() => {
+            deliverPoolHost?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length });
+          });
+          return;
+        }
+        poolConntrack.add(`${dstAddr}:${dstPort}`);
+        if (dstAddr === targetSecondIp && dstPort === targetSecondIpPbaPort) {
+          const pong = decodeUdpHandshakePong(pkt, poolHost.offer.sessionKey, poolHost.offer.token);
+          if (pong.clientSeq === 0) {
+            const reply = encodeUdpHandshakePing(poolHost.offer.sessionKey, poolHost.offer.token, 1);
+            queueMicrotask(() => {
+              if (poolConntrack.has(`${targetSecondIp}:${targetSecondIpPbaPort}`)) {
+                deliverPoolHost?.(reply, {
+                  address: targetSecondIp,
+                  family: "IPv4",
+                  port: targetSecondIpPbaPort,
+                  size: reply.length,
+                });
+              }
+            });
+          }
+        }
+      },
+    });
+    try {
+      expect(poolHost.natKind).toBe("cone");
+      poolHost.punchCandidates(
+        [
+          { address: mobile5gWanIp, port: 32_800, family: "ipv4" },
+          { address: targetSecondIp, port: 48_150, family: "ipv4" },
+        ],
+        { natKind: "hard_sym" },
+      );
+      const poolDeadline = Date.now() + 2_500;
+      while (!poolHost.isActive && Date.now() < poolDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(poolHost.isActive).toBe(true);
+      expect(poolHost.peer).toEqual({
+        address: targetSecondIp,
+        port: targetSecondIpPbaPort,
+        family: "ipv4",
+      });
+    } finally {
+      poolHost.close();
+    }
+
+    // (F) Single-STUN-sample 5G CGNAT (`39.144.137.197:34334`, `natKind = "unknown"` / omitted):
+    //     Campus Cone Host still arms delayed PBA-first birthday scanner and collides!
+    let deliverSingleStunHost:
+      | ((msg: Buffer, rinfo: { address: string; family: "IPv4"; port: number; size: number }) => void)
+      | undefined;
+    const singleStunConntrack = new Set<string>();
+    const cm5gWanIp = "39.144.137.197";
+    const cm5gBasePort = 34_334;
+    const cm5gAuxPort = 34_388; // Inside 256-port PBA block [34304..34559]
+    const singleStunHost = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      enableIpv6: false,
+      natPmpGateway: false,
+      stunServers: [
+        { host: "111.206.174.3", port: 3478 },
+        { host: "120.132.47.26", port: 3478 },
+      ],
+      stunTimeoutMs: 40,
+      birthdayScanDelayMs: 5,
+      birthdayScanMaxProbes: 320,
+      registerVirtualReceiver: (cb) => {
+        deliverSingleStunHost = cb as typeof deliverSingleStunHost;
+      },
+      sendHook: (_sock, pkt, dstPort, dstAddr) => {
+        const stunTx = decodeStunBindingRequest(pkt);
+        if (stunTx) {
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(stunTx, campusWanIp, 51_134));
+          queueMicrotask(() => {
+            deliverSingleStunHost?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length });
+          });
+          return;
+        }
+        singleStunConntrack.add(`${dstAddr}:${dstPort}`);
+        if (dstAddr === cm5gWanIp && dstPort === cm5gAuxPort) {
+          const pong = decodeUdpHandshakePong(pkt, singleStunHost.offer.sessionKey, singleStunHost.offer.token);
+          if (pong.clientSeq === 0) {
+            const reply = encodeUdpHandshakePing(singleStunHost.offer.sessionKey, singleStunHost.offer.token, 1);
+            queueMicrotask(() => {
+              if (singleStunConntrack.has(`${cm5gWanIp}:${cm5gAuxPort}`)) {
+                deliverSingleStunHost?.(reply, {
+                  address: cm5gWanIp,
+                  family: "IPv4",
+                  port: cm5gAuxPort,
+                  size: reply.length,
+                });
+              }
+            });
+          }
+        }
+      },
+    });
+    try {
+      expect(singleStunHost.natKind).toBe("cone");
+      singleStunHost.punchCandidates(
+        [{ address: cm5gWanIp, port: cm5gBasePort, family: "ipv4" }],
+        { natKind: "unknown" },
+      );
+      const singleDeadline = Date.now() + 2_500;
+      while (!singleStunHost.isActive && Date.now() < singleDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(singleStunHost.isActive).toBe(true);
+      expect(singleStunHost.peer).toEqual({
+        address: cm5gWanIp,
+        port: cm5gAuxPort,
+        family: "ipv4",
+      });
+    } finally {
+      singleStunHost.close();
+    }
+
+    // (G) China Mobile 5G 64-Port PBA Block Topology (`[2357, 15666, 58156]` -> Block 925 `[59200..59263]`
+    //     + exhaustive 64-residue pigeonhole proof across arbitrary non-adjacent 64-port blocks B1=123, B2=777):
+    const multiBaseSchedule = buildBirthdayScanPorts({
+      basePorts: [2_357, 15_666, 58_156],
+      excludedPorts: [2_357, 15_666, 58_156],
+      maxProbes: 2_496,
+      seed: 0x2026_1229,
+    });
+    expect(multiBaseSchedule.length).toBe(2_496);
+    const earlyNeighborhood = multiBaseSchedule.subarray(0, 680);
+    const earlyBlock925Hits = Array.from(earlyNeighborhood).filter((p) => p >= 59_200 && p <= 59_263);
+    expect(earlyBlock925Hits.length).toBeGreaterThanOrEqual(2);
+
+    // Exhaustive 64-residue pigeonhole test: 96 sequential PBA ports spanning arbitrary blocks B1=123 & B2=777
+    // (with optional B3=901 when r >= 33) must collide 64/64 times (100% deterministic certainty)!
+    for (let r = 0; r < 64; r += 1) {
+      const pba96 = new Set<number>();
+      let rem = 96;
+      for (let off = r; off < 64 && rem > 0; off += 1) {
+        pba96.add(123 * 64 + off);
+        rem -= 1;
+      }
+      for (let off = 0; off < 64 && rem > 0; off += 1) {
+        pba96.add(777 * 64 + off);
+        rem -= 1;
+      }
+      for (let off = 0; off < 64 && rem > 0; off += 1) {
+        pba96.add(901 * 64 + off);
+        rem -= 1;
+      }
+      expect(pba96.size).toBe(96);
+      const hits = Array.from(multiBaseSchedule).filter((p) => pba96.has(p));
+      expect(hits.length).toBeGreaterThanOrEqual(2);
     }
   });
 });

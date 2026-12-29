@@ -1279,6 +1279,298 @@ class RemoteDesktopTest {
     }
 
     @Test
+    fun asymmetricBirthdayCollisionHardSymNioSelectorOpenerAndPbaSchedule() {
+        // 1. Verify PBA 256-block spiral + 4500 exclusion + empirical 96 x 2368 birthday collision rate (>= 90%)
+        val schedule = buildMobileBirthdayScanPorts(
+            basePorts = listOf(40_970),
+            excludedPorts = setOf(40_970, 40_971),
+            maxProbes = 2_368,
+            seed = 0x2468ace1,
+        )
+        assertEquals(2_368, schedule.size)
+        assertTrue(4_500 !in schedule.toList())
+        assertTrue(40_970 !in schedule.toList())
+        assertTrue(40_971 !in schedule.toList())
+        val pbaPrefix = schedule.take(254).toSet()
+        assertEquals(254, pbaPrefix.size)
+        assertTrue(pbaPrefix.all { it in 40_960..41_215 })
+        assertEquals(2_368, schedule.toSet().size)
+        val sortedSchedule = schedule.sorted()
+        var maxLatticeGap = maxOf(sortedSchedule.first() - 1024, 65_535 - sortedSchedule.last())
+        for (i in 1 until sortedSchedule.size) {
+            maxLatticeGap = maxOf(maxLatticeGap, sortedSchedule[i] - sortedSchedule[i - 1])
+        }
+        assertTrue("Expected two-phase lattice max gap <= 34 across 1024..65535, got $maxLatticeGap", maxLatticeGap <= 34)
+
+        // Regression guard for Android libcore Inet6AddressImpl.anyLocalAddress() ("::"):
+        // DatagramChannel(INET).bind(InetSocketAddress("::", 0)) throws UnsupportedAddressTypeException,
+        // whereas explicit Inet4Address(0.0.0.0, 0) binds cleanly on both Android ART and desktop JVM!
+        java.nio.channels.DatagramChannel.open(java.net.StandardProtocolFamily.INET).use { ch ->
+            var rejectedIpv6Wildcard = false
+            try {
+                ch.bind(java.net.InetSocketAddress(InetAddress.getByName("::"), 0))
+            } catch (_: java.nio.channels.UnsupportedAddressTypeException) {
+                rejectedIpv6Wildcard = true
+            }
+            assertTrue(rejectedIpv6Wildcard)
+            ch.bind(java.net.InetSocketAddress(InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)), 0))
+            assertTrue((ch.localAddress as java.net.InetSocketAddress).port > 0)
+        }
+
+        var hits = 0
+        for (trial in 0 until 200) {
+            val symPorts = HashSet<Int>(128)
+            var rng = 0x13579bdf xor (trial * 977)
+            while (symPorts.size < 96) {
+                rng = rng xor (rng shl 13)
+                rng = rng xor (rng ushr 17)
+                rng = rng xor (rng shl 5)
+                val p = 1024 + (((rng.toLong() and 0xffff_ffffL) % 64_512L).toInt())
+                if (p != 4_500) symPorts.add(p)
+            }
+            val scan = buildMobileBirthdayScanPorts(
+                basePorts = listOf(35_000),
+                excludedPorts = setOf(35_000),
+                maxProbes = 2_368,
+                seed = -0x61c88647 xor (trial * 31),
+            )
+            if (scan.any { it in symPorts }) hits += 1
+        }
+        assertTrue("Expected >= 180/200 birthday collisions, got $hits", hits >= 180)
+
+        // 2. Live JVM NIO Selector + non-blocking DatagramChannel end-to-end test:
+        //    Dual-port STUN responder on 127.0.0.1:34780/34781 classifies Android client as `hard_sym`,
+        //    client opens 24 non-blocking auxiliary DatagramChannels toward Campus Cone Host (`natKind = "cone"`),
+        //    Campus Host drops the first 9 ports (APDF) and replies on the 10th auxiliary port with ORBU PONG +
+        //    multi-chunk MediaFrame + KCP packet, verifying promotion & immediate bidirectional send!
+        val stunSockA = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val stunSockB = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val campusConeHost = DatagramSocket(0, InetAddress.getByName("127.0.0.1")).apply {
+            soTimeout = 3_000
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        fun encodeXorStunResponse(txBytes: ByteArray, ipOctets: IntArray, mappedPort: Int): ByteArray {
+            val out = ByteArray(32)
+            out[0] = 0x01
+            out[1] = 0x01
+            out[2] = 0x00
+            out[3] = 0x0c
+            val cookie = intArrayOf(0x21, 0x12, 0xa4, 0x42)
+            for (i in 0..3) out[4 + i] = cookie[i].toByte()
+            System.arraycopy(txBytes, 0, out, 8, 12)
+            out[20] = 0x00
+            out[21] = 0x20
+            out[22] = 0x00
+            out[23] = 0x08
+            out[24] = 0x00
+            out[25] = 0x01
+            val xPort = mappedPort xor 0x2112
+            out[26] = ((xPort ushr 8) and 0xff).toByte()
+            out[27] = (xPort and 0xff).toByte()
+            for (i in 0..3) out[28 + i] = (ipOctets[i] xor cookie[i]).toByte()
+            return out
+        }
+
+        try {
+            for ((s, mappedPort) in listOf(stunSockA to 19_200, stunSockB to 52_811)) {
+                scope.launch {
+                    val b = ByteArray(256)
+                    val p = DatagramPacket(b, b.size)
+                    while (!s.isClosed) {
+                        try {
+                            p.length = b.size
+                            s.receive(p)
+                            if (p.length >= 20 && b[0] == 0.toByte() && b[1] == 1.toByte()) {
+                                val tx = b.copyOfRange(8, 20)
+                                val resp = encodeXorStunResponse(tx, intArrayOf(223, 104, 64, 18), mappedPort)
+                                s.send(DatagramPacket(resp, resp.size, p.socketAddress))
+                            }
+                        } catch (_: Exception) {
+                            break
+                        }
+                    }
+                }
+            }
+
+            val sessionKey = Crypto.randomBytes(32)
+            val token = "android_bday_5g_token_202612"
+            val activeLatch = CountDownLatch(1)
+            val frameLatch = CountDownLatch(1)
+            val kcpLatch = CountDownLatch(1)
+            val deliveredFrame = AtomicReference<RemoteDesktopMediaFrame?>(null)
+            val physicalBindSockets = java.util.concurrent.CopyOnWriteArrayList<DatagramSocket>()
+            val client = RemoteDesktopUdpClient(
+                scope = scope,
+                onUdpActive = { activeLatch.countDown() },
+                onMediaFrame = {
+                    deliveredFrame.set(it)
+                    frameLatch.countDown()
+                },
+                onKcpPacket = { kcpLatch.countDown() },
+                enableStunDiscovery = true,
+                bindPhysicalSocket = { sock ->
+                    // Guard against NIO DatagramSocketAdaptor (`sock.channel != null`, `impl == null`) which breaks
+                    // Android `Network.bindSocket(DatagramSocket)` when Clash/Sing-box VPN TUN is active on 5G!
+                    assertNull(sock.channel)
+                    physicalBindSockets.add(sock)
+                    true
+                },
+                allowPrivateBirthdayTargetsForTesting = true,
+                stunTargetsOverrideForTesting = listOf(
+                    "127.0.0.1" to stunSockA.localPort,
+                    "127.0.0.1" to stunSockB.localPort,
+                ),
+                birthdayAuxSocketCount = 20,
+                birthdayOpenerDelayMs = 10L,
+            )
+            try {
+                val (_, natKind, _) = kotlinx.coroutines.runBlocking {
+                    client.awaitInitialCandidates(300L)
+                }
+                assertEquals("hard_sym", natKind)
+
+                client.applyOffer(
+                    RemoteDesktopUdpOffer(
+                        sessionKey = Crypto.toBase64Url(sessionKey),
+                        token = token,
+                        candidates = listOf(
+                            RemoteDesktopUdpCandidate("127.0.0.1", campusConeHost.localPort, "ipv4"),
+                        ),
+                        natKind = "cone",
+                    ),
+                )
+
+                val observedClientEndpoints = LinkedHashSet<java.net.SocketAddress>()
+                val rxBuf = ByteArray(1024)
+                val rxPkt = DatagramPacket(rxBuf, rxBuf.size)
+                val collectDeadline = System.currentTimeMillis() + 2_000L
+                while (observedClientEndpoints.size < 12 && System.currentTimeMillis() < collectDeadline) {
+                    rxPkt.length = rxBuf.size
+                    campusConeHost.receive(rxPkt)
+                    val dec = decodeOrbuPacket(sessionKey, rxPkt.data, rxPkt.length)
+                    if (dec is OrbuDecodedPacket.Control) {
+                        observedClientEndpoints.add(rxPkt.socketAddress)
+                    }
+                }
+                assertTrue(
+                    "Expected >= 12 distinct auxiliary UDP ports from hard_sym opener, got ${observedClientEndpoints.size}",
+                    observedClientEndpoints.size >= 12,
+                )
+                val auxMulticastBound = physicalBindSockets.count { it is java.net.MulticastSocket }
+                assertTrue(
+                    "Expected >= 12 auxiliary MulticastSockets bound to physical 5G network (bypassing VPN), got $auxMulticastBound",
+                    auxMulticastBound >= 12,
+                )
+
+                val winningAuxEndpoint: java.net.SocketAddress = observedClientEndpoints.toList()[10]
+
+                // Simulate mid-handshake trickle `host.p2p.candidates` (adding a LAN/UPnP candidate while keeping
+                // the outermost Campus Cone `srflx`): MUST NOT tear down already-opened auxiliary channels!
+                client.applyOffer(
+                    RemoteDesktopUdpOffer(
+                        sessionKey = Crypto.toBase64Url(sessionKey),
+                        token = token,
+                        candidates = listOf(
+                            RemoteDesktopUdpCandidate("192.168.1.103", campusConeHost.localPort, "ipv4"),
+                            RemoteDesktopUdpCandidate("127.0.0.1", campusConeHost.localPort, "ipv4"),
+                        ),
+                        natKind = "cone",
+                    ),
+                )
+
+                val pong = encodeOrbuControlPacket(
+                    ORBU_KIND_PONG,
+                    sessionKey,
+                    token.toByteArray(Charsets.UTF_8) + byteArrayOf(0, 0, 0, 0),
+                )
+                campusConeHost.send(DatagramPacket(pong, pong.size, winningAuxEndpoint))
+
+                assertTrue(activeLatch.await(3, TimeUnit.SECONDS))
+
+                assertTrue(client.sendKcpDatagram(ByteArray(32) { 0x42 }))
+                val expectedMedia = RemoteDesktopMediaFrame(
+                    codec = "jpeg",
+                    keyframe = true,
+                    width = 1280,
+                    height = 720,
+                    scalePercent = 100,
+                    seq = 105L,
+                    timestampMs = 777L,
+                    data = ByteArray(1400) { (it and 0xFF).toByte() },
+                )
+                for (dgram in encodeOrbuMediaPackets(
+                    sessionKey,
+                    frameSeq = 105L,
+                    orbdPayload = encodeRemoteDesktopMediaFrame(expectedMedia),
+                    maxChunkBytes = 900,
+                )) {
+                    campusConeHost.send(DatagramPacket(dgram, dgram.size, winningAuxEndpoint))
+                }
+                val inKcp = encodeOrbuKcpPacket(sessionKey, ByteArray(28) { 0x11 })
+                campusConeHost.send(DatagramPacket(inKcp, inKcp.size, winningAuxEndpoint))
+
+                assertTrue(frameLatch.await(3, TimeUnit.SECONDS))
+                assertTrue(kcpLatch.await(3, TimeUnit.SECONDS))
+                assertEquals(expectedMedia, deliveredFrame.get())
+
+                // 3. Single-STUN-sample 5G fallback (`natKind == "unknown"` with 1 public `srflx` sample):
+                //    Android client still opens auxiliary NIO DatagramChannels against a verified `cone` Host!
+                val campusConeHost2 = DatagramSocket(0, InetAddress.getByName("127.0.0.1")).apply {
+                    soTimeout = 3_000
+                }
+                val singleClient = RemoteDesktopUdpClient(
+                    scope = scope,
+                    onUdpActive = {},
+                    onMediaFrame = {},
+                    enableStunDiscovery = true,
+                    allowPrivateBirthdayTargetsForTesting = true,
+                    stunTargetsOverrideForTesting = listOf("127.0.0.1" to stunSockA.localPort),
+                    birthdayAuxSocketCount = 12,
+                    birthdayOpenerDelayMs = 10L,
+                )
+                try {
+                    val (_, singleNatKind, _) = kotlinx.coroutines.runBlocking {
+                        singleClient.awaitInitialCandidates(120L)
+                    }
+                    assertEquals("unknown", singleNatKind)
+                    singleClient.applyOffer(
+                        RemoteDesktopUdpOffer(
+                            sessionKey = Crypto.toBase64Url(sessionKey),
+                            token = token,
+                            candidates = listOf(
+                                RemoteDesktopUdpCandidate("127.0.0.1", campusConeHost2.localPort, "ipv4"),
+                            ),
+                            natKind = "cone",
+                        ),
+                    )
+                    val singleSeenEndpoints = LinkedHashSet<java.net.SocketAddress>()
+                    val singleDeadline = System.currentTimeMillis() + 2_000L
+                    while (singleSeenEndpoints.size < 6 && System.currentTimeMillis() < singleDeadline) {
+                        rxPkt.length = rxBuf.size
+                        campusConeHost2.receive(rxPkt)
+                        singleSeenEndpoints.add(rxPkt.socketAddress)
+                    }
+                    assertTrue(
+                        "Expected >= 6 distinct auxiliary ports on single-STUN-sample unknown 5G fallback, got ${singleSeenEndpoints.size}",
+                        singleSeenEndpoints.size >= 6,
+                    )
+                } finally {
+                    singleClient.close()
+                    campusConeHost2.close()
+                }
+            } finally {
+                client.close()
+            }
+        } finally {
+            stunSockA.close()
+            stunSockB.close()
+            campusConeHost.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun enablesControlDuringStartupCandidateGatherPreservesAcrossLifecycleAndHealsDesyncedState() {
         val sentMessages = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -1831,7 +2123,7 @@ class RemoteDesktopTest {
         )
 
         // 2. Background -> foreground stop echo guard + fresh surfaceEpoch + agent_feature_required self-healing
-        val sent = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        val sent = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
         val ready = java.util.concurrent.atomic.AtomicBoolean(true)
         val renegotiations = java.util.concurrent.atomic.AtomicInteger(0)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -2569,6 +2861,48 @@ class RemoteDesktopTest {
         } finally {
             wedgedStopped.complete(Unit)
             client.disconnect()
+        }
+    }
+
+    @Test
+    fun `China Mobile 5G 64-port PBA multi-base neighborhood and 64-residue pigeonhole lattice hit deterministically`() {
+        val schedule = buildMobileBirthdayScanPorts(
+            basePorts = listOf(2_357, 15_666, 58_156),
+            excludedPorts = setOf(2_357, 15_666, 58_156),
+            maxProbes = 2_496,
+            seed = 0x20261229,
+        )
+        assertEquals(2_496, schedule.size)
+        assertFalse(schedule.contains(4_500))
+        val earlyNeighborhood = schedule.take(680)
+        assertTrue(
+            "Block 925 (+17 blocks from 58156) must receive >=2 neighborhood probes in first 680 probes",
+            earlyNeighborhood.count { it in 59_200..59_263 } >= 2,
+        )
+        for (r in 0 until 64) {
+            val pba96 = HashSet<Int>(96)
+            var rem = 96
+            var off = r
+            while (off < 64 && rem > 0) {
+                pba96.add(123 * 64 + off)
+                off += 1
+                rem -= 1
+            }
+            off = 0
+            while (off < 64 && rem > 0) {
+                pba96.add(777 * 64 + off)
+                off += 1
+                rem -= 1
+            }
+            off = 0
+            while (off < 64 && rem > 0) {
+                pba96.add(901 * 64 + off)
+                off += 1
+                rem -= 1
+            }
+            assertEquals(96, pba96.size)
+            val hits = schedule.count { it in pba96 }
+            assertTrue("64-aligned lattice must hit >=2 PBA ports for offset r=$r (got $hits)", hits >= 2)
         }
     }
 

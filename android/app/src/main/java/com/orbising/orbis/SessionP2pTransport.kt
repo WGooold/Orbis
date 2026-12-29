@@ -847,6 +847,7 @@ internal class SessionP2pTransport(
         resolveOnPhysicalNetwork = resolveOnPhysicalNetwork,
         stallTimeoutMs = 3_600L,
         steadyKeepaliveTicks = 5,
+        trace = trace,
     )
 
     private fun monoMs(): Long = System.nanoTime() / 1_000_000L
@@ -901,8 +902,8 @@ internal class SessionP2pTransport(
             for (trickleMsg in queuedTrickle) {
                 sendRelaySignaling(trickleMsg)
             }
-            // Handshake deadline: if P2P cannot complete HS1..HS3 within 6s (e.g. dual hard_sym), quietly stay on Relay
-            kotlinx.coroutines.delay(6_000L)
+            // Handshake deadline: allow full 64-port PBA birthday scan + trans-Pacific Relay signaling + HS1..HS3
+            kotlinx.coroutines.delay(9_600L)
             val timedOut = synchronized(lock) { !closed && channel == null }
             if (timedOut) {
                 close(sendCloseNotice = true, reason = "timeout")
@@ -958,7 +959,7 @@ internal class SessionP2pTransport(
             if (closed) return
             val base = currentOffer ?: return
             val merged = rankRemoteDesktopUdpCandidates(
-                candidates + base.candidates,
+                base.candidates + candidates,
                 allowLoopback = true,
                 maxCount = 16,
             )
