@@ -624,16 +624,32 @@ struct RemoteDesktopTests {
         #expect(ctrlCEv["key"] as? String == "c")
         #expect(ctrlCEv["modifiers"] as? [String] == ["ctrl"])
 
+        // Explicit Return key ("\n") sends physical Enter, whereas multi-char blocks carrying "\n"
+        // (IME clipboard paste / trailing-newline code snippet) deliver via Host Pasteboard + Cmd+V without Enter.
+        store.remoteDesktop.sendText("\n")
+        let explicitEnterMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.input" })
+        let explicitEnterEv = try #require((explicitEnterMsg["events"] as? [[String: Any]])?.first)
+        #expect(explicitEnterEv["kind"] as? String == "key" && explicitEnterEv["key"] as? String == "Enter")
+
         let beforeMultilineCount = transport.sent.count
-        store.remoteDesktop.sendText("你好\n世界")
-        let multilineInputs = transport.sent.dropFirst(beforeMultilineCount).filter { $0["type"] as? String == "host.desktop.input" }
-        #expect(multilineInputs.count == 3)
-        let firstSeg = try #require((multilineInputs[0]["events"] as? [[String: Any]])?.first)
-        let enterSeg = try #require((multilineInputs[1]["events"] as? [[String: Any]])?.first)
-        let secondSeg = try #require((multilineInputs[2]["events"] as? [[String: Any]])?.first)
-        #expect(firstSeg["text"] as? String == "你好")
-        #expect(enterSeg["kind"] as? String == "key" && enterSeg["key"] as? String == "Enter")
-        #expect(secondSeg["text"] as? String == "世界")
+        store.remoteDesktop.sendText("你好\n世界\n")
+        let afterPasteMsgs = Array(transport.sent.dropFirst(beforeMultilineCount))
+        let pasteClipReq = try #require(afterPasteMsgs.first { $0["type"] as? String == "host.desktop.clipboard" })
+        #expect(pasteClipReq["action"] as? String == "write")
+        #expect(pasteClipReq["text"] as? String == "你好\n世界\n")
+        #expect(!afterPasteMsgs.contains { $0["type"] as? String == "host.desktop.input" })
+        let pasteReqId = try #require(pasteClipReq["requestId"] as? String)
+        await transport.emit([
+            "type": "host.desktop.clipboard.result",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": pasteReqId,
+            "sessionId": sid,
+            "ok": true,
+        ])
+        let pasteKeyMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.input" })
+        let pasteKeyEv = try #require((pasteKeyMsg["events"] as? [[String: Any]])?.first)
+        #expect(pasteKeyEv["kind"] as? String == "key" && pasteKeyEv["key"] as? String == "v")
+        #expect(pasteKeyEv["modifiers"] as? [String] == ["meta"])
 
         // Drag Lock toggle (left mouse down -> left mouse up) & auto-release on control disable
         #expect(!store.remoteDesktop.dragLocked)

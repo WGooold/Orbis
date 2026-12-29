@@ -136,8 +136,44 @@ struct StageTextComposition: Equatable, Sendable {
 
 private final class StageDirectImeUITextField: UITextField {
     var onBoundaryBackspace: (() -> Void)?
+    var onExplicitReturn: (() -> Void)?
+    var onPasteMultiline: ((String) -> Void)?
 
     override var hasText: Bool { true }
+
+    override func paste(_ sender: Any?) {
+        if let clip = UIPasteboard.general.string, !clip.isEmpty {
+            let normalized = clip
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            if normalized.contains("\n") {
+                if normalized == "\n" {
+                    onExplicitReturn?()
+                } else {
+                    onPasteMultiline?(normalized)
+                }
+                return
+            }
+        }
+        super.paste(sender)
+    }
+
+    override func insertText(_ text: String) {
+        if markedTextRange == nil {
+            let normalized = text
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            if normalized == "\n" {
+                onExplicitReturn?()
+                return
+            }
+            if normalized.count > 1, normalized.contains("\n") {
+                onPasteMultiline?(normalized)
+                return
+            }
+        }
+        super.insertText(text)
+    }
 
     override func deleteBackward() {
         if markedTextRange != nil {
@@ -257,7 +293,11 @@ struct StageDirectImeProxy: UIViewRepresentable {
             }
 
             if let delta = composition.applyExternalTextEdit(newFullText: currentText) {
-                parent.onCommitDelta(delta)
+                if delta.backspacesBefore == 0 && delta.text == "\n" {
+                    parent.onPressKey("Enter")
+                } else {
+                    parent.onCommitDelta(delta)
+                }
                 if field.text != composition.committedBuffer {
                     syncingFieldText = true
                     field.text = composition.committedBuffer
@@ -271,8 +311,8 @@ struct StageDirectImeProxy: UIViewRepresentable {
             }
         }
 
-        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-            guard textField.markedTextRange == nil else { return false }
+        func handleExplicitReturn(on textField: UITextField) {
+            guard textField.markedTextRange == nil else { return }
             let currentText = textField.text ?? ""
             if currentText != composition.committedBuffer,
                let delta = composition.applyExternalTextEdit(newFullText: currentText) {
@@ -284,6 +324,22 @@ struct StageDirectImeProxy: UIViewRepresentable {
             syncingFieldText = true
             textField.text = composition.committedBuffer
             syncingFieldText = false
+        }
+
+        func handlePasteMultiline(_ normalized: String, on textField: UITextField) {
+            if textField.markedTextRange == nil {
+                let currentText = textField.text ?? ""
+                if currentText != composition.committedBuffer,
+                   let delta = composition.applyExternalTextEdit(newFullText: currentText) {
+                    parent.onCommitDelta(delta)
+                }
+            }
+            resetBuffer(on: textField)
+            parent.onCommitDelta(StageTextCommitDelta(backspacesBefore: 0, text: normalized))
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            handleExplicitReturn(on: textField)
             return false
         }
 
@@ -332,6 +388,14 @@ struct StageDirectImeProxy: UIViewRepresentable {
             } else {
                 coordinator.parent.onBackspace()
             }
+        }
+        field.onExplicitReturn = { [weak coordinator = context.coordinator, weak field] in
+            guard let coordinator, let field else { return }
+            coordinator.handleExplicitReturn(on: field)
+        }
+        field.onPasteMultiline = { [weak coordinator = context.coordinator, weak field] normalized in
+            guard let coordinator, let field else { return }
+            coordinator.handlePasteMultiline(normalized, on: field)
         }
         return field
     }

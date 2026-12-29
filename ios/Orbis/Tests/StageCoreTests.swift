@@ -1062,6 +1062,27 @@ struct StageCoreTests {
             ])
         }
         #expect(sent.contains { ($0["type"] as? String) == "host.desktop.input" })
+
+        // Stage multiline / trailing-newline IME clipboard commit routes via Host Pasteboard + Cmd+V (zero bare Enter)
+        sent.removeAll()
+        controller.sendStageTextCommit(text: "ls -la\n")
+        #expect(sent.count == 1)
+        #expect((sent.first?["type"] as? String) == "host.desktop.clipboard")
+        #expect((sent.first?["action"] as? String) == "write")
+        #expect((sent.first?["text"] as? String) == "ls -la\n")
+        if let stagePasteReqId = sent.first?["requestId"] as? String {
+            controller.consumeClipboardResult([
+                "type": "host.desktop.clipboard.result",
+                "protocolVersion": orbisProtocolVersion,
+                "requestId": stagePasteReqId,
+                "sessionId": sid,
+                "ok": true,
+            ])
+        }
+        let cmdVMsg = sent.last { ($0["type"] as? String) == "host.desktop.input" }
+        let cmdVEv = (cmdVMsg?["events"] as? [[String: Any]])?.first
+        #expect(cmdVEv?["key"] as? String == "v")
+        #expect(cmdVEv?["modifiers"] as? [String] == ["meta"])
     }
 
     @Test("Background-running apps filter excludes OS shells, supports Pinyin query, and quitStageApp terminates optimistically")

@@ -418,13 +418,30 @@ private class StageDirectImeView(context: Context) : View(context) {
         }
     }
 
-    private fun dispatchCommittedText(raw: String): Boolean {
+    private fun dispatchCommittedText(raw: String, previousMarked: String = ""): Boolean {
         if (raw.isEmpty()) return true
         if (raw.length == 1 && onShortcutChar?.invoke(raw[0]) == true) {
             composition = StageTextComposition()
             return true
         }
         val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
+        if (previousMarked.isNotEmpty() && '\n' !in previousMarked && normalized == "$previousMarked\n") {
+            val (afterWord, delta) = composition.commitText(previousMarked)
+            val (afterEnter, _) = afterWord.commitSpecialKey(StageTextSpecialKey.ReturnKey)
+            composition = afterEnter
+            if (delta != null) {
+                onCommitDelta?.invoke(delta)
+            }
+            onSpecialKey?.invoke("Enter", emptyList())
+            return true
+        }
+        if (normalized.length > 1 && '\n' in normalized) {
+            // Multi-character atomic commit carrying '\n' (IME clipboard bar item or multi-line paste):
+            // deliver with desktop Paste semantics instead of synthesizing bare Enter keystrokes.
+            composition = StageTextComposition()
+            onCommitDelta?.invoke(StageTextCommitDelta(backspacesBefore = 0, text = normalized))
+            return true
+        }
         for (segment in stageImeSegments(normalized)) {
             when (segment) {
                 "\n" -> {
@@ -561,21 +578,31 @@ private class StageDirectImeView(context: Context) : View(context) {
                 InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         } else {
-            InputType.TYPE_CLASS_TEXT
+            InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE
         }
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN or
-            EditorInfo.IME_ACTION_SEND
+            if (secureTarget) {
+                EditorInfo.IME_ACTION_DONE
+            } else {
+                EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_ENTER_ACTION
+            }
         outAttrs.initialSelStart = 1
         outAttrs.initialSelEnd = 1
 
         editor?.close()
+        var pendingCommitPriorMarked = ""
         val connEditor = StageImeEditor(
             onMarked = { marked ->
                 composition = composition.withMarkedText(marked)
                 onMarkedChanged?.invoke(marked)
             },
-            onCommit = { text -> dispatchCommittedText(text) },
+            onCommit = { text ->
+                val priorMarked = pendingCommitPriorMarked
+                pendingCommitPriorMarked = ""
+                dispatchCommittedText(text, priorMarked)
+            },
         )
         editor = connEditor
 
@@ -618,7 +645,9 @@ private class StageDirectImeView(context: Context) : View(context) {
             }
 
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                pendingCommitPriorMarked = connEditor.marked
                 connEditor.commit(text?.toString().orEmpty())
+                pendingCommitPriorMarked = ""
                 return true
             }
 
@@ -659,6 +688,9 @@ private class StageDirectImeView(context: Context) : View(context) {
             }
 
             override fun performEditorAction(actionCode: Int): Boolean {
+                if (!secureTarget && actionCode == EditorInfo.IME_ACTION_NONE) {
+                    return false
+                }
                 connEditor.commit()
                 dispatchSpecialKey("Enter", emptyList())
                 return true

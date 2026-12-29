@@ -894,10 +894,11 @@ private class RemoteDesktopDirectImeView(context: Context) : View(context) {
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN or
-            EditorInfo.IME_ACTION_SEND
+            EditorInfo.IME_ACTION_NONE or
+            EditorInfo.IME_FLAG_NO_ENTER_ACTION
         outAttrs.initialSelStart = 1
         outAttrs.initialSelEnd = 1
         EditorInfoCompat.setContentMimeTypes(outAttrs, arrayOf("image/*"))
@@ -939,10 +940,17 @@ private class RemoteDesktopDirectImeView(context: Context) : View(context) {
             }
 
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val priorComposing = composingBuffer
                 updateComposing("")
                 val committed = text?.toString().orEmpty()
                 if (committed.isNotEmpty()) {
-                    onCommitText?.invoke(committed)
+                    val normalized = committed.replace("\r\n", "\n").replace('\r', '\n')
+                    if (priorComposing.isNotEmpty() && '\n' !in priorComposing && normalized == "$priorComposing\n") {
+                        onCommitText?.invoke(priorComposing)
+                        onSpecialKey?.invoke("Enter", emptyList())
+                    } else {
+                        onCommitText?.invoke(committed)
+                    }
                 }
                 return true
             }
@@ -963,6 +971,9 @@ private class RemoteDesktopDirectImeView(context: Context) : View(context) {
                 deleteSurroundingText(beforeLength, afterLength)
 
             override fun performEditorAction(actionCode: Int): Boolean {
+                if (actionCode == EditorInfo.IME_ACTION_NONE) {
+                    return false
+                }
                 flushComposingAsCommitted()
                 onSpecialKey?.invoke("Enter", emptyList())
                 return true

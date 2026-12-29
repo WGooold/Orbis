@@ -634,13 +634,15 @@ class RemoteDesktopTest {
     fun coalescesMouseMovesCancelsBeforeClickAndSuppressesRelayCursorEcho() {
         var fakeNowMs = 10_000L
         val sentInputs = ArrayList<JsonObject>()
+        val sentClipboard = ArrayList<JsonObject>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val controller = RemoteDesktopController(
             scope = scope,
             hostId = "host-mcc",
             sendControl = { msg ->
-                if (msg["type"]?.jsonPrimitive?.content == "host.desktop.input") {
-                    sentInputs.add(msg)
+                when (msg["type"]?.jsonPrimitive?.content) {
+                    "host.desktop.input" -> sentInputs.add(msg)
+                    "host.desktop.clipboard" -> sentClipboard.add(msg)
                 }
                 true
             },
@@ -762,11 +764,33 @@ class RemoteDesktopTest {
             assertEquals("ctrl", ctrlCEv["modifiers"]!!.jsonArray[0].jsonPrimitive.content)
             assertTrue(controller.uiState.value.stickyModifiers.isEmpty())
 
-            controller.handleDirectKeyboardText("你好\n世界")
-            assertEquals("text", sentInputs[beforeKeyCount + 1]["events"]!!.jsonArray[0].jsonObject["kind"]!!.jsonPrimitive.content)
-            assertEquals("你好", sentInputs[beforeKeyCount + 1]["events"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content)
-            assertEquals("Enter", sentInputs[beforeKeyCount + 2]["events"]!!.jsonArray[0].jsonObject["key"]!!.jsonPrimitive.content)
-            assertEquals("世界", sentInputs[beforeKeyCount + 3]["events"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content)
+            // Explicit Return ("\n") sends physical Enter, whereas multi-char payload carrying '\n'
+            // (IME clipboard paste / trailing-newline snippet) delivers via Host Pasteboard + Cmd+V without Enter.
+            controller.handleDirectKeyboardText("\n")
+            assertEquals("key", sentInputs[beforeKeyCount + 1]["events"]!!.jsonArray[0].jsonObject["kind"]!!.jsonPrimitive.content)
+            assertEquals("Enter", sentInputs[beforeKeyCount + 1]["events"]!!.jsonArray[0].jsonObject["key"]!!.jsonPrimitive.content)
+
+            val beforePasteInputCount = sentInputs.size
+            val beforeClipCount = sentClipboard.size
+            controller.handleDirectKeyboardText("你好\n世界\n")
+            assertEquals(beforePasteInputCount, sentInputs.size)
+            assertEquals(beforeClipCount + 1, sentClipboard.size)
+            val clipWriteMsg = sentClipboard.last()
+            assertEquals("write", clipWriteMsg["action"]!!.jsonPrimitive.content)
+            assertEquals("你好\n世界\n", clipWriteMsg["text"]!!.jsonPrimitive.content)
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.clipboard.result")
+                    put("protocolVersion", 19)
+                    put("requestId", clipWriteMsg["requestId"]!!.jsonPrimitive.content)
+                    put("sessionId", sid)
+                    put("ok", true)
+                },
+            )
+            assertEquals(beforePasteInputCount + 1, sentInputs.size)
+            val pasteKeyEv = sentInputs.last()["events"]!!.jsonArray[0].jsonObject
+            assertEquals("key", pasteKeyEv["kind"]!!.jsonPrimitive.content)
+            assertEquals("v", pasteKeyEv["key"]!!.jsonPrimitive.content)
         } finally {
             controller.close()
             scope.cancel()

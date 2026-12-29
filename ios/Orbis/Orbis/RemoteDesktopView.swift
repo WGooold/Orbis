@@ -5002,8 +5002,44 @@ private struct RemoteDesktopPcKeyCapView: View {
 
 private final class RemoteDesktopDirectUITextField: UITextField {
     var onEmptyBackspace: (() -> Void)?
+    var onExplicitReturn: (() -> Void)?
+    var onPasteMultiline: ((String) -> Void)?
 
     override var hasText: Bool { true }
+
+    override func paste(_ sender: Any?) {
+        if let clip = UIPasteboard.general.string, !clip.isEmpty {
+            let normalized = clip
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            if normalized.contains("\n") {
+                if normalized == "\n" {
+                    onExplicitReturn?()
+                } else {
+                    onPasteMultiline?(normalized)
+                }
+                return
+            }
+        }
+        super.paste(sender)
+    }
+
+    override func insertText(_ text: String) {
+        if markedTextRange == nil {
+            let normalized = text
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            if normalized == "\n" {
+                onExplicitReturn?()
+                return
+            }
+            if normalized.count > 1, normalized.contains("\n") {
+                onPasteMultiline?(normalized)
+                return
+            }
+        }
+        super.insertText(text)
+    }
 
     override func deleteBackward() {
         if markedTextRange == nil && (text ?? "").isEmpty {
@@ -5053,7 +5089,7 @@ private struct RemoteDesktopDirectImeProxy: UIViewRepresentable {
             }
         }
 
-        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        func handleExplicitReturn(on textField: UITextField) {
             if textField.markedTextRange == nil {
                 if let committed = textField.text, !committed.isEmpty {
                     textField.text = ""
@@ -5062,6 +5098,19 @@ private struct RemoteDesktopDirectImeProxy: UIViewRepresentable {
                 parent.onComposingChanged("")
                 parent.onPressKey("Enter")
             }
+        }
+
+        func handlePasteMultiline(_ normalized: String, on textField: UITextField) {
+            if textField.markedTextRange == nil, let committed = textField.text, !committed.isEmpty {
+                textField.text = ""
+                parent.onCommitText(committed)
+            }
+            parent.onComposingChanged("")
+            parent.onCommitText(normalized)
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            handleExplicitReturn(on: textField)
             return false
         }
 
@@ -5105,6 +5154,14 @@ private struct RemoteDesktopDirectImeProxy: UIViewRepresentable {
         field.onEmptyBackspace = {
             context.coordinator.parent.onBackspace()
         }
+        field.onExplicitReturn = { [weak coordinator = context.coordinator, weak field] in
+            guard let coordinator, let field else { return }
+            coordinator.handleExplicitReturn(on: field)
+        }
+        field.onPasteMultiline = { [weak coordinator = context.coordinator, weak field] normalized in
+            guard let coordinator, let field else { return }
+            coordinator.handlePasteMultiline(normalized, on: field)
+        }
         return field
     }
 
@@ -5112,6 +5169,14 @@ private struct RemoteDesktopDirectImeProxy: UIViewRepresentable {
         context.coordinator.parent = self
         uiView.onEmptyBackspace = {
             context.coordinator.parent.onBackspace()
+        }
+        uiView.onExplicitReturn = { [weak coordinator = context.coordinator, weak uiView] in
+            guard let coordinator, let uiView else { return }
+            coordinator.handleExplicitReturn(on: uiView)
+        }
+        uiView.onPasteMultiline = { [weak coordinator = context.coordinator, weak uiView] normalized in
+            guard let coordinator, let uiView else { return }
+            coordinator.handlePasteMultiline(normalized, on: uiView)
         }
         if isFocused && !uiView.isFirstResponder {
             DispatchQueue.main.async {

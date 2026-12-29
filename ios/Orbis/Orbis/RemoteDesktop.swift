@@ -8395,24 +8395,19 @@ final class RemoteDesktopController: ObservableObject {
             return
         }
         _ = stickyModifiers.consume()
-        let lines = normalized.components(separatedBy: "\n")
-        for (idx, segment) in lines.enumerated() {
-            if !segment.isEmpty {
-                let events = buildRemoteDesktopTextEvents(segment)
-                var offset = 0
-                while offset < events.count {
-                    let end = min(events.count, offset + 32)
-                    dispatchRealtimeControl(
-                        buildHostDesktopInputMessage(sessionId: sessionId, events: Array(events[offset..<end])),
-                        reliable: true
-                    )
-                    offset = end
-                }
-            }
-            if idx < lines.count - 1 {
-                let enterEv: RemoteDesktopInputEvent = .key(action: "press", key: "Enter")
-                dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [enterEv]), reliable: true)
-            }
+        if normalized.contains("\n") {
+            _ = writeHostClipboardAndPaste(normalized)
+            return
+        }
+        let events = buildRemoteDesktopTextEvents(normalized)
+        var offset = 0
+        while offset < events.count {
+            let end = min(events.count, offset + 32)
+            dispatchRealtimeControl(
+                buildHostDesktopInputMessage(sessionId: sessionId, events: Array(events[offset..<end])),
+                reliable: true
+            )
+            offset = end
         }
     }
 
@@ -10160,6 +10155,28 @@ final class RemoteDesktopController: ObservableObject {
         guard controlEnabled, let sessionId = activeSessionId else { return }
         let safeBackspaces = min(4096, max(0, backspacesBefore))
         guard !text.isEmpty || safeBackspaces > 0 else { return }
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        if normalized.count > 1, normalized.contains("\n") {
+            _ = stickyModifiers.consume()
+            if safeBackspaces > 0 {
+                if supportsDesktopStage {
+                    let bsReqId = "host-desktop:stage:text:" + UUID().uuidString
+                    let bsPayload = buildHostDesktopStageTextCommitMessage(
+                        requestId: bsReqId,
+                        sessionId: sessionId,
+                        text: "",
+                        backspacesBefore: safeBackspaces
+                    )
+                    dispatchRealtimeControl(bsPayload, reliable: true)
+                } else {
+                    sendRepeatedKeyPress("Backspace", count: safeBackspaces)
+                }
+            }
+            _ = writeHostClipboardAndPaste(normalized)
+            return
+        }
         if supportsDesktopStage {
             _ = stickyModifiers.consume()
             let reqId = "host-desktop:stage:text:" + UUID().uuidString

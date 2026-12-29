@@ -7265,6 +7265,32 @@ internal class RemoteDesktopController(
         if (!cur.controlEnabled || !isReady()) return
         val safeBackspaces = backspacesBefore.coerceIn(0, 4096)
         if (text.isEmpty() && safeBackspaces <= 0) return
+        val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+        if (normalized.length > 1 && '\n' in normalized) {
+            if (cur.stickyModifiers.isNotEmpty()) {
+                clearStickyModifiers()
+            }
+            if (safeBackspaces > 0) {
+                if (cur.isStageModeActive) {
+                    val reqId = connectionRequestId()
+                    trackedRequestIds.add(reqId)
+                    dispatchRealtimeControl(
+                        payload = buildHostDesktopStageTextCommitPayload(
+                            sessionId = sid,
+                            text = "",
+                            backspacesBefore = safeBackspaces,
+                            requestId = reqId,
+                        ),
+                        reliable = true,
+                        coalescableKey = null,
+                    )
+                } else {
+                    sendRepeatedKeyPress("Backspace", safeBackspaces)
+                }
+            }
+            writeRemoteClipboardAndPaste(normalized) {}
+            return
+        }
         if (cur.isStageModeActive) {
             if (cur.stickyModifiers.isNotEmpty()) {
                 clearStickyModifiers()
@@ -9044,8 +9070,10 @@ internal class RemoteDesktopController(
 
     /**
      * Streams committed IME / soft-keyboard text directly into the remote screen without any
-     * staging input box: respects latched sticky/locked modifiers (Ctrl/Alt/Meta/Shift + single ASCII key)
-     * and converts embedded newlines into live Enter key presses.
+     * staging input box: respects latched sticky/locked modifiers (Ctrl/Alt/Meta/Shift + single ASCII key),
+     * maps an explicit Return key (`"\n"`) to a live `Enter` key press, and delivers multi-character
+     * payloads containing `'\n'` (such as IME clipboard pastes) via native Paste (`Cmd+V` / `Ctrl+V`)
+     * so trailing or internal newlines never fire accidental form/chat/terminal `Enter` submissions.
      */
     fun handleDirectKeyboardText(text: String) {
         if (text.isEmpty()) return
@@ -9064,20 +9092,18 @@ internal class RemoteDesktopController(
         }
 
         val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+        if (normalized == "\n") {
+            sendKeyPress("Enter", consumeSticky = true)
+            return
+        }
         if ('\n' !in normalized) {
             sendUnicodeText(normalized)
             return
         }
-
-        val parts = normalized.split('\n')
-        for (i in parts.indices) {
-            if (parts[i].isNotEmpty()) {
-                sendUnicodeText(parts[i])
-            }
-            if (i < parts.lastIndex) {
-                sendKeyPress("Enter", consumeSticky = true)
-            }
+        if (current.stickyModifiers.isNotEmpty()) {
+            clearStickyModifiers()
         }
+        writeRemoteClipboardAndPaste(normalized) {}
     }
 
     fun readRemoteClipboard(onResult: (Result<String>) -> Unit) {

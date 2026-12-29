@@ -1474,6 +1474,27 @@ class StageCoreTest {
                     sent.any { it["type"]?.jsonPrimitive?.content == "host.desktop.input" }
                 },
             )
+
+            // commitStageText with multi-char '\n' payload (IME clipboard paste) routes via clipboard write + Cmd+V
+            sent.clear()
+            controller.commitStageText("ls -la\n", backspacesBefore = 0)
+            assertEquals(1, sent.size)
+            assertEquals("host.desktop.clipboard", sent[0]["type"]?.jsonPrimitive?.content)
+            assertEquals("write", sent[0]["action"]?.jsonPrimitive?.content)
+            assertEquals("ls -la\n", sent[0]["text"]?.jsonPrimitive?.content)
+            val stagePasteReqId = sent[0]["requestId"]!!.jsonPrimitive.content
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", JsonPrimitive("host.desktop.clipboard.result"))
+                    put("requestId", JsonPrimitive(stagePasteReqId))
+                    put("sessionId", JsonPrimitive(sid))
+                    put("ok", JsonPrimitive(true))
+                },
+            )
+            assertEquals("host.desktop.input", sent.last()["type"]?.jsonPrimitive?.content)
+            val stagePasteEvents = sent.last()["events"] as kotlinx.serialization.json.JsonArray
+            val stagePasteEv = stagePasteEvents[0] as JsonObject
+            assertEquals("v", stagePasteEv["key"]?.jsonPrimitive?.content)
         } finally {
             controller.close()
             scope.cancel()
