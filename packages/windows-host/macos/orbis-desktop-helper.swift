@@ -1040,24 +1040,27 @@ private func isFocusedElementSecurePasswordField(targetPid: pid_t? = nil) -> Boo
     if let pid = targetPid, pid > 0 {
         let appAx = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appAx, 0.04)
-        var appFocusedRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appAx, kAXFocusedUIElementAttribute as CFString, &appFocusedRef) == .success,
-           let focusedObj = appFocusedRef {
-            let elem = focusedObj as! AXUIElement
-            if isAxElementSecure(elem) {
-                return true
-            }
+        if let elem = stageUnwrapFocusedLeafElement(from: appAx),
+           isAxElementOrAncestorSecure(elem).secure {
+            return true
         }
         return false
     }
     let sysWide = AXUIElementCreateSystemWide()
+    var focusedAppRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(sysWide, kAXFocusedApplicationAttribute as CFString, &focusedAppRef) == .success,
+       let appObj = focusedAppRef,
+       let elem = stageUnwrapFocusedLeafElement(from: appObj as! AXUIElement),
+       isAxElementOrAncestorSecure(elem).secure {
+        return true
+    }
     var focusedRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
           let focusedObj = focusedRef else {
         return false
     }
     let elem = focusedObj as! AXUIElement
-    return isAxElementSecure(elem)
+    return isAxElementOrAncestorSecure(elem).secure
 }
 
 /// Scans the focused element and frontmost window on `display` (bounded budget) for visible `AXSecureTextField` rects
@@ -1071,8 +1074,8 @@ private func collectVisibleSecureFieldRects(for display: DisplayInfo) -> [CGRect
     var focusedRef: CFTypeRef?
     if AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
        let focusedObj = focusedRef {
-        let elem = focusedObj as! AXUIElement
-        if isAxElementSecure(elem), let r = axCopyBounds(elem), r.width > 1, r.height > 1, r.intersects(dispRect) {
+        let sec = isAxElementOrAncestorSecure(focusedObj as! AXUIElement)
+        if sec.secure, let r = axCopyBounds(sec.element), r.width > 1, r.height > 1, r.intersects(dispRect) {
             found.append(r)
         }
     }
@@ -4744,6 +4747,7 @@ private final class HelperServer: @unchecked Sendable {
         StageVirtualCamera.shared.teardown()
         stream.stop()
         StageWindowManager.shared.exitStage(stream: stream, observer: stageObserver)
+        StageAxSessionManager.shared.releaseAll()
     }
 
     /// Four-lane fast dispatcher invoked directly on `stdinQueue` (non-blocking):
@@ -4811,6 +4815,7 @@ private final class HelperServer: @unchecked Sendable {
             return true
         case "stage.text.commit":
             guard !id.isEmpty else { return true }
+            stageObserver.cancelPendingTapTextFocusCheck()
             inputQueue.async { [weak self] in
                 guard let self else { return }
                 self.flushPendingMoveOnInputQueue()
@@ -5265,7 +5270,12 @@ private final class HelperServer: @unchecked Sendable {
     }
 
     private func scheduleStagePostTapFocusIfCleanLeftClick(_ events: [[String: Any]]) {
-        guard let tapEv = events.last(where: { ev in
+        guard let target = StageRuntime.shared.currentTarget(),
+              target.mode == "stage",
+              target.displayID != nil else {
+            return
+        }
+        if let tapEv = events.last(where: { ev in
             guard (ev["kind"] as? String) == "mouse" else { return false }
             let isBg = (ev["background"] as? Bool) ?? false
             if isBg { return false }
@@ -5273,14 +5283,24 @@ private final class HelperServer: @unchecked Sendable {
             guard act == "click" || act == "double_click" else { return false }
             let btn = ((ev["button"] as? String) ?? "left").lowercased()
             return btn == "left"
-        }),
-              let target = StageRuntime.shared.currentTarget(),
-              target.mode == "stage",
-              target.displayID != nil else {
+        }) {
+            let pt = StageInput.shared.resolveStageMousePoint(tapEv, target: target)
+            stageObserver.schedulePostTapTextFocusCheck(clickGlobalPoint: pt)
             return
         }
-        let pt = StageInput.shared.resolveStageMousePoint(tapEv, target: target)
-        stageObserver.schedulePostTapTextFocusCheck(clickGlobalPoint: pt)
+
+        let cancelsPendingTap = events.contains { ev in
+            let kind = (ev["kind"] as? String) ?? ""
+            if kind == "key" || kind == "text" { return true }
+            if kind == "mouse" {
+                let act = ((ev["action"] as? String) ?? "").lowercased()
+                return act == "scroll" || act == "wheel" || act == "drag" || act == "click" || act == "double_click"
+            }
+            return false
+        }
+        if cancelsPendingTap {
+            stageObserver.cancelPendingTapTextFocusCheck()
+        }
     }
 
     private func handleInput(id: String, params: [String: Any]) {
@@ -5973,6 +5993,9 @@ enum OrbisDesktopHelperMain {
             exit(1)
         }
         _ = Darwin.dup2(STDERR_FILENO, STDOUT_FILENO)
+
+        // Restore any `AXManualAccessibility` / `AXEnhancedUserInterface` flags left behind by a prior crashed run.
+        StageAxSessionManager.shared.restoreAfterCrash()
 
         // Pre-warm VideoToolbox trust/CMIO anchors and ShareableContentCache asynchronously on boot so the
         // first stream.start never blocks 750-1100ms on cold SecTrustCopyAppleTrustAnchors / SCShareableContent IPC.

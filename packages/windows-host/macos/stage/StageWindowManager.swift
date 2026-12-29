@@ -1705,7 +1705,8 @@ final class StageWindowManager: @unchecked Sendable {
         let postActivateFrame = axCopyBounds(win) ?? identity.frame() ?? initialFrame
         let alreadyOnVirtual = stageIsWindowOnVirtualDisplay(postActivateFrame, area: area)
         let isPortrait = viewport.height > viewport.width * 1.15
-        let initialSplitState: StageSplitColumnsState = (isPortrait && isResizable && !prefersWide)
+        let isNarrowPortrait = isPortrait && viewport.width < 640.0
+        let initialSplitState: StageSplitColumnsState = (isNarrowPortrait && isResizable && !prefersWide)
             ? stageWindowSplitColumnsState(win, windowFrame: postActivateFrame)
             : .collapsed
         let hasInitialExpandedSplit = (initialSplitState == .expanded)
@@ -1724,8 +1725,11 @@ final class StageWindowManager: @unchecked Sendable {
             )
         } else if hasInitialExpandedSplit,
                   stageValidFrame(postActivateFrame),
-                  postActivateFrame.width > trialViewportRect.width + 16.0 {
-            let splitTargetW = min(postActivateFrame.width, max(viewport.width * 1.54, 600.0))
+                  let splitTargetW = stageInitialExpandedSplitSeedWidth(
+                      viewport: viewport,
+                      postActivateWidth: postActivateFrame.width,
+                      trialWidth: trialViewportRect.width
+                  ) {
             let splitSeed = CGSize(width: splitTargetW, height: viewport.height)
             desiredRect = stageFitPortraitWideAwareFrame(
                 viewport: viewport,
@@ -4382,6 +4386,37 @@ func runSelfTestStage() -> Int32 {
         )
         return 20
     }
+    let duoOuterFit = stageFitFrame(viewport: CGSize(width: 466, height: 678), in: area.usable)
+    let duoInnerOpenFit = stageFitFrame(viewport: CGSize(width: 951, height: 669), in: area.usable)
+    let duoTabletopUpperFit = stageFitFrame(viewport: CGSize(width: 945, height: 318), in: area.usable)
+    let ipadPro11PortFit = stageFitFrame(viewport: CGSize(width: 834, height: 1194), in: area.usable)
+    guard duoOuterFit.size == CGSize(width: 466, height: 678),
+          duoInnerOpenFit.size == CGSize(width: 951, height: 669),
+          duoTabletopUpperFit.size == CGSize(width: 945, height: 318),
+          ipadPro11PortFit.size == CGSize(width: 834, height: 1194),
+          stageInitialExpandedSplitSeedWidth(
+              viewport: CGSize(width: 393, height: 852),
+              postActivateWidth: 920,
+              trialWidth: 393
+          ) != nil,
+          stageInitialExpandedSplitSeedWidth(
+              viewport: CGSize(width: 466, height: 678),
+              postActivateWidth: 920,
+              trialWidth: 466
+          ) != nil,
+          stageInitialExpandedSplitSeedWidth(
+              viewport: CGSize(width: 669, height: 951),
+              postActivateWidth: 1100,
+              trialWidth: 669
+          ) == nil,
+          stageInitialExpandedSplitSeedWidth(
+              viewport: CGSize(width: 834, height: 1194),
+              postActivateWidth: 1200,
+              trialWidth: 834
+          ) == nil else {
+        fputs("multi-device foldable & tablet Stage viewport fit failed\n", stderr)
+        return 20
+    }
 
     // 14. Multi-column AXSplitGroup classifier (macOS Tahoe Liquid Glass NavigationSplitView + AppKit NSSplitView)
     let splitRect = CGRect(x: 3012, y: 944, width: 605, height: 703)
@@ -4497,6 +4532,56 @@ func runSelfTestStage() -> Int32 {
           expandedLocalCrop == CGRect(x: 1937, y: 30, width: 623, height: 1084) else {
         fputs("SBC-01 cascading submenu overhang union failed: \(String(describing: cascadingUnion))\n", stderr)
         return 25
+    }
+
+    // 16. Capability-probed dormant lazy AX viewport classifier, ledger codec & bogus caret filter:
+    let ownProcId = StageProcessIdentity.of(getpid())
+    let sampleEntry = StageAxSessionManager.ActiveEntry(
+        identity: StageProcessIdentity(pid: 47282, startSec: 1_735_400_000, startUsec: 123_456),
+        mode: .enhancedUI,
+        activatedAtMs: 1_000,
+        warmupReadyAtMs: 3_220
+    )
+    let encodedLedger = StageAxSessionManager.encodeLedgerRows([sampleEntry])
+    let decodedLedger = encodedLedger.map(StageAxSessionManager.decodeLedgerRows) ?? []
+    let envRect = CGRect(x: 4064, y: 901, width: 330, height: 26)
+    let validMarkerCaret = CGRect(x: 4066, y: 901, width: 2, height: 26)
+    let bogusBlinkZeroCaret = CGRect(x: 0, y: 1080, width: 0, height: 0)
+    let bogusOffMonitorCaret = CGRect(x: 0, y: 1080, width: 2, height: 18)
+    guard ownProcId != nil,
+          ownProcId == StageProcessIdentity.of(getpid()),
+          decodedLedger.count == 1,
+          decodedLedger[0].identity == sampleEntry.identity,
+          decodedLedger[0].mode == .enhancedUI,
+          stageIsDormantLazyViewportCandidate(
+              role: "AXScrollArea",
+              bounds: CGRect(x: 3980, y: 117, width: 500, height: 850),
+              childCount: 0,
+              hasLargeInteriorChild: false
+          ) == true,
+          stageIsDormantLazyViewportCandidate(
+              role: "AXWindow",
+              bounds: CGRect(x: 3980, y: 30, width: 500, height: 937),
+              childCount: 3,
+              hasLargeInteriorChild: false
+          ) == true,
+          stageIsDormantLazyViewportCandidate(
+              role: "AXGroup",
+              bounds: CGRect(x: 0, y: 0, width: 4480, height: 2560),
+              childCount: 118,
+              hasLargeInteriorChild: true
+          ) == false,
+          stageIsDormantLazyViewportCandidate(
+              role: "AXButton",
+              bounds: CGRect(x: 3986, y: 76, width: 34, height: 34),
+              childCount: 0,
+              hasLargeInteriorChild: false
+          ) == false,
+          stageIsPlausibleCaretRect(validMarkerCaret, within: envRect) == true,
+          stageIsPlausibleCaretRect(bogusBlinkZeroCaret, within: envRect) == false,
+          stageIsPlausibleCaretRect(bogusOffMonitorCaret, within: envRect) == false else {
+        fputs("capability-probed AX session & caret plausibility self-test failed\n", stderr)
+        return 26
     }
 
     print(#"{"ok":true,"platform":"darwin","test":"stage-core","portrait":[720,1600],"wide1000":[1000,2222],"landscape":[1600,720]}"#)

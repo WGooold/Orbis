@@ -1,7 +1,481 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import Foundation
+
+// MARK: - Capability-Probed Scoped AX Tree Session Manager (Zero Bundle-ID Whitelists)
+
+struct StageProcessIdentity: Equatable, Sendable {
+    let pid: pid_t
+    let startSec: Int
+    let startUsec: Int
+
+    static func of(_ pid: pid_t) -> StageProcessIdentity? {
+        guard pid > 0 else { return nil }
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0,
+              size >= MemoryLayout<kinfo_proc>.stride,
+              info.kp_proc.p_pid == pid else {
+            return nil
+        }
+        return StageProcessIdentity(
+            pid: pid,
+            startSec: Int(info.kp_proc.p_un.__p_starttime.tv_sec),
+            startUsec: Int(info.kp_proc.p_un.__p_starttime.tv_usec)
+        )
+    }
+}
+
+enum StageAxActivationMode: Int, Sendable {
+    case manual = 1
+    case enhancedUI = 2
+
+    var attributeName: CFString {
+        switch self {
+        case .manual:
+            return "AXManualAccessibility" as CFString
+        case .enhancedUI:
+            return "AXEnhancedUserInterface" as CFString
+        }
+    }
+
+    var warmupDurationMs: UInt64 {
+        switch self {
+        case .manual:
+            return 160
+        case .enhancedUI:
+            // Chromium schedules `enableScreenReaderCompleteMode` after a 2.0s anti-window-manager guard.
+            return 2_220
+        }
+    }
+}
+
+func stageAxIsAttributeSettable(_ element: AXUIElement, _ attribute: CFString) -> Bool {
+    var settable: DarwinBoolean = false
+    let err = AXUIElementIsAttributeSettable(element, attribute, &settable)
+    return err == .success && settable.boolValue
+}
+
+func stageAxChildCount(_ element: AXUIElement) -> Int {
+    var count: CFIndex = 0
+    let err = AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count)
+    if err == .success && count >= 0 {
+        return Int(count)
+    }
+    return axCopyChildren(element).count
+}
+
+/// Pure structural classifier for a dormant multi-process/cross-platform viewport container
+/// (e.g. Chromium `RenderWidgetHostViewCocoa` `AXScrollArea` with 0 children, or Gecko `AXWindow`
+/// exposing only tiny titlebar traffic-light buttons before lazy AX activation).
+func stageIsDormantLazyViewportCandidate(
+    role: String,
+    bounds: CGRect,
+    childCount: Int,
+    hasLargeInteriorChild: Bool
+) -> Bool {
+    guard bounds.width.isFinite,
+          bounds.height.isFinite,
+          bounds.width >= 120.0,
+          bounds.height >= 120.0 else {
+        return false
+    }
+    switch role {
+    case "AXScrollArea", "AXWebArea", "AXUnknown", "AXGroup":
+        return childCount == 0
+    case "AXWindow":
+        return bounds.width >= 200.0 && bounds.height >= 200.0 && childCount <= 6 && !hasLargeInteriorChild
+    default:
+        return false
+    }
+}
+
+func stageIsPlausibleCaretRect(_ caret: CGRect, within container: CGRect?) -> Bool {
+    guard caret.origin.x.isFinite,
+          caret.origin.y.isFinite,
+          caret.width.isFinite,
+          caret.height.isFinite,
+          (caret.width > 0 || caret.height > 0) else {
+        return false
+    }
+    // Reject bogus unimplemented `CFRange` bounds (such as Blink's `(0, screenHeight, 0, 0)` on `contenteditable`).
+    if let env = container,
+       env.origin.x.isFinite,
+       env.origin.y.isFinite,
+       env.width.isFinite,
+       env.height.isFinite,
+       env.width > 16.0,
+       env.height > 16.0 {
+        return env.insetBy(dx: -180.0, dy: -180.0).intersects(caret)
+    }
+    return true
+}
+
+func isAxElementOrAncestorSecure(_ elem: AXUIElement, maxHops: Int = 3) -> (secure: Bool, element: AXUIElement) {
+    var cur = elem
+    for hop in 0...max(0, maxHops) {
+        AXUIElementSetMessagingTimeout(cur, 0.03)
+        if isAxElementSecure(cur) {
+            return (true, cur)
+        }
+        if hop == maxHops { break }
+        guard let parent = stageAXElement(cur, kAXParentAttribute as String),
+              !CFEqual(parent, cur) else {
+            break
+        }
+        let parentRole = stageAXRole(parent)
+        if parentRole == "AXWebArea" || parentRole == "AXWindow" || parentRole == "AXApplication" {
+            break
+        }
+        cur = parent
+    }
+    return (false, elem)
+}
+
+func stageIsWebDomAxElement(_ elem: AXUIElement) -> Bool {
+    var domRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(elem, "AXDOMIdentifier" as CFString, &domRef) == .success {
+        return true
+    }
+    if stageAXElement(elem, "AXEditableAncestor") != nil ||
+       stageAXElement(elem, "AXHighestEditableAncestor") != nil {
+        return true
+    }
+    var cur = elem
+    for _ in 0..<6 {
+        let role = stageAXRole(cur)
+        if role == "AXWebArea" {
+            return true
+        }
+        if role == "AXWindow" || role == "AXApplication" {
+            return false
+        }
+        guard let parent = stageAXElement(cur, kAXParentAttribute as String),
+              !CFEqual(parent, cur) else {
+            break
+        }
+        AXUIElementSetMessagingTimeout(parent, 0.03)
+        cur = parent
+    }
+    return false
+}
+
+/// Unwraps container-level focus (`AXWebArea` / nested `<iframe>` `AXWebArea`s) to the active leaf element
+/// via inner `kAXFocusedUIElementAttribute` or the start of `AXSelectedTextMarkerRange`.
+func stageUnwrapFocusedLeafElement(
+    from appAx: AXUIElement,
+    windowFallback: AXUIElement? = nil
+) -> AXUIElement? {
+    var rootFocused = stageAXElement(appAx, kAXFocusedUIElementAttribute as String)
+    if rootFocused == nil, let win = windowFallback {
+        rootFocused = stageAXElement(win, kAXFocusedUIElementAttribute as String)
+    }
+    guard let top = rootFocused else { return nil }
+    AXUIElementSetMessagingTimeout(top, 0.04)
+    guard stageAXRole(top) == "AXWebArea" else { return top }
+
+    var area = top
+    for _ in 0..<4 {
+        if let inner = stageAXElement(area, kAXFocusedUIElementAttribute as String),
+           !CFEqual(inner, area) {
+            AXUIElementSetMessagingTimeout(inner, 0.04)
+            if stageAXRole(inner) != "AXWebArea" {
+                return inner
+            }
+            area = inner
+            continue
+        }
+        var markerRangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(area, "AXSelectedTextMarkerRange" as CFString, &markerRangeRef) == .success,
+           let mr = markerRangeRef,
+           CFGetTypeID(mr) == AXTextMarkerRangeGetTypeID() {
+            let startMarker = AXTextMarkerRangeCopyStartMarker(mr as! AXTextMarkerRange)
+            var caretElemRef: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                area,
+                "AXUIElementForTextMarker" as CFString,
+                startMarker,
+                &caretElemRef
+            ) == .success,
+               let ce = caretElemRef,
+               CFGetTypeID(ce) == AXUIElementGetTypeID() {
+                let caretElem = ce as! AXUIElement
+                if !CFEqual(caretElem, area) {
+                    AXUIElementSetMessagingTimeout(caretElem, 0.04)
+                    if stageAXRole(caretElem) != "AXWebArea" {
+                        return caretElem
+                    }
+                    area = caretElem
+                    continue
+                }
+            }
+        }
+        break
+    }
+    return area
+}
+
+final class StageAxSessionManager: @unchecked Sendable {
+    static let shared = StageAxSessionManager()
+
+    struct ActiveEntry: Sendable {
+        let identity: StageProcessIdentity
+        let mode: StageAxActivationMode
+        let activatedAtMs: UInt64
+        let warmupReadyAtMs: UInt64
+    }
+
+    private let lock = NSLock()
+    private var activeByPid: [pid_t: ActiveEntry] = [:]
+    private let ledgerUrl: URL = {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return home.appendingPathComponent(".orbis/tmp/stage-ax-sessions.json")
+    }()
+
+    static func encodeLedgerRows(_ entries: [ActiveEntry]) -> Data? {
+        let rows: [[Int]] = entries.map { e in
+            [Int(e.identity.pid), e.identity.startSec, e.identity.startUsec, e.mode.rawValue]
+        }
+        return try? JSONEncoder().encode(rows)
+    }
+
+    static func decodeLedgerRows(_ data: Data) -> [(identity: StageProcessIdentity, mode: StageAxActivationMode)] {
+        guard let rows = try? JSONDecoder().decode([[Int]].self, from: data) else { return [] }
+        return rows.compactMap { r in
+            guard r.count == 4,
+                  let mode = StageAxActivationMode(rawValue: r[3]) else {
+                return nil
+            }
+            let id = StageProcessIdentity(
+                pid: pid_t(truncatingIfNeeded: r[0]),
+                startSec: r[1],
+                startUsec: r[2]
+            )
+            return (id, mode)
+        }
+    }
+
+    private func persistLedgerLocked() {
+        let snapshot = Array(activeByPid.values)
+        let url = ledgerUrl
+        if snapshot.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        guard let data = Self.encodeLedgerRows(snapshot) else { return }
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    func restoreAfterCrash() {
+        lock.lock()
+        let url = ledgerUrl
+        guard let data = try? Data(contentsOf: url) else {
+            lock.unlock()
+            return
+        }
+        let decoded = Self.decodeLedgerRows(data)
+        try? FileManager.default.removeItem(at: url)
+        lock.unlock()
+
+        for item in decoded {
+            guard StageProcessIdentity.of(item.identity.pid) == item.identity else { continue }
+            let app = AXUIElementCreateApplication(item.identity.pid)
+            AXUIElementSetMessagingTimeout(app, 0.06)
+            _ = AXUIElementSetAttributeValue(app, item.mode.attributeName, kCFBooleanFalse)
+        }
+    }
+
+    func retainOnly(pid: pid_t?) {
+        lock.lock()
+        var toRelease: [ActiveEntry] = []
+        for (trackedPid, entry) in activeByPid {
+            let keep = (pid != nil && trackedPid == pid && StageProcessIdentity.of(trackedPid) == entry.identity)
+            if !keep {
+                toRelease.append(entry)
+                activeByPid.removeValue(forKey: trackedPid)
+            }
+        }
+        if !toRelease.isEmpty {
+            persistLedgerLocked()
+        }
+        lock.unlock()
+
+        for entry in toRelease {
+            guard StageProcessIdentity.of(entry.identity.pid) == entry.identity else { continue }
+            let app = AXUIElementCreateApplication(entry.identity.pid)
+            AXUIElementSetMessagingTimeout(app, 0.06)
+            _ = AXUIElementSetAttributeValue(app, entry.mode.attributeName, kCFBooleanFalse)
+        }
+    }
+
+    func releaseAll() {
+        retainOnly(pid: nil)
+    }
+
+    func warmupReadyAtMs(for pid: pid_t) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = activeByPid[pid],
+              StageProcessIdentity.of(pid) == entry.identity else {
+            return 0
+        }
+        return entry.warmupReadyAtMs
+    }
+
+    private func inspectHitForDormantViewport(appAx: AXUIElement, point: CGPoint) -> Bool {
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(appAx, Float(point.x), Float(point.y), &hitRef) == .success,
+              let hit = hitRef else {
+            return false
+        }
+        AXUIElementSetMessagingTimeout(hit, 0.03)
+        let role = stageAXRole(hit)
+        guard let bounds = axCopyBounds(hit) else { return false }
+        let count = stageAxChildCount(hit)
+        var hasLargeChild = false
+        if role == "AXWindow" && count > 0 && count <= 6 {
+            for child in axCopyChildren(hit).prefix(6) {
+                AXUIElementSetMessagingTimeout(child, 0.02)
+                if let cb = axCopyBounds(child), cb.width >= 80.0 && cb.height >= 80.0 {
+                    hasLargeChild = true
+                    break
+                }
+            }
+        }
+        return stageIsDormantLazyViewportCandidate(
+            role: role,
+            bounds: bounds,
+            childCount: count,
+            hasLargeInteriorChild: hasLargeChild
+        )
+    }
+
+    private func windowHasDormantLazyAxSubtree(
+        appAx: AXUIElement,
+        pid: pid_t,
+        windowId: CGWindowID?,
+        probePoint: CGPoint?
+    ) -> Bool {
+        if let pt = probePoint, inspectHitForDormantViewport(appAx: appAx, point: pt) {
+            return true
+        }
+        var winFrame: CGRect? = nil
+        if let wid = windowId, wid != kCGNullWindowID {
+            let identity = StageWindowIdentity(id: wid, pid: pid)
+            winFrame = identity.resolve().flatMap(axCopyBounds) ?? identity.frame()
+        }
+        if winFrame == nil, let fw = stageAXElement(appAx, kAXFocusedWindowAttribute as String) {
+            winFrame = axCopyBounds(fw)
+        }
+        guard let frame = winFrame, frame.width >= 160.0, frame.height >= 160.0 else {
+            return false
+        }
+        let sampleYs: [CGFloat] = [
+            frame.minY + frame.height * 0.48,
+            frame.minY + frame.height * 0.66,
+            frame.minY + frame.height * 0.82,
+        ]
+        let midX = frame.midX
+        for sy in sampleYs {
+            if inspectHitForDormantViewport(appAx: appAx, point: CGPoint(x: midX, y: sy)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Negotiates on-demand accessibility tree activation for `pid` without app/bundle-ID whitelists.
+    /// Returns `(newlyActivated, warmupReadyAtMs)`.
+    @discardableResult
+    func ensureSessionForTarget(
+        pid: pid_t,
+        windowId: CGWindowID?,
+        probePoint: CGPoint? = nil
+    ) -> (newlyActivated: Bool, warmupReadyAtMs: UInt64) {
+        guard AXIsProcessTrusted(),
+              pid > 0,
+              pid != getpid(),
+              let identity = StageProcessIdentity.of(pid) else {
+            return (false, 0)
+        }
+
+        lock.lock()
+        if let existing = activeByPid[pid] {
+            if existing.identity == identity {
+                let ready = existing.warmupReadyAtMs
+                lock.unlock()
+                return (false, ready)
+            }
+            activeByPid.removeValue(forKey: pid)
+            persistLedgerLocked()
+        }
+        lock.unlock()
+
+        let appAx = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appAx, 0.06)
+
+        // Tier 1: `AXManualAccessibility` (Electron-family engines: lightweight, zero AppKit window side effects).
+        let manualAttr = StageAxActivationMode.manual.attributeName
+        if stageAxIsAttributeSettable(appAx, manualAttr) {
+            if axCopyBool(appAx, "AXManualAccessibility") == true {
+                return (false, 0)
+            }
+            if AXUIElementSetAttributeValue(appAx, manualAttr, kCFBooleanTrue) == .success {
+                let now = monotonicMillis()
+                let entry = ActiveEntry(
+                    identity: identity,
+                    mode: .manual,
+                    activatedAtMs: now,
+                    warmupReadyAtMs: now + StageAxActivationMode.manual.warmupDurationMs
+                )
+                lock.lock()
+                activeByPid[pid] = entry
+                persistLedgerLocked()
+                lock.unlock()
+                return (true, entry.warmupReadyAtMs)
+            }
+            return (false, 0)
+        }
+
+        // Tier 2: `AXEnhancedUserInterface` — enabled ONLY when structural probing confirms an unpopulated
+        // lazy viewport container (so native AppKit apps with populated AX trees are never touched).
+        let enhancedAttr = StageAxActivationMode.enhancedUI.attributeName
+        guard stageAxIsAttributeSettable(appAx, enhancedAttr),
+              axCopyBool(appAx, "AXEnhancedUserInterface") != true,
+              windowHasDormantLazyAxSubtree(
+                  appAx: appAx,
+                  pid: pid,
+                  windowId: windowId,
+                  probePoint: probePoint
+              ) else {
+            return (false, 0)
+        }
+
+        let setErr = AXUIElementSetAttributeValue(appAx, enhancedAttr, kCFBooleanTrue)
+        // `BrowserCrApplication` increments `_AXEnhancedUserInterfaceRequests` and schedules complete-mode
+        // before `[super accessibilitySetValue:forAttribute:]` on `NSApplication` returns `.notImplemented` (-25208).
+        guard setErr == .success || setErr == .notImplemented else {
+            return (false, 0)
+        }
+        let now = monotonicMillis()
+        let entry = ActiveEntry(
+            identity: identity,
+            mode: .enhancedUI,
+            activatedAtMs: now,
+            warmupReadyAtMs: now + StageAxActivationMode.enhancedUI.warmupDurationMs
+        )
+        lock.lock()
+        activeByPid[pid] = entry
+        persistLedgerLocked()
+        lock.unlock()
+        return (true, entry.warmupReadyAtMs)
+    }
+}
 
 // MARK: - Event-Driven Stage Observer (NSWorkspace + AXObserver, Zero Polling)
 
@@ -60,10 +534,23 @@ final class StageObserver: @unchecked Sendable {
     private var cachedPtyCheckAtMs: UInt64 = 0
     private var cachedPtyCheckResult: Bool = false
 
+    private struct PendingTapTransaction {
+        let seq: UInt64
+        let clickPoint: CGPoint
+        let startedAtMs: UInt64
+        var expiresAtMs: UInt64
+        var resolvedPositive: Bool
+    }
+
     private var layoutDebounceWork: DispatchWorkItem? = nil
     private var splitCollapseDebounceWork: DispatchWorkItem? = nil
     private var textDebounceWork: DispatchWorkItem? = nil
     private var postTapFocusWork: DispatchWorkItem? = nil
+    private var postTapFollowUpWork: DispatchWorkItem? = nil
+    private var postTapWarmupWork: DispatchWorkItem? = nil
+    private var axSessionWarmupRefreshWork: DispatchWorkItem? = nil
+    private var nextTapTransactionSeq: UInt64 = 0
+    private var pendingTapTransaction: PendingTapTransaction? = nil
     private var documentDebounceWork: DispatchWorkItem? = nil
     private var postInteractionOverhang65Work: DispatchWorkItem? = nil
     private var postInteractionOverhang220Work: DispatchWorkItem? = nil
@@ -88,16 +575,18 @@ final class StageObserver: @unchecked Sendable {
     }
 
     func observe(target: StageCaptureTarget) {
-        stop()
+        let nextStagedPid: pid_t? = (target.mode == "stage" && target.displayID != nil) ? target.pid : nil
+        stop(preservingAxSessionForPid: nextStagedPid)
         guard target.mode == "stage", target.displayID != nil else { return }
 
         if let pid = target.pid, pid > 0 {
             seedKnownSameAppWindowIds(pid: pid, activeWindowId: target.windowID)
         }
+        var warmupReadyAtMs: UInt64 = 0
         runOnMainSync {
             self.installWorkspaceObserversMain()
             if let pid = target.pid, pid > 0 {
-                self.installAxObserverMain(pid: pid, windowId: target.windowID)
+                warmupReadyAtMs = self.installAxObserverMain(pid: pid, windowId: target.windowID)
             }
         }
         StageRuntime.shared.setRemoteInteractionHook { [weak self] in
@@ -108,12 +597,25 @@ final class StageObserver: @unchecked Sendable {
         }
         // Emit initial text focus state once after attaching so soft keyboard avoidance is immediately accurate.
         scheduleTextFocusCheck()
+        let now = monotonicMillis()
+        if warmupReadyAtMs > now {
+            let delayMs = Int(min(3_000, warmupReadyAtMs - now + 80))
+            observerQueue.async { [weak self] in
+                guard let self else { return }
+                self.axSessionWarmupRefreshWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    self?.inspectAndEmitTextFocus()
+                }
+                self.axSessionWarmupRefreshWork = work
+                self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
+            }
+        }
         if target.windowID != nil {
             schedulePostPlacementChecks()
         }
     }
 
-    func stop() {
+    func stop(preservingAxSessionForPid: pid_t? = nil) {
         StageRuntime.shared.setRemoteInteractionHook(nil)
         StageRuntime.shared.setRemotePointerHoverHook(nil)
         observerQueue.sync {
@@ -125,6 +627,13 @@ final class StageObserver: @unchecked Sendable {
             self.textDebounceWork = nil
             self.postTapFocusWork?.cancel()
             self.postTapFocusWork = nil
+            self.postTapFollowUpWork?.cancel()
+            self.postTapFollowUpWork = nil
+            self.postTapWarmupWork?.cancel()
+            self.postTapWarmupWork = nil
+            self.axSessionWarmupRefreshWork?.cancel()
+            self.axSessionWarmupRefreshWork = nil
+            self.pendingTapTransaction = nil
             self.documentDebounceWork?.cancel()
             self.documentDebounceWork = nil
             self.postInteractionOverhang65Work?.cancel()
@@ -154,6 +663,7 @@ final class StageObserver: @unchecked Sendable {
             self.removeAxObserverMain()
             self.removeWorkspaceObserversMain()
         }
+        StageAxSessionManager.shared.retainOnly(pid: preservingAxSessionForPid)
         stateLock.lock()
         observedPid = 0
         observedWindowId = kCGNullWindowID
@@ -264,17 +774,20 @@ final class StageObserver: @unchecked Sendable {
         workspaceObservers.removeAll()
     }
 
-    private func installAxObserverMain(pid: pid_t, windowId: CGWindowID?) {
-        guard AXIsProcessTrusted() else { return }
+    @discardableResult
+    private func installAxObserverMain(pid: pid_t, windowId: CGWindowID?) -> UInt64 {
+        guard AXIsProcessTrusted() else { return 0 }
 
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, 0.08)
-        // Enable Chromium/Electron accessibility tree on demand so text focus & caret events fire.
-        _ = AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let session = StageAxSessionManager.shared.ensureSessionForTarget(
+            pid: pid,
+            windowId: windowId
+        )
 
         var obs: AXObserver?
         guard AXObserverCreate(pid, stageAxObserverTrampoline, &obs) == .success, let observer = obs else {
-            return
+            return session.warmupReadyAtMs
         }
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
@@ -311,6 +824,7 @@ final class StageObserver: @unchecked Sendable {
         self.axSheetElement = sheetElem
         self.emittedClosedWindowId = kCGNullWindowID
         stateLock.unlock()
+        return session.warmupReadyAtMs
     }
 
     private func attachSheetObserverMain(_ sheet: AXUIElement) {
@@ -1130,11 +1644,16 @@ final class StageObserver: @unchecked Sendable {
     // so mobile falls back to the user's last tap (`lastTapNormY`).
     private static let maxFallbackControlNormHeight: Double = 260.0
 
-    private func axCopyRangeBounds(_ element: AXUIElement, rangeValue: CFTypeRef) -> CGRect? {
+    private func axCopyRangeBounds(
+        _ element: AXUIElement,
+        parameterizedAttr: CFString = kAXBoundsForRangeParameterizedAttribute as CFString,
+        rangeValue: CFTypeRef,
+        containerBounds: CGRect?
+    ) -> CGRect? {
         var boundsRef: CFTypeRef?
         guard AXUIElementCopyParameterizedAttributeValue(
             element,
-            kAXBoundsForRangeParameterizedAttribute as CFString,
+            parameterizedAttr,
             rangeValue,
             &boundsRef
         ) == .success,
@@ -1144,9 +1663,7 @@ final class StageObserver: @unchecked Sendable {
         }
         var rect = CGRect.zero
         guard AXValueGetValue(value as! AXValue, .cgRect, &rect),
-              rect.origin.x.isFinite, rect.origin.y.isFinite,
-              rect.width.isFinite, rect.height.isFinite,
-              (rect.width > 0 || rect.height > 0) else {
+              stageIsPlausibleCaretRect(rect, within: containerBounds) else {
             return nil
         }
         // Caret can have 0..1 width; give it a minimum 2pt visible box for normalization.
@@ -1158,10 +1675,29 @@ final class StageObserver: @unchecked Sendable {
         )
     }
 
-    private func axRangeBounds(_ element: AXUIElement) -> CGRect? {
+    private func axMarkerRangeBounds(_ element: AXUIElement, containerBounds: CGRect?) -> CGRect? {
+        guard let markerRange = stageAXValue(element, "AXSelectedTextMarkerRange") else {
+            return nil
+        }
+        if let direct = axCopyRangeBounds(
+            element,
+            parameterizedAttr: "AXBoundsForTextMarkerRange" as CFString,
+            rangeValue: markerRange,
+            containerBounds: containerBounds
+        ) {
+            return direct
+        }
+        return nil
+    }
+
+    private func axRangeBounds(
+        _ element: AXUIElement,
+        envelopeElem: AXUIElement,
+        containerBounds: CGRect?
+    ) -> CGRect? {
         let rangeRef = stageAXValue(element, kAXSelectedTextRangeAttribute as String)
         if let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() {
-            if let direct = axCopyRangeBounds(element, rangeValue: rangeRef) {
+            if let direct = axCopyRangeBounds(element, rangeValue: rangeRef, containerBounds: containerBounds) {
                 return direct
             }
             // Custom character-grid / self-drawn text views return 0x0 for zero-length insertion points
@@ -1170,10 +1706,17 @@ final class StageObserver: @unchecked Sendable {
             if AXValueGetValue(rangeRef as! AXValue, .cfRange, &sel), sel.location >= 0 {
                 var nextChar = CFRange(location: sel.location, length: 1)
                 if let axNext = AXValueCreate(.cfRange, &nextChar),
-                   let nextBounds = axCopyRangeBounds(element, rangeValue: axNext) {
+                   let nextBounds = axCopyRangeBounds(element, rangeValue: axNext, containerBounds: containerBounds) {
                     return nextBounds
                 }
             }
+        }
+        if let markerBounds = axMarkerRangeBounds(element, containerBounds: containerBounds) {
+            return markerBounds
+        }
+        if !CFEqual(envelopeElem, element),
+           let envMarkerBounds = axMarkerRangeBounds(envelopeElem, containerBounds: containerBounds) {
+            return envMarkerBounds
         }
         if let lineRef = stageAXValue(element, "AXInsertionPointLineNumber") {
             var lineRangeRef: CFTypeRef?
@@ -1184,7 +1727,11 @@ final class StageObserver: @unchecked Sendable {
                 &lineRangeRef
             ) == .success,
                let lineRangeRef,
-               let lineBounds = axCopyRangeBounds(element, rangeValue: lineRangeRef) {
+               let lineBounds = axCopyRangeBounds(
+                   element,
+                   rangeValue: lineRangeRef,
+                   containerBounds: containerBounds
+               ) {
                 return lineBounds
             }
         }
@@ -1193,7 +1740,11 @@ final class StageObserver: @unchecked Sendable {
             if AXValueGetValue(rangeRef as! AXValue, .cfRange, &sel), sel.location > 0 {
                 var prevChar = CFRange(location: sel.location - 1, length: 1)
                 if let axPrev = AXValueCreate(.cfRange, &prevChar),
-                   let prevBounds = axCopyRangeBounds(element, rangeValue: axPrev) {
+                   let prevBounds = axCopyRangeBounds(
+                       element,
+                       rangeValue: axPrev,
+                       containerBounds: containerBounds
+                   ) {
                     return prevBounds
                 }
             }
@@ -1201,15 +1752,85 @@ final class StageObserver: @unchecked Sendable {
         return nil
     }
 
+    func cancelPendingTapTextFocusCheck() {
+        observerQueue.async { [weak self] in
+            guard let self else { return }
+            self.postTapFocusWork?.cancel()
+            self.postTapFocusWork = nil
+            self.postTapFollowUpWork?.cancel()
+            self.postTapFollowUpWork = nil
+            self.postTapWarmupWork?.cancel()
+            self.postTapWarmupWork = nil
+            self.pendingTapTransaction = nil
+        }
+    }
+
     func schedulePostTapTextFocusCheck(clickGlobalPoint: CGPoint) {
         observerQueue.async { [weak self] in
             guard let self else { return }
             self.postTapFocusWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                self?.inspectAndEmitTextFocus(tapPoint: clickGlobalPoint)
+            self.postTapFollowUpWork?.cancel()
+            self.postTapWarmupWork?.cancel()
+
+            let now = monotonicMillis()
+            var warmupReadyAtMs: UInt64 = 0
+            if let target = StageRuntime.shared.currentTarget(),
+               target.mode == "stage",
+               let pid = target.pid {
+                let res = StageAxSessionManager.shared.ensureSessionForTarget(
+                    pid: pid,
+                    windowId: target.windowID,
+                    probePoint: clickGlobalPoint
+                )
+                warmupReadyAtMs = max(res.warmupReadyAtMs, StageAxSessionManager.shared.warmupReadyAtMs(for: pid))
             }
-            self.postTapFocusWork = work
-            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(58), execute: work)
+
+            self.nextTapTransactionSeq &+= 1
+            let seq = self.nextTapTransactionSeq
+            let baseExpire = now + 260
+            let coldExpire = warmupReadyAtMs > now ? (warmupReadyAtMs + 240) : 0
+            self.pendingTapTransaction = PendingTapTransaction(
+                seq: seq,
+                clickPoint: clickGlobalPoint,
+                startedAtMs: now,
+                expiresAtMs: max(baseExpire, coldExpire),
+                resolvedPositive: false
+            )
+
+            let primary = DispatchWorkItem { [weak self] in
+                self?.inspectAndEmitTextFocus(tapPoint: clickGlobalPoint, tapSeq: seq, isPrimaryTapBeat: true)
+            }
+            self.postTapFocusWork = primary
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(55), execute: primary)
+
+            // Multi-process renderer IPC / async JS `requestAnimationFrame` focus settlement beat (~210ms).
+            let followUp = DispatchWorkItem { [weak self] in
+                guard let self,
+                      let tx = self.pendingTapTransaction,
+                      tx.seq == seq,
+                      !tx.resolvedPositive else {
+                    return
+                }
+                self.inspectAndEmitTextFocus(tapPoint: tx.clickPoint, tapSeq: seq, isPrimaryTapBeat: false)
+            }
+            self.postTapFollowUpWork = followUp
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(215), execute: followUp)
+
+            // Cold lazy-AX initial activation completion beat (only during the first ~2.2s after attaching).
+            if warmupReadyAtMs > now + 200 {
+                let warmupDelayMs = Int(min(3_000, warmupReadyAtMs - now + 110))
+                let warmupBeat = DispatchWorkItem { [weak self] in
+                    guard let self,
+                          let tx = self.pendingTapTransaction,
+                          tx.seq == seq,
+                          !tx.resolvedPositive else {
+                        return
+                    }
+                    self.inspectAndEmitTextFocus(tapPoint: tx.clickPoint, tapSeq: seq, isPrimaryTapBeat: false)
+                }
+                self.postTapWarmupWork = warmupBeat
+                self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(warmupDelayMs), execute: warmupBeat)
+            }
         }
     }
 
@@ -1227,6 +1848,7 @@ final class StageObserver: @unchecked Sendable {
         "AXDisclosureTriangle",
         "AXIncrementor",
         "AXColorWell",
+        "AXLink",
     ]
 
     private static let textControlAxRoles: Set<String> = [
@@ -1246,10 +1868,32 @@ final class StageObserver: @unchecked Sendable {
         "AXSplitGroup",
     ]
 
+    private static let hitWrapperVetoAxRoles: Set<String> = [
+        "AXTable",
+        "AXOutline",
+        "AXList",
+        "AXRow",
+        "AXCell",
+        "AXToolbar",
+    ]
+
+    private static let gpuTerminalSurfaceAxRoles: Set<String> = [
+        "AXTextArea",
+        "AXGroup",
+        "AXUnknown",
+        "AXScrollArea",
+        "AXWindow",
+    ]
+
     private func axIsAttributeSettable(_ element: AXUIElement, _ attribute: CFString) -> Bool {
-        var settable: DarwinBoolean = false
-        let err = AXUIElementIsAttributeSettable(element, attribute, &settable)
-        return err == .success && settable.boolValue
+        stageAxIsAttributeSettable(element, attribute)
+    }
+
+    private func isPidFrontmostCached(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        return runOnMainSync {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        }
     }
 
     private func processHasControllingTtyDescendantCached(_ rootPid: pid_t) -> Bool {
@@ -1312,44 +1956,94 @@ final class StageObserver: @unchecked Sendable {
         return false
     }
 
-    private func classifyEditableTextElement(_ elem: AXUIElement, pid: pid_t) -> (editable: Bool, secure: Bool) {
-        if isAxElementSecure(elem) {
-            return (true, true)
+    private func classifyEditableTextElement(
+        _ elem: AXUIElement,
+        pid: pid_t
+    ) -> (editable: Bool, secure: Bool, envelopeElem: AXUIElement) {
+        let secureCheck = isAxElementOrAncestorSecure(elem)
+        if secureCheck.secure {
+            return (true, true, secureCheck.element)
+        }
+        if axCopyBool(elem, kAXEnabledAttribute as String) == false {
+            return (false, false, elem)
         }
         if let explicitEditable = axCopyBool(elem, "AXEditable") {
-            return (explicitEditable, false)
+            if !explicitEditable {
+                return (false, false, elem)
+            }
+            let env = stageAXElement(elem, "AXHighestEditableAncestor")
+                ?? stageAXElement(elem, "AXEditableAncestor")
+                ?? elem
+            let sysSecure = IsSecureEventInputEnabled() && isPidFrontmostCached(pid)
+            return (true, sysSecure, env)
         }
+
+        // WebKit / Blink / Rich-Text (`contenteditable` & DOM form inputs) expose `AXHighestEditableAncestor`
+        // / `AXEditableAncestor` rather than `"AXEditable"`.
+        if let editableRoot = stageAXElement(elem, "AXHighestEditableAncestor")
+            ?? stageAXElement(elem, "AXEditableAncestor") {
+            AXUIElementSetMessagingTimeout(editableRoot, 0.03)
+            if axCopyBool(editableRoot, "AXEditable") != false,
+               axCopyBool(editableRoot, kAXEnabledAttribute as String) != false {
+                let rootSec = isAxElementOrAncestorSecure(editableRoot)
+                let sysSecure = rootSec.secure || (IsSecureEventInputEnabled() && isPidFrontmostCached(pid))
+                return (true, sysSecure, rootSec.secure ? rootSec.element : editableRoot)
+            }
+        }
+
         let role = stageAXRole(elem)
         if Self.textControlAxRoles.contains(role) {
             let writable = axIsAttributeSettable(elem, kAXValueAttribute as CFString) ||
                 axIsAttributeSettable(elem, kAXSelectedTextAttribute as CFString)
             if writable {
-                return (true, false)
-            }
-            if role == "AXTextArea" && processHasControllingTtyDescendantCached(pid) {
-                return (true, false)
+                let sysSecure = IsSecureEventInputEnabled() && isPidFrontmostCached(pid)
+                return (true, sysSecure, elem)
             }
         }
-        return (false, false)
+
+        // Native AppKit (`AXTextArea`) and GPU-rendered (`CAMetalLayer` `NSView`) terminal emulators
+        // with an active controlling-TTY child shell (`e_tdev != NODEV`).
+        if Self.gpuTerminalSurfaceAxRoles.contains(role) && processHasControllingTtyDescendantCached(pid) {
+            let isPlausibleTerminalSurface: Bool = {
+                if role == "AXTextArea" { return true }
+                guard let b = axCopyBounds(elem) else { return false }
+                return b.width >= 160.0 && b.height >= 100.0
+            }()
+            if isPlausibleTerminalSurface {
+                let sysSecure = IsSecureEventInputEnabled() && isPidFrontmostCached(pid)
+                return (true, sysSecure, elem)
+            }
+        }
+        return (false, false, elem)
     }
 
     private func isPointOnNonTextInteractiveControl(
         appAx: AXUIElement,
         point: CGPoint,
-        focusedTextElem: AXUIElement
+        focusedTextElem: AXUIElement,
+        envelopeElem: AXUIElement
     ) -> Bool {
         var hitRef: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(appAx, Float(point.x), Float(point.y), &hitRef)
         guard err == .success, var cur = hitRef else { return false }
 
-        for _ in 0..<4 {
+        for _ in 0..<5 {
             AXUIElementSetMessagingTimeout(cur, 0.03)
-            if CFEqual(cur, focusedTextElem) {
+            if CFEqual(cur, focusedTextElem) || CFEqual(cur, envelopeElem) {
                 return false
             }
             let role = stageAXRole(cur)
             if Self.textControlAxRoles.contains(role) || axCopyBool(cur, "AXEditable") == true {
                 return false
+            }
+            if let hitEditRoot = stageAXElement(cur, "AXHighestEditableAncestor")
+                ?? stageAXElement(cur, "AXEditableAncestor"),
+               CFEqual(hitEditRoot, envelopeElem) || CFEqual(hitEditRoot, focusedTextElem) {
+                // Allow clicking formatted text/links inside an active `contenteditable` body while still
+                // vetoing non-editable `<button contenteditable="false">` controls nested inside a composer.
+                if role != "AXButton" && role != "AXPopUpButton" && role != "AXMenuButton" {
+                    return false
+                }
             }
             if Self.nonTextInteractiveAxRoles.contains(role) {
                 return true
@@ -1366,23 +2060,81 @@ final class StageObserver: @unchecked Sendable {
         return false
     }
 
+    private func isPointInsideCompactInputWrapper(
+        appAx: AXUIElement,
+        point: CGPoint,
+        envelopeBounds: CGRect,
+        maxWindowWidth: CGFloat
+    ) -> Bool {
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(appAx, Float(point.x), Float(point.y), &hitRef) == .success,
+              var cur = hitRef else {
+            return false
+        }
+        let envCenter = CGPoint(x: envelopeBounds.midX, y: envelopeBounds.midY)
+        let widthCap = max(240.0, maxWindowWidth * 0.96)
+        for _ in 0..<3 {
+            AXUIElementSetMessagingTimeout(cur, 0.03)
+            let role = stageAXRole(cur)
+            if Self.hitClimbStopAxRoles.contains(role) ||
+               Self.hitWrapperVetoAxRoles.contains(role) ||
+               Self.nonTextInteractiveAxRoles.contains(role) {
+                return false
+            }
+            if let b = axCopyBounds(cur),
+               b.width.isFinite,
+               b.height.isFinite,
+               b.width > 16.0,
+               b.width <= widthCap,
+               b.height > 12.0,
+               b.height <= 180.0,
+               b.insetBy(dx: -4.0, dy: -4.0).contains(point),
+               b.insetBy(dx: -4.0, dy: -4.0).contains(envCenter) {
+                return true
+            }
+            guard let parent = stageAXElement(cur, kAXParentAttribute as String),
+                  !CFEqual(parent, cur) else {
+                break
+            }
+            cur = parent
+        }
+        return false
+    }
+
     private func evaluateTapHitEditable(
         appAx: AXUIElement,
         point: CGPoint,
         focusedTextElem: AXUIElement,
-        rawCaretRect: CGRect?
+        envelopeElem: AXUIElement,
+        rawCaretRect: CGRect?,
+        windowWidth: CGFloat
     ) -> Bool {
         // Step 1: Veto explicit non-text interactive controls (e.g. +, Send, Model buttons nested inside a composer).
-        if isPointOnNonTextInteractiveControl(appAx: appAx, point: point, focusedTextElem: focusedTextElem) {
+        if isPointOnNonTextInteractiveControl(
+            appAx: appAx,
+            point: point,
+            focusedTextElem: focusedTextElem,
+            envelopeElem: envelopeElem
+        ) {
             return false
         }
-        // Step 2: Normal-sized input box (> 8pt) -> direct bounds check with 8pt finger slop tolerance.
-        if let bounds = axCopyBounds(focusedTextElem),
+        // Step 2: Normal-sized input box (> 8pt) -> direct envelope bounds check (+10pt finger slop)
+        // plus compact visual search-pill / placeholder-overlay wrapper check.
+        let envelopeBounds = axCopyBounds(envelopeElem) ?? axCopyBounds(focusedTextElem)
+        if let bounds = envelopeBounds,
            bounds.width.isFinite,
            bounds.height.isFinite,
            bounds.width > 8.0,
            bounds.height > 8.0 {
-            return bounds.insetBy(dx: -8.0, dy: -8.0).contains(point)
+            if bounds.insetBy(dx: -10.0, dy: -10.0).contains(point) {
+                return true
+            }
+            return isPointInsideCompactInputWrapper(
+                appAx: appAx,
+                point: point,
+                envelopeBounds: bounds,
+                maxWindowWidth: windowWidth
+            )
         }
         // Step 3: Hidden micro-proxy input (<= 8pt, e.g. Monaco / Canvas Docs 1x1 textarea) -> I-beam or caret proximity.
         if let caret = rawCaretRect,
@@ -1394,7 +2146,11 @@ final class StageObserver: @unchecked Sendable {
         return StageCursor.shared.sampleLiveShapeSync() == "ibeam"
     }
 
-    private func inspectAndEmitTextFocus(tapPoint: CGPoint? = nil) {
+    private func inspectAndEmitTextFocus(
+        tapPoint: CGPoint? = nil,
+        tapSeq: UInt64? = nil,
+        isPrimaryTapBeat: Bool = true
+    ) {
         guard AXIsProcessTrusted(),
               let target = StageRuntime.shared.currentTarget(),
               target.mode == "stage",
@@ -1402,34 +2158,45 @@ final class StageObserver: @unchecked Sendable {
             return
         }
 
+        stateLock.lock()
+        let fallbackWin = axSheetElement ?? axWindowElement
+        stateLock.unlock()
+
         let appAx = stageAXApplication(pid)
         var focused = false
         var secure = false
         var focusedTextElem: AXUIElement? = nil
+        var envelopeElem: AXUIElement? = nil
         var rawCaretRect: CGRect? = nil
         var caretNormRect: [String: Double]? = nil
 
-        if let elem = stageAXElement(appAx, kAXFocusedUIElementAttribute as String) {
+        if let elem = stageUnwrapFocusedLeafElement(from: appAx, windowFallback: fallbackWin) {
             AXUIElementSetMessagingTimeout(elem, 0.04)
             let classified = classifyEditableTextElement(elem, pid: pid)
             if classified.editable {
                 focused = true
                 secure = classified.secure
                 focusedTextElem = elem
+                envelopeElem = classified.envelopeElem
+                let envBounds = axCopyBounds(classified.envelopeElem) ?? axCopyBounds(elem)
                 if secure {
                     // Secure password field: report focused = true with element geometry only, NEVER read text!
-                    if let bounds = axCopyBounds(elem),
+                    if let bounds = envBounds,
                        let norm = target.normalizeGlobalRect(bounds),
                        (norm["height"] ?? 1000.0) <= Self.maxFallbackControlNormHeight {
                         caretNormRect = norm
                     }
                 } else {
-                    if let caretRect = axRangeBounds(elem) {
+                    if let caretRect = axRangeBounds(
+                        elem,
+                        envelopeElem: classified.envelopeElem,
+                        containerBounds: envBounds
+                    ) {
                         rawCaretRect = caretRect
                         caretNormRect = target.normalizeGlobalRect(caretRect)
                     }
                     if caretNormRect == nil,
-                       let bounds = axCopyBounds(elem),
+                       let bounds = envBounds,
                        let norm = target.normalizeGlobalRect(bounds),
                        (norm["height"] ?? 1000.0) <= Self.maxFallbackControlNormHeight {
                         caretNormRect = norm
@@ -1438,16 +2205,70 @@ final class StageObserver: @unchecked Sendable {
             }
         }
 
-        let isTapSettlement = (tapPoint != nil)
+        let now = monotonicMillis()
+        var effectiveTapPoint: CGPoint? = tapPoint
+        var promoteToTapSettlement = (tapPoint != nil && isPrimaryTapBeat)
+
+        // Check if an open bounded tap transaction resolves positively on this deferred beat or AX notification.
+        if tapPoint != nil && !isPrimaryTapBeat {
+            if let seq = tapSeq,
+               let tx = pendingTapTransaction,
+               tx.seq == seq,
+               !tx.resolvedPositive,
+               now <= tx.expiresAtMs {
+                effectiveTapPoint = tx.clickPoint
+            } else {
+                return
+            }
+        } else if tapPoint == nil, let tx = pendingTapTransaction {
+            if now > tx.expiresAtMs {
+                pendingTapTransaction = nil
+            } else if !tx.resolvedPositive && focused {
+                effectiveTapPoint = tx.clickPoint
+            }
+        }
+
         var tapHitEditable = false
-        if let clickPt = tapPoint, focused, let elem = focusedTextElem {
+        if let clickPt = effectiveTapPoint, focused, let elem = focusedTextElem {
             tapHitEditable = evaluateTapHitEditable(
                 appAx: appAx,
                 point: clickPt,
                 focusedTextElem: elem,
-                rawCaretRect: rawCaretRect
+                envelopeElem: envelopeElem ?? elem,
+                rawCaretRect: rawCaretRect,
+                windowWidth: max(320.0, target.globalShownArea.width)
             )
         }
+
+        if tapPoint != nil && isPrimaryTapBeat {
+            if focused && tapHitEditable {
+                pendingTapTransaction?.resolvedPositive = true
+                pendingTapTransaction = nil
+                postTapFollowUpWork?.cancel()
+                postTapFollowUpWork = nil
+                postTapWarmupWork?.cancel()
+                postTapWarmupWork = nil
+            }
+        } else if effectiveTapPoint != nil {
+            if focused && tapHitEditable {
+                promoteToTapSettlement = true
+                pendingTapTransaction?.resolvedPositive = true
+                pendingTapTransaction = nil
+                postTapFollowUpWork?.cancel()
+                postTapFollowUpWork = nil
+                postTapWarmupWork?.cancel()
+                postTapWarmupWork = nil
+            } else if tapPoint != nil && !isPrimaryTapBeat {
+                // Deferred follow-up/warmup beat did not find a newly focused editable hit at `clickPt`;
+                // primary +55ms beat already reported the initial tap settlement, so stay silent.
+                if let tx = pendingTapTransaction, now >= tx.expiresAtMs {
+                    pendingTapTransaction = nil
+                }
+                return
+            }
+        }
+
+        let isTapSettlement = promoteToTapSettlement
 
         stateLock.lock()
         axFocusedTextElement = focusedTextElem

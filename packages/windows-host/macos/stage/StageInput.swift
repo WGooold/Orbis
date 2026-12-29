@@ -592,9 +592,18 @@ final class StageInput: @unchecked Sendable {
             budget -= 1
             AXUIElementSetMessagingTimeout(node, 0.03)
             let role = stageAXRole(node)
-            if Self.axDirectEditableRoles.contains(role) && axCopyBool(node, kAXEnabledAttribute as String) != false {
-                matches.append(node)
-                return
+            let enabled = axCopyBool(node, kAXEnabledAttribute as String) != false
+            if enabled {
+                if Self.axDirectEditableRoles.contains(role) || axCopyBool(node, "AXEditable") == true {
+                    matches.append(node)
+                    return
+                }
+                if let editRoot = stageAXElement(node, "AXHighestEditableAncestor")
+                    ?? stageAXElement(node, "AXEditableAncestor"),
+                   CFEqual(editRoot, node) {
+                    matches.append(node)
+                    return
+                }
             }
             for child in axCopyChildren(node).prefix(14) {
                 walk(child, depth + 1)
@@ -608,17 +617,17 @@ final class StageInput: @unchecked Sendable {
     private func resolveFocusedEditableElement(for target: StageCaptureTarget?) -> AXUIElement? {
         if let target, target.mode == "stage", let pid = target.pid, pid > 0 {
             let appAx = stageAXApplication(pid)
-            if let focused = stageAXElement(appAx, kAXFocusedUIElementAttribute as String) {
+            let resolvedWin = target.windowID.flatMap { StageWindowIdentity(id: $0, pid: pid).resolve() }
+            if let focused = stageUnwrapFocusedLeafElement(from: appAx, windowFallback: resolvedWin) {
                 AXUIElementSetMessagingTimeout(focused, 0.04)
                 let role = stageAXRole(focused)
-                if role != "AXWindow" && role != "AXApplication" {
+                if role != "AXWindow" && role != "AXApplication" && role != "AXWebArea" {
                     return focused
                 }
             }
             // If user opened soft keyboard directly via [⌨️] without tapping the input box first,
             // auto-focus a unique editable input box inside the staged window (e.g. Gemini's prompt box).
-            if let wid = target.windowID,
-               let win = StageWindowIdentity(id: wid, pid: pid).resolve() {
+            if let win = resolvedWin {
                 let searchRoot = stageFindAttachedSheet(window: win, pid: pid) ?? win
                 if let uniqueInput = findUniqueEditableElement(in: searchRoot) {
                     _ = AXUIElementSetAttributeValue(uniqueInput, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -627,7 +636,7 @@ final class StageInput: @unchecked Sendable {
             }
             return nil
         }
-        return stageAXElement(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as String)
+        return stageUnwrapFocusedLeafElement(from: AXUIElementCreateSystemWide())
     }
 
     private func recordAxCaret(element: AXUIElement, value: String, caretUtf16: Int) {
@@ -652,14 +661,16 @@ final class StageInput: @unchecked Sendable {
         return snap.caretUtf16
     }
 
-    /// Attempts direct atomic AX insertion for `backspacesBefore == 0` on standard editable non-secure fields
-    /// (works even when the staged app is in the background, with zero cursor warps and zero HID focus races).
+    /// Attempts direct atomic AX insertion for `backspacesBefore == 0` on standard in-process native editable
+    /// non-secure fields (skips multi-process Web/DOM nodes whose `AXSetValue` updates `AXValue` asynchronously
+    /// over IPC and requires authentic DOM `beforeinput`/`input` HID key events).
     private func tryAxInsert(text: String, in element: AXUIElement) -> Bool {
         guard !text.isEmpty,
               !text.contains("\n"),
               !text.contains("\r"),
               !text.contains("\t"),
-              !isAxElementSecure(element) else {
+              !isAxElementOrAncestorSecure(element).secure,
+              !stageIsWebDomAxElement(element) else {
             return false
         }
         let role = stageAXRole(element)
@@ -732,9 +743,10 @@ final class StageInput: @unchecked Sendable {
         return false
     }
 
-    /// Attempts atomic AX replacement for `backspacesBefore > 0` on standard editable non-secure fields.
+    /// Attempts atomic AX replacement for `backspacesBefore > 0` on standard in-process native editable non-secure fields.
     private func tryAxReplace(text: String, backspaces: Int, in element: AXUIElement) -> Bool {
-        guard !isAxElementSecure(element),
+        guard !isAxElementOrAncestorSecure(element).secure,
+              !stageIsWebDomAxElement(element),
               let value = axCopyString(element, kAXValueAttribute as String) else {
             return false
         }
