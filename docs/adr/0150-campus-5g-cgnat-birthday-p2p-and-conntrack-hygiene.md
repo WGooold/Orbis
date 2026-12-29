@@ -62,9 +62,9 @@
      - **Wave 1**（`20ms` 延迟后按 `4 个 / 5ms` 平滑开启，避免蜂窝空口突发丢包）、**Wave 2**（`+180ms` 空口 HARQ 丢包双敲补发）以及 **Refresh #1、#2**（`1.6s` 周期刷新）统一设置单播 **`IP_TTL = 5`**；
      - 数据包穿过手机 5G UPF（第 1 跳）及运营商 5G CGNAT（第 2–3 跳）将 96 个 `APDF` 映射与回包针孔全部建立后，在第 5 跳运营商骨干网内自然耗尽 TTL 消亡，**绝不提前抵达第 10–12 跳的校园网/家用防火墙产生 `UNREPLIED` 污染**；
      - 当 `cone` 侧扫描包保住原始公网端口顺利穿入任一辅助针孔的**同一微秒**，胜出套接字在发回确认包与 KCP `HS1` 前同步恢复 **`IP_TTL = 64`** 并扩容至 `4 MiB / 1 MiB` 收发缓冲（同时关闭其余 95 个辅助套接字）；第 3–5 轮兜底刷新亦自动切回 `IP_TTL = 64` 以兼容 `<= 4` 跳同城近邻或纯 Full-Cone 路由器。
-2. **`RemoteDesktop` 两阶段公网 `srflx` 暴露与 `220ms` 换口自愈（兼容旧版空候选启动客户端）**：
-   - **Two-Stage Bootstrap Offer（`remote-desktop-manager.ts`）**：当 `host.desktop.start` 尚未携带客户端公网 IPv4 `udpCandidates` 且 Host 拥有局域网/Tailscale/IPv6 候选时，`Offer #1` 仅下发私网/Overlay/IPv6 候选（保持局域网与 IPv6 `< 25ms` 秒通，同时防止未完成 STUN 的客户端提前盲打 Host 公网端口）；待 `host.desktop.configure` 上报客户端公网 `srflx`（或 `280ms` 兜底到期）后，Host **先同步发出出站打洞包抢占本机 `nf_conntrack` 出站所有权**，再立即推送携带完整公网 `srflx`（保持同一 `sessionKey` 与 `token`）的 `Offer #2`。
-   - **Fresh-Port Rebind Recovery（`remote-desktop-udp.ts`）**：若因客户端冷启动慢 DoH 等原因在暴露公网 `srflx` 后 `220ms` 内仍未激活（非 `hard_sym` 对端），Host 自动调用 `rebindPrimaryIpv4Port` 绑定全新本地/公网端口 `P2`、先行出站打洞后再关闭已被污染的 `P1` 并推送更新 Offer。
+2. **`RemoteDesktop` 两阶段公网 `srflx` 暴露（`1.2s` 兜底）与超时污染换口自愈（兼容旧版空候选启动客户端）**：
+   - **Two-Stage Bootstrap Offer（`remote-desktop-manager.ts`，`REMOTE_DESKTOP_UDP_BOOTSTRAP_RELEASE_MS = 1_200`）**：当 `host.desktop.start` 尚未携带客户端公网 IPv4 `udpCandidates`（如线上旧版 TestFlight iPad）且 Host 拥有局域网/Tailscale/IPv6 候选时，`Offer #1` 仅下发私网/Overlay/IPv6 候选（保持局域网与 IPv6 `< 25ms` 秒通，同时唤醒客户端绑定本地 UDP 套接字并发起 STUN，防止未完成 STUN 的客户端提前盲打污染 Host 公网端口）；待 `host.desktop.configure` 上报客户端公网 `srflx`（或 `1.2s` 兜底到期，含异步 UPnP / 迟到 STUN 动态补挂定时器保护）后，Host **先按 `0ms + 12ms` 双包连发出站打洞包抢占本机 `218.194.32.1` `nf_conntrack` 出站所有权**，再立即推送携带完整公网 `srflx`（保持同一 `sessionKey` 与 `token`，确保客户端复用原绑定端口不重绑）的 `Offer #2`。
+   - **Fresh-Port Rebind Recovery（`remote-desktop-udp.ts` `rebindPrimaryIpv4Port`）**：若极端弱网下客户端 STUN 耗时超过 `1.2s` 才回传 `configure`（导致 `1.2s` 兜底先触发使原端口 `P1` 被对端抢先入站污染为 `UNREPLIED`），Host 在收到延迟公网 `configure` 时自动绑定全新本地/公网端口 `P2`（先绑 `P2` 再关 `P1` 防端口复用）、抑制中间态通知刷新 STUN 后先行从 `P2` 出站双包开墙，再下发保持同一 `sessionKey` 与 `token` 的 `Offer #3` 完成自愈。
 
 ### 2.3 移动端物理蜂窝网卡直绑、单线程 `Os.poll` 多路复用与 Fake-IP 防护
 

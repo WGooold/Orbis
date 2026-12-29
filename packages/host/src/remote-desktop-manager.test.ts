@@ -4289,10 +4289,22 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     expect(fast.poisonedCount).toBe(0);
     expect(fast.openCount).toBe(1);
 
-    // Case B: 580ms cold-Relay + client STUN RTT -> still 0 poisoned ports, single-port P1 activation!
+    // Case B: 580ms cold-Relay + client STUN RTT (< 1.2s bootstrap window) -> still 0 poisoned ports, single-port P1 activation!
     const coldRelay = await runScenario(580);
     expect(coldRelay.poisonedCount).toBe(0);
     expect(coldRelay.openCount).toBe(1);
     expect(coldRelay.offers[coldRelay.offers.length - 1]!.sessionKey).toBe(coldRelay.offers[0]!.sessionKey);
+
+    // Case C: 1,350ms ultra-slow cold STUN (> 1.2s fallback): P1 is exposed at 1.2s and poisoned by client's early probe,
+    // then `rebindPrimaryIpv4Port()` automatically allocates clean port P2, punches outbound first, and heals to `udp_p2p`!
+    const timedOutRebind = await runScenario(1_350);
+    expect(timedOutRebind.poisonedCount).toBe(1);
+    expect(timedOutRebind.openCount).toBe(1);
+    expect(timedOutRebind.offers[timedOutRebind.offers.length - 1]!.sessionKey).toBe(
+      timedOutRebind.offers[0]!.sessionKey,
+    );
+    expect(timedOutRebind.offers[timedOutRebind.offers.length - 1]!.token).toBe(
+      timedOutRebind.offers[0]!.token,
+    );
   });
 });

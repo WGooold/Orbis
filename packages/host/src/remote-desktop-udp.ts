@@ -2090,6 +2090,7 @@ export class RemoteDesktopUdpTransport {
   #candidates: RemoteDesktopUdpCandidate[] = [];
   #natKind: RemoteDesktopNatKind = "unknown";
   #portDelta: number | undefined;
+  #suppressCandidatesUpdated = false;
   #stunWaiters: Array<() => void> = [];
   #peer: RemoteDesktopUdpPeerEndpoint | undefined;
   #active = false;
@@ -2536,6 +2537,100 @@ export class RemoteDesktopUdpTransport {
     if (this.#closed || (this.#boundPort <= 0 && this.#boundPort6 <= 0)) return [...this.#candidates];
     void this.#fireStunRequests();
     return this.#rebuildCandidatesList();
+  }
+
+  /**
+   * Atomically replaces the primary IPv4 UDP socket (`P1 -> P2`) when the Stage-1 bootstrap holdback
+   * timer expired before a slow client finished STUN (so the client's premature probe may have created
+   * an `UNREPLIED` `nf_conntrack` entry on `P1` at the Host's stateful firewall).
+   * Binds `P2` before closing `P1` to guarantee a fresh port, refreshes STUN `srflx` while suppressing
+   * intermediate `onCandidatesUpdated` notifications so the caller can punch outbound from `P2` first,
+   * and preserves `sessionKey`, `token`, and IPv6/secondary sockets seamlessly.
+   */
+  async rebindPrimaryIpv4Port(): Promise<boolean> {
+    if (this.#closed || this.#active || !this.#socket) return false;
+    const oldSocket = this.#socket;
+    const oldPort = this.#boundPort;
+    let boundNext: { socket: DgramSocket; port: number };
+    try {
+      boundNext = await this.#bindOneIpv4Socket(this.#primaryBindIpv4);
+    } catch {
+      return false;
+    }
+    if (this.#closed || this.#active || this.#socket !== oldSocket) {
+      boundNext.socket.removeAllListeners();
+      try {
+        boundNext.socket.close();
+      } catch {
+        // ignore
+      }
+      return false;
+    }
+    boundNext.socket.on("message", (msg, rinfo) => {
+      this.#handleIncomingDatagram(msg, rinfo, boundNext.socket);
+    });
+    boundNext.socket.on("error", (err) => {
+      this.#options.log?.(`RemoteDesktop rebound UDPv4 socket error: ${err.message}`);
+      if (!this.#socket6 && this.#extraSockets4.length === 0) {
+        this.#triggerFallback("socket_error");
+      }
+    });
+
+    this.#socket = boundNext.socket;
+    this.#boundPort = boundNext.port;
+    if (boundNext.port > 0) {
+      ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.add(boundNext.port);
+    }
+    if (oldPort > 0 && oldPort !== boundNext.port) {
+      ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.delete(oldPort);
+    }
+    if (this.#srflxSocket === oldSocket) {
+      this.#srflxSocket = undefined;
+    }
+    for (let i = this.#srflxSamples.length - 1; i >= 0; i -= 1) {
+      if (this.#sampleSockTag(this.#srflxSamples[i]!.serverKey) === "p0") {
+        this.#srflxSamples.splice(i, 1);
+      }
+    }
+    this.#pendingStunTx.clear();
+    this.#natPmpCandidate = undefined;
+    const prevUpnpCleanup = this.#upnpCleanup;
+    this.#upnpCleanup = undefined;
+    if (prevUpnpCleanup) {
+      void prevUpnpCleanup().catch(() => {});
+    }
+    const remainingSock = this.#authoritativeSrflxSockTag();
+    if (remainingSock) {
+      const classified = classifyDualStunSamples(this.#effectiveSrflxSamplesForSock(remainingSock));
+      this.#natKind = classified.natKind;
+      this.#portDelta = classified.portDelta;
+    } else {
+      this.#natKind = "unknown";
+      this.#portDelta = undefined;
+    }
+
+    oldSocket.removeAllListeners();
+    try {
+      oldSocket.close();
+    } catch {
+      // ignore
+    }
+
+    this.#rebuildCandidatesList();
+    this.#suppressCandidatesUpdated = true;
+    try {
+      await this.#fireStunRequests();
+    } finally {
+      this.#suppressCandidatesUpdated = false;
+    }
+    this.#rebuildCandidatesList();
+    if (!this.#closed && !this.#active) {
+      void this.#probeNatPmpSubRouter();
+    }
+    this.#options.log?.(
+      `RemoteDesktop rebound primary UDPv4 port ${oldPort} -> ${boundNext.port} (candidates=${this.#candidates.map((c) => `${c.address}:${c.port}`).join(",")})`,
+    );
+    return !this.#closed && !this.#active;
   }
 
   /**
@@ -3591,6 +3686,7 @@ export class RemoteDesktopUdpTransport {
           [420, false],
         ]
       : [
+          [12, false],
           [65, true],
           [160, false],
           [350, true],
@@ -4221,7 +4317,7 @@ export class RemoteDesktopUdpTransport {
         family: "ipv4",
       };
       this.#rebuildCandidatesList();
-      if (JSON.stringify(this.#candidates) !== prevSig) {
+      if (JSON.stringify(this.#candidates) !== prevSig && !this.#suppressCandidatesUpdated) {
         this.#options.onCandidatesUpdated?.(this.offer);
       }
     };
@@ -4531,7 +4627,7 @@ export class RemoteDesktopUdpTransport {
       k: this.#natKind,
       d: this.#portDelta,
     });
-    if (nextSig !== prevSig) {
+    if (nextSig !== prevSig && !this.#suppressCandidatesUpdated) {
       this.#options.onCandidatesUpdated?.(this.offer);
     }
     this.#reconcileBirthdayPunch();
