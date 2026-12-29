@@ -53,10 +53,11 @@ struct OrbisApp: App {
         if let argument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--preview-screen=") }),
            let screen = argument.split(separator: "=").last {
             _store = StateObject(wrappedValue: makePreviewStore(screen: String(screen)))
-        } else if ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QRS_B64"] != nil
-                    || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] != nil
-                    || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR"] != nil
-                    || ProcessInfo.processInfo.environment["ORBIS_DEBUG_P2P_HARNESS_URL"] != nil {
+        } else if ProcessInfo.processInfo.environment["ORBIS_DEBUG_PERSIST_AUTOPAIR"] != "1"
+                    && (ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QRS_B64"] != nil
+                        || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] != nil
+                        || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR"] != nil
+                        || ProcessInfo.processInfo.environment["ORBIS_DEBUG_P2P_HARNESS_URL"] != nil) {
             _store = StateObject(wrappedValue: OrbisStore(secure: DebugEphemeralSecureStore()))
         }
         #endif
@@ -163,10 +164,11 @@ struct OrbisApp: App {
     private func prepareReplyNotifications() {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--preview-screen=") })
-            || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QRS_B64"] != nil
-            || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] != nil
-            || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR"] != nil
-            || ProcessInfo.processInfo.environment["ORBIS_DEBUG_P2P_HARNESS_URL"] != nil {
+            || (ProcessInfo.processInfo.environment["ORBIS_DEBUG_PERSIST_AUTOPAIR"] != "1"
+                && (ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QRS_B64"] != nil
+                    || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] != nil
+                    || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR"] != nil
+                    || ProcessInfo.processInfo.environment["ORBIS_DEBUG_P2P_HARNESS_URL"] != nil)) {
             return
         }
         #endif

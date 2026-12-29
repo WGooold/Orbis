@@ -5900,6 +5900,30 @@ internal class RemoteDesktopController(
         }
     }
 
+    private fun flushPendingStageViewportIfNeeded() {
+        val cur = mutableUi.value
+        val sid = cur.sessionId ?: return
+        if (!cur.isStageModeActive || startDispatchedSessionId != sid || !isReady()) return
+        val pending = stageViewportPoints ?: return
+        if (pending.isEquivalentTo(lastSentStageViewport)) return
+        stageViewportDebounceJob?.cancel()
+        stageViewportDebounceJob = null
+        val reqId = connectionRequestId()
+        trackedRequestIds.add(reqId)
+        val ok = sendControlOffMainThread(
+            buildHostDesktopConfigurePayload(
+                sessionId = sid,
+                requestId = reqId,
+                stageMode = RemoteDesktopStageMode.Stage,
+                viewportPoints = pending,
+                requestKeyframe = true,
+            ),
+        )
+        if (ok) {
+            lastSentStageViewport = pending
+        }
+    }
+
     fun updateStageViewport(widthDp: Float, heightDp: Float, scale: Float) {
         if (!widthDp.isFinite() || !heightDp.isFinite() || widthDp < 80f || heightDp < 80f) return
         val clampedScale = (if (scale.isFinite()) scale else 2f).toDouble().coerceIn(1.0, 4.0)
@@ -5920,10 +5944,9 @@ internal class RemoteDesktopController(
             if (cur.videoWidth > 0 && !stageFrameMatchesExpectedGeometry(cur.videoWidth, cur.videoHeight, null)) {
                 beginStageLayoutSettling(cur.hostState?.stage?.shownArea, timeoutMs = 950L)
             }
-            lastSentStageViewport = next
             val reqId = connectionRequestId()
             trackedRequestIds.add(reqId)
-            sendControlOffMainThread(
+            val ok = sendControlOffMainThread(
                 buildHostDesktopConfigurePayload(
                     sessionId = sid,
                     requestId = reqId,
@@ -5932,6 +5955,9 @@ internal class RemoteDesktopController(
                     requestKeyframe = true,
                 ),
             )
+            if (ok) {
+                lastSentStageViewport = next
+            }
             return
         }
         val prevAspect = (prevSent.width / prevSent.height).coerceAtLeast(0.01)
@@ -5945,10 +5971,9 @@ internal class RemoteDesktopController(
             val latestViewport = stageViewportPoints ?: return@launch
             if (live.sessionId != sid || !live.isStageModeActive || startDispatchedSessionId != sid || !isReady()) return@launch
             if (latestViewport.isEquivalentTo(lastSentStageViewport)) return@launch
-            lastSentStageViewport = latestViewport
             val reqId = connectionRequestId()
             trackedRequestIds.add(reqId)
-            sendControlOffMainThread(
+            val ok = sendControlOffMainThread(
                 buildHostDesktopConfigurePayload(
                     sessionId = sid,
                     requestId = reqId,
@@ -5957,6 +5982,9 @@ internal class RemoteDesktopController(
                     requestKeyframe = true,
                 ),
             )
+            if (ok) {
+                lastSentStageViewport = latestViewport
+            }
         }
     }
 
@@ -6166,6 +6194,7 @@ internal class RemoteDesktopController(
             action == StageWindowActionKind.OpenApp ||
             action == StageWindowActionKind.NewWindow
         if (triggersSwitchOverlay) {
+            flushPendingStageViewportIfNeeded()
             val lookupIcon = lookupCachedStageIcon(appId, bundleId, appName)
             latestStageWindowActionReqId = reqId
             stageSwitchConfirmedForFrame = false
@@ -6553,6 +6582,7 @@ internal class RemoteDesktopController(
             scope.launch(ioDispatcher) {
                 dispatchForegroundResumeKeyframeIfVerified(pendingSid)
             }
+            flushPendingStageViewportIfNeeded()
             return
         }
         if (screenOpen && !backgroundSuspended && mutableUi.value.sessionId == null && isReady()) {
@@ -6561,7 +6591,9 @@ internal class RemoteDesktopController(
                     startOrResumeSession()
                 }
             }
+            return
         }
+        flushPendingStageViewportIfNeeded()
     }
 
     fun onScreenStarted(allowAutoStart: Boolean = true) {
@@ -6690,11 +6722,14 @@ internal class RemoteDesktopController(
         val pendingSid = pendingForegroundResumeSid
         if (pendingSid != null && mutableUi.value.sessionId == pendingSid) {
             dispatchForegroundResumeKeyframeIfVerified(pendingSid)
+            flushPendingStageViewportIfNeeded()
             return
         }
         if (screenOpen && mutableUi.value.sessionId == null) {
             startOrResumeSession()
+            return
         }
+        flushPendingStageViewportIfNeeded()
     }
 
     fun onConnectionReset() {

@@ -107,6 +107,59 @@ struct RemoteDesktopStageViewport: Equatable, Sendable {
     }
 }
 
+/// Cross-scene Stage overlay presentation & active foreground `UIWindowScene` token coordinator.
+/// Synchronizes Stage open/minimized/dismissed state across scenes (e.g. dual-display foldables and
+/// iPad multi-window) and tracks the single last-activated `UIWindowScene` token (`activeSceneId`)
+/// without screen-area heuristics, timers, or high-frequency telemetry publications.
+@MainActor
+final class StageOverlayPresentation: ObservableObject {
+    static let shared = StageOverlayPresentation()
+
+    @Published var isMounted: Bool = false {
+        didSet { syncDisplayForegroundFlag() }
+    }
+    @Published var isVisible: Bool = false {
+        didSet { syncDisplayForegroundFlag() }
+    }
+    @Published private(set) var activeSceneId: ObjectIdentifier? = nil
+
+    func present(claimingSceneId sceneId: ObjectIdentifier? = nil) {
+        if let sceneId, activeSceneId != sceneId {
+            activeSceneId = sceneId
+        }
+        if !isMounted { isMounted = true }
+        if !isVisible { isVisible = true }
+    }
+
+    func minimizeToPill() {
+        if isVisible { isVisible = false }
+    }
+
+    func dismiss() {
+        if isVisible { isVisible = false }
+        if isMounted { isMounted = false }
+    }
+
+    func claimActiveScene(_ sceneId: ObjectIdentifier) {
+        if activeSceneId != sceneId {
+            activeSceneId = sceneId
+        }
+    }
+
+    func relinquishActiveScene(_ sceneId: ObjectIdentifier) {
+        if activeSceneId == sceneId {
+            activeSceneId = nil
+        }
+    }
+
+    private func syncDisplayForegroundFlag() {
+        let active = isMounted && isVisible
+        if OrbisDisplaySettings.shared.stageForegroundVisible != active {
+            OrbisDisplaySettings.shared.stageForegroundVisible = active
+        }
+    }
+}
+
 struct RemoteDesktopStageRect: Equatable, Sendable {
     let x: Double
     let y: Double
@@ -1119,7 +1172,15 @@ struct StageRadialFanHit: Equatable, Sendable {
     let angleDeg: CGFloat
 }
 
-func stageRadialInnerSectors(isLandscape: Bool) -> [StageRadialSectorSpec] {
+enum StageRailHorizontalEdge: String, Equatable, Sendable {
+    case leading
+    case trailing
+}
+
+func stageRadialInnerSectors(
+    isLandscape: Bool,
+    railEdge: StageRailHorizontalEdge = .trailing
+) -> [StageRadialSectorSpec] {
     let r0 = stageRadialDeadZonePt
     let r1 = stageRadialInnerMaxPt
     if !isLandscape {
@@ -1131,6 +1192,15 @@ func stageRadialInnerSectors(isLandscape: Bool) -> [StageRadialSectorSpec] {
             StageRadialSectorSpec(action: .middleClick, startDeg: -45, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
         ]
     }
+    if railEdge == .leading {
+        return [
+            StageRadialSectorSpec(action: .undo, startDeg: -75, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+            StageRadialSectorSpec(action: .copySync, startDeg: -45, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+            StageRadialSectorSpec(action: .paste, startDeg: -15, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+            StageRadialSectorSpec(action: .rightClick, startDeg: 15, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+            StageRadialSectorSpec(action: .middleClick, startDeg: 45, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
+        ]
+    }
     return [
         StageRadialSectorSpec(action: .undo, startDeg: 225, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
         StageRadialSectorSpec(action: .copySync, startDeg: 195, sweepDeg: 30, innerRadiusPt: r0, outerRadiusPt: r1),
@@ -1140,10 +1210,18 @@ func stageRadialInnerSectors(isLandscape: Bool) -> [StageRadialSectorSpec] {
     ]
 }
 
-func stageRadialOuterPasteSector(isLandscape: Bool) -> StageRadialSectorSpec {
+func stageRadialOuterPasteSector(
+    isLandscape: Bool,
+    railEdge: StageRailHorizontalEdge = .trailing
+) -> StageRadialSectorSpec {
     let r0 = stageRadialOuterMinPt
     let r1 = stageRadialOuterMaxPt
-    let start: CGFloat = isLandscape ? 145 : -125
+    let start: CGFloat
+    if !isLandscape {
+        start = -125
+    } else {
+        start = railEdge == .leading ? -35 : 145
+    }
     return StageRadialSectorSpec(
         action: .pasteFromPhone,
         startDeg: start,
@@ -1163,7 +1241,8 @@ private func normalizeStageSignedDeg(_ deg: CGFloat) -> CGFloat {
 func clampStageRadialFanCenter(
     anchor: CGPoint,
     viewportSize: CGSize,
-    isLandscape: Bool
+    isLandscape: Bool,
+    railEdge: StageRailHorizontalEdge = .trailing
 ) -> CGPoint {
     guard viewportSize.width > 0, viewportSize.height > 0 else {
         return anchor
@@ -1178,8 +1257,15 @@ func clampStageRadialFanCenter(
             y: min(maxY, max(minY, anchor.y))
         )
     }
-    let minX = min(viewportSize.width * 0.5, 192)
-    let maxX = max(viewportSize.width * 0.5, viewportSize.width - 42)
+    let minX: CGFloat
+    let maxX: CGFloat
+    if railEdge == .leading {
+        minX = min(viewportSize.width * 0.5, 42)
+        maxX = max(viewportSize.width * 0.5, viewportSize.width - 192)
+    } else {
+        minX = min(viewportSize.width * 0.5, 192)
+        maxX = max(viewportSize.width * 0.5, viewportSize.width - 42)
+    }
     let minY = min(viewportSize.height * 0.5, 140)
     let maxY = max(viewportSize.height * 0.5, viewportSize.height - 140)
     return CGPoint(
@@ -1191,7 +1277,8 @@ func clampStageRadialFanCenter(
 func resolveStageRadialFanHit(
     dxPt: CGFloat,
     dyPt: CGFloat,
-    isLandscape: Bool
+    isLandscape: Bool,
+    railEdge: StageRailHorizontalEdge = .trailing
 ) -> StageRadialFanHit {
     guard dxPt.isFinite, dyPt.isFinite else {
         return StageRadialFanHit(
@@ -1213,9 +1300,14 @@ func resolveStageRadialFanHit(
             angleDeg: rawDeg
         )
     }
-    let slotOffsetDeg: CGFloat = isLandscape
-        ? normalizeStageSignedDeg(180 - rawDeg)
-        : normalizeStageSignedDeg(rawDeg + 90)
+    let slotOffsetDeg: CGFloat
+    if !isLandscape {
+        slotOffsetDeg = normalizeStageSignedDeg(rawDeg + 90)
+    } else if railEdge == .leading {
+        slotOffsetDeg = normalizeStageSignedDeg(rawDeg)
+    } else {
+        slotOffsetDeg = normalizeStageSignedDeg(180 - rawDeg)
+    }
     if abs(slotOffsetDeg) > 75 {
         return StageRadialFanHit(
             action: nil,
@@ -1277,17 +1369,463 @@ func resolveStageRadialFanTouchHit(
     anchor: CGPoint,
     fingerPoint: CGPoint,
     viewportSize: CGSize,
-    isLandscape: Bool
+    isLandscape: Bool,
+    railEdge: StageRailHorizontalEdge = .trailing
 ) -> StageRadialFanHit {
     let clampedCenter = clampStageRadialFanCenter(
         anchor: anchor,
         viewportSize: viewportSize,
-        isLandscape: isLandscape
+        isLandscape: isLandscape,
+        railEdge: railEdge
     )
     return resolveStageRadialFanHit(
         dxPt: fingerPoint.x - clampedCenter.x,
         dyPt: fingerPoint.y - clampedCenter.y,
-        isLandscape: isLandscape
+        isLandscape: isLandscape,
+        railEdge: railEdge
+    )
+}
+
+// MARK: - Multi-Device, Foldable (iPhone Duo) & Tablet Adaptive Stage Layout
+
+struct StageSafeEdgeInsets: Equatable, Sendable {
+    var top: CGFloat
+    var leading: CGFloat
+    var bottom: CGFloat
+    var trailing: CGFloat
+
+    static let zero = StageSafeEdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
+}
+
+enum StageFoldDivisionKind: Equatable, Sendable {
+    case none
+    /// Horizontal crease across center (iPhone Duo `Partially Open` mini-laptop / tabletop pose).
+    case horizontal(CGRect)
+    /// Vertical crease down center (iPhone Duo `Partially Open` book pose).
+    case vertical(CGRect)
+}
+
+enum StageChromeMode: Equatable, Sendable {
+    case bottomBar
+    case verticalRail(StageRailHorizontalEdge)
+    /// Native iOS 27.1 vertical system `.toolbar` mounted in iPhone Duo's dedicated hardware edge bar.
+    case systemVerticalToolbar(StageRailHorizontalEdge)
+    case tabletopDeck
+}
+
+enum StageLauncherHorizontalAlignment: Equatable, Sendable {
+    case fill
+    case center
+    case trailingLeaf
+}
+
+// MARK: - Dual-Mode Half-Screen Mini-Laptop C-Deck (6-Row Tactile Porcelain ANSI Keyboard + Trackpad)
+
+enum StageCDeckMode: String, Equatable, Sendable, CaseIterable {
+    case keyboard
+    case trackpad
+}
+
+enum StageCDeckKeyAction: Equatable, Sendable {
+    case sendKey(String)
+    case modifier(RemoteDesktopModifier)
+    case toggleSystemIme
+    case mouseClick(String)
+    case shortcutUndo
+    case shortcutCopy
+    case shortcutPaste
+}
+
+struct StageCDeckKeySpec: Identifiable, Equatable, Sendable {
+    let id: String
+    let primary: String
+    var secondary: String? = nil
+    var weight: CGFloat = 1.0
+    var repeatable: Bool = false
+    var isAccent: Bool = false
+    let action: StageCDeckKeyAction
+}
+
+func computeStageFlatCDeckHeightPt(usableHeightPt: CGFloat) -> CGFloat {
+    guard usableHeightPt.isFinite, usableHeightPt > 0 else { return 220 }
+    let ideal = (usableHeightPt * 0.50).rounded()
+    return min(368, max(206, min(max(160, usableHeightPt - 140), ideal)))
+}
+
+func stageCDeckFunctionRowSpecs(isMacHost: Bool) -> [StageCDeckKeySpec] {
+    var specs: [StageCDeckKeySpec] = [
+        StageCDeckKeySpec(id: "fn_esc", primary: "Esc", weight: 1.15, action: .sendKey("Escape")),
+        StageCDeckKeySpec(id: "fn_undo", primary: "撤销", weight: 1.15, action: .shortcutUndo),
+        StageCDeckKeySpec(id: "fn_copy", primary: "复制", weight: 1.15, action: .shortcutCopy),
+        StageCDeckKeySpec(id: "fn_paste", primary: "粘贴", weight: 1.15, action: .shortcutPaste),
+    ]
+    for f in 1...12 {
+        specs.append(StageCDeckKeySpec(id: "fn_f\(f)", primary: "F\(f)", action: .sendKey("F\(f)")))
+    }
+    specs.append(contentsOf: [
+        StageCDeckKeySpec(id: "fn_home", primary: "Home", action: .sendKey("Home")),
+        StageCDeckKeySpec(id: "fn_end", primary: "End", action: .sendKey("End")),
+        StageCDeckKeySpec(id: "fn_pgup", primary: "PgUp", repeatable: true, action: .sendKey("PageUp")),
+        StageCDeckKeySpec(id: "fn_pgdn", primary: "PgDn", repeatable: true, action: .sendKey("PageDown")),
+    ])
+    if !isMacHost {
+        specs.append(StageCDeckKeySpec(id: "fn_ins", primary: "Ins", action: .sendKey("Insert")))
+        specs.append(StageCDeckKeySpec(id: "fn_del", primary: "Del", repeatable: true, action: .sendKey("Delete")))
+    }
+    return specs
+}
+
+/// Full 5-row staggered ANSI MacBook / ThinkPad matrix (paired with `stageCDeckFunctionRowSpecs` as Row 0
+/// to form a complete 6-row laptop keyboard). Every row sums to `14.5` column weight units so `↑` on Row 4
+/// (`[12.5..13.5]`) aligns dead-center above `↓` on Row 5 (`[12.5..13.5]`) as an Inverted-T arrow cluster.
+func stageCDeckAnsiRows(isMacHost: Bool) -> [[StageCDeckKeySpec]] {
+    let numberPairs: [(String, String, String)] = [
+        ("grave", "`", "~"),
+        ("1", "1", "!"),
+        ("2", "2", "@"),
+        ("3", "3", "#"),
+        ("4", "4", "$"),
+        ("5", "5", "%"),
+        ("6", "6", "^"),
+        ("7", "7", "&"),
+        ("8", "8", "*"),
+        ("9", "9", "("),
+        ("0", "0", ")"),
+        ("minus", "-", "_"),
+        ("equal", "=", "+"),
+    ]
+    var row1: [StageCDeckKeySpec] = numberPairs.map { id, base, shifted in
+        StageCDeckKeySpec(id: "r1_\(id)", primary: base, secondary: shifted, weight: 1.0, action: .sendKey(base))
+    }
+    row1.append(
+        StageCDeckKeySpec(id: "r1_bksp", primary: "⌫", weight: 1.5, repeatable: true, action: .sendKey("Backspace"))
+    )
+
+    var row2: [StageCDeckKeySpec] = [
+        StageCDeckKeySpec(id: "r2_tab", primary: "Tab", weight: 1.35, action: .sendKey("Tab")),
+    ]
+    for ch in "qwertyuiop" {
+        let s = String(ch)
+        row2.append(StageCDeckKeySpec(id: "r2_\(s)", primary: s.uppercased(), weight: 1.0, action: .sendKey(s)))
+    }
+    row2.append(contentsOf: [
+        StageCDeckKeySpec(id: "r2_lbrack", primary: "[", secondary: "{", weight: 1.0, action: .sendKey("[")),
+        StageCDeckKeySpec(id: "r2_rbrack", primary: "]", secondary: "}", weight: 1.0, action: .sendKey("]")),
+        StageCDeckKeySpec(id: "r2_bslash", primary: "\\", secondary: "|", weight: 1.15, action: .sendKey("\\")),
+    ])
+
+    var row3: [StageCDeckKeySpec] = [
+        StageCDeckKeySpec(id: "r3_ime", primary: "中/英", weight: 1.6, isAccent: true, action: .toggleSystemIme),
+    ]
+    for ch in "asdfghjkl" {
+        let s = String(ch)
+        row3.append(StageCDeckKeySpec(id: "r3_\(s)", primary: s.uppercased(), weight: 1.0, action: .sendKey(s)))
+    }
+    row3.append(contentsOf: [
+        StageCDeckKeySpec(id: "r3_semi", primary: ";", secondary: ":", weight: 1.0, action: .sendKey(";")),
+        StageCDeckKeySpec(id: "r3_quote", primary: "'", secondary: "\"", weight: 1.0, action: .sendKey("'")),
+        StageCDeckKeySpec(id: "r3_enter", primary: "↵", weight: 1.9, isAccent: true, action: .sendKey("Enter")),
+    ])
+
+    var row4: [StageCDeckKeySpec] = [
+        StageCDeckKeySpec(id: "r4_shift", primary: "⇧", weight: 2.0, action: .modifier(.shift)),
+    ]
+    for ch in "zxcvbnm" {
+        let s = String(ch)
+        row4.append(StageCDeckKeySpec(id: "r4_\(s)", primary: s.uppercased(), weight: 1.0, action: .sendKey(s)))
+    }
+    row4.append(contentsOf: [
+        StageCDeckKeySpec(id: "r4_comma", primary: ",", secondary: "<", weight: 1.0, action: .sendKey(",")),
+        StageCDeckKeySpec(id: "r4_dot", primary: ".", secondary: ">", weight: 1.0, action: .sendKey(".")),
+        StageCDeckKeySpec(id: "r4_slash", primary: "/", secondary: "?", weight: 1.5, action: .sendKey("/")),
+        StageCDeckKeySpec(id: "r4_up", primary: "↑", weight: 1.0, repeatable: true, action: .sendKey("ArrowUp")),
+        StageCDeckKeySpec(id: "r4_del", primary: "⌦", weight: 1.0, repeatable: true, action: .sendKey("Delete")),
+    ])
+
+    var row5: [StageCDeckKeySpec] = []
+    if isMacHost {
+        row5.append(contentsOf: [
+            StageCDeckKeySpec(id: "r5_ctrl", primary: "Ctrl", weight: 1.2, action: .modifier(.ctrl)),
+            StageCDeckKeySpec(id: "r5_opt", primary: "Opt", weight: 1.2, action: .modifier(.alt)),
+            StageCDeckKeySpec(id: "r5_cmd", primary: "Cmd", weight: 1.35, action: .modifier(.meta)),
+        ])
+    } else {
+        row5.append(contentsOf: [
+            StageCDeckKeySpec(id: "r5_ctrl", primary: "Ctrl", weight: 1.2, action: .modifier(.ctrl)),
+            StageCDeckKeySpec(id: "r5_win", primary: "Win", weight: 1.2, action: .modifier(.meta)),
+            StageCDeckKeySpec(id: "r5_alt", primary: "Alt", weight: 1.35, action: .modifier(.alt)),
+        ])
+    }
+    row5.append(contentsOf: [
+        StageCDeckKeySpec(id: "r5_space", primary: "空格", weight: 5.35, action: .sendKey("Space")),
+        StageCDeckKeySpec(id: "r5_lclick", primary: "左键", weight: 1.2, action: .mouseClick("left")),
+        StageCDeckKeySpec(id: "r5_rclick", primary: "右键", weight: 1.2, action: .mouseClick("right")),
+        StageCDeckKeySpec(id: "r5_left", primary: "←", weight: 1.0, repeatable: true, action: .sendKey("ArrowLeft")),
+        StageCDeckKeySpec(id: "r5_down", primary: "↓", weight: 1.0, repeatable: true, action: .sendKey("ArrowDown")),
+        StageCDeckKeySpec(id: "r5_right", primary: "→", weight: 1.0, repeatable: true, action: .sendKey("ArrowRight")),
+    ])
+
+    return [row1, row2, row3, row4, row5]
+}
+
+struct StageAdaptiveLayoutMetrics: Equatable, Sendable {
+    let containerSize: CGSize
+    let effectiveSafeInsets: StageSafeEdgeInsets
+    let foldDivision: StageFoldDivisionKind
+    let chromeMode: StageChromeMode
+    let isLargeFormat: Bool
+    let canToggleHalfScreenDeck: Bool
+    let railCompact: Bool
+    let railTuckedInSafeGutter: Bool
+    let railTopInsetPt: CGFloat
+    let railBottomInsetPt: CGFloat
+    let availableRailHeightPt: CGFloat
+    let compactBottomBar: Bool
+    let bottomBarMaxWidthPt: CGFloat?
+    let showBottomBarPointerToggle: Bool
+    let launcherCardMaxWidthPt: CGFloat?
+    let launcherHorizontalAlignment: StageLauncherHorizontalAlignment
+    let launcherHorizontalMarginPt: CGFloat
+    let launcherGridColumns: Int
+    let launcherWindowCardWidthPt: CGFloat
+    let launcherWindowPreviewHeightPt: CGFloat
+    let launcherMaxFullHeightPt: CGFloat
+    /// Primary unobstructed leaf rect for floating pills/toasts so nothing straddles a vertical book fold.
+    let primaryOverlayFrame: CGRect
+}
+
+func computeStageLauncherGridColumns(containerWidthPt: CGFloat) -> Int {
+    guard containerWidthPt.isFinite, containerWidthPt > 0 else { return 4 }
+    if containerWidthPt >= 620 { return 6 }
+    if containerWidthPt >= 480 { return 5 }
+    return 4
+}
+
+/// Pure multi-device layout resolver covering standard phones, iPhone Duo (Closed outer `466x678` / `678x466`,
+/// Partially Open tabletop & book poses with `ReservedRegion.division`, Fully Open inner `951x669` / `669x951`,
+/// vertical system bar & camera `ReservedRegion.occlusion`), and iPad (portrait, landscape, Split View, Stage Manager).
+func resolveStageAdaptiveLayout(
+    containerSize: CGSize,
+    safeInsets: StageSafeEdgeInsets,
+    occlusionFrames: [CGRect] = [],
+    divisionFrames: [CGRect] = [],
+    systemVerticalBarEdge: StageRailHorizontalEdge? = nil,
+    tabletopDeckCollapsed: Bool = false,
+    manualHalfScreenDeck: Bool = false
+) -> StageAdaptiveLayoutMetrics {
+    let w = max(1, containerSize.width.isFinite ? containerSize.width : 1)
+    let h = max(1, containerSize.height.isFinite ? containerSize.height : 1)
+    let containerRect = CGRect(x: 0, y: 0, width: w, height: h)
+
+    var effTop = max(0, safeInsets.top.isFinite ? safeInsets.top : 0)
+    var effLeading = max(0, safeInsets.leading.isFinite ? safeInsets.leading : 0)
+    var effBottom = max(0, safeInsets.bottom.isFinite ? safeInsets.bottom : 0)
+    var effTrailing = max(0, safeInsets.trailing.isFinite ? safeInsets.trailing : 0)
+
+    // Merge active camera / Dynamic Island occlusion regions near edges so neither the 1:1 Stage canvas
+    // nor floating rails ever collide with iPhone Duo's outer corner camera or active inner camera.
+    for rawOcc in occlusionFrames {
+        let occ = rawOcc.intersection(containerRect)
+        guard !occ.isNull, !occ.isEmpty, occ.width > 1, occ.height > 1 else { continue }
+        let touchesLeading = occ.minX <= w * 0.18
+        let touchesTrailing = occ.maxX >= w * 0.82
+        let touchesTop = occ.minY <= h * 0.18
+        let touchesBottom = occ.maxY >= h * 0.82
+
+        let isFullVerticalBar = occ.height >= h * 0.28 || occ.height >= occ.width * 2.2
+        let isCornerPunchHole = (touchesTop || touchesBottom) && (touchesLeading || touchesTrailing) &&
+            occ.width <= min(w, h) * 0.18 && occ.height <= min(w, h) * 0.18
+        if isCornerPunchHole {
+            // Corner camera punch-hole: never carve a full-height 55-64pt side gutter out of the 1:1 Stage canvas.
+            if touchesTop && systemVerticalBarEdge == nil {
+                effTop = max(effTop, min(h * 0.12, occ.maxY))
+            }
+            continue
+        }
+        if touchesLeading && (isFullVerticalBar || (!touchesTop && !touchesBottom) || systemVerticalBarEdge == .leading) {
+            effLeading = max(effLeading, min(w * 0.24, occ.maxX))
+        } else if touchesTrailing && (isFullVerticalBar || (!touchesTop && !touchesBottom) || systemVerticalBarEdge == .trailing) {
+            effTrailing = max(effTrailing, min(w * 0.24, w - occ.minX))
+        } else if touchesTop {
+            effTop = max(effTop, min(h * 0.22, occ.maxY))
+        } else if touchesBottom {
+            effBottom = max(effBottom, min(h * 0.22, h - occ.minY))
+        }
+    }
+
+    let resolvedSafe = StageSafeEdgeInsets(
+        top: effTop,
+        leading: effLeading,
+        bottom: effBottom,
+        trailing: effTrailing
+    )
+
+    // Classify active folding hinge division (iOS 27.1 `ReservedRegion.Kind.division`).
+    var foldDivision: StageFoldDivisionKind = .none
+    for rawDiv in divisionFrames {
+        let div = rawDiv.intersection(containerRect)
+        guard !div.isNull, !div.isEmpty else { continue }
+        if div.width > div.height * 1.5,
+           div.minY - effTop >= 140,
+           (h - effBottom) - div.maxY >= 150 {
+            foldDivision = .horizontal(div)
+            break
+        } else if div.height > div.width * 1.5,
+                  div.minX - effLeading >= 150,
+                  (w - effTrailing) - div.maxX >= 150 {
+            foldDivision = .vertical(div)
+            break
+        }
+    }
+
+    let minSide = min(w, h)
+    let isLargeFormat = minSide >= 560 || max(w, h) >= 920
+    let canToggleHalfScreenDeck = w >= 560 && h >= 450
+    let isLandscape = w > h
+    let hasHorizontalFold: Bool = {
+        if case .horizontal = foldDivision { return true }
+        return false
+    }()
+
+    let chromeMode: StageChromeMode
+    if (hasHorizontalFold && !tabletopDeckCollapsed) || (manualHalfScreenDeck && canToggleHalfScreenDeck) {
+        chromeMode = .tabletopDeck
+    } else if let sysEdge = systemVerticalBarEdge {
+        chromeMode = .systemVerticalToolbar(sysEdge)
+    } else if isLandscape {
+        chromeMode = .verticalRail(.trailing)
+    } else {
+        chromeMode = .bottomBar
+    }
+
+    let usableHeight = max(120, h - effTop - effBottom)
+    var railTuckedInSafeGutter = false
+    var railTopInset: CGFloat = max(4, effTop + 2)
+    var railBottomInset: CGFloat = max(4, min(effBottom, 8) + 2)
+    var availableRailHeight = max(120, usableHeight - 12)
+
+    if case .verticalRail(let railEdge) = chromeMode {
+        let gutterWidth = (railEdge == .leading) ? effLeading : effTrailing
+        if gutterWidth >= 54 {
+            var gutterTop: CGFloat = max(effTop + 4, safeInsets.top < 24 ? 128 : (effTop + 6))
+            var gutterBottom: CGFloat = h - max(8, min(effBottom, 16) + 6)
+            for rawOcc in occlusionFrames {
+                let occ = rawOcc.intersection(containerRect)
+                guard !occ.isNull, !occ.isEmpty, occ.width > 1, occ.height > 1 else { continue }
+                let inGutter = (railEdge == .leading)
+                    ? (occ.minX <= gutterWidth + 8)
+                    : (occ.maxX >= w - gutterWidth - 8)
+                guard inGutter else { continue }
+                if occ.midY <= h * 0.5 {
+                    gutterTop = max(gutterTop, occ.maxY + 8)
+                } else {
+                    gutterBottom = min(gutterBottom, occ.minY - 8)
+                }
+            }
+            let gutterClearSpan = gutterBottom - gutterTop
+            if gutterClearSpan >= 390 {
+                railTuckedInSafeGutter = true
+                railTopInset = gutterTop
+                railBottomInset = max(8, h - gutterBottom)
+                availableRailHeight = gutterClearSpan
+            }
+        }
+    }
+    let railCompact = availableRailHeight < (railTuckedInSafeGutter ? 430 : 456)
+
+    let usableWidth = max(200, w - effLeading - effTrailing)
+    let compactBottomBar = usableWidth < 400
+    let bottomBarMaxWidth: CGFloat? = usableWidth >= 580 ? 560 : nil
+    let showBottomBarPointerToggle = usableWidth >= 500
+
+    let launcherCardMaxWidth: CGFloat?
+    let launcherAlignment: StageLauncherHorizontalAlignment
+    let launcherHorizontalMargin: CGFloat
+    let primaryOverlayFrame: CGRect
+
+    let flatOverlayHeight: CGFloat = {
+        guard chromeMode == .tabletopDeck else { return usableHeight }
+        let cDeckH = computeStageFlatCDeckHeightPt(usableHeightPt: usableHeight)
+        return max(140, usableHeight - cDeckH - 8)
+    }()
+
+    switch foldDivision {
+    case .vertical(let divRect):
+        let trailingLeafWidth = max(280, (w - effTrailing) - divRect.maxX - 12)
+        launcherCardMaxWidth = trailingLeafWidth
+        launcherAlignment = .trailingLeaf
+        launcherHorizontalMargin = effTrailing + 6
+        primaryOverlayFrame = CGRect(
+            x: divRect.maxX,
+            y: effTop,
+            width: max(160, (w - effTrailing) - divRect.maxX),
+            height: flatOverlayHeight
+        )
+    case .horizontal(let divRect):
+        if usableWidth >= 620 {
+            launcherCardMaxWidth = min(usableWidth - 24, 720)
+            launcherAlignment = .center
+            launcherHorizontalMargin = 12
+        } else {
+            launcherCardMaxWidth = nil
+            launcherAlignment = .fill
+            launcherHorizontalMargin = 0
+        }
+        let topPaneH = max(140, divRect.minY - effTop)
+        primaryOverlayFrame = CGRect(
+            x: effLeading,
+            y: effTop,
+            width: usableWidth,
+            height: chromeMode == .tabletopDeck ? topPaneH : usableHeight
+        )
+    case .none:
+        if usableWidth >= 620 {
+            launcherCardMaxWidth = min(usableWidth - 28, 720)
+            launcherAlignment = .center
+            launcherHorizontalMargin = 14
+        } else {
+            launcherCardMaxWidth = nil
+            launcherAlignment = .fill
+            launcherHorizontalMargin = 0
+        }
+        primaryOverlayFrame = CGRect(
+            x: effLeading,
+            y: effTop,
+            width: usableWidth,
+            height: flatOverlayHeight
+        )
+    }
+
+    let effectiveLauncherWidth = launcherCardMaxWidth ?? usableWidth
+    let gridCols = computeStageLauncherGridColumns(containerWidthPt: effectiveLauncherWidth)
+    let largeCards = effectiveLauncherWidth >= 580
+    let winCardW: CGFloat = largeCards ? 168 : 148
+    let winPreviewH: CGFloat = largeCards ? 98 : 86
+    let maxFullH = min(max(260, h - effTop - 8), isLargeFormat ? 860 : max(260, h - effTop - 8))
+
+    return StageAdaptiveLayoutMetrics(
+        containerSize: CGSize(width: w, height: h),
+        effectiveSafeInsets: resolvedSafe,
+        foldDivision: foldDivision,
+        chromeMode: chromeMode,
+        isLargeFormat: isLargeFormat,
+        canToggleHalfScreenDeck: canToggleHalfScreenDeck,
+        railCompact: railCompact,
+        railTuckedInSafeGutter: railTuckedInSafeGutter,
+        railTopInsetPt: railTopInset,
+        railBottomInsetPt: railBottomInset,
+        availableRailHeightPt: availableRailHeight,
+        compactBottomBar: compactBottomBar,
+        bottomBarMaxWidthPt: bottomBarMaxWidth,
+        showBottomBarPointerToggle: showBottomBarPointerToggle,
+        launcherCardMaxWidthPt: launcherCardMaxWidth,
+        launcherHorizontalAlignment: launcherAlignment,
+        launcherHorizontalMarginPt: launcherHorizontalMargin,
+        launcherGridColumns: gridCols,
+        launcherWindowCardWidthPt: winCardW,
+        launcherWindowPreviewHeightPt: winPreviewH,
+        launcherMaxFullHeightPt: maxFullH,
+        primaryOverlayFrame: primaryOverlayFrame
     )
 }
 

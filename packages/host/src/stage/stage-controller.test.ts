@@ -2064,4 +2064,45 @@ describe("RemoteDesktopManager Stage bridge", () => {
 
     await rm(tmpDir, { recursive: true, force: true });
   });
+
+  it("inherits and re-fits activeWindowId when the same device starts a new sessionId across posture/scene reconnect", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-stage-handoff-"));
+    const helper = new MockStageHelper();
+    const ctrl = new StageController({
+      helper,
+      ledgerPath: join(tmpDir, "stage-ledger.json"),
+      platform: "darwin",
+      callbacks: {
+        sendStageEvent: () => {},
+        sendDesktopState: () => {},
+      },
+    });
+
+    await ctrl.configureStage({
+      deviceId: "dev-duo",
+      sessionId: "orbis-desktop:sess-initial",
+      stageMode: "stage",
+      targetWindowId: "win-staged-77",
+      viewportPoints: { width: 665, height: 369, scale: 3 },
+    });
+    expect(ctrl.getStageStateForSession("dev-duo", "orbis-desktop:sess-initial").activeWindowId).toBe(
+      "win-staged-77",
+    );
+
+    // Same device reconnects / restarts with a new sessionId and new portrait viewport (without explicit targetWindowId)
+    const resumed = await ctrl.configureStage({
+      deviceId: "dev-duo",
+      sessionId: "orbis-desktop:sess-resumed",
+      stageMode: "stage",
+      viewportPoints: { width: 378, height: 644, scale: 3 },
+    });
+    expect(resumed.state.mode).toBe("stage");
+    expect(helper.stageConfigureCalls.at(-1)).toMatchObject({
+      stageMode: "stage",
+      targetWindowId: "win-staged-77",
+      viewportPoints: { width: 378, height: 644, scale: 3 },
+    });
+
+    await rm(tmpDir, { recursive: true, force: true });
+  });
 });

@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -796,6 +797,15 @@ private fun StageBackgroundAppChip(
  * At `QuickPeek`, the top portion naturally exposes Windows + Dock; pulling higher reveals Background Running,
  * 4-column All Apps, and the bottom Search bar without any dual-layer crossfade, ghosting, or gesture drop.
  */
+internal fun computeStageLauncherGridColumns(containerWidthDp: Float): Int {
+    if (!containerWidthDp.isFinite() || containerWidthDp <= 0f) return 4
+    return when {
+        containerWidthDp >= 620f -> 6
+        containerWidthDp >= 480f -> 5
+        else -> 4
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun StageInteractiveLauncherOverlay(
@@ -806,6 +816,7 @@ internal fun StageInteractiveLauncherOverlay(
     secondaryWindowId: String? = null,
     canSnapSecondary: Boolean = false,
     dockCustomState: StageDockCustomState = StageDockCustomState(),
+    bookFoldTrailingLeafOnly: Boolean = false,
     onPresentationChange: (StageLauncherPresentation) -> Unit,
     onSelectWindow: (StageLauncherWindowUi) -> Unit,
     onSnapSecondaryWindow: ((StageLauncherWindowUi) -> Unit)? = null,
@@ -847,6 +858,20 @@ internal fun StageInteractiveLauncherOverlay(
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val containerWidthDp = maxWidth.value.coerceAtLeast(240f)
+        val containerHeightDp = maxHeight.value.coerceAtLeast(240f)
+        val isLargeFormat = minOf(containerWidthDp, containerHeightDp) >= 560f ||
+            maxOf(containerWidthDp, containerHeightDp) >= 920f
+        val cardMaxWidthDp: Dp? = when {
+            bookFoldTrailingLeafOnly -> ((maxWidth - 20.dp) * 0.5f).coerceAtLeast(280.dp)
+            containerWidthDp >= 620f -> minOf(maxWidth - 28.dp, 720.dp)
+            else -> null
+        }
+        val effectiveCardWidthDp = cardMaxWidthDp?.value ?: containerWidthDp
+        val gridCols = computeStageLauncherGridColumns(effectiveCardWidthDp)
+        val winCardWidth = if (effectiveCardWidthDp >= 580f) 168.dp else 148.dp
+        val winPreviewHeight = if (effectiveCardWidthDp >= 580f) 98.dp else 86.dp
+
         val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(320f)
         val statusTopPx = with(density) { statusTopDp.toPx() }
         val navBottomPx = with(density) { navBottomDp.toPx() }
@@ -860,10 +885,15 @@ internal fun StageInteractiveLauncherOverlay(
             showDockSection -> 324.dp
             else -> 248.dp
         }
-        val computedFullPx = (containerHeightPx - statusTopPx - with(density) { 8.dp.toPx() })
+        val rawFullPx = (containerHeightPx - statusTopPx - with(density) { 8.dp.toPx() })
             .coerceAtLeast(260f)
+        val computedFullPx = if (isLargeFormat) {
+            minOf(rawFullPx, with(density) { 860.dp.toPx() })
+        } else {
+            rawFullPx
+        }
         val computedPeekPx = (with(density) { basePeekDp.toPx() } + navBottomPx)
-            .coerceAtMost(computedFullPx * 0.66f)
+            .coerceAtMost(computedFullPx * 0.68f)
             .coerceAtLeast(minOf(200f, computedFullPx))
 
         LaunchedEffect(computedPeekPx, computedFullPx) {
@@ -1009,7 +1039,7 @@ internal fun StageInteractiveLauncherOverlay(
             val backgroundAppsFiltered = remember(launcher.apps, launcher.windows, query) {
                 stageBackgroundRunningApps(launcher.apps, launcher.windows, query)
             }
-            val appRows = remember(filteredApps) { filteredApps.chunked(4) }
+            val appRows = remember(filteredApps, gridCols) { filteredApps.chunked(gridCols) }
             val activeWindowForNew = remember(launcher.windows, activeWindowId) {
                 launcher.windows.firstOrNull { it.windowId == activeWindowId }
                     ?: launcher.windows.firstOrNull { it.isFocused }
@@ -1059,8 +1089,20 @@ internal fun StageInteractiveLauncherOverlay(
                 // Single physical porcelain card translated vertically 1:1 with live sheet height
                 Column(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
+                        .align(if (bookFoldTrailingLeafOnly) Alignment.BottomEnd else Alignment.BottomCenter)
+                        .then(
+                            if (cardMaxWidthDp != null) {
+                                Modifier
+                                    .padding(
+                                        start = if (bookFoldTrailingLeafOnly) 0.dp else 14.dp,
+                                        end = if (bookFoldTrailingLeafOnly) 6.dp else 14.dp,
+                                    )
+                                    .widthIn(max = cardMaxWidthDp)
+                                    .fillMaxWidth()
+                            } else {
+                                Modifier.fillMaxWidth()
+                            },
+                        )
                         .height(with(density) { cardHeightPx.toDp() })
                         .offset { IntOffset(0, cardOffsetYPx.roundToInt()) }
                         .clip(sheetShape)
@@ -1309,8 +1351,8 @@ internal fun StageInteractiveLauncherOverlay(
                                                 window = win,
                                                 isActive = win.windowId == activeWindowId,
                                                 isSecondary = win.windowId == secondaryWindowId,
-                                                width = 148.dp,
-                                                previewHeight = 86.dp,
+                                                width = winCardWidth,
+                                                previewHeight = winPreviewHeight,
                                                 onSelect = { onSelectWindow(win) },
                                                 onSnapSecondary = if (canSnapSecondary && onSnapSecondaryWindow != null) {
                                                     { onSnapSecondaryWindow(win) }
@@ -1534,7 +1576,7 @@ internal fun StageInteractiveLauncherOverlay(
                                         .padding(horizontal = 14.dp),
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    for (i in 0 until 4) {
+                                    for (i in 0 until gridCols) {
                                         val app = rowApps.getOrNull(i)
                                         if (app != null) {
                                             val inDock = isAppInStageDock(app, dockCustomState)

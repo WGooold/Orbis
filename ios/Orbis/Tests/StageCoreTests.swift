@@ -1398,5 +1398,358 @@ struct StageCoreTests {
         #expect(desktop.currentStageDocumentPath == nil)
         desktop.stopSession(sendStop: false)
     }
+
+    @Test("Multi-device & iPhone Duo Stage layout adapts across Closed outer, Partially Open tabletop/book folds, Open inner, and iPad")
+    func multiDeviceFoldableAndTabletStageLayout() {
+        // 1. Standard iPhone Portrait (393x852): full-width bottom bar, 4-col launcher
+        let phonePort = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 393, height: 852),
+            safeInsets: StageSafeEdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)
+        )
+        #expect(phonePort.chromeMode == .bottomBar)
+        #expect(!phonePort.isLargeFormat)
+        #expect(phonePort.bottomBarMaxWidthPt == nil)
+        #expect(!phonePort.showBottomBarPointerToggle)
+        #expect(phonePort.launcherGridColumns == 4)
+        #expect(phonePort.launcherCardMaxWidthPt == nil)
+
+        // 2. iPhone Duo Closed — Outer Portrait (466x678) with 88pt vertical system bar & outer corner camera occlusion:
+        //    Mounts controls into Duo's genuine right-hand vertical system `.toolbar` with zero bottom bar!
+        let duoOuterPort = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 466, height: 678),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 88),
+            occlusionFrames: [CGRect(x: 414, y: 12, width: 40, height: 44)],
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(duoOuterPort.chromeMode == .systemVerticalToolbar(.trailing))
+        #expect(!duoOuterPort.canToggleHalfScreenDeck)
+        #expect(duoOuterPort.compactBottomBar)
+        #expect(duoOuterPort.effectiveSafeInsets.trailing >= 88)
+        #expect(duoOuterPort.launcherGridColumns == 4)
+
+        // 3. iPhone Duo Closed — Outer Landscape (678x466): uses native Duo vertical system toolbar + supports 1-tap Half-Screen Keyboard Deck
+        let duoOuterLand = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 678, height: 466),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 16, trailing: 88),
+            occlusionFrames: [CGRect(x: 618, y: 392, width: 48, height: 48)],
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(duoOuterLand.chromeMode == .systemVerticalToolbar(.trailing))
+        #expect(duoOuterLand.canToggleHalfScreenDeck)
+        #expect(duoOuterLand.effectiveSafeInsets.trailing >= 88)
+
+        let duoOuterLandHalfDeck = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 678, height: 466),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 16, trailing: 88),
+            occlusionFrames: [CGRect(x: 618, y: 392, width: 48, height: 48)],
+            systemVerticalBarEdge: .trailing,
+            manualHalfScreenDeck: true
+        )
+        #expect(duoOuterLandHalfDeck.chromeMode == .tabletopDeck)
+
+        // 4. iPhone Duo Partially Open — Tabletop / Mini-Laptop Pose (951x669, horizontal center fold division)
+        let horizontalCrease = CGRect(x: 0, y: 325, width: 951, height: 19)
+        let duoTabletop = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 951, height: 669),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 44),
+            divisionFrames: [horizontalCrease],
+            systemVerticalBarEdge: .trailing,
+            tabletopDeckCollapsed: false
+        )
+        #expect(duoTabletop.foldDivision == .horizontal(horizontalCrease))
+        #expect(duoTabletop.chromeMode == .tabletopDeck)
+        #expect(duoTabletop.primaryOverlayFrame.maxY <= 325)
+
+        // User tapping [铺满全屏] while Partially Open collapses Tabletop Deck into Duo native vertical system toolbar
+        let duoTabletopExpanded = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 951, height: 669),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 44),
+            divisionFrames: [horizontalCrease],
+            systemVerticalBarEdge: .trailing,
+            tabletopDeckCollapsed: true
+        )
+        #expect(duoTabletopExpanded.chromeMode == .systemVerticalToolbar(.trailing))
+
+        // 5. iPhone Duo Partially Open — Book Pose (951x669, vertical center fold division)
+        let verticalCrease = CGRect(x: 466, y: 0, width: 19, height: 669)
+        let duoBook = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 951, height: 669),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 44),
+            divisionFrames: [verticalCrease],
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(duoBook.foldDivision == .vertical(verticalCrease))
+        #expect(duoBook.launcherHorizontalAlignment == .trailingLeaf)
+        #expect((duoBook.launcherCardMaxWidthPt ?? 999) <= 466)
+        #expect(duoBook.primaryOverlayFrame.minX >= 485)
+
+        // 6. iPhone Duo Fully Open — Inner Portrait (669x951) & Inner Landscape (951x669)
+        let duoInnerPort = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 669, height: 951),
+            safeInsets: StageSafeEdgeInsets(top: 24, leading: 0, bottom: 20, trailing: 0)
+        )
+        #expect(duoInnerPort.isLargeFormat)
+        #expect(duoInnerPort.chromeMode == .bottomBar)
+        #expect(duoInnerPort.bottomBarMaxWidthPt == 560)
+        #expect(duoInnerPort.showBottomBarPointerToggle)
+        #expect(duoInnerPort.launcherGridColumns == 6)
+
+        let duoInnerLand = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 951, height: 669),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 88),
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(duoInnerLand.isLargeFormat)
+        #expect(duoInnerLand.canToggleHalfScreenDeck)
+        #expect(duoInnerLand.chromeMode == .systemVerticalToolbar(.trailing))
+        #expect(duoInnerLand.launcherCardMaxWidthPt == 720)
+        #expect(duoInnerLand.launcherGridColumns == 6)
+
+        // Manual 1-tap Half-Screen Laptop C-Deck on flat Duo Inner Landscape (951x669)
+        let duoInnerLandHalfDeck = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 951, height: 669),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 88),
+            systemVerticalBarEdge: .trailing,
+            manualHalfScreenDeck: true
+        )
+        #expect(duoInnerLandHalfDeck.chromeMode == .tabletopDeck)
+        #expect(duoInnerLandHalfDeck.primaryOverlayFrame.height < 360)
+
+        // Flat large-format landscape without vertical system bar (e.g. iPad Pro 11 Landscape 1210x834) uses floating vertical rail + supports Half-Screen Deck
+        let ipadProLand = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 1210, height: 834),
+            safeInsets: StageSafeEdgeInsets(top: 24, leading: 0, bottom: 20, trailing: 0)
+        )
+        #expect(ipadProLand.isLargeFormat)
+        #expect(ipadProLand.canToggleHalfScreenDeck)
+        #expect(ipadProLand.chromeMode == .verticalRail(.trailing))
+
+        // 7. iPad Pro 13" Portrait (1024x1366): centered bottom bar, capped 860pt launcher height, 6-col grid
+        let ipadProPort = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 1024, height: 1366),
+            safeInsets: StageSafeEdgeInsets(top: 24, leading: 0, bottom: 20, trailing: 0)
+        )
+        #expect(ipadProPort.isLargeFormat)
+        #expect(ipadProPort.bottomBarMaxWidthPt == 560)
+        #expect(ipadProPort.launcherMaxFullHeightPt == 860)
+        #expect(ipadProPort.launcherCardMaxWidthPt == 720)
+        #expect(ipadProPort.launcherGridColumns == 6)
+
+        // 8. Leading-rail radial dial mirrors cleanly rightward into the screen
+        let leadPaste = resolveStageRadialFanHit(dxPt: 78, dyPt: 0, isLandscape: true, railEdge: .leading)
+        #expect(leadPaste.action == .paste)
+        let leadPhonePaste = resolveStageRadialFanHit(dxPt: 150, dyPt: 0, isLandscape: true, railEdge: .leading)
+        #expect(leadPhonePaste.action == .pasteFromPhone)
+
+        // 9. 6-row Porcelain ANSI C-Deck matrix balances all 5 main rows to 14.5 units & aligns Inverted-T ↑ over ↓
+        let fnMac = stageCDeckFunctionRowSpecs(isMacHost: true)
+        let fnWin = stageCDeckFunctionRowSpecs(isMacHost: false)
+        #expect(fnMac.contains { $0.primary == "Esc" })
+        #expect(fnMac.contains { $0.primary == "F12" })
+        #expect(fnWin.count == fnMac.count + 2)
+
+        for isMac in [true, false] {
+            let rows = stageCDeckAnsiRows(isMacHost: isMac)
+            #expect(rows.count == 5)
+            for row in rows {
+                let sum = row.reduce(CGFloat(0)) { $0 + $1.weight }
+                #expect(abs(sum - 14.5) < 0.001)
+            }
+            // Verify Inverted-T alignment: Row 4 `↑` and Row 5 `↓` both span `[12.5..13.5]`
+            let r4 = rows[3]
+            let upIdx = r4.firstIndex { $0.id == "r4_up" } ?? -1
+            #expect(upIdx >= 0)
+            let upStart = r4.prefix(upIdx).reduce(CGFloat(0)) { $0 + $1.weight }
+            #expect(abs(upStart - 12.5) < 0.001)
+
+            let r5 = rows[4]
+            let downIdx = r5.firstIndex { $0.id == "r5_down" } ?? -1
+            #expect(downIdx >= 0)
+            let downStart = r5.prefix(downIdx).reduce(CGFloat(0)) { $0 + $1.weight }
+            #expect(abs(downStart - 12.5) < 0.001)
+        }
+    }
+
+    @Test("iPhone Duo full Posture x Orientation 6-state matrix & multi-scene active token arbitration")
+    @MainActor
+    func iphoneDuoPostureOrientationMatrixAndSceneArbitration() {
+        // Matrix Cell 1: Closed Outer Portrait (466 x 678) with vertical system bar
+        let closedPort = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 466, height: 678),
+            safeInsets: StageSafeEdgeInsets(top: 12, leading: 0, bottom: 16, trailing: 64),
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(!closedPort.isLargeFormat)
+        #expect(!closedPort.canToggleHalfScreenDeck)
+        #expect(closedPort.chromeMode == .systemVerticalToolbar(.trailing))
+
+        // Matrix Cell 2: Closed Outer Landscape (678 x 466) with vertical system bar
+        let closedLand = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 678, height: 466),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 16, trailing: 68),
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(closedLand.canToggleHalfScreenDeck)
+        #expect(closedLand.chromeMode == .systemVerticalToolbar(.trailing))
+
+        // Matrix Cell 3: Partially Open Portrait Orientation -> Horizontal Crease (669 x 951) = Mini-Laptop Clamshell
+        let partClamshell = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 669, height: 951),
+            safeInsets: StageSafeEdgeInsets(top: 14, leading: 0, bottom: 20, trailing: 0),
+            divisionFrames: [CGRect(x: 0, y: 471, width: 669, height: 10)],
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(partClamshell.isLargeFormat)
+        #expect(partClamshell.chromeMode == .tabletopDeck)
+        if case .horizontal(let hDiv) = partClamshell.foldDivision {
+            #expect(abs(hDiv.minY - 471) < 0.5)
+        } else {
+            Issue.record("Expected horizontal fold division in 669x951 Partially Open")
+        }
+
+        // Matrix Cell 4: Partially Open Landscape Orientation -> Vertical Crease (951 x 669) = Book Spread
+        let partBook = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 951, height: 669),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            divisionFrames: [CGRect(x: 471, y: 0, width: 10, height: 669)],
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(partBook.isLargeFormat)
+        #expect(partBook.canToggleHalfScreenDeck)
+        #expect(partBook.chromeMode == .systemVerticalToolbar(.trailing))
+        #expect(partBook.launcherHorizontalAlignment == .trailingLeaf)
+        if case .vertical(let vDiv) = partBook.foldDivision {
+            #expect(abs(vDiv.minX - 471) < 0.5)
+        } else {
+            Issue.record("Expected vertical fold division in 951x669 Partially Open")
+        }
+
+        // Matrix Cell 5: Fully Open Inner Portrait (669 x 951)
+        let openPort = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 669, height: 951),
+            safeInsets: StageSafeEdgeInsets(top: 14, leading: 0, bottom: 20, trailing: 66),
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(openPort.isLargeFormat)
+        #expect(openPort.canToggleHalfScreenDeck)
+        #expect(openPort.chromeMode == .systemVerticalToolbar(.trailing))
+
+        // Matrix Cell 6: Fully Open Inner Landscape (951 x 669) + 1-tap Half-Screen C-Deck transition
+        let openLand = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 951, height: 669),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(openLand.isLargeFormat)
+        #expect(openLand.canToggleHalfScreenDeck)
+        #expect(openLand.chromeMode == .systemVerticalToolbar(.trailing))
+
+        let openLandDeck = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 951, height: 669),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            systemVerticalBarEdge: .trailing,
+            manualHalfScreenDeck: true
+        )
+        #expect(openLandDeck.chromeMode == .tabletopDeck)
+
+        // Active-scene token arbitration (zero pixel-area heuristics, external-monitor safe)
+        let coord = StageOverlayPresentation()
+        final class DummySceneToken {}
+        let outerToken = ObjectIdentifier(DummySceneToken())
+        let innerToken = ObjectIdentifier(DummySceneToken())
+        let dummyHoldA = DummySceneToken()
+        let dummyHoldB = DummySceneToken()
+        let idA = ObjectIdentifier(dummyHoldA)
+        let idB = ObjectIdentifier(dummyHoldB)
+        _ = (outerToken, innerToken)
+
+        coord.present(claimingSceneId: idA)
+        #expect(coord.isMounted && coord.isVisible)
+        #expect(coord.activeSceneId == idA)
+
+        // Handoff A -> B (unfold / external display activation) transfers ownership atomically
+        coord.claimActiveScene(idB)
+        #expect(coord.activeSceneId == idB)
+        // Outgoing scene A entering background does NOT clear B's active token
+        coord.relinquishActiveScene(idA)
+        #expect(coord.activeSceneId == idB)
+        coord.dismiss()
+        #expect(!coord.isMounted && !coord.isVisible)
+    }
+
+    @Test("Corner camera punch-hole occlusion never carves phantom side gutter, while full vertical bar still reserves edge")
+    func cornerPunchHoleVsVerticalBarOcclusionClassification() {
+        // Closed Outer Portrait (466x678) with a 54x54 corner camera punch-hole on leading/top or trailing/bottom:
+        // must NOT inflate leading/trailing safe area into a full-height 54pt white border.
+        let cornerHoleLeading = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 466, height: 678),
+            safeInsets: StageSafeEdgeInsets(top: 21, leading: 0, bottom: 20, trailing: 84),
+            occlusionFrames: [
+                CGRect(x: 0, y: 0, width: 54, height: 54),
+                CGRect(x: 412, y: 624, width: 54, height: 54),
+            ],
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(cornerHoleLeading.effectiveSafeInsets.leading == 0)
+        #expect(cornerHoleLeading.effectiveSafeInsets.trailing == 84)
+
+        // Closed Outer Landscape (678x466) with bottom-leading / bottom-trailing corner camera punch-holes:
+        let cornerHoleLand = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 678, height: 466),
+            safeInsets: StageSafeEdgeInsets(top: 21, leading: 0, bottom: 16, trailing: 84),
+            occlusionFrames: [
+                CGRect(x: 0, y: 412, width: 54, height: 54),
+                CGRect(x: 624, y: 412, width: 54, height: 54),
+            ],
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(cornerHoleLand.effectiveSafeInsets.leading == 0)
+        #expect(cornerHoleLand.effectiveSafeInsets.trailing == 84)
+
+        // A genuine full-height vertical bar occlusion (height >= 28% container height) MUST still reserve side inset:
+        let fullVerticalOcclusion = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 678, height: 466),
+            safeInsets: StageSafeEdgeInsets(top: 21, leading: 0, bottom: 16, trailing: 0),
+            occlusionFrames: [CGRect(x: 594, y: 0, width: 84, height: 466)],
+            systemVerticalBarEdge: .trailing
+        )
+        #expect(fullVerticalOcclusion.effectiveSafeInsets.trailing >= 84)
+    }
+
+    @Test("Stage viewport send failure does not prematurely commit lastSentStageViewport and flushes cleanly on recovery")
+    @MainActor
+    func stageViewportDeliveryConfirmationAndFlushOnRecovery() throws {
+        var allowSend = true
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            if !allowSend, (msg["type"] as? String) == "host.desktop.configure" {
+                return false
+            }
+            sent.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        desktop.updateStageViewport(width: 378, height: 644, scale: 3)
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+
+        // Simulate transient transport drop during fold/rotation configure
+        allowSend = false
+        desktop.updateStageViewport(width: 863, height: 635, scale: 3)
+        desktop.flushPendingStageViewportIfNeeded()
+        let droppedConfigures = sent.filter { ($0["type"] as? String) == "host.desktop.configure" }
+        #expect(droppedConfigures.isEmpty)
+
+        // Once transport recovers, flushPendingStageViewportIfNeeded must transmit 863x635 (not skip it as already sent)
+        allowSend = true
+        desktop.flushPendingStageViewportIfNeeded()
+        let delivered = try #require(sent.last { ($0["type"] as? String) == "host.desktop.configure" })
+        let vp = try #require(delivered["viewportPoints"] as? [String: Any])
+        #expect(vp["width"] as? Double == 863)
+        #expect(vp["height"] as? Double == 635)
+        desktop.stopSession(sendStop: false)
+    }
 }
 

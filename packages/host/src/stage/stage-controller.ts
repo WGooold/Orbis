@@ -297,8 +297,10 @@ export class StageController {
   async configureStage(input: StageConfigureInput): Promise<StageConfigureOutcome> {
     const isCurrentOwner =
       this.#owner?.deviceId === input.deviceId && this.#owner.sessionId === input.sessionId;
+    const isSameDeviceStageOwner =
+      this.#owner?.deviceId === input.deviceId && this.#mode === "stage";
     const desiredMode: RemoteDesktopStageMode =
-      input.stageMode ?? (isCurrentOwner ? this.#mode : "desktop");
+      input.stageMode ?? ((isCurrentOwner || isSameDeviceStageOwner) ? this.#mode : "desktop");
 
     // Do not abort an in-flight `open_app` when mobile sends a passive viewport/FPS/privacy update
     // (e.g. 120-150ms debounced canvas resize right after closing the Stage Launcher sheet).
@@ -362,7 +364,7 @@ export class StageController {
     const effectiveTargetWindowId =
       input.targetWindowId !== undefined
         ? input.targetWindowId
-        : isCurrentOwner
+        : (isCurrentOwner || isSameDeviceStageOwner)
           ? this.#activeWindowId
           : undefined;
 

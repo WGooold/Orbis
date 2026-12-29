@@ -11,9 +11,12 @@ import CoreMedia
 import CoreVideo
 import VideoToolbox
 import AVFoundation
+import os
 #if canImport(UIKit)
 import UIKit
 #endif
+
+private let stageViewportLogger = Logger(subsystem: "com.orbising.orbis.ios", category: "StageViewport")
 
 let hostRemoteDesktopFeature = "host.desktop.v1"
 let remoteDesktopBinaryRuntimeId = "host:desktop"
@@ -1173,7 +1176,15 @@ func buildHostDesktopStateReadMessage(
 
 func detectClientDisplayMaxFps() -> Int {
     #if canImport(UIKit)
-    let hz = UIScreen.main.maximumFramesPerSecond
+    let activeScreenHz: Int? = MainActor.assumeIsolated {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeHz = scenes
+            .filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
+            .map { $0.screen.maximumFramesPerSecond }
+            .max()
+        return activeHz ?? scenes.map { $0.screen.maximumFramesPerSecond }.max()
+    }
+    let hz = activeScreenHz ?? UIScreen.main.maximumFramesPerSecond
     if hz > 0 {
         return min(120, max(60, hz))
     }
@@ -6606,6 +6617,7 @@ final class RemoteDesktopController: ObservableObject {
                 sessionId: sessionId,
                 requestKeyframe: true
             ))
+            flushPendingStageViewportIfNeeded()
             return
         }
         handleConnectionNegotiated()
@@ -6644,6 +6656,7 @@ final class RemoteDesktopController: ObservableObject {
                     sessionId: sessionId,
                     requestKeyframe: true
                 ))
+                flushPendingStageViewportIfNeeded()
             } else {
                 pendingForegroundResumeSid = sessionId
             }
@@ -6651,6 +6664,9 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     func handleConnectionNegotiated() {
+        if activeSessionId != nil, (isReady?() ?? true) {
+            flushPendingStageViewportIfNeeded()
+        }
         guard (screenMounted || pendingStartAfterNegotiation),
               activeSessionId == nil,
               endedReason == nil,
@@ -8792,12 +8808,43 @@ final class RemoteDesktopController: ObservableObject {
         }
     }
 
+    func flushPendingStageViewportIfNeeded() {
+        guard supportsDesktopStage,
+              isStageModeActive,
+              let sessionId = activeSessionId,
+              let pending = lastStageViewport,
+              !pending.isApproximatelyEqual(to: lastSentStageViewport) else {
+            return
+        }
+        stageViewportConfigureTask?.cancel()
+        stageViewportConfigureTask = nil
+        let reqId = "host-desktop:cfg:stage-vp:" + UUID().uuidString
+        let ok = send?(buildHostDesktopConfigureMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            requestKeyframe: true,
+            stageMode: .stage,
+            viewportPoints: pending
+        )) ?? false
+        stageViewportLogger.debug(
+            "flushPendingStageViewport vp=\(Int(pending.width), privacy: .public)x\(Int(pending.height), privacy: .public)@\(pending.scale, privacy: .public) sid=\(sessionId, privacy: .public) ok=\(ok, privacy: .public)"
+        )
+        if ok {
+            lastSentStageViewport = pending
+        }
+    }
+
     func updateStageViewport(width: Double, height: Double, scale: Double) {
         guard width.isFinite, height.isFinite, width >= 100, height >= 100 else { return }
         let viewport = RemoteDesktopStageViewport(width: width, height: height, scale: scale)
         guard !viewport.isApproximatelyEqual(to: lastStageViewport) else { return }
         lastStageViewport = viewport
-        guard supportsDesktopStage, isStageModeActive, let sessionId = activeSessionId else { return }
+        guard supportsDesktopStage, isStageModeActive, let sessionId = activeSessionId else {
+            stageViewportLogger.debug(
+                "updateStageViewport deferred vp=\(Int(viewport.width), privacy: .public)x\(Int(viewport.height), privacy: .public) sup=\(self.supportsDesktopStage, privacy: .public) active=\(self.isStageModeActive, privacy: .public) sid=\(String(describing: self.activeSessionId), privacy: .public)"
+            )
+            return
+        }
         let prevSent = lastSentStageViewport
         guard !viewport.isApproximatelyEqual(to: prevSent) else { return }
         stageViewportConfigureTask?.cancel()
@@ -8805,15 +8852,20 @@ final class RemoteDesktopController: ObservableObject {
             if hasReceivedFrame && !stageFrameMatchesExpectedGeometry(shownArea: nil) {
                 beginStageLayoutSettling(prevShownArea: stageState?.shownArea, timeoutMs: 950)
             }
-            lastSentStageViewport = viewport
             let reqId = "host-desktop:cfg:stage-vp:" + UUID().uuidString
-            _ = send?(buildHostDesktopConfigureMessage(
+            let ok = send?(buildHostDesktopConfigureMessage(
                 requestId: reqId,
                 sessionId: sessionId,
                 requestKeyframe: true,
                 stageMode: .stage,
                 viewportPoints: viewport
-            ))
+            )) ?? false
+            stageViewportLogger.debug(
+                "updateStageViewport immediate vp=\(Int(viewport.width), privacy: .public)x\(Int(viewport.height), privacy: .public) sid=\(sessionId, privacy: .public) ok=\(ok, privacy: .public)"
+            )
+            if ok {
+                lastSentStageViewport = viewport
+            }
             return
         }
         if let prevSent {
@@ -8833,15 +8885,20 @@ final class RemoteDesktopController: ObservableObject {
                   !pending.isApproximatelyEqual(to: self.lastSentStageViewport) else {
                 return
             }
-            self.lastSentStageViewport = pending
             let reqId = "host-desktop:cfg:stage-vp:" + UUID().uuidString
-            _ = self.send?(buildHostDesktopConfigureMessage(
+            let ok = self.send?(buildHostDesktopConfigureMessage(
                 requestId: reqId,
                 sessionId: sessionId,
                 requestKeyframe: true,
                 stageMode: .stage,
                 viewportPoints: pending
-            ))
+            )) ?? false
+            stageViewportLogger.debug(
+                "updateStageViewport debounced vp=\(Int(pending.width), privacy: .public)x\(Int(pending.height), privacy: .public)@\(pending.scale, privacy: .public) sid=\(sessionId, privacy: .public) ok=\(ok, privacy: .public)"
+            )
+            if ok {
+                self.lastSentStageViewport = pending
+            }
         }
     }
 
@@ -9128,6 +9185,7 @@ final class RemoteDesktopController: ObservableObject {
     @discardableResult
     func focusStageWindow(_ window: StageLauncherWindow) -> Bool {
         guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        flushPendingStageViewportIfNeeded()
         lastStageTargetWindowId = window.windowId
         let target = StageSwitchingTarget(
             appId: window.bundleId ?? window.canonicalAppKey,
@@ -9160,6 +9218,7 @@ final class RemoteDesktopController: ObservableObject {
     @discardableResult
     func openStageApp(_ app: StageLauncherApp) -> Bool {
         guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        flushPendingStageViewportIfNeeded()
         let target = StageSwitchingTarget(
             appId: app.appId,
             bundleId: app.bundleId,
@@ -9190,6 +9249,7 @@ final class RemoteDesktopController: ObservableObject {
     @discardableResult
     func openNewStageWindow(bundleId: String?, appId: String?, appName: String?, pid: Int?) -> Bool {
         guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        flushPendingStageViewportIfNeeded()
         if let appName, !appName.isEmpty {
             beginStageSwitching(StageSwitchingTarget(
                 appId: appId ?? bundleId,

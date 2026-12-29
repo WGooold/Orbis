@@ -570,6 +570,30 @@ import UIKit
 import UserNotifications
 import Network
 
+#if canImport(UIKit)
+@MainActor
+func orbisIsFourWayRotatableDevice(window: UIWindow? = nil) -> Bool {
+    if UIDevice.current.userInterfaceIdiom == .pad { return true }
+    if let bounds = window?.windowScene?.screen.bounds,
+       min(bounds.width, bounds.height) >= 450 {
+        return true
+    }
+    for scene in UIApplication.shared.connectedScenes {
+        guard let ws = scene as? UIWindowScene else { continue }
+        let b = ws.screen.bounds
+        if min(b.width, b.height) >= 450 {
+            return true
+        }
+    }
+    return false
+}
+
+@MainActor
+func orbisDefaultAdaptiveOrientationMask(window: UIWindow? = nil) -> UIInterfaceOrientationMask {
+    orbisIsFourWayRotatableDevice(window: window) ? .all : .allButUpsideDown
+}
+#endif
+
 @MainActor
 final class OrbisAppDelegate: NSObject, UIApplicationDelegate {
     #if canImport(UIKit)
@@ -627,7 +651,10 @@ final class OrbisAppDelegate: NSObject, UIApplicationDelegate {
     }
     #if canImport(UIKit)
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
-        Self.orientationLock
+        if Self.orientationLock == .allButUpsideDown && orbisIsFourWayRotatableDevice(window: window) {
+            return .all
+        }
+        return Self.orientationLock
     }
     #endif
 }

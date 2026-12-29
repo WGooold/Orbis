@@ -47,11 +47,14 @@
 
 #### 2.1 前置可写性严审（`focused` 与 `secure`）
 
-- **macOS（`StageObserver.swift`）**：
-  1. 若 `isAxElementSecure(elem) == true`：判定 `focused = true, secure = true`（严禁读取 `kAXValueAttribute` 文本内容）；
-  2. 若显式暴露 `AXEditable == false`：直接判定只读（`focused = false`）；
-  3. 若显式暴露 `AXEditable == true`：判定可写（`focused = true`，覆盖 `contenteditable` 富文本与 Web 编辑区）；
-  4. 对标准文本角色（`AXTextField`、`AXTextArea`、`AXSearchField`、`AXComboBox`）：须满足 `AXUIElementIsAttributeSettable(elem, kAXValueAttribute)` 或 `AXUIElementIsAttributeSettable(elem, kAXSelectedTextAttribute)` 为真（彻底排除只读 `NSTextView` 日志框），或为挂载活跃控制伪终端（`pty` 子进程 `e_tdev != NODEV`）的终端 `AXTextArea` 视图（零厂商硬编码覆盖原生终端缓冲区，且绝不误伤后台挂载子终端的 IDE 侧边栏）。
+- **macOS（`StageObserver.swift` & `StageInput.swift`）**：
+  0. **基于能力探测与结构探针的惰性语义树托管（`StageAxSessionManager`，零 Bundle ID 白名单）**：优先探测 `AXManualAccessibility` 可写性（Electron 系引擎轻量激活）；若不支持（`-25205`），对当前 Stage 窗口内容区做结构探针——仅当检测到未展开的惰性视口容器（如 Chromium `RenderWidgetHostViewCocoa` 的 `0` 子节点 `AXScrollArea` 或 Gecko 仅含标题栏按钮的 `AXWindow`，绝不触碰已就绪的原生 AppKit 应用）时，按 `(pid, p_starttime)` 进程身份账本（崩溃安全持久化于 `~/.orbis/tmp/stage-ax-sessions.json`）置位一次 `AXEnhancedUserInterface = true`，并在切离该进程、退出 Stage 或异常重启恢复时对称归还 `false`。
+  1. **容器焦点递归解包（`stageUnwrapFocusedLeafElement`）**：当 `app.kAXFocusedUIElement` 返回外层 `AXWebArea`（Safari / WKWebView / 嵌套 `<iframe>`）时，沿内部 `kAXFocusedUIElement` 与 `AXSelectedTextMarkerRange` → `AXUIElementForTextMarker` 递归下钻（上限 4 层）至真实叶节点。
+  2. 若 `isAxElementOrAncestorSecure(elem) == true`：判定 `focused = true, secure = true`（严禁读取 `kAXValueAttribute` 文本内容）；对已判定可编辑的目标，若前台进程触发系统级 `IsSecureEventInputEnabled() == true`（覆盖网页密码框、终端 `sudo`/`ssh` 密码与自绘安全框），同步升级 `secure = true`。
+  3. 若显式暴露 `AXEditable == false` 或 `AXEnabled == false`：直接判定只读（`focused = false`）；
+  4. 若显式暴露 `AXEditable == true`，或持有非空 WebKit/Blink 富文本祖先 `AXHighestEditableAncestor` / `AXEditableAncestor`（覆盖不暴露 `"AXEditable"` 的 `<div contenteditable>` 富文本与 DOM 输入框）：判定可写（`focused = true`），并以 `AXHighestEditableAncestor` 作为框内命中包络、以 `AXSelectedTextMarkerRange` → `AXBoundsForTextMarkerRange`（过滤离线假坐标）提取精确光标高度；同时 `StageInput` 对 DOM 节点跳过异步 IPC 读回的 `AXValue` 拼接、直走 HID Unicode 键入以避免重字；
+  5. 对标准文本角色（`AXTextField`、`AXTextArea`、`AXSearchField`、`AXComboBox`）：须满足 `AXUIElementIsAttributeSettable(elem, kAXValueAttribute)` 或 `AXUIElementIsAttributeSettable(elem, kAXSelectedTextAttribute)` 为真（彻底排除只读 `NSTextView` 日志框），或为挂载活跃控制伪终端（`pty` 子进程 `e_tdev != NODEV`）的原生 `AXTextArea` / GPU 自绘终端画布视图；
+  6. **有界轻点因果事务（Bounded Tap Transaction）**：单次干净左键轻点建立有界因果窗口（热态 `260ms` + 首次惰性树冷唤醒尾帧复核，任何后续点击/滚动/按键立即作废），`+55ms` 命中即刻弹起；跨进程渲染器异步到达的 `kAXFocusedUIElementChanged` 仍须拿当时的 `clickGlobalPoint` 通过三步框内命中校验方可补发 `tapTriggered: true`，零被动乱弹。
 
 - **Windows（`stage_observer_win.cpp`）**：
   1. 若 `IUIAutomationElement::CurrentIsPassword == TRUE`：判定 `focused = true, secure = true`；

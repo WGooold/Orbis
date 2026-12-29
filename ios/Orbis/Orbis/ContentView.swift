@@ -107,8 +107,7 @@ private struct NavigationRoot: View, Equatable {
     @State private var draftCloseRequest = 0
     @State private var newSessionCwd: String?
     @State private var remoteDesktopMiniWindowOpen = false
-    @State private var stageOverlayMounted = false
-    @State private var stageOverlayVisible = false
+    @ObservedObject private var stageOverlay = StageOverlayPresentation.shared
     @Namespace private var rootTabRecessNamespace
     @StateObject private var overlay = OrbisOverlay()
     @StateObject private var externalImports = ExternalImportInboxModel()
@@ -253,31 +252,31 @@ private struct NavigationRoot: View, Equatable {
         .environment(\.orbisPersistentDirectory, persistentDirectory)
         .animation(reduceMotion ? nil : InteractionMotion.panel, value: visualStyle)
         .modifier(SessionDrawerModifier(isOpen: $drawerOpen,
-                                        hasHost: !facts.pairings.isEmpty && navigation.pages.last != .remoteDesktop && !stageOverlayVisible,
-                                        edgeSwipeEnabled: !stageOverlayVisible && navigation.pages.isEmpty && rootTab == primaryHomeTab &&
+                                        hasHost: !facts.pairings.isEmpty && navigation.pages.last != .remoteDesktop && !stageOverlay.isVisible,
+                                        edgeSwipeEnabled: !stageOverlay.isVisible && navigation.pages.isEmpty && rootTab == primaryHomeTab &&
                                             (rootTab != .bot || botPage == .chat) && !facts.pairings.isEmpty && !facts.pairing,
                                         recessContent: effectiveBotMode,
                                         onPersistentChange: { persistentDirectory = $0 },
                                         onClosedChange: { foldClosed = $0 }) {
             drawer
         })
+        .accessibilityHidden(stageOverlay.isVisible)
         .overlay {
             // ADR-0139 SC-08: Mounted outside SessionDrawerModifier so Stage fills full screen
             // edge-to-edge in both portrait and landscape with zero FOLD-04 safe-area margins.
-            if stageOverlayMounted {
+            if stageOverlay.isMounted {
                 let stagePalette = OrbisPalette(scheme, appearance: .mist)
                 ZStack {
                     (store.remoteDesktop.isStageModeActive ? stagePalette.base : Color(hex: 0x050506))
                         .ignoresSafeArea(.all)
                     RemoteDesktopView(
                         onBack: {
-                            stageOverlayVisible = false
-                            stageOverlayMounted = false
+                            stageOverlay.dismiss()
                         },
                         onSwitchToChat: {
-                            stageOverlayVisible = false
+                            stageOverlay.minimizeToPill()
                         },
-                        isStageForegroundVisible: stageOverlayVisible
+                        isStageForegroundVisible: stageOverlay.isVisible
                     )
                 }
                 .environment(\.orbisImportInbox, externalImports)
@@ -287,13 +286,13 @@ private struct NavigationRoot: View, Equatable {
                 .environmentObject(facts.source.hostState)
                 .environmentObject(facts.source.notifications)
                 .environmentObject(facts.source.agentState)
-                .opacity(stageOverlayVisible ? 1 : 0)
-                .allowsHitTesting(stageOverlayVisible)
-                .accessibilityHidden(!stageOverlayVisible)
+                .opacity(stageOverlay.isVisible ? 1 : 0)
+                .allowsHitTesting(stageOverlay.isVisible)
+                .accessibilityHidden(!stageOverlay.isVisible)
             }
         }
         .overlay {
-            if stageOverlayMounted && !stageOverlayVisible && store.remoteDesktop.activeSessionId != nil {
+            if stageOverlay.isMounted && !stageOverlay.isVisible && store.remoteDesktop.activeSessionId != nil {
                 let pillPalette = OrbisPalette(scheme, appearance: .mist)
                 let desktop = store.remoteDesktop
                 VStack {
@@ -302,7 +301,7 @@ private struct NavigationRoot: View, Equatable {
                         Spacer()
                         Button {
                             OrbisHaptics.selectionChanged()
-                            stageOverlayVisible = true
+                            stageOverlay.present()
                         } label: {
                             HStack(spacing: 7) {
                                 OrbisStatusDot(
@@ -346,29 +345,19 @@ private struct NavigationRoot: View, Equatable {
         .orbisCeramicGrain()
         .orbisWindowBackdrop(color: resolvedBackdropColor)
         .modifier(VerticalBarObserver(hasVerticalEdge: $hasVerticalEdge))
-        .onChange(of: stageOverlayMounted && stageOverlayVisible, initial: true) { _, active in
-            if OrbisDisplaySettings.shared.stageForegroundVisible != active {
-                OrbisDisplaySettings.shared.stageForegroundVisible = active
-            }
-        }
         .onChange(of: store.remoteDesktop.activeSessionId) { _, nextSessionId in
-            if stageOverlayMounted,
-               !stageOverlayVisible,
+            if stageOverlay.isMounted,
+               !stageOverlay.isVisible,
                nextSessionId == nil,
                !store.remoteDesktop.hasActiveOrPendingSession,
                !store.remoteDesktop.isBackgroundSuspended {
-                stageOverlayMounted = false
-            }
-        }
-        .onDisappear {
-            if OrbisDisplaySettings.shared.stageForegroundVisible {
-                OrbisDisplaySettings.shared.stageForegroundVisible = false
+                stageOverlay.dismiss()
             }
         }
     }
 
     private var resolvedBackdropColor: UIColor {
-        if stageOverlayMounted && stageOverlayVisible {
+        if stageOverlay.isMounted && stageOverlay.isVisible {
             if store.remoteDesktop.isStageModeActive {
                 return UIColor(OrbisPalette(scheme, appearance: .mist).base)
             }
@@ -449,9 +438,8 @@ private struct NavigationRoot: View, Equatable {
         }
         .onChange(of: facts.selectedHostId) { _, host in
             botPage = .chat
-            if stageOverlayMounted {
-                stageOverlayVisible = false
-                stageOverlayMounted = false
+            if stageOverlay.isMounted {
+                stageOverlay.dismiss()
             }
             if pendingBotOpen?.hostId != host { pendingBotOpen = nil }
             resolveBotOpen()
@@ -467,9 +455,8 @@ private struct NavigationRoot: View, Equatable {
         }
         .onChange(of: facts.pairings) { _, pairings in
             overlay.dismissMenu()
-            if pairings.isEmpty && stageOverlayMounted {
-                stageOverlayVisible = false
-                stageOverlayMounted = false
+            if pairings.isEmpty && stageOverlay.isMounted {
+                stageOverlay.dismiss()
             }
         }
         .onChange(of: botPage) { _, next in
@@ -602,19 +589,22 @@ private struct NavigationRoot: View, Equatable {
         .onChange(of: scenePhase) { old, new in
             // OI-08: the Share Extension can only offer Sessions Orbis saw as it left the foreground.
             if old == .active && new != .active { externalImports.saveTargets(store.hosts.flatMap { $0.connection.externalImportChoices() }) }
-            if new == .background {
-                LiveActivityCoordinator.shared.cancelQueuedOpen()
-                store.enterBackgroundGrace()
-            }
             if new != .active { store.toolContent.close() }
             if new == .active {
                 store.activateForeground()
-                if stageOverlayMounted,
-                   !stageOverlayVisible,
+                if stageOverlay.isMounted,
+                   !stageOverlay.isVisible,
                    !store.remoteDesktop.hasActiveOrPendingSession {
-                    stageOverlayMounted = false
+                    stageOverlay.dismiss()
                 }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            LiveActivityCoordinator.shared.cancelQueuedOpen()
+            store.enterBackgroundGrace()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            store.activateForeground()
         }
     }
 
@@ -935,15 +925,14 @@ private struct NavigationRoot: View, Equatable {
 
     private func openRemoteDesktop(fromChat: Bool) {
         setDrawer(false)
-        if store.supportsDesktopStage || stageOverlayMounted {
-            stageOverlayMounted = true
-            stageOverlayVisible = true
+        if store.supportsDesktopStage || stageOverlay.isMounted {
+            stageOverlay.present()
             return
         }
         let windowBounds = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .first(where: { $0.activationState == .foregroundActive })?.windows.first?.bounds
-        let inTinySplitPane = (windowBounds.map { $0.width < 460 && $0.height < 520 && UIDevice.current.userInterfaceIdiom == .pad }) ?? false
+        let inTinySplitPane = (windowBounds.map { $0.width < 460 && $0.height < 520 }) ?? false
         remoteDesktopMiniWindowOpen = fromChat && !inTinySplitPane
         if navigation.pages.last != .remoteDesktop {
             push(.remoteDesktop)
@@ -1209,9 +1198,11 @@ private struct FoldHingeObserver: ViewModifier {
         #if compiler(>=6.4)
         if #available(iOS 27.1, *) {
             content.onHingeChange { _, context in
-                hasHinge = hasHinge || context.hinge != nil
-                partiallyOpen = context.hinge?.status == .partiallyOpen
-                onClosedChange(context.hinge?.status == .closed)
+                if let hinge = context.hinge {
+                    hasHinge = true
+                    partiallyOpen = hinge.status == .partiallyOpen
+                    onClosedChange(hinge.status == .closed)
+                }
             }
         } else { content }
         #else

@@ -248,8 +248,22 @@ class MainActivity : ComponentActivity() {
     private var openDesktopRequestToken by mutableIntStateOf(0)
     private var openDesktopHostId by mutableStateOf<String?>(null)
     private var openDesktopRemoteView by mutableStateOf(false)
+    private var debugAutoPairQrRaw by mutableStateOf<String?>(null)
 
     private fun consumeBotNotificationIntent(intent: Intent?) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            val debugB64 = intent?.getStringExtra("ORBIS_DEBUG_AUTOPAIR_QR_B64")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (debugB64 != null) {
+                intent.removeExtra("ORBIS_DEBUG_AUTOPAIR_QR_B64")
+                runCatching {
+                    String(android.util.Base64.decode(debugB64, android.util.Base64.DEFAULT), Charsets.UTF_8).trim()
+                }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                    debugAutoPairQrRaw = raw
+                }
+            }
+        }
         if (intent?.getBooleanExtra(InteractionNotifier.EXTRA_OPEN_BOT, false) == true) {
             openBotWorkbench = intent.getBooleanExtra(InteractionNotifier.EXTRA_OPEN_WORKBENCH, false)
             intent.removeExtra(InteractionNotifier.EXTRA_OPEN_WORKBENCH)
@@ -311,6 +325,15 @@ class MainActivity : ComponentActivity() {
                 val hosts = homeUi.hosts
                 val pairingError by model.pairingError.collectAsStateWithLifecycle()
                 val pairingInProgress by model.pairingInProgress.collectAsStateWithLifecycle()
+                val pendingDebugQr = debugAutoPairQrRaw
+                androidx.compose.runtime.LaunchedEffect(pendingDebugQr) {
+                    val raw = pendingDebugQr ?: return@LaunchedEffect
+                    debugAutoPairQrRaw = null
+                    val parsed = parsePairingQrV2(raw)
+                    if (parsed != null) {
+                        model.pair(parsed.relayUrl, parsed.code, qrRaw = raw)
+                    }
+                }
                 val feedbackGeometry = remember { FeedbackGeometry() }
                 var pendingToolExport by remember { mutableStateOf<ToolDetailView?>(null) }
                 val toolExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
@@ -935,15 +958,20 @@ internal fun RemoteApp(
             remoteDesktopOpen = false
         }
     }
-    val remoteDesktopDarkStage = page == HomeOverlay.RemoteDesktop && (remoteDesktopImmersive || activeDesktopUi.isStageModeActive)
+    val appDarkTheme = LocalOrbisDarkTheme.current
+    val stageMistPalette = remember(appDarkTheme) { orbisPalette(dark = appDarkTheme, appearance = OrbisMaterial.Mist) }
+    val onRemoteDesktopPage = page == HomeOverlay.RemoteDesktop
     OrbisSystemBars(
-        surface = if (remoteDesktopDarkStage) {
-            if (activeDesktopUi.isStageModeActive) androidx.compose.ui.graphics.Color(0xFF050506)
-            else androidx.compose.ui.graphics.Color(0xFF0D1016)
-        } else {
-            MaterialTheme.colorScheme.surface
+        surface = when {
+            onRemoteDesktopPage && activeDesktopUi.isStageModeActive -> stageMistPalette.material.base
+            onRemoteDesktopPage && remoteDesktopImmersive -> androidx.compose.ui.graphics.Color(0xFF0D1016)
+            else -> MaterialTheme.colorScheme.surface
         },
-        darkTheme = if (remoteDesktopDarkStage) true else LocalOrbisDarkTheme.current,
+        darkTheme = when {
+            onRemoteDesktopPage && activeDesktopUi.isStageModeActive -> appDarkTheme
+            onRemoteDesktopPage && remoteDesktopImmersive -> true
+            else -> appDarkTheme
+        },
     )
     when {
         !appearsPaired -> PairingScreen(

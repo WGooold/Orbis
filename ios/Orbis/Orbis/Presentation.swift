@@ -590,6 +590,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         codexUnifiedHistoryFeature,
         hostResourcesFeature,
         hostRemoteDesktopFeature,
+        hostDesktopStageFeature,
         hostDesktopNotificationsFeature,
         hostSessionP2PFeature,
         hostSharedWorkspaceFeature,

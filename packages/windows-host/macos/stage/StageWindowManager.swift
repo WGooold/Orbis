@@ -918,6 +918,14 @@ func stageMeasureUnclippedContentMinWidth(_ window: AXUIElement, windowFrame: CG
         guard r.maxY > windowFrame.minY + 6.0 && r.minY < windowFrame.maxY - 6.0 else {
             return
         }
+        // Reject stale un-translated child coordinates when Chromium/Electron asynchronously updates
+        // its AX subtree 1-2 ticks after `windowFrame.origin.x` moved across the virtual display.
+        guard r.maxX > windowFrame.minX + 4.0,
+              r.minX < windowFrame.maxX - 4.0,
+              r.minX >= windowFrame.minX - 80.0,
+              r.maxX <= windowFrame.maxX + 120.0 else {
+            return
+        }
         if role == "AXToolbar" {
             let toolbarOverflows = (r.minX < windowFrame.minX - 3.0) || (r.maxX > windowFrame.maxX + 3.0)
             if toolbarOverflows {
@@ -1321,13 +1329,6 @@ final class StageWindowManager: @unchecked Sendable {
         let wasFullScreen: Bool
     }
 
-    private struct SettledViewportKey: Hashable {
-        let windowId: CGWindowID
-        let viewportWidth: Int
-        let viewportHeight: Int
-    }
-
-    private var settledSizes: [SettledViewportKey: CGSize] = [:]
     private var savedPhysicalFrames: [CGWindowID: (pid: pid_t, meta: OriginalWindowMeta)] = [:]
 
     private func physicalDisplayRects() -> [CGRect] {
@@ -1408,12 +1409,18 @@ final class StageWindowManager: @unchecked Sendable {
         guard let sVal = AXValueCreate(.cgSize, &size) else {
             return
         }
+        // Raise per-element AX timeout during synchronous window resize so Chromium/Electron windows with
+        // `AXEnhancedUserInterface` active never abort mid-reflow under the 50ms discovery timeout.
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        defer {
+            AXUIElementSetMessagingTimeout(element, 0.06)
+        }
         func resolvedFinalOrigin(for finalWidth: CGFloat) -> CGPoint {
             guard let usable, usable.width > 0 else {
                 return rect.origin
             }
-            if finalWidth > rect.width + 1.0 {
-                let rightAlignedX = max(usable.minX, min(rect.minX, usable.maxX - finalWidth))
+            if abs(finalWidth - rect.width) > 1.0 {
+                let rightAlignedX = max(usable.minX, usable.maxX - max(1.0, finalWidth))
                 return CGPoint(x: rightAlignedX, y: rect.minY)
             }
             return rect.origin
@@ -1437,16 +1444,42 @@ final class StageWindowManager: @unchecked Sendable {
             let curBounds = axCopyBounds(element)
             let movingLeftBeforeGrow = curBounds.map { rect.minX < $0.minX - 1.0 } ?? false
             if movingLeftBeforeGrow {
-                var preOrigin = rect.origin
+                // Right-wall-anchored windows (`cur.maxX == usable.maxX`) cannot widen until AppKit/Chromium
+                // commits a smaller `frame.origin.x`; otherwise `kAXSizeAttribute` clamps against `usable.maxX`.
+                var preOrigin = usable.map {
+                    CGPoint(x: max($0.minX, rect.minX - 64.0), y: rect.minY)
+                } ?? rect.origin
                 if let preVal = AXValueCreate(.cgPoint, &preOrigin) {
                     _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, preVal)
                 }
+                _ = stageWait(until: monotonicMillis() + 45, pollMs: 4) {
+                    guard let moved = axCopyBounds(element) else { return false }
+                    return moved.minX <= rect.minX + 2.0
+                }
+                usleep(8_000)
             }
             _ = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, sVal)
+            if movingLeftBeforeGrow,
+               let firstTry = axCopyBounds(element),
+               firstTry.width < rect.width - 1.5 {
+                usleep(12_000)
+                _ = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, sVal)
+            }
             let actualW = axCopyBounds(element)?.width ?? rect.width
             var finalOrigin = resolvedFinalOrigin(for: actualW)
             if let finalVal = AXValueCreate(.cgPoint, &finalOrigin) {
                 _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, finalVal)
+            }
+        }
+        // Guard against AppKit bottom-left coordinate Y-drift (`topLeft.y = rect.minY + desiredH - actualH`)
+        // when an app clamps or snaps height immediately after `kAXPositionAttribute` / `kAXSizeAttribute`.
+        if let post = axCopyBounds(element) {
+            let expectedOrigin = resolvedFinalOrigin(for: post.width)
+            if abs(post.minX - expectedOrigin.x) > 1.5 || abs(post.minY - expectedOrigin.y) > 1.5 {
+                var snapOrigin = expectedOrigin
+                if let snapVal = AXValueCreate(.cgPoint, &snapOrigin) {
+                    _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, snapVal)
+                }
             }
         }
     }
@@ -1644,12 +1677,6 @@ final class StageWindowManager: @unchecked Sendable {
             }
         }
 
-        let cacheKey = SettledViewportKey(
-            windowId: identity.id,
-            viewportWidth: Int(viewport.width.rounded()),
-            viewportHeight: Int(viewport.height.rounded())
-        )
-
         // STEP 1: Activate & make main/key FIRST, BEFORE committing `setWindowFrame`!
         // Many macOS apps (e.g. `Gemini.app`) hook `applicationDidBecomeActive:` / `windowDidBecomeMain:`
         // and center their window onto the active mouse screen; running activation first (with cursor
@@ -1705,7 +1732,8 @@ final class StageWindowManager: @unchecked Sendable {
         let postActivateFrame = axCopyBounds(win) ?? identity.frame() ?? initialFrame
         let alreadyOnVirtual = stageIsWindowOnVirtualDisplay(postActivateFrame, area: area)
         let isPortrait = viewport.height > viewport.width * 1.15
-        let initialSplitState: StageSplitColumnsState = (isPortrait && isResizable && !prefersWide)
+        let isNarrowPortrait = isPortrait && viewport.width < 640.0
+        let initialSplitState: StageSplitColumnsState = (isNarrowPortrait && isResizable && !prefersWide)
             ? stageWindowSplitColumnsState(win, windowFrame: postActivateFrame)
             : .collapsed
         let hasInitialExpandedSplit = (initialSplitState == .expanded)
@@ -1724,21 +1752,17 @@ final class StageWindowManager: @unchecked Sendable {
             )
         } else if hasInitialExpandedSplit,
                   stageValidFrame(postActivateFrame),
-                  postActivateFrame.width > trialViewportRect.width + 16.0 {
-            let splitTargetW = min(postActivateFrame.width, max(viewport.width * 1.54, 600.0))
+                  let splitTargetW = stageInitialExpandedSplitSeedWidth(
+                      viewport: viewport,
+                      postActivateWidth: postActivateFrame.width,
+                      trialWidth: trialViewportRect.width
+                  ) {
             let splitSeed = CGSize(width: splitTargetW, height: viewport.height)
             desiredRect = stageFitPortraitWideAwareFrame(
                 viewport: viewport,
                 in: area.usable,
                 after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: splitSeed)),
                 prefersWideCanvas: false
-            )
-        } else if let cachedSize = settledSizes[cacheKey], cachedSize.width >= 100, cachedSize.height >= 100 {
-            desiredRect = stageFitPortraitWideAwareFrame(
-                viewport: viewport,
-                in: area.usable,
-                after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: cachedSize)),
-                prefersWideCanvas: prefersWide
             )
         } else if let prev = previousTarget,
                   prev.windowID == identity.id,
@@ -1801,6 +1825,37 @@ final class StageWindowManager: @unchecked Sendable {
                     return true
                 }
                 retryPrev = f
+                return false
+            }
+            actualFrame = axCopyBounds(win) ?? identity.frame() ?? actualFrame
+        }
+
+        // STEP 3b: If a resizable window remained smaller than `desiredRect` or drifted vertically off `desiredRect.minY`
+        // (e.g. a transient `ShowDesktopOverlay` / Space animation rejected the initial `AXSize` write while `f == last`
+        // matched two 10ms polls), dismiss any active system window overlay and re-apply `desiredRect` once.
+        if isResizable,
+           (actualFrame.width < desiredRect.width - 4.0 ||
+            actualFrame.height < desiredRect.height - 4.0 ||
+            abs(actualFrame.minY - desiredRect.minY) > 2.0) {
+            _ = stageDismissSystemWindowOverlaysIfNeeded(timeoutMs: 450)
+            usleep(22_000)
+            let onVirt = stageIsWindowOnVirtualDisplay(actualFrame, area: area)
+            setWindowFrame(win, to: desiredRect, within: area.usable, moveFirst: !onVirt)
+            var undersizePrev: CGRect? = nil
+            _ = stageWait(until: monotonicMillis() + 90, pollMs: 12) {
+                guard let f = axCopyBounds(win) ?? identity.frame(),
+                      stageIsWindowOnVirtualDisplay(f, area: area) else {
+                    return false
+                }
+                if stageSameFrame(f, desiredRect, tolerance: 2.0) {
+                    return true
+                }
+                if let last = undersizePrev,
+                   !stageSameFrame(f, actualFrame, tolerance: 1.0),
+                   stageSameFrame(f, last, tolerance: 0.5) {
+                    return true
+                }
+                undersizePrev = f
                 return false
             }
             actualFrame = axCopyBounds(win) ?? identity.frame() ?? actualFrame
@@ -1925,12 +1980,6 @@ final class StageWindowManager: @unchecked Sendable {
             return geom.visible.width > trialViewportRect.width + 16.0 ? geom.visible.width : nil
         }()
 
-        // Only cache clean resizable document window sizes that genuinely settled on the virtual display
-        // without a transient AXSheet/panel or temporarily expanded multi-column split sidebar.
-        if isResizable, panel == nil, finalSplitState == .collapsed, stageValidFrame(geom.visible) {
-            settledSizes[cacheKey] = geom.visible.size
-        }
-
         // Eagerly restore any non-modal outgoing staged window back to its physical display frame
         // (without activating it), matching Windows Stage concurrent-PC behavior so non-staged apps
         // remain usable on the physical monitor and never sit trapped on the virtual display.
@@ -2021,7 +2070,10 @@ final class StageWindowManager: @unchecked Sendable {
                 continue
             }
             let candidate = StageWindowIdentity(id: winNum, pid: pid)
-            if bundleId == "com.orbis.host" {
+            let isSelfOrLocalSimulator = bundleId == "com.orbis.host" ||
+                bundleId == "com.apple.iphonesimulator" ||
+                bundleId == "com.apple.dt.Devices"
+            if isSelfOrLocalSimulator {
                 if fallbackHostCandidate == nil {
                     fallbackHostCandidate = candidate
                 }
@@ -2221,6 +2273,16 @@ final class StageWindowManager: @unchecked Sendable {
             _ = stageDismissSystemWindowOverlaysIfNeeded()
         }
 
+        // Quiesce StageObserver before mutating window geometry so pending old-viewport drift checks
+        // never race against an in-flight posture/orientation resize.
+        observer.stop(preservingAxSessionForPid: previousTarget?.pid)
+        var didObserveNewTarget = false
+        defer {
+            if !didObserveNewTarget, let prev = previousTarget, prev.mode == "stage" {
+                observer.observe(target: prev)
+            }
+        }
+
         if let rawId = rawTargetWinId, let winNum = CGWindowID(rawId), winNum != kCGNullWindowID {
             guard let pid = resolvePid(windowId: winNum, explicitPid: explicitPid) else {
                 return .failure(HelperError(code: "window_not_found"))
@@ -2332,6 +2394,7 @@ final class StageWindowManager: @unchecked Sendable {
             writer: writer
         )
         _ = stream.applyStageCapture(target)
+        didObserveNewTarget = true
         observer.observe(target: target)
 
         var res: [String: Any] = [
@@ -2392,7 +2455,6 @@ final class StageWindowManager: @unchecked Sendable {
         // never stamps virtual-display corner coordinates (`(4432, 2512)`) onto user windows.
         let toRestore = savedPhysicalFrames
         savedPhysicalFrames.removeAll()
-        settledSizes.removeAll()
         if let oldDisplay, let oldArea = StageDisplayArea(oldDisplay) {
             for (wid, entry) in toRestore {
                 let identity = StageWindowIdentity(id: wid, pid: entry.pid)
@@ -3223,7 +3285,6 @@ final class StageWindowManager: @unchecked Sendable {
             return .failure(HelperError(code: "close_button_unavailable"))
         }
         savedPhysicalFrames.removeValue(forKey: wid)
-        settledSizes = settledSizes.filter { $0.key.windowId != wid }
         StageLauncher.shared.invalidateRunningCache()
         return .success([
             "ok": true,
@@ -3338,10 +3399,6 @@ final class StageWindowManager: @unchecked Sendable {
             savedPhysicalFrames.removeValue(forKey: wid)
         }
         savedPhysicalFrames = savedPhysicalFrames.filter { !targetPidSet.contains($0.value.pid) }
-        settledSizes = settledSizes.filter { entry in
-            if let wid = targetWid, entry.key.windowId == wid { return false }
-            return true
-        }
         let runtime = StageRuntime.shared
         runtime.lock.lock()
         runtime.modalParentStack.removeAll { targetPidSet.contains($0.pid) }
@@ -3776,11 +3833,6 @@ final class StageWindowManager: @unchecked Sendable {
                 (target.isResizable && target.reflowCount < 2 && !stageSameFrame(geom.visible, prevVisible, tolerance: 2.0)))
 
         if let win = axWin, (shouldRecoverEscape || shouldReflowInDisplay) {
-            let cacheKey = SettledViewportKey(
-                windowId: wid,
-                viewportWidth: Int(target.viewport.width.rounded()),
-                viewportHeight: Int(target.viewport.height.rounded())
-            )
             let nextFit: CGRect
             if !target.isResizable {
                 let clampedW = min(area.usable.width, geom.frame.width)
@@ -3792,29 +3844,16 @@ final class StageWindowManager: @unchecked Sendable {
                     height: clampedH
                 )
             } else if shouldProbePortraitShrink {
-                if let cached = settledSizes[cacheKey], cached.width > portraitTrialFit.width + 16.0 {
-                    settledSizes.removeValue(forKey: cacheKey)
-                }
                 nextFit = portraitTrialFit
             } else if shouldRecoverEscape {
-                let baseSize = settledSizes[cacheKey] ?? geom.frame.size
                 nextFit = stageFitPortraitWideAwareFrame(
                     viewport: target.viewport,
                     in: area.usable,
-                    after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: baseSize), panel: panel),
+                    after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: geom.frame.size), panel: panel),
                     prefersWideCanvas: prefersWide
                 )
             } else if panelStateChanged && !hasPanelNow {
-                if let cached = settledSizes[cacheKey], cached.width >= 100, cached.height >= 100 {
-                    nextFit = stageFitPortraitWideAwareFrame(
-                        viewport: target.viewport,
-                        in: area.usable,
-                        after: StageWindowGeometry(frame: CGRect(origin: area.usable.origin, size: cached)),
-                        prefersWideCanvas: prefersWide
-                    )
-                } else {
-                    nextFit = portraitTrialFit
-                }
+                nextFit = portraitTrialFit
             } else {
                 nextFit = stageFitPortraitWideAwareFrame(
                     viewport: target.viewport,
@@ -3935,14 +3974,6 @@ final class StageWindowManager: @unchecked Sendable {
                     }
                 } else if geom.visible.width <= portraitTrialFit.width + 16.0 {
                     target.clampedPortraitMinWidth = nil
-                }
-                if target.isResizable && panel == nil && splitStateNow == .collapsed && !shrankPartially && stageValidFrame(geom.visible) {
-                    let cacheKey = SettledViewportKey(
-                        windowId: wid,
-                        viewportWidth: Int(target.viewport.width.rounded()),
-                        viewportHeight: Int(target.viewport.height.rounded())
-                    )
-                    settledSizes[cacheKey] = geom.visible.size
                 }
             }
         }
@@ -4382,6 +4413,37 @@ func runSelfTestStage() -> Int32 {
         )
         return 20
     }
+    let duoOuterFit = stageFitFrame(viewport: CGSize(width: 466, height: 678), in: area.usable)
+    let duoInnerOpenFit = stageFitFrame(viewport: CGSize(width: 951, height: 669), in: area.usable)
+    let duoTabletopUpperFit = stageFitFrame(viewport: CGSize(width: 945, height: 318), in: area.usable)
+    let ipadPro11PortFit = stageFitFrame(viewport: CGSize(width: 834, height: 1194), in: area.usable)
+    guard duoOuterFit.size == CGSize(width: 466, height: 678),
+          duoInnerOpenFit.size == CGSize(width: 951, height: 669),
+          duoTabletopUpperFit.size == CGSize(width: 945, height: 318),
+          ipadPro11PortFit.size == CGSize(width: 834, height: 1194),
+          stageInitialExpandedSplitSeedWidth(
+              viewport: CGSize(width: 393, height: 852),
+              postActivateWidth: 920,
+              trialWidth: 393
+          ) != nil,
+          stageInitialExpandedSplitSeedWidth(
+              viewport: CGSize(width: 466, height: 678),
+              postActivateWidth: 920,
+              trialWidth: 466
+          ) != nil,
+          stageInitialExpandedSplitSeedWidth(
+              viewport: CGSize(width: 669, height: 951),
+              postActivateWidth: 1100,
+              trialWidth: 669
+          ) == nil,
+          stageInitialExpandedSplitSeedWidth(
+              viewport: CGSize(width: 834, height: 1194),
+              postActivateWidth: 1200,
+              trialWidth: 834
+          ) == nil else {
+        fputs("multi-device foldable & tablet Stage viewport fit failed\n", stderr)
+        return 20
+    }
 
     // 14. Multi-column AXSplitGroup classifier (macOS Tahoe Liquid Glass NavigationSplitView + AppKit NSSplitView)
     let splitRect = CGRect(x: 3012, y: 944, width: 605, height: 703)
@@ -4497,6 +4559,56 @@ func runSelfTestStage() -> Int32 {
           expandedLocalCrop == CGRect(x: 1937, y: 30, width: 623, height: 1084) else {
         fputs("SBC-01 cascading submenu overhang union failed: \(String(describing: cascadingUnion))\n", stderr)
         return 25
+    }
+
+    // 16. Capability-probed dormant lazy AX viewport classifier, ledger codec & bogus caret filter:
+    let ownProcId = StageProcessIdentity.of(getpid())
+    let sampleEntry = StageAxSessionManager.ActiveEntry(
+        identity: StageProcessIdentity(pid: 47282, startSec: 1_735_400_000, startUsec: 123_456),
+        mode: .enhancedUI,
+        activatedAtMs: 1_000,
+        warmupReadyAtMs: 3_220
+    )
+    let encodedLedger = StageAxSessionManager.encodeLedgerRows([sampleEntry])
+    let decodedLedger = encodedLedger.map(StageAxSessionManager.decodeLedgerRows) ?? []
+    let envRect = CGRect(x: 4064, y: 901, width: 330, height: 26)
+    let validMarkerCaret = CGRect(x: 4066, y: 901, width: 2, height: 26)
+    let bogusBlinkZeroCaret = CGRect(x: 0, y: 1080, width: 0, height: 0)
+    let bogusOffMonitorCaret = CGRect(x: 0, y: 1080, width: 2, height: 18)
+    guard ownProcId != nil,
+          ownProcId == StageProcessIdentity.of(getpid()),
+          decodedLedger.count == 1,
+          decodedLedger[0].identity == sampleEntry.identity,
+          decodedLedger[0].mode == .enhancedUI,
+          stageIsDormantLazyViewportCandidate(
+              role: "AXScrollArea",
+              bounds: CGRect(x: 3980, y: 117, width: 500, height: 850),
+              childCount: 0,
+              hasLargeInteriorChild: false
+          ) == true,
+          stageIsDormantLazyViewportCandidate(
+              role: "AXWindow",
+              bounds: CGRect(x: 3980, y: 30, width: 500, height: 937),
+              childCount: 3,
+              hasLargeInteriorChild: false
+          ) == true,
+          stageIsDormantLazyViewportCandidate(
+              role: "AXGroup",
+              bounds: CGRect(x: 0, y: 0, width: 4480, height: 2560),
+              childCount: 118,
+              hasLargeInteriorChild: true
+          ) == false,
+          stageIsDormantLazyViewportCandidate(
+              role: "AXButton",
+              bounds: CGRect(x: 3986, y: 76, width: 34, height: 34),
+              childCount: 0,
+              hasLargeInteriorChild: false
+          ) == false,
+          stageIsPlausibleCaretRect(validMarkerCaret, within: envRect) == true,
+          stageIsPlausibleCaretRect(bogusBlinkZeroCaret, within: envRect) == false,
+          stageIsPlausibleCaretRect(bogusOffMonitorCaret, within: envRect) == false else {
+        fputs("capability-probed AX session & caret plausibility self-test failed\n", stderr)
+        return 26
     }
 
     print(#"{"ok":true,"platform":"darwin","test":"stage-core","portrait":[720,1600],"wide1000":[1000,2222],"landscape":[1600,720]}"#)

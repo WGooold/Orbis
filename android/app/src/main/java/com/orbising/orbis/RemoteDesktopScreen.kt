@@ -4603,6 +4603,8 @@ internal fun RemoteDesktopViewport(
     gestureResetEpoch: Int = 0,
     exitWideOverviewToken: Int = 0,
     stageMode: Boolean = false,
+    forceShowCursor: Boolean = false,
+    externalCursorSyncEpoch: Int = 0,
     extraPanY: Float = 0f,
     onTapNormPosition: ((Float, Float) -> Unit)? = null,
     armedMouseButton: String? = null,
@@ -4793,6 +4795,14 @@ internal fun RemoteDesktopViewport(
     }
 
     val canDirectEdgePan = zoomScale > 1.02f || (viewportSize.width > 0 && fitRect.width * zoomScale > viewportSize.width + 2f)
+    LaunchedEffect(externalCursorSyncEpoch) {
+        if (externalCursorSyncEpoch > 0 && controller != null) {
+            localNormX = controller.localCursorNormX.coerceIn(0f, 1000f)
+            localNormY = controller.localCursorNormY.coerceIn(0f, 1000f)
+            lastLocalPointerMs = SystemClock.uptimeMillis()
+            followCursorIfZoomed(localNormX, localNormY)
+        }
+    }
     LaunchedEffect(directDragTouchPos != null, canDirectEdgePan, ui.controlEnabled, ui.pointerMode) {
         if (!ui.controlEnabled || ui.pointerMode != RemoteDesktopPointerMode.DirectTouch || !canDirectEdgePan) {
             return@LaunchedEffect
@@ -6321,7 +6331,8 @@ internal fun RemoteDesktopViewport(
 
         // Crisp local cursor overlay in Trackpad mode (drawn at screen resolution so it never blurs under 5x zoom,
         // and never vanishes when Windows hides its OS pointer during typing via SPI_GETMOUSEVANISH or on headless PCs!)
-        val showTrackpadCursor = ui.controlEnabled && ui.pointerMode == RemoteDesktopPointerMode.Trackpad
+        val showTrackpadCursor = ui.controlEnabled &&
+            (ui.pointerMode == RemoteDesktopPointerMode.Trackpad || forceShowCursor)
         val showViewOnlyCursor = !ui.controlEnabled && cursorVisible && remoteCursor?.visible == true && ui.streaming
         if ((showTrackpadCursor || showViewOnlyCursor) && viewportSize.width > 0 && viewportSize.height > 0) {
             val activeDragging = ui.dragLocked || isGestureDragging

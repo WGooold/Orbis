@@ -210,7 +210,28 @@ private struct RemoteDesktopSessionContent: View {
     @State private var suppressKeyboardTap = false
     @State private var lastKeyboardLongPressReleaseAt: Date = .distantPast
 
-    private var isPadDevice: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+    private var isPadDevice: Bool {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return true
+        }
+        // Unfolded dual-display phones (e.g. iPhone Duo inner screen 951x669pt) report `.phone` idiom
+        // while presenting a tablet-class regular canvas or Split View multitasking scene.
+        let activeScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        if let winBounds = activeScene?.windows.first(where: \.isKeyWindow)?.bounds
+            ?? activeScene?.screen.bounds {
+            if min(winBounds.width, winBounds.height) >= 560 {
+                return true
+            }
+            if let screenBounds = activeScene?.screen.bounds,
+               abs(winBounds.width - screenBounds.width) > 8 || abs(winBounds.height - screenBounds.height) > 8 {
+                return true
+            }
+        }
+        return false
+    }
     private var hasMiniWindow: Bool { miniWindowOpen != nil && miniWindowContent != nil }
     private var isMiniWindowOpen: Bool { miniWindowOpen?.wrappedValue == true }
 
@@ -352,6 +373,7 @@ private struct RemoteDesktopSessionContent: View {
                     onVoicePressDrag: { dx, dy, anchor in handleStageVoicePressDrag(dx: dx, dy: dy, anchor: anchor) },
                     onVoicePressRelease: { dx, dy, anchor in handleStageVoicePressRelease(dx: dx, dy: dy, anchor: anchor) },
                     onVoicePressCancel: { handleStageVoicePressCancel() },
+                    onVoiceToggleHandsFree: { handleVoiceAccessibilityActivate() },
                     onSwitchToChat: onSwitchToChat ?? leavePage,
                     onDisconnect: leavePage
                 )
@@ -366,19 +388,19 @@ private struct RemoteDesktopSessionContent: View {
             if !desktop.prefersStageOrientation && isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
                 requestOrientation(.landscape)
             } else if desktop.prefersStageOrientation && isStageForegroundVisible && !previewMode {
-                requestOrientation(.allButUpsideDown)
+                requestOrientation(orbisDefaultAdaptiveOrientationMask())
             }
         }
         .onChange(of: desktop.isStageModeActive) { _, nextStage in
             if nextStage || desktop.prefersStageOrientation {
-                requestOrientation(.allButUpsideDown)
+                requestOrientation(orbisDefaultAdaptiveOrientationMask())
             } else if isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
                 requestOrientation(.landscape)
             }
         }
         .onChange(of: desktop.prefersStageOrientation) { _, nextPrefersStage in
             if nextPrefersStage {
-                requestOrientation(.allButUpsideDown)
+                requestOrientation(orbisDefaultAdaptiveOrientationMask())
             } else if isStageForegroundVisible && immersiveRequested && !previewMode && !isPadDevice {
                 requestOrientation(.landscape)
             }
@@ -386,9 +408,9 @@ private struct RemoteDesktopSessionContent: View {
         .onChange(of: isStageForegroundVisible) { _, visible in
             if !visible {
                 dismissSystemKeyboard()
-                requestOrientation(.allButUpsideDown)
+                requestOrientation(orbisDefaultAdaptiveOrientationMask())
             } else if desktop.prefersStageOrientation && !previewMode {
-                requestOrientation(.allButUpsideDown)
+                requestOrientation(orbisDefaultAdaptiveOrientationMask())
             } else if !desktop.prefersStageOrientation && immersiveRequested && !previewMode && !isPadDevice {
                 requestOrientation(.landscape)
             }
@@ -494,19 +516,20 @@ private struct RemoteDesktopSessionContent: View {
             )
             .presentationDetents([.medium, .large])
         }
-        .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)|\(isStageForegroundVisible)") {
+        .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)|\(isStageForegroundVisible)|\(desktop.lastStageViewport != nil)") {
             guard !previewMode else { return }
             if scenePhase == .active {
                 store.activateForeground()
                 desktop.resumeFromBackground()
                 desktop.setScreenMounted(isStageForegroundVisible)
-            } else if !desktop.isBackgroundSuspended {
-                desktop.setScreenMounted(false)
             }
             guard connected, desktopSupported, scenePhase == .active, isStageForegroundVisible else { return }
             desktop.readState()
             if desktop.activeSessionId == nil && desktop.endedReason == nil {
-                _ = desktop.startSession()
+                let needsMeasuredStageViewport = desktop.supportsDesktopStage && desktop.desiredStageMode == .stage
+                if !needsMeasuredStageViewport || desktop.lastStageViewport != nil {
+                    _ = desktop.startSession()
+                }
             } else if desktop.desiredControlEnabled && !desktop.controlEnabled {
                 desktop.setControlEnabled(true)
             }
@@ -538,10 +561,11 @@ private struct RemoteDesktopSessionContent: View {
                 quickTextFocused = false
                 composingPreview = ""
                 wheelModeLocked = false
-                if !previewMode {
-                    desktop.enterBackgroundGrace()
-                }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            guard !previewMode else { return }
+            desktop.enterBackgroundGrace()
         }
         .onChange(of: desktop.controlEnabled) { _, next in
             if !next {
@@ -808,7 +832,7 @@ private struct RemoteDesktopSessionContent: View {
             }
             immersiveRequested = false
             if isPadDevice {
-                requestOrientation(.allButUpsideDown)
+                requestOrientation(orbisDefaultAdaptiveOrientationMask())
             } else {
                 requestOrientation(.portrait)
             }
@@ -840,7 +864,7 @@ private struct RemoteDesktopSessionContent: View {
 
     private func restoreOrientationPreference() {
         immersiveRequested = false
-        requestOrientation(.allButUpsideDown)
+        requestOrientation(orbisDefaultAdaptiveOrientationMask())
     }
 
     private func scheduleHudAutoHide() {
@@ -4994,6 +5018,7 @@ struct RemoteDesktopCanvasRepresentable: View {
     var toggleOverviewToken: Int = 0
     var imePanY: CGFloat = 0
     var isStageMode: Bool = false
+    var forceShowCursor: Bool = false
     var onStageDirectTapNormY: ((Double) -> Void)? = nil
     var onWideViewportChanged: ((RemoteDesktopInputGeometry.StageWideViewportIndicator?) -> Void)? = nil
     var armedMouseButton: String? = nil
@@ -5009,6 +5034,7 @@ struct RemoteDesktopCanvasRepresentable: View {
             toggleOverviewToken: toggleOverviewToken,
             imePanY: imePanY,
             isStageMode: isStageMode,
+            forceShowCursor: forceShowCursor,
             onStageDirectTapNormY: onStageDirectTapNormY,
             onWideViewportChanged: onWideViewportChanged,
             armedMouseButton: armedMouseButton,
@@ -5027,6 +5053,7 @@ private struct RemoteDesktopCanvasHostRepresentable: UIViewRepresentable {
     var toggleOverviewToken: Int = 0
     var imePanY: CGFloat = 0
     var isStageMode: Bool = false
+    var forceShowCursor: Bool = false
     var onStageDirectTapNormY: ((Double) -> Void)? = nil
     var onWideViewportChanged: ((RemoteDesktopInputGeometry.StageWideViewportIndicator?) -> Void)? = nil
     var armedMouseButton: String? = nil
@@ -5080,6 +5107,7 @@ private struct RemoteDesktopCanvasHostRepresentable: UIViewRepresentable {
             toggleOverviewToken: toggleOverviewToken,
             imePanY: imePanY,
             isStageMode: isStageMode,
+            forceShowCursor: forceShowCursor,
             stageState: desktop.stageState,
             onStageDirectTapNormY: onStageDirectTapNormY,
             onWideViewportChanged: onWideViewportChanged,
@@ -5111,6 +5139,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var dragLocked = false
     private var wheelModeLocked = false
     private var pointerMode: RemoteDesktopPointerMode = .trackpad
+    private var forceShowCursor = false
     private var videoSize: CGSize = CGSize(width: 1920, height: 1080)
     private var cursorNormX: Double = 500
     private var cursorNormY: Double = 500
@@ -5549,6 +5578,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         toggleOverviewToken: Int = 0,
         imePanY: CGFloat = 0,
         isStageMode: Bool = false,
+        forceShowCursor: Bool = false,
         stageState: RemoteDesktopStageState? = nil,
         onStageDirectTapNormY: ((Double) -> Void)? = nil,
         onWideViewportChanged: ((RemoteDesktopInputGeometry.StageWideViewportIndicator?) -> Void)? = nil,
@@ -5579,6 +5609,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         self.dragLocked = dragLocked
         self.wheelModeLocked = wheelModeLocked
         self.pointerMode = pointerMode
+        self.forceShowCursor = forceShowCursor
         self.cursorNormX = cursorNormX
         self.cursorNormY = cursorNormY
         self.cursorVisible = cursorVisible
@@ -5682,7 +5713,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         CATransaction.commit()
         syncStageWideWindowInitialFraming(fitted: fitted)
         clampTranslation()
-        if controlEnabled && (scale > 1.001 || fitted.width > bounds.width + 1.0) && !isPinching && pointerMode == .trackpad {
+        if controlEnabled && (scale > 1.001 || fitted.width > bounds.width + 1.0) && !isPinching && (pointerMode == .trackpad || forceShowCursor) {
             followCursorIfZoomed()
         }
         applyViewportTransform()
@@ -5722,7 +5753,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
     private func updateCursorOverlayPosition() {
         // Always render the crisp local Trackpad pointer in control mode, even when Windows clears CURSOR_SHOWING while typing (SPI_GETMOUSEVANISH).
-        let showCursor = controlEnabled && pointerMode == .trackpad && bounds.width > 0 && bounds.height > 0
+        let showCursor = controlEnabled && (pointerMode == .trackpad || forceShowCursor) && bounds.width > 0 && bounds.height > 0
         cursorView.isHidden = !showCursor
         guard showCursor else { return }
         let rect = fittedRect

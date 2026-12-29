@@ -232,6 +232,25 @@ func stageFitPortraitWideAwareFrame(
     )
 }
 
+/// Computes the initial split-column preservation width seed only for narrow portrait viewports (`< 640pt`,
+/// such as standard phones `393pt` and iPhone Duo outer portrait `466pt`). Tablet and unfolded inner portrait
+/// viewports (`>= 640pt`, e.g. iPhone Duo inner `669pt`, iPad `744..1024pt`) already fit 2-column `NSSplitView`
+/// layouts natively at 1:1 point scale without 1.54x inflation.
+func stageInitialExpandedSplitSeedWidth(
+    viewport: CGSize,
+    postActivateWidth: CGFloat,
+    trialWidth: CGFloat
+) -> CGFloat? {
+    guard viewport.width > 0,
+          viewport.height > viewport.width * 1.15,
+          viewport.width < 640.0,
+          postActivateWidth.isFinite,
+          postActivateWidth > trialWidth + 16.0 else {
+        return nil
+    }
+    return min(postActivateWidth, max(viewport.width * 1.54, 600.0))
+}
+
 /// Pure geometry classifier for `AXSplitGroup` multi-column state across both classic AppKit `NSSplitView`
 /// (side-by-side non-overlapping panes) and macOS Tahoe SwiftUI `NavigationSplitView` (Liquid Glass detail
 /// `AXHostingView` spanning full width behind a translucent sidebar `AXHostingView` + interior vertical `AXSplitter`).

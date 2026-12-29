@@ -293,14 +293,20 @@ int chooseOptimalDpiScalePercent(
     int physH,
     double clientScale,
     int requiredMinLogicalWidth) {
+    // Derive target Windows DPI directly from client's OS-calibrated density (`clientScale * 100%`),
+    // so `basePhysW / (desiredPercent / 100)` yields the client's exact logical `viewport.width` across
+    // phones (~393 epx), foldables (~466..951 epx), and tablets (~1194..1376 epx) with zero magic cliffs.
+    // Only cap narrow handheld portrait slices (`< 480 epx` at clientScale) at ~480 epx (`250%` on 1180px)
+    // so standard Win32 dialogs fit comfortably without horizontal clipping.
+    const double safeScale = std::clamp(clientScale, 1.0, 4.0);
+    const double clientPercent = safeScale * 100.0;
+    const double rawLogicalW = static_cast<double>(basePhysW) / safeScale;
     const bool isPortrait = physH > static_cast<int>(std::lround(basePhysW * 1.15));
-    // Ideal mobile logical width: ~480 epx for the portrait slice, ~920 epx in landscape.
-    const double idealLogicalW = isPortrait ? 480.0 : 920.0;
-    double desiredPercent = (static_cast<double>(basePhysW) / idealLogicalW) * 100.0;
-
-    // Respect client retina density floor/ceiling sensibly
-    const double clientPercent = std::clamp(clientScale, 1.0, 3.5) * 100.0;
-    desiredPercent = std::max(100.0, std::min(desiredPercent, std::max(250.0, clientPercent)));
+    double desiredPercent = clientPercent;
+    if (isPortrait && rawLogicalW < 480.0) {
+        desiredPercent = std::min(desiredPercent, (static_cast<double>(basePhysW) / 480.0) * 100.0);
+    }
+    desiredPercent = std::clamp(desiredPercent, 100.0, 350.0);
 
     double hardMaxPercent = 500.0;
     if (requiredMinLogicalWidth > 0) {

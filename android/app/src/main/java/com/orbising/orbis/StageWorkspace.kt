@@ -8,10 +8,15 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.BlurMaskFilter
 import android.graphics.Paint as AndroidPaint
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.SystemClock
 import android.text.InputType
 import android.view.KeyEvent as AndroidKeyEvent
+import android.view.Surface
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
@@ -97,6 +102,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Mouse
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -110,9 +116,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -788,7 +796,6 @@ private fun StageWorkspaceContent(
     val palette = LocalOrbisPalette.current
     val dark = LocalOrbisDarkTheme.current
     val configuration = LocalConfiguration.current
-    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val density = LocalDensity.current
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -796,6 +803,7 @@ private fun StageWorkspaceContent(
     val softwareKeyboard = LocalSoftwareKeyboardController.current
     val view = LocalView.current
     val hostActivity = remember(context) { context.findHostActivity() }
+    val hingeAngleDeg = rememberStageFoldableHingeAngleDeg(context)
     val launcherScope = rememberCoroutineScope()
     val launcherSheetController = remember(launcherScope) {
         StageLauncherSheetController(launcherScope)
@@ -808,6 +816,10 @@ private fun StageWorkspaceContent(
     var moreSheetOpen by remember { mutableStateOf(false) }
     var menuSheetOpen by remember { mutableStateOf(false) }
     var landscapeRailHidden by remember { mutableStateOf(false) }
+    var tabletopDeckCollapsed by remember { mutableStateOf(false) }
+    var manualHalfScreenDeck by remember { mutableStateOf(false) }
+    var cDeckMode by remember { mutableStateOf(StageAndroidCDeckMode.Keyboard) }
+    var tabletopCursorSyncEpoch by remember { mutableIntStateOf(0) }
     var stageImeView by remember { mutableStateOf<StageDirectImeView?>(null) }
     var imeViewFocused by remember { mutableStateOf(false) }
     var imeRequested by remember { mutableStateOf(false) }
@@ -821,6 +833,7 @@ private fun StageWorkspaceContent(
     var radialFanOpen by remember { mutableStateOf(false) }
     var radialAnchorInRootPx by remember { mutableStateOf(Offset.Zero) }
     var radialEverEngaged by remember { mutableStateOf(false) }
+    var radialIsHorizontalRail by remember { mutableStateOf(false) }
     var radialHit by remember {
         mutableStateOf(
             StageRadialFanHit(
@@ -834,6 +847,55 @@ private fun StageWorkspaceContent(
     }
     var workspaceOriginInRootPx by remember { mutableStateOf(Offset.Zero) }
     var workspaceSizePx by remember { mutableStateOf(IntSize.Zero) }
+
+    val liveWidthDp = if (workspaceSizePx.width > 0) {
+        workspaceSizePx.width / density.density.coerceAtLeast(1f)
+    } else {
+        configuration.screenWidthDp.toFloat().coerceAtLeast(240f)
+    }
+    val liveHeightDp = if (workspaceSizePx.height > 0) {
+        workspaceSizePx.height / density.density.coerceAtLeast(1f)
+    } else {
+        configuration.screenHeightDp.toFloat().coerceAtLeast(240f)
+    }
+    val displayRotation = view.display?.rotation ?: Surface.ROTATION_0
+    val isInMultiWindow = hostActivity?.isInMultiWindowMode == true
+    val adaptiveLayout = resolveStageAndroidAdaptiveLayout(
+        containerWidthDp = liveWidthDp,
+        containerHeightDp = liveHeightDp,
+        hingeAngleDeg = hingeAngleDeg,
+        displayRotation = displayRotation,
+        isInMultiWindow = isInMultiWindow,
+        tabletopDeckCollapsed = tabletopDeckCollapsed,
+        manualHalfScreenDeck = manualHalfScreenDeck,
+    )
+    val isLandscape = adaptiveLayout.chromeMode == StageAndroidChromeMode.VerticalRail
+    val isTabletopMode = adaptiveLayout.chromeMode == StageAndroidChromeMode.TabletopDeck
+    val isBookFold = adaptiveLayout.foldPosture == StageAndroidFoldPosture.BookVertical
+    val hasHorizontalFold = adaptiveLayout.foldPosture == StageAndroidFoldPosture.TabletopHorizontal
+
+    LaunchedEffect(stageActiveVisible, canvasSize, density.density) {
+        if (stageActiveVisible && canvasSize.width > 0 && canvasSize.height > 0) {
+            val d = density.density.coerceAtLeast(1f)
+            controller?.updateStageViewport(
+                canvasSize.width / d,
+                canvasSize.height / d,
+                d,
+            )
+        }
+    }
+
+    LaunchedEffect(adaptiveLayout.canToggleHalfScreenDeck) {
+        if (!adaptiveLayout.canToggleHalfScreenDeck && manualHalfScreenDeck) {
+            manualHalfScreenDeck = false
+        }
+    }
+
+    LaunchedEffect(adaptiveLayout.foldPosture) {
+        if (adaptiveLayout.foldPosture == StageAndroidFoldPosture.Flat && tabletopDeckCollapsed) {
+            tabletopDeckCollapsed = false
+        }
+    }
 
     val systemImeVisible = WindowInsets.isImeVisible
     val imeBottomPx = WindowInsets.ime.getBottom(density).toFloat()
@@ -1028,7 +1090,11 @@ private fun StageWorkspaceContent(
     }
 
     // Porcelain-framed Stage bed reserve (shared by layout padding and IME avoidance offset math)
-    val bottomBarReserve = if (!isLandscape) 78.dp else 0.dp
+    val bottomBarReserve = when (adaptiveLayout.chromeMode) {
+        StageAndroidChromeMode.BottomBar -> 78.dp
+        StageAndroidChromeMode.VerticalRail -> 0.dp
+        StageAndroidChromeMode.TabletopDeck -> (liveHeightDp * 0.5f).dp
+    }
 
     // Zero-reflow local keyboard avoidance offset (never changes remote viewportPoints).
     // Subtract the Stage bed's own bottom inset (navigationBars + bottomBarReserve) so we don't
@@ -1038,15 +1104,19 @@ private fun StageWorkspaceContent(
     val effectiveImeOverlapPx = (imeBottomPx - navBarBottomPx - bottomBarReservePx).coerceAtLeast(0f)
     val keyRowHeightPx = if (imeOpen) with(density) { 47.dp.toPx() } else 0f
     val focusNormY = ui.stageTextFocus.caretNormRect?.centerYNorm ?: lastTapNormY
-    val targetImePanY = computeStageImePanY(
-        canvasHeightPx = canvasSize.height.toFloat(),
-        imeBottomPx = effectiveImeOverlapPx,
-        keyRowHeightPx = keyRowHeightPx,
-        focusNormY = focusNormY,
-        // Keep enough clearance below the caret so multi-line composers with a bottom action row
-        // (e.g. +, folder, mic) stay completely visible above the floating modifier bar.
-        breathingMarginPx = with(density) { 88.dp.toPx() },
-    )
+    val targetImePanY = if (effectiveImeOverlapPx <= 1f) {
+        0f
+    } else {
+        computeStageImePanY(
+            canvasHeightPx = canvasSize.height.toFloat(),
+            imeBottomPx = effectiveImeOverlapPx,
+            keyRowHeightPx = keyRowHeightPx,
+            focusNormY = focusNormY,
+            // Keep enough clearance below the caret so multi-line composers with a bottom action row
+            // (e.g. +, folder, mic) stay completely visible above the floating modifier bar.
+            breathingMarginPx = with(density) { 88.dp.toPx() },
+        )
+    }
     val animatedImePanY by animateFloatAsState(
         targetValue = targetImePanY,
         animationSpec = if (ValueAnimator.areAnimatorsEnabled()) {
@@ -1161,6 +1231,7 @@ private fun StageWorkspaceContent(
     fun resolveRadialHitFromRoot(
         anchorInRootPx: Offset,
         fingerInRootPx: Offset,
+        horizontalRail: Boolean,
     ): StageRadialFanHit {
         val d = density.density.coerceAtLeast(1f)
         val localAnchorPx = anchorInRootPx - workspaceOriginInRootPx
@@ -1172,15 +1243,16 @@ private fun StageWorkspaceContent(
             fingerYDp = localFingerPx.y / d,
             viewportWidthDp = workspaceSizePx.width / d,
             viewportHeightDp = workspaceSizePx.height / d,
-            isLandscape = isLandscape,
+            isLandscape = horizontalRail,
         )
     }
 
-    val keyboardRadialCallbacks = StageKeyboardRadialCallbacks(
+    fun makeKeyboardRadialCallbacks(horizontalRail: Boolean) = StageKeyboardRadialCallbacks(
         onShortTap = toggleKeyboard,
         onFanOpen = { anchorInRoot, fingerInRoot ->
             radialAnchorInRootPx = anchorInRoot
-            val initialHit = resolveRadialHitFromRoot(anchorInRoot, fingerInRoot)
+            radialIsHorizontalRail = horizontalRail
+            val initialHit = resolveRadialHitFromRoot(anchorInRoot, fingerInRoot, horizontalRail)
             radialEverEngaged = initialHit.action != null || !initialHit.inDeadZone
             radialHit = initialHit
             radialFanOpen = true
@@ -1190,7 +1262,7 @@ private fun StageWorkspaceContent(
             )
         },
         onFanDrag = { fingerInRoot ->
-            val nextHit = resolveRadialHitFromRoot(radialAnchorInRootPx, fingerInRoot)
+            val nextHit = resolveRadialHitFromRoot(radialAnchorInRootPx, fingerInRoot, radialIsHorizontalRail)
             if (nextHit.action != null || !nextHit.inDeadZone) {
                 radialEverEngaged = true
             }
@@ -1203,7 +1275,7 @@ private fun StageWorkspaceContent(
             radialHit = nextHit
         },
         onFanRelease = { fingerInRoot ->
-            val finalHit = resolveRadialHitFromRoot(radialAnchorInRootPx, fingerInRoot)
+            val finalHit = resolveRadialHitFromRoot(radialAnchorInRootPx, fingerInRoot, radialIsHorizontalRail)
             radialFanOpen = false
             radialEverEngaged = false
             finalHit.action?.let(triggerRadialFanAction)
@@ -1213,6 +1285,8 @@ private fun StageWorkspaceContent(
             radialEverEngaged = false
         },
     )
+    val bottomKeyboardRadialCallbacks = makeKeyboardRadialCallbacks(horizontalRail = false)
+    val railKeyboardRadialCallbacks = makeKeyboardRadialCallbacks(horizontalRail = true)
 
     Box(
         modifier = Modifier
@@ -1300,190 +1374,303 @@ private fun StageWorkspaceContent(
         }
 
         // Porcelain-framed Stage bed (NEVER applies imePadding -> zero remote reflow!)
-        val rightRailReserve = if (isLandscape && !landscapeRailHidden) 56.dp else 0.dp
-        val bedCorner = if (isLandscape) 8.dp else 12.dp
+        val rightRailReserve = if (isLandscape && !landscapeRailHidden) {
+            if (adaptiveLayout.railCompact) 50.dp else 56.dp
+        } else {
+            0.dp
+        }
+        val bedCorner = if (isLandscape || isTabletopMode) 10.dp else 12.dp
         val bedShape = RoundedCornerShape(bedCorner)
         val bedBaseColor = palette.material.base
         val bedHairlineColor = palette.hairline.copy(alpha = if (dark) 0.58f else 0.78f)
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(
-                    if (!isLandscape) {
-                        Modifier
-                            .statusBarsPadding()
-                            .navigationBarsPadding()
-                            .padding(start = 3.dp, end = 3.dp, top = 2.dp, bottom = bottomBarReserve)
-                    } else {
-                        Modifier
-                            .displayCutoutPadding()
-                            .padding(start = 3.dp, top = 3.dp, bottom = 3.dp, end = rightRailReserve + 3.dp)
-                    },
-                )
-                .clip(bedShape)
-                .onSizeChanged { nextSize ->
-                    canvasSize = nextSize
-                    if (nextSize.width > 0 && nextSize.height > 0) {
-                        val widthDp = nextSize.width / density.density
-                        val heightDp = nextSize.height / density.density
-                        controller?.updateStageViewport(widthDp, heightDp, density.density)
-                    }
-                },
+        @Composable
+        fun RenderFramedStageBed(
+            bedModifier: Modifier,
+            forceShowCursor: Boolean,
         ) {
-            val blocker = resolveRemoteDesktopBlocker(
-                connected = connected,
-                supported = supported,
-                negotiating = negotiating,
-                ui = ui,
-            )
-            if (blocker != null) {
-                RemoteDesktopEmptyCard(
-                    blocker = blocker,
-                    onRetry = { controller?.startOrResumeSession() },
-                )
-            } else {
-                RemoteDesktopViewport(
-                    ui = ui,
-                    forceConnectingIndicator = negotiating,
-                    isDirectPath = ui.isUdpTransport || state.path == "lan",
-                    remoteCursor = remoteCursor,
-                    jpegBitmap = jpegBitmap,
-                    controller = controller,
-                    isImmersive = true,
-                    isMacHost = ui.hostState?.platform == "darwin",
-                    hudVisible = false,
-                    showTelemetry = false,
-                    wheelModeLocked = false,
-                    composingPreview = markedPreview,
-                    transientToast = null,
-                    gestureGuideOpen = false,
-                    onToggleGestureGuide = {},
-                    gestureResetEpoch = foregroundResumeEpoch,
-                    exitWideOverviewToken = exitWideOverviewToken,
-                    stageMode = true,
-                    extraPanY = animatedImePanY,
-                    onTapNormPosition = { _, ny ->
-                        lastTapNormY = ny
-                        stageImeView?.resetFenceAndMarked()
+            Box(
+                modifier = bedModifier
+                    .clip(bedShape)
+                    .onSizeChanged { nextSize ->
+                        canvasSize = nextSize
+                        if (stageActiveVisible && nextSize.width > 0 && nextSize.height > 0) {
+                            val d = density.density.coerceAtLeast(1f)
+                            controller?.updateStageViewport(
+                                nextSize.width / d,
+                                nextSize.height / d,
+                                d,
+                            )
+                        }
                     },
-                    armedMouseButton = armedMouseButton,
-                    onConsumeArmedMouseButton = { armedMouseButton = null },
-                )
-            }
-
-            // Opaque porcelain curtain: covers unresized/transitioning frames immediately (0ms enter)
-            // until the target Stage layout & frame geometry have settled, showing the app badge only on slower switches.
-            val switching = ui.stageSwitchingTarget
-            val holdStageCurtain = blocker == null && (
-                switching != null ||
-                    ui.stageLayoutSettling ||
-                    ui.videoWidth <= 0 ||
-                    ui.videoHeight <= 0 ||
-                    ui.hostState?.stage?.mode != RemoteDesktopStageMode.Stage
-                )
-            AnimatedVisibility(
-                visible = holdStageCurtain,
-                enter = EnterTransition.None,
-                exit = fadeOut(tween(durationMillis = 150)),
             ) {
-                val showSwitchingBadge = switching != null && ui.stageSwitchingOverlayVisible
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(palette.material.base)
-                        .then(
-                            if (showSwitchingBadge) {
-                                Modifier.testTag("stage-switching-overlay")
-                            } else {
-                                Modifier.testTag("stage-layout-curtain")
-                            },
-                        ),
-                    contentAlignment = Alignment.Center,
+                val blocker = resolveRemoteDesktopBlocker(
+                    connected = connected,
+                    supported = supported,
+                    negotiating = negotiating,
+                    ui = ui,
+                )
+                if (blocker != null) {
+                    RemoteDesktopEmptyCard(
+                        blocker = blocker,
+                        onRetry = { controller?.startOrResumeSession() },
+                    )
+                } else {
+                    RemoteDesktopViewport(
+                        ui = ui,
+                        forceConnectingIndicator = negotiating,
+                        isDirectPath = ui.isUdpTransport || state.path == "lan",
+                        remoteCursor = remoteCursor,
+                        jpegBitmap = jpegBitmap,
+                        controller = controller,
+                        isImmersive = true,
+                        isMacHost = ui.hostState?.platform == "darwin",
+                        hudVisible = false,
+                        showTelemetry = false,
+                        wheelModeLocked = false,
+                        composingPreview = markedPreview,
+                        transientToast = null,
+                        gestureGuideOpen = false,
+                        onToggleGestureGuide = {},
+                        gestureResetEpoch = foregroundResumeEpoch,
+                        exitWideOverviewToken = exitWideOverviewToken,
+                        stageMode = true,
+                        forceShowCursor = forceShowCursor,
+                        externalCursorSyncEpoch = tabletopCursorSyncEpoch,
+                        extraPanY = animatedImePanY,
+                        onTapNormPosition = { _, ny ->
+                            lastTapNormY = ny
+                            stageImeView?.resetFenceAndMarked()
+                        },
+                        armedMouseButton = armedMouseButton,
+                        onConsumeArmedMouseButton = { armedMouseButton = null },
+                    )
+                }
+
+                val switching = ui.stageSwitchingTarget
+                val holdStageCurtain = blocker == null && (
+                    switching != null ||
+                        ui.stageLayoutSettling ||
+                        ui.videoWidth <= 0 ||
+                        ui.videoHeight <= 0 ||
+                        ui.hostState?.stage?.mode != RemoteDesktopStageMode.Stage
+                    )
+                AnimatedVisibility(
+                    visible = holdStageCurtain,
+                    enter = EnterTransition.None,
+                    exit = fadeOut(tween(durationMillis = 150)),
                 ) {
-                    if (switching != null && ui.stageSwitchingOverlayVisible) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            CompositionLocalProvider(LocalOrbisSurface provides null) {
-                                NeumorphSurface(
-                                    shape = RoundedCornerShape(26.dp),
-                                    style = NeumorphStyle.Raised,
-                                    shadowScale = 0.65f,
-                                    contentPadding = 10.dp,
+                    val showSwitchingBadge = switching != null && ui.stageSwitchingOverlayVisible
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(palette.material.base)
+                            .then(
+                                if (showSwitchingBadge) {
+                                    Modifier.testTag("stage-switching-overlay")
+                                } else {
+                                    Modifier.testTag("stage-layout-curtain")
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (switching != null && ui.stageSwitchingOverlayVisible) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                    NeumorphSurface(
+                                        shape = RoundedCornerShape(26.dp),
+                                        style = NeumorphStyle.Raised,
+                                        shadowScale = 0.65f,
+                                        contentPadding = 10.dp,
+                                    ) {
+                                        StageAppIcon(
+                                            appKey = switching.appId ?: switching.bundleId ?: switching.appName,
+                                            appName = switching.appName,
+                                            iconPngBase64 = switching.iconPngBase64,
+                                            size = 72.dp,
+                                        )
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    StageAppIcon(
-                                        appKey = switching.appId ?: switching.bundleId ?: switching.appName,
-                                        appName = switching.appName,
-                                        iconPngBase64 = switching.iconPngBase64,
-                                        size = 72.dp,
+                                    NeumorphStatusDot(
+                                        tint = palette.accent,
+                                        pulsing = true,
+                                    )
+                                    Text(
+                                        text = if (switching.appName.isNotBlank()) {
+                                            L10n.tr("正在打开 {0}…", switching.appName)
+                                        } else {
+                                            L10n.tr("正在切换…")
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                        color = palette.muted,
                                     )
                                 }
                             }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                NeumorphStatusDot(
-                                    tint = palette.accent,
-                                    pulsing = true,
-                                )
-                                Text(
-                                    text = if (switching.appName.isNotBlank()) {
-                                        L10n.tr("正在打开 {0}…", switching.appName)
-                                    } else {
-                                        L10n.tr("正在切换…")
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                    color = palette.muted,
-                                )
-                            }
+                        } else if (ui.videoWidth <= 0 || ui.connecting || negotiating) {
+                            NeumorphStatusDot(
+                                tint = palette.accent,
+                                pulsing = true,
+                            )
                         }
-                    } else if (ui.videoWidth <= 0 || ui.connecting || negotiating) {
-                        NeumorphStatusDot(
-                            tint = palette.accent,
-                            pulsing = true,
-                        )
                     }
                 }
-            }
 
-            // Top-layer porcelain corner mask + continuous uniform hairline border drawn ABOVE
-            // the TextureView AndroidView so remote window 1px chrome bleed is cleanly sealed and
-            // all 4 rounded corners stay smooth and uninterrupted.
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val inset = 1.dp.toPx()
-                val innerW = (size.width - inset * 2f).coerceAtLeast(0f)
-                val innerH = (size.height - inset * 2f).coerceAtLeast(0f)
-                val innerRadius = (bedCorner.toPx() - inset).coerceAtLeast(0f)
-                val innerRect = RoundRect(
-                    left = inset,
-                    top = inset,
-                    right = inset + innerW,
-                    bottom = inset + innerH,
-                    cornerRadius = CornerRadius(innerRadius, innerRadius),
-                )
-                val maskPath = Path().apply {
-                    fillType = PathFillType.EvenOdd
-                    addRect(Rect(Offset.Zero, size))
-                    addRoundRect(innerRect)
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val inset = 1.dp.toPx()
+                    val innerW = (size.width - inset * 2f).coerceAtLeast(0f)
+                    val innerH = (size.height - inset * 2f).coerceAtLeast(0f)
+                    val innerRadius = (bedCorner.toPx() - inset).coerceAtLeast(0f)
+                    val innerRect = RoundRect(
+                        left = inset,
+                        top = inset,
+                        right = inset + innerW,
+                        bottom = inset + innerH,
+                        cornerRadius = CornerRadius(innerRadius, innerRadius),
+                    )
+                    val maskPath = Path().apply {
+                        fillType = PathFillType.EvenOdd
+                        addRect(Rect(Offset.Zero, size))
+                        addRoundRect(innerRect)
+                    }
+                    drawPath(path = maskPath, color = bedBaseColor)
+                    val strokeW = 0.75.dp.toPx()
+                    val strokeHalf = strokeW * 0.5f
+                    val strokeRadius = (innerRadius - strokeHalf).coerceAtLeast(0f)
+                    drawRoundRect(
+                        color = bedHairlineColor,
+                        topLeft = Offset(inset + strokeHalf, inset + strokeHalf),
+                        size = Size(
+                            (innerW - strokeW).coerceAtLeast(0f),
+                            (innerH - strokeW).coerceAtLeast(0f),
+                        ),
+                        cornerRadius = CornerRadius(strokeRadius, strokeRadius),
+                        style = Stroke(width = strokeW),
+                    )
                 }
-                drawPath(path = maskPath, color = bedBaseColor)
-                val strokeW = 0.75.dp.toPx()
-                val strokeHalf = strokeW * 0.5f
-                val strokeRadius = (innerRadius - strokeHalf).coerceAtLeast(0f)
-                drawRoundRect(
-                    color = bedHairlineColor,
-                    topLeft = Offset(inset + strokeHalf, inset + strokeHalf),
-                    size = Size(
-                        (innerW - strokeW).coerceAtLeast(0f),
-                        (innerH - strokeW).coerceAtLeast(0f),
-                    ),
-                    cornerRadius = CornerRadius(strokeRadius, strokeRadius),
-                    style = Stroke(width = strokeW),
+            }
+        }
+
+        if (isTabletopMode) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .displayCutoutPadding(),
+            ) {
+                RenderFramedStageBed(
+                    bedModifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(start = 3.dp, end = 3.dp, top = 2.dp, bottom = 3.dp),
+                    forceShowCursor = true,
+                )
+                Spacer(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(if (hasHorizontalFold) 18.dp else 8.dp)
+                        .testTag("stage-fold-division-gutter"),
+                )
+                StageTabletopControlDeck(
+                    appKey = ui.activeStageAppId,
+                    appName = ui.activeStageDisplayTitle ?: ui.activeStageAppName ?: L10n.tr("应用与窗口"),
+                    iconPngBase64 = ui.activeStageIconBase64,
+                    controlEnabled = ui.controlEnabled,
+                    isMacHost = isMacHost,
+                    cDeckMode = cDeckMode,
+                    onSelectCDeckMode = { next -> cDeckMode = next },
+                    imeOpen = imeOpen,
+                    onToggleSystemIme = toggleKeyboard,
+                    menuOpen = menuSheetOpen,
+                    moreOpen = moreSheetOpen,
+                    fileInputBusy = ui.fileInputBusy,
+                    supportsSharedWorkspace = supportsSharedWorkspace && onOpenSharedWorkspace != null,
+                    sharedWorkspaceOpen = sharedWorkspaceOpen,
+                    voiceActive = voiceActive,
+                    virtualMicEnabled = ui.micEnabled,
+                    virtualMicLevel = ui.micLevel,
+                    stickyModifiers = ui.stickyModifiers,
+                    lockedModifiers = ui.lockedModifiers,
+                    canvasSize = canvasSize,
+                    displayWidth = ui.activeDisplay?.width ?: ui.videoWidth,
+                    displayHeight = ui.activeDisplay?.height ?: ui.videoHeight,
+                    displayId = ui.activeDisplay?.id,
+                    controller = controller,
+                    onCursorMoved = { tabletopCursorSyncEpoch += 1 },
+                    onOpenLauncher = {
+                        performStageHapticTick(view, strong = false)
+                        openLauncher(StageLauncherPresentation.QuickPeek)
+                    },
+                    onOpenMenu = {
+                        performStageHapticTick(view, strong = false)
+                        launcherPresentation = StageLauncherPresentation.Hidden
+                        controller?.requestStageMenu()
+                        menuSheetOpen = true
+                    },
+                    keyboardCallbacks = bottomKeyboardRadialCallbacks,
+                    onOpenFileInput = {
+                        performStageHapticTick(view, strong = false)
+                        onOpenFileInput()
+                    },
+                    onOpenSharedWorkspace = onOpenSharedWorkspace?.let { openWs ->
+                        {
+                            if (imeOpen || imeRequested) {
+                                imeRequested = false
+                                stageImeView?.hideKeyboard(hostActivity)
+                            }
+                            moreSheetOpen = false
+                            menuSheetOpen = false
+                            launcherPresentation = StageLauncherPresentation.Hidden
+                            openWs()
+                        }
+                    },
+                    voiceCallbacks = onBuildVoiceCallbacks(RemoteDesktopVoiceAnchor.BottomDock),
+                    onToggleVirtualMic = onToggleVirtualMic,
+                    onExpandFullscreen = {
+                        performStageHapticTick(view, strong = false)
+                        manualHalfScreenDeck = false
+                        if (hasHorizontalFold) {
+                            tabletopDeckCollapsed = true
+                        }
+                    },
+                    onOpenMore = {
+                        performStageHapticTick(view, strong = false)
+                        launcherPresentation = StageLauncherPresentation.Hidden
+                        moreSheetOpen = true
+                    },
+                    onShowNotice = { msg -> transientNotice = msg },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                 )
             }
+        } else {
+            RenderFramedStageBed(
+                bedModifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (!isLandscape) {
+                            Modifier
+                                .statusBarsPadding()
+                                .navigationBarsPadding()
+                                .displayCutoutPadding()
+                                .padding(start = 3.dp, end = 3.dp, top = 2.dp, bottom = bottomBarReserve)
+                        } else {
+                            Modifier
+                                .displayCutoutPadding()
+                                .padding(start = 3.dp, top = 3.dp, bottom = 3.dp, end = rightRailReserve + 3.dp)
+                        },
+                    ),
+                forceShowCursor = false,
+            )
         }
 
         // Portrait bottom floating Frosted Jade bar (glides out when IME opens, returns as keyboard clears the dock zone)
@@ -1492,7 +1679,9 @@ private fun StageWorkspaceContent(
         val imeStateMs = InteractionMotion.duration(InteractionMotion.State)
         val imeFadeOutMs = InteractionMotion.duration(InteractionMotion.FadeOut)
         val imeCoveringBottomBar = imeBottomPx > (navBarBottomPx + bottomBarReservePx * 0.45f)
-        val showPortraitBottomBar = !isLandscape && !imeOpen && !imeCoveringBottomBar
+        val showPortraitBottomBar = adaptiveLayout.chromeMode == StageAndroidChromeMode.BottomBar &&
+            !imeOpen &&
+            !imeCoveringBottomBar
 
         AnimatedVisibility(
             visible = showPortraitBottomBar,
@@ -1514,6 +1703,20 @@ private fun StageWorkspaceContent(
                 appKey = ui.activeStageAppId,
                 appName = ui.activeStageDisplayTitle ?: ui.activeStageAppName ?: L10n.tr("应用与窗口"),
                 iconPngBase64 = ui.activeStageIconBase64,
+                pointerMode = ui.pointerMode,
+                showPointerToggle = adaptiveLayout.showBottomBarPointerToggle,
+                showHalfScreenToggle = adaptiveLayout.canToggleHalfScreenDeck,
+                onEnableHalfScreenDeck = {
+                    performStageHapticTick(view, strong = false)
+                    if (imeOpen || imeRequested) {
+                        manualKeyboardOpen = false
+                        imeRequested = false
+                        stageImeView?.hideKeyboard(hostActivity)
+                    }
+                    tabletopDeckCollapsed = false
+                    manualHalfScreenDeck = true
+                },
+                maxBarWidthDp = adaptiveLayout.bottomBarMaxWidthDp?.dp,
                 controlEnabled = ui.controlEnabled,
                 hasSecondarySplit = ui.hasStageSecondaryWindow,
                 menuOpen = menuSheetOpen,
@@ -1553,7 +1756,7 @@ private fun StageWorkspaceContent(
                     controller?.requestStageMenu()
                     menuSheetOpen = true
                 },
-                keyboardCallbacks = keyboardRadialCallbacks,
+                keyboardCallbacks = bottomKeyboardRadialCallbacks,
                 onOpenFileInput = {
                     performStageHapticTick(view, strong = false)
                     onOpenFileInput()
@@ -1573,6 +1776,20 @@ private fun StageWorkspaceContent(
                 },
                 voiceCallbacks = onBuildVoiceCallbacks(RemoteDesktopVoiceAnchor.BottomDock),
                 onToggleVirtualMic = onToggleVirtualMic,
+                onTogglePointerMode = {
+                    performStageHapticTick(view, strong = false)
+                    val next = if (ui.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
+                        RemoteDesktopPointerMode.Trackpad
+                    } else {
+                        RemoteDesktopPointerMode.DirectTouch
+                    }
+                    controller?.setPointerMode(next)
+                    transientNotice = if (next == RemoteDesktopPointerMode.DirectTouch) {
+                        L10n.tr("直点触控")
+                    } else {
+                        L10n.tr("玻璃触控板")
+                    }
+                },
                 onOpenMore = {
                     performStageHapticTick(view, strong = false)
                     moreSheetOpen = true
@@ -1585,6 +1802,42 @@ private fun StageWorkspaceContent(
                         translationY = barLiftPx
                     },
             )
+        }
+
+        if (hasHorizontalFold && tabletopDeckCollapsed && !imeOpen && launcherPresentation == StageLauncherPresentation.Hidden) {
+            OrbisFrostedFloaterSurface(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(top = 8.dp, end = rightRailReserve + 12.dp)
+                    .testTag("stage-restore-tabletop-pill"),
+                shape = CircleShape,
+                shadowScale = 0.6f,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clickable(role = Role.Button) {
+                            performStageHapticTick(view, strong = false)
+                            tabletopDeckCollapsed = false
+                        }
+                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = OrbisSymbols.Computer,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = L10n.tr("折痕操控台"),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.ink,
+                    )
+                }
+            }
         }
 
         // Landscape compact right vertical Frosted Jade rail (or edge reveal tab when hidden, both swipeable & smoothly animated)
@@ -1675,6 +1928,8 @@ private fun StageWorkspaceContent(
                 appName = ui.activeStageAppName ?: L10n.tr("应用与窗口"),
                 iconPngBase64 = ui.activeStageIconBase64,
                 pointerMode = ui.pointerMode,
+                compact = adaptiveLayout.railCompact,
+                maxRailHeightDp = adaptiveLayout.availableRailHeightDp.dp,
                 controlEnabled = ui.controlEnabled,
                 menuOpen = menuSheetOpen,
                 moreOpen = moreSheetOpen,
@@ -1684,13 +1939,24 @@ private fun StageWorkspaceContent(
                 voiceActive = voiceActive,
                 virtualMicEnabled = ui.micEnabled,
                 virtualMicLevel = ui.micLevel,
+                showHalfScreenToggle = adaptiveLayout.canToggleHalfScreenDeck,
+                onEnableHalfScreenDeck = {
+                    performStageHapticTick(view, strong = false)
+                    if (imeOpen || imeRequested) {
+                        manualKeyboardOpen = false
+                        imeRequested = false
+                        stageImeView?.hideKeyboard(hostActivity)
+                    }
+                    tabletopDeckCollapsed = false
+                    manualHalfScreenDeck = true
+                },
                 onOpenLauncher = { openLauncher(StageLauncherPresentation.Full) },
                 onOpenMenu = {
                     performStageHapticTick(view, strong = false)
                     controller?.requestStageMenu()
                     menuSheetOpen = true
                 },
-                keyboardCallbacks = keyboardRadialCallbacks,
+                keyboardCallbacks = railKeyboardRadialCallbacks,
                 onOpenFileInput = {
                     performStageHapticTick(view, strong = false)
                     onOpenFileInput()
@@ -1941,8 +2207,14 @@ private fun StageWorkspaceContent(
         if (!effectiveNotice.isNullOrBlank()) {
             renderedNotice = effectiveNotice
         }
+        val bookLeafOffsetX = if (isBookFold) (liveWidthDp * 0.25f).dp else 0.dp
         val noticeBottomPadding by animateDpAsState(
-            targetValue = if (imeOpen) 56.dp else if (!isLandscape) 82.dp else 16.dp,
+            targetValue = when {
+                imeOpen -> 56.dp
+                isTabletopMode -> (liveHeightDp * 0.5f + 16f).dp
+                !isLandscape -> 82.dp
+                else -> 16.dp
+            },
             animationSpec = tween(imeEnterMs, easing = InteractionMotion.ReplyEase),
             label = "stageNoticeBottomPadding",
         )
@@ -1954,6 +2226,7 @@ private fun StageWorkspaceContent(
                 slideOutVertically(tween(imeExitMs, easing = InteractionMotion.ReplyEase)) { it / 3 },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .offset(x = bookLeafOffsetX)
                 .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
                 .padding(bottom = noticeBottomPadding),
             label = "stageNoticePillVisibility",
@@ -1985,7 +2258,7 @@ private fun StageWorkspaceContent(
                 anchorYDp = localAnchorPx.y / d,
                 viewportWidthDp = vwDp,
                 viewportHeightDp = vhDp,
-                isLandscape = isLandscape,
+                isLandscape = radialIsHorizontalRail,
             )
             StageKeyboardRadialFanOverlay(
                 centerXDp = centerXDp,
@@ -1994,7 +2267,7 @@ private fun StageWorkspaceContent(
                 viewportHeightDp = vhDp,
                 hit = radialHit,
                 everEngaged = radialEverEngaged,
-                isLandscape = isLandscape,
+                isLandscape = radialIsHorizontalRail,
                 isMacHost = isMacHost,
             )
         }
@@ -2008,6 +2281,7 @@ private fun StageWorkspaceContent(
             secondaryWindowId = ui.hostState?.stage?.secondaryWindowId,
             canSnapSecondary = ui.supportsStageSnapSplit && ui.activeStageWindowId != null && ui.controlEnabled,
             dockCustomState = dockCustomState,
+            bookFoldTrailingLeafOnly = isBookFold,
             onPresentationChange = { next ->
                 launcherPresentation = next
                 if (next != StageLauncherPresentation.Hidden) {
@@ -2205,6 +2479,11 @@ private fun StagePortraitBottomBar(
     appKey: String?,
     appName: String,
     iconPngBase64: String?,
+    pointerMode: RemoteDesktopPointerMode = RemoteDesktopPointerMode.DirectTouch,
+    showPointerToggle: Boolean = false,
+    showHalfScreenToggle: Boolean = false,
+    onEnableHalfScreenDeck: () -> Unit = {},
+    maxBarWidthDp: Dp? = null,
     controlEnabled: Boolean,
     hasSecondarySplit: Boolean = false,
     menuOpen: Boolean = false,
@@ -2227,6 +2506,7 @@ private fun StagePortraitBottomBar(
     onOpenSharedWorkspace: (() -> Unit)? = null,
     voiceCallbacks: RemoteDesktopVoiceGestureCallbacks,
     onToggleVirtualMic: () -> Unit = {},
+    onTogglePointerMode: () -> Unit = {},
     onOpenMore: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -2251,7 +2531,13 @@ private fun StagePortraitBottomBar(
 
     Column(
         modifier = modifier
-            .fillMaxWidth()
+            .then(
+                if (maxBarWidthDp != null) {
+                    Modifier.widthIn(max = maxBarWidthDp).fillMaxWidth()
+                } else {
+                    Modifier.fillMaxWidth()
+                },
+            )
             .pointerInput(sheetController) {
                 val velocityTracker = VelocityTracker()
                 var pullStarted = false
@@ -2411,6 +2697,16 @@ private fun StagePortraitBottomBar(
                             callbacks = keyboardCallbacks,
                             modifier = Modifier.testTag("stage-bottom-keyboard"),
                         )
+                        if (showHalfScreenToggle) {
+                            StageBarIconButton(
+                                icon = OrbisSymbols.Computer,
+                                contentDescription = L10n.tr("半屏键盘"),
+                                active = false,
+                                size = discSize,
+                                onClick = onEnableHalfScreenDeck,
+                                modifier = Modifier.testTag("stage-bottom-halfscreen-deck"),
+                            )
+                        }
                     }
                     if (controlEnabled || hasWorkspace) {
                         StageBarIconButton(
@@ -2451,6 +2747,24 @@ private fun StagePortraitBottomBar(
                                 modifier = Modifier.testTag("stage-bottom-virtual-mic"),
                             )
                         }
+                        if (showPointerToggle) {
+                            StageBarIconButton(
+                                icon = if (pointerMode == RemoteDesktopPointerMode.DirectTouch) {
+                                    Icons.Rounded.TouchApp
+                                } else {
+                                    Icons.Rounded.Mouse
+                                },
+                                contentDescription = if (pointerMode == RemoteDesktopPointerMode.DirectTouch) {
+                                    L10n.tr("直点触控")
+                                } else {
+                                    L10n.tr("玻璃触控板")
+                                },
+                                active = pointerMode == RemoteDesktopPointerMode.Trackpad,
+                                size = discSize,
+                                onClick = onTogglePointerMode,
+                                modifier = Modifier.testTag("stage-bottom-pointer-mode"),
+                            )
+                        }
                     }
                     StageBarIconButton(
                         icon = OrbisSymbols.MoreHoriz,
@@ -2472,6 +2786,8 @@ private fun StageLandscapeRightRail(
     appName: String,
     iconPngBase64: String?,
     pointerMode: RemoteDesktopPointerMode,
+    compact: Boolean = false,
+    maxRailHeightDp: Dp = 640.dp,
     controlEnabled: Boolean,
     menuOpen: Boolean = false,
     moreOpen: Boolean = false,
@@ -2481,6 +2797,8 @@ private fun StageLandscapeRightRail(
     voiceActive: Boolean = false,
     virtualMicEnabled: Boolean = false,
     virtualMicLevel: Float = 0f,
+    showHalfScreenToggle: Boolean = false,
+    onEnableHalfScreenDeck: () -> Unit = {},
     onOpenLauncher: () -> Unit,
     onOpenMenu: () -> Unit,
     keyboardCallbacks: StageKeyboardRadialCallbacks,
@@ -2494,9 +2812,14 @@ private fun StageLandscapeRightRail(
     onOpenMore: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val railWidth = if (compact) 44.dp else 48.dp
+    val btnSize = if (compact) 30.dp else 34.dp
+    val topIconWrapSize = if (compact) 32.dp else 36.dp
+    val spacing = if (compact) 4.dp else 5.dp
     OrbisFrostedFloaterSurface(
         modifier = modifier
-            .width(48.dp)
+            .width(railWidth)
+            .heightIn(max = maxRailHeightDp)
             .testTag("stage-landscape-rail"),
         shape = RoundedCornerShape(24.dp),
         shadowScale = 0.85f,
@@ -2505,13 +2828,14 @@ private fun StageLandscapeRightRail(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 7.dp),
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = if (compact) 5.dp else 7.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(spacing),
             ) {
                 NeumorphSurface(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(topIconWrapSize)
                         .semantics { contentDescription = L10n.tr("应用与窗口") },
                     shape = CircleShape,
                     style = NeumorphStyle.Raised,
@@ -2523,22 +2847,32 @@ private fun StageLandscapeRightRail(
                             appKey = appKey,
                             appName = appName,
                             iconPngBase64 = iconPngBase64,
-                            size = 22.dp,
+                            size = if (compact) 20.dp else 22.dp,
                         )
                     }
                 }
                 val hasWorkspace = supportsSharedWorkspace && onOpenSharedWorkspace != null
                 if (controlEnabled) {
+                    if (showHalfScreenToggle) {
+                        StageBarIconButton(
+                            icon = OrbisSymbols.Computer,
+                            contentDescription = L10n.tr("半屏键盘"),
+                            active = false,
+                            size = btnSize,
+                            onClick = onEnableHalfScreenDeck,
+                            modifier = Modifier.testTag("stage-rail-halfscreen-deck"),
+                        )
+                    }
                     StageBarIconButton(
                         icon = OrbisSymbols.Menu,
                         contentDescription = L10n.tr("应用菜单"),
                         active = menuOpen,
-                        size = 34.dp,
+                        size = btnSize,
                         onClick = onOpenMenu,
                     )
                     StageBarKeyboardRadialButton(
                         active = false,
-                        size = 34.dp,
+                        size = btnSize,
                         callbacks = keyboardCallbacks,
                         modifier = Modifier.testTag("stage-rail-keyboard"),
                     )
@@ -2557,7 +2891,7 @@ private fun StageLandscapeRightRail(
                         },
                         active = sharedWorkspaceOpen,
                         enabled = hasWorkspace || (controlEnabled && !fileInputBusy),
-                        size = 34.dp,
+                        size = btnSize,
                         onClick = if (!controlEnabled && hasWorkspace) {
                             onOpenSharedWorkspace!!
                         } else {
@@ -2570,14 +2904,14 @@ private fun StageLandscapeRightRail(
                 if (controlEnabled) {
                     StageBarVoiceHoldButton(
                         active = voiceActive,
-                        size = 34.dp,
+                        size = btnSize,
                         callbacks = voiceCallbacks,
                         modifier = Modifier.testTag("stage-rail-voice"),
                     )
                     if (virtualMicEnabled) {
                         StageVirtualMicActiveButton(
                             level = virtualMicLevel,
-                            size = 34.dp,
+                            size = btnSize,
                             onClick = onToggleVirtualMic,
                             modifier = Modifier.testTag("stage-rail-virtual-mic"),
                         )
@@ -2586,27 +2920,27 @@ private fun StageLandscapeRightRail(
                         icon = if (pointerMode == RemoteDesktopPointerMode.DirectTouch) Icons.Rounded.TouchApp else Icons.Rounded.Mouse,
                         contentDescription = if (pointerMode == RemoteDesktopPointerMode.DirectTouch) L10n.tr("直点触控") else L10n.tr("玻璃触控板"),
                         active = pointerMode == RemoteDesktopPointerMode.Trackpad,
-                        size = 34.dp,
+                        size = btnSize,
                         onClick = onTogglePointerMode,
                     )
                     StageBarIconButton(
                         icon = Icons.Rounded.ContentPaste,
                         contentDescription = L10n.tr("剪贴板"),
-                        size = 34.dp,
+                        size = btnSize,
                         onClick = onOpenClipboard,
                     )
                 }
                 StageBarIconButton(
                     icon = Icons.Rounded.VisibilityOff,
                     contentDescription = L10n.tr("隐藏"),
-                    size = 34.dp,
+                    size = btnSize,
                     onClick = onHideRail,
                 )
                 StageBarIconButton(
                     icon = OrbisSymbols.MoreHoriz,
                     contentDescription = L10n.tr("更多"),
                     active = moreOpen,
-                    size = 34.dp,
+                    size = btnSize,
                     onClick = onOpenMore,
                 )
             }
@@ -3872,6 +4206,7 @@ private fun StageMoreSheet(
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .widthIn(max = 560.dp)
                 .fillMaxWidth()
                 .heightIn(max = maxSheetHeight)
                 .graphicsLayer {
@@ -5136,6 +5471,7 @@ private fun StageAppMenuSheet(
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .widthIn(max = 560.dp)
                 .fillMaxWidth()
                 .height(with(density) { sheetHeightPx.value.toDp() })
                 .graphicsLayer {
@@ -5464,6 +5800,1115 @@ private fun StageAppMenuSheet(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+internal enum class StageAndroidFoldPosture {
+    Flat,
+    TabletopHorizontal,
+    BookVertical,
+}
+
+internal enum class StageAndroidChromeMode {
+    BottomBar,
+    VerticalRail,
+    TabletopDeck,
+}
+
+internal enum class StageAndroidCDeckMode {
+    Keyboard,
+    Trackpad,
+}
+
+internal sealed interface StageAndroidCDeckKeyAction {
+    data class SendKey(val key: String) : StageAndroidCDeckKeyAction
+    data class ModifierKey(val modifier: RemoteDesktopModifier) : StageAndroidCDeckKeyAction
+    data object ToggleSystemIme : StageAndroidCDeckKeyAction
+    data class MouseClick(val button: String) : StageAndroidCDeckKeyAction
+    data object ShortcutUndo : StageAndroidCDeckKeyAction
+    data object ShortcutCopy : StageAndroidCDeckKeyAction
+    data object ShortcutPaste : StageAndroidCDeckKeyAction
+}
+
+internal data class StageAndroidCDeckKeySpec(
+    val id: String,
+    val primary: String,
+    val secondary: String? = null,
+    val weight: Float = 1.0f,
+    val repeatable: Boolean = false,
+    val isAccent: Boolean = false,
+    val action: StageAndroidCDeckKeyAction,
+)
+
+internal fun stageAndroidCDeckFunctionRowSpecs(isMacHost: Boolean): List<StageAndroidCDeckKeySpec> = buildList {
+    add(StageAndroidCDeckKeySpec("fn_esc", "Esc", weight = 1.15f, action = StageAndroidCDeckKeyAction.SendKey("Escape")))
+    add(StageAndroidCDeckKeySpec("fn_undo", "撤销", weight = 1.15f, action = StageAndroidCDeckKeyAction.ShortcutUndo))
+    add(StageAndroidCDeckKeySpec("fn_copy", "复制", weight = 1.15f, action = StageAndroidCDeckKeyAction.ShortcutCopy))
+    add(StageAndroidCDeckKeySpec("fn_paste", "粘贴", weight = 1.15f, action = StageAndroidCDeckKeyAction.ShortcutPaste))
+    for (f in 1..12) {
+        add(StageAndroidCDeckKeySpec("fn_f$f", "F$f", action = StageAndroidCDeckKeyAction.SendKey("F$f")))
+    }
+    add(StageAndroidCDeckKeySpec("fn_home", "Home", action = StageAndroidCDeckKeyAction.SendKey("Home")))
+    add(StageAndroidCDeckKeySpec("fn_end", "End", action = StageAndroidCDeckKeyAction.SendKey("End")))
+    add(StageAndroidCDeckKeySpec("fn_pgup", "PgUp", repeatable = true, action = StageAndroidCDeckKeyAction.SendKey("PageUp")))
+    add(StageAndroidCDeckKeySpec("fn_pgdn", "PgDn", repeatable = true, action = StageAndroidCDeckKeyAction.SendKey("PageDown")))
+    if (!isMacHost) {
+        add(StageAndroidCDeckKeySpec("fn_ins", "Ins", action = StageAndroidCDeckKeyAction.SendKey("Insert")))
+        add(StageAndroidCDeckKeySpec("fn_del", "Del", repeatable = true, action = StageAndroidCDeckKeyAction.SendKey("Delete")))
+    }
+}
+
+internal fun stageAndroidCDeckAnsiRows(isMacHost: Boolean): List<List<StageAndroidCDeckKeySpec>> {
+    val numberPairs = listOf(
+        Triple("grave", "`", "~"),
+        Triple("1", "1", "!"),
+        Triple("2", "2", "@"),
+        Triple("3", "3", "#"),
+        Triple("4", "4", "$"),
+        Triple("5", "5", "%"),
+        Triple("6", "6", "^"),
+        Triple("7", "7", "&"),
+        Triple("8", "8", "*"),
+        Triple("9", "9", "("),
+        Triple("0", "0", ")"),
+        Triple("minus", "-", "_"),
+        Triple("equal", "=", "+"),
+    )
+    val row1 = buildList {
+        for ((id, base, shifted) in numberPairs) {
+            add(StageAndroidCDeckKeySpec("r1_$id", base, secondary = shifted, weight = 1.0f, action = StageAndroidCDeckKeyAction.SendKey(base)))
+        }
+        add(StageAndroidCDeckKeySpec("r1_bksp", "⌫", weight = 1.5f, repeatable = true, action = StageAndroidCDeckKeyAction.SendKey("Backspace")))
+    }
+    val row2 = buildList {
+        add(StageAndroidCDeckKeySpec("r2_tab", "Tab", weight = 1.35f, action = StageAndroidCDeckKeyAction.SendKey("Tab")))
+        for (ch in "qwertyuiop") {
+            val s = ch.toString()
+            add(StageAndroidCDeckKeySpec("r2_$s", s.uppercase(), weight = 1.0f, action = StageAndroidCDeckKeyAction.SendKey(s)))
+        }
+        add(StageAndroidCDeckKeySpec("r2_lbrack", "[", secondary = "{", weight = 1.0f, action = StageAndroidCDeckKeyAction.SendKey("[")))
+        add(StageAndroidCDeckKeySpec("r2_rbrack", "]", secondary = "}", weight = 1.0f, action = StageAndroidCDeckKeyAction.SendKey("]")))
+        add(StageAndroidCDeckKeySpec("r2_bslash", "\\", secondary = "|", weight = 1.15f, action = StageAndroidCDeckKeyAction.SendKey("\\")))
+    }
+    val row3 = buildList {
+        add(StageAndroidCDeckKeySpec("r3_ime", "中/英", weight = 1.6f, isAccent = true, action = StageAndroidCDeckKeyAction.ToggleSystemIme))
+        for (ch in "asdfghjkl") {
+            val s = ch.toString()
+            add(StageAndroidCDeckKeySpec("r3_$s", s.uppercase(), weight = 1.0f, action = StageAndroidCDeckKeyAction.SendKey(s)))
+        }
+        add(StageAndroidCDeckKeySpec("r3_semi", ";", secondary = ":", weight = 1.0f, action = StageAndroidCDeckKeyAction.SendKey(";")))
+        add(StageAndroidCDeckKeySpec("r3_quote", "'", secondary = "\"", weight = 1.0f, action = StageAndroidCDeckKeyAction.SendKey("'")))
+        add(StageAndroidCDeckKeySpec("r3_enter", "↵", weight = 1.9f, isAccent = true, action = StageAndroidCDeckKeyAction.SendKey("Enter")))
+    }
+    val row4 = buildList {
+        add(StageAndroidCDeckKeySpec("r4_shift", "⇧", weight = 2.0f, action = StageAndroidCDeckKeyAction.ModifierKey(RemoteDesktopModifier.Shift)))
+        for (ch in "zxcvbnm") {
+            val s = ch.toString()
+            add(StageAndroidCDeckKeySpec("r4_$s", s.uppercase(), weight = 1.0f, action = StageAndroidCDeckKeyAction.SendKey(s)))
+        }
+        add(StageAndroidCDeckKeySpec("r4_comma", ",", secondary = "<", weight = 1.0f, action = StageAndroidCDeckKeyAction.SendKey(",")))
+        add(StageAndroidCDeckKeySpec("r4_dot", ".", secondary = ">", weight = 1.0f, action = StageAndroidCDeckKeyAction.SendKey(".")))
+        add(StageAndroidCDeckKeySpec("r4_slash", "/", secondary = "?", weight = 1.5f, action = StageAndroidCDeckKeyAction.SendKey("/")))
+        add(StageAndroidCDeckKeySpec("r4_up", "↑", weight = 1.0f, repeatable = true, action = StageAndroidCDeckKeyAction.SendKey("ArrowUp")))
+        add(StageAndroidCDeckKeySpec("r4_del", "⌦", weight = 1.0f, repeatable = true, action = StageAndroidCDeckKeyAction.SendKey("Delete")))
+    }
+    val row5 = buildList {
+        if (isMacHost) {
+            add(StageAndroidCDeckKeySpec("r5_ctrl", "Ctrl", weight = 1.2f, action = StageAndroidCDeckKeyAction.ModifierKey(RemoteDesktopModifier.Ctrl)))
+            add(StageAndroidCDeckKeySpec("r5_opt", "Opt", weight = 1.2f, action = StageAndroidCDeckKeyAction.ModifierKey(RemoteDesktopModifier.Alt)))
+            add(StageAndroidCDeckKeySpec("r5_cmd", "Cmd", weight = 1.35f, action = StageAndroidCDeckKeyAction.ModifierKey(RemoteDesktopModifier.Meta)))
+        } else {
+            add(StageAndroidCDeckKeySpec("r5_ctrl", "Ctrl", weight = 1.2f, action = StageAndroidCDeckKeyAction.ModifierKey(RemoteDesktopModifier.Ctrl)))
+            add(StageAndroidCDeckKeySpec("r5_win", "Win", weight = 1.2f, action = StageAndroidCDeckKeyAction.ModifierKey(RemoteDesktopModifier.Meta)))
+            add(StageAndroidCDeckKeySpec("r5_alt", "Alt", weight = 1.35f, action = StageAndroidCDeckKeyAction.ModifierKey(RemoteDesktopModifier.Alt)))
+        }
+        add(StageAndroidCDeckKeySpec("r5_space", "空格", weight = 5.35f, action = StageAndroidCDeckKeyAction.SendKey("Space")))
+        add(StageAndroidCDeckKeySpec("r5_lclick", "左键", weight = 1.2f, action = StageAndroidCDeckKeyAction.MouseClick("left")))
+        add(StageAndroidCDeckKeySpec("r5_rclick", "右键", weight = 1.2f, action = StageAndroidCDeckKeyAction.MouseClick("right")))
+        add(StageAndroidCDeckKeySpec("r5_left", "←", weight = 1.0f, repeatable = true, action = StageAndroidCDeckKeyAction.SendKey("ArrowLeft")))
+        add(StageAndroidCDeckKeySpec("r5_down", "↓", weight = 1.0f, repeatable = true, action = StageAndroidCDeckKeyAction.SendKey("ArrowDown")))
+        add(StageAndroidCDeckKeySpec("r5_right", "→", weight = 1.0f, repeatable = true, action = StageAndroidCDeckKeyAction.SendKey("ArrowRight")))
+    }
+    return listOf(row1, row2, row3, row4, row5)
+}
+
+internal data class StageAndroidAdaptiveLayout(
+    val foldPosture: StageAndroidFoldPosture,
+    val chromeMode: StageAndroidChromeMode,
+    val isLargeFormat: Boolean,
+    val canToggleHalfScreenDeck: Boolean,
+    val railCompact: Boolean,
+    val availableRailHeightDp: Float,
+    val bottomBarMaxWidthDp: Float?,
+    val showBottomBarPointerToggle: Boolean,
+)
+
+internal fun resolveStageAndroidAdaptiveLayout(
+    containerWidthDp: Float,
+    containerHeightDp: Float,
+    hingeAngleDeg: Float? = null,
+    displayRotation: Int = Surface.ROTATION_0,
+    isInMultiWindow: Boolean = false,
+    tabletopDeckCollapsed: Boolean = false,
+    manualHalfScreenDeck: Boolean = false,
+): StageAndroidAdaptiveLayout {
+    val w = if (containerWidthDp.isFinite() && containerWidthDp > 0f) containerWidthDp else 360f
+    val h = if (containerHeightDp.isFinite() && containerHeightDp > 0f) containerHeightDp else 780f
+    val minSide = minOf(w, h)
+    val maxSide = maxOf(w, h)
+    val isLargeFormat = minSide >= 560f || maxSide >= 920f
+    val canToggleHalfScreenDeck = !isInMultiWindow && w >= 560f && h >= 450f
+
+    val isHalfOpen = !isInMultiWindow &&
+        hingeAngleDeg != null &&
+        hingeAngleDeg.isFinite() &&
+        hingeAngleDeg in 78f..135f
+
+    val foldPosture = when {
+        !isHalfOpen -> StageAndroidFoldPosture.Flat
+        minSide >= 520f -> {
+            val rotatedHorizontal = displayRotation == Surface.ROTATION_90 ||
+                displayRotation == Surface.ROTATION_270 ||
+                w > h * 1.08f
+            if (rotatedHorizontal && h >= 320f) {
+                StageAndroidFoldPosture.TabletopHorizontal
+            } else {
+                StageAndroidFoldPosture.BookVertical
+            }
+        }
+        h > w * 1.35f && h >= 480f -> StageAndroidFoldPosture.TabletopHorizontal
+        else -> StageAndroidFoldPosture.Flat
+    }
+
+    val chromeMode = when {
+        (foldPosture == StageAndroidFoldPosture.TabletopHorizontal && !tabletopDeckCollapsed) ||
+            (manualHalfScreenDeck && canToggleHalfScreenDeck) ->
+            StageAndroidChromeMode.TabletopDeck
+        w > h -> StageAndroidChromeMode.VerticalRail
+        else -> StageAndroidChromeMode.BottomBar
+    }
+
+    val availableRailH = (h - 24f).coerceAtLeast(140f)
+    val railCompact = availableRailH < 460f
+    val bottomBarMaxW = if (w >= 580f) 560f else null
+    val showPointerToggle = w >= 500f
+
+    return StageAndroidAdaptiveLayout(
+        foldPosture = foldPosture,
+        chromeMode = chromeMode,
+        isLargeFormat = isLargeFormat,
+        canToggleHalfScreenDeck = canToggleHalfScreenDeck,
+        railCompact = railCompact,
+        availableRailHeightDp = availableRailH,
+        bottomBarMaxWidthDp = bottomBarMaxW,
+        showBottomBarPointerToggle = showPointerToggle,
+    )
+}
+
+@Composable
+private fun rememberStageFoldableHingeAngleDeg(context: Context): Float? {
+    var angleDeg by remember { mutableStateOf<Float?>(null) }
+    DisposableEffect(context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            onDispose {}
+        } else {
+            val sm = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            val hingeSensor = sm?.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE)
+            if (sm == null || hingeSensor == null) {
+                angleDeg = null
+                onDispose {}
+            } else {
+                val listener = object : SensorEventListener {
+                    override fun onSensorChanged(event: SensorEvent?) {
+                        val v = event?.values?.firstOrNull()
+                        if (v != null && v.isFinite() && v in 0f..360f) {
+                            angleDeg = v
+                        }
+                    }
+
+                    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+                }
+                sm.registerListener(listener, hingeSensor, SensorManager.SENSOR_DELAY_UI)
+                onDispose {
+                    sm.unregisterListener(listener)
+                }
+            }
+        }
+    }
+    return angleDeg
+}
+
+@Composable
+private fun StageTabletopControlDeck(
+    appKey: String?,
+    appName: String,
+    iconPngBase64: String?,
+    controlEnabled: Boolean,
+    isMacHost: Boolean,
+    cDeckMode: StageAndroidCDeckMode,
+    onSelectCDeckMode: (StageAndroidCDeckMode) -> Unit,
+    imeOpen: Boolean,
+    onToggleSystemIme: () -> Unit,
+    menuOpen: Boolean,
+    moreOpen: Boolean,
+    fileInputBusy: Boolean,
+    supportsSharedWorkspace: Boolean,
+    sharedWorkspaceOpen: Boolean,
+    voiceActive: Boolean,
+    virtualMicEnabled: Boolean,
+    virtualMicLevel: Float,
+    stickyModifiers: Set<RemoteDesktopModifier>,
+    lockedModifiers: Set<RemoteDesktopModifier>,
+    canvasSize: IntSize,
+    displayWidth: Int,
+    displayHeight: Int,
+    displayId: String?,
+    controller: RemoteDesktopController?,
+    onCursorMoved: () -> Unit,
+    onOpenLauncher: () -> Unit,
+    onOpenMenu: () -> Unit,
+    keyboardCallbacks: StageKeyboardRadialCallbacks,
+    onOpenFileInput: () -> Unit,
+    onOpenSharedWorkspace: (() -> Unit)?,
+    voiceCallbacks: RemoteDesktopVoiceGestureCallbacks,
+    onToggleVirtualMic: () -> Unit,
+    onExpandFullscreen: () -> Unit,
+    onOpenMore: () -> Unit,
+    onShowNotice: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalOrbisPalette.current
+    val context = LocalContext.current
+    val view = LocalView.current
+    val currentController by rememberUpdatedState(controller)
+    val currentDisplayId by rememberUpdatedState(displayId)
+    val currentCanvasSize by rememberUpdatedState(canvasSize)
+    val currentDispW by rememberUpdatedState(displayWidth)
+    val currentDispH by rememberUpdatedState(displayHeight)
+    val currentOnCursorMoved by rememberUpdatedState(onCursorMoved)
+
+    Column(
+        modifier = modifier.testTag("stage-tabletop-deck"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        CompositionLocalProvider(LocalOrbisSurface provides null) {
+            // 1. Top Window Switcher + [ ⌨ 键盘 | 🖱 触控板 ] Mode Toggle + Action Strip
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                NeumorphSurface(
+                    modifier = Modifier
+                        .widthIn(min = 96.dp, max = 200.dp)
+                        .weight(1f, fill = false)
+                        .height(34.dp)
+                        .testTag("stage-tabletop-app-pill"),
+                    shape = CircleShape,
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.40f,
+                    onClick = onOpenLauncher,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(start = 8.dp, end = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        StageAppIcon(
+                            appKey = appKey,
+                            appName = appName,
+                            iconPngBase64 = iconPngBase64,
+                            size = 20.dp,
+                        )
+                        Text(
+                            text = appName,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = null,
+                            tint = palette.muted,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
+
+                StageSlidingSegmentedBar(
+                    options = listOf(
+                        StageSegmentOption(
+                            value = StageAndroidCDeckMode.Keyboard,
+                            label = L10n.tr("键盘"),
+                            testTag = "stage-cdeck-tab-keyboard",
+                        ),
+                        StageSegmentOption(
+                            value = StageAndroidCDeckMode.Trackpad,
+                            label = L10n.tr("触控板"),
+                            testTag = "stage-cdeck-tab-trackpad",
+                        ),
+                    ),
+                    selectedValue = cDeckMode,
+                    onSelect = onSelectCDeckMode,
+                    modifier = Modifier
+                        .width(136.dp)
+                        .testTag("stage-cdeck-mode-toggle"),
+                    trackCorner = 12.dp,
+                    slotCorner = 9.dp,
+                    slotHeight = 27.dp,
+                )
+
+                Spacer(Modifier.weight(1f))
+
+                if (controlEnabled) {
+                    StageBarIconButton(
+                        icon = OrbisSymbols.Menu,
+                        contentDescription = L10n.tr("应用菜单"),
+                        active = menuOpen,
+                        size = 32.dp,
+                        onClick = onOpenMenu,
+                    )
+                    StageBarKeyboardRadialButton(
+                        active = imeOpen,
+                        size = 32.dp,
+                        callbacks = keyboardCallbacks,
+                        modifier = Modifier.testTag("stage-tabletop-keyboard"),
+                    )
+                }
+                if (controlEnabled || supportsSharedWorkspace) {
+                    StageBarIconButton(
+                        icon = when {
+                            sharedWorkspaceOpen -> OrbisSymbols.FolderFill
+                            supportsSharedWorkspace -> OrbisSymbols.Folder
+                            else -> Icons.Rounded.AttachFile
+                        },
+                        contentDescription = if (supportsSharedWorkspace) {
+                            L10n.tr("文件与工作区")
+                        } else {
+                            L10n.tr("输入图片或文件")
+                        },
+                        active = sharedWorkspaceOpen,
+                        enabled = supportsSharedWorkspace || (controlEnabled && !fileInputBusy),
+                        size = 32.dp,
+                        onClick = if (!controlEnabled && supportsSharedWorkspace && onOpenSharedWorkspace != null) {
+                            onOpenSharedWorkspace
+                        } else {
+                            onOpenFileInput
+                        },
+                        onLongClick = onOpenSharedWorkspace,
+                    )
+                }
+                if (controlEnabled) {
+                    StageBarVoiceHoldButton(
+                        active = voiceActive,
+                        size = 32.dp,
+                        callbacks = voiceCallbacks,
+                    )
+                    if (virtualMicEnabled) {
+                        StageVirtualMicActiveButton(
+                            level = virtualMicLevel,
+                            size = 32.dp,
+                            onClick = onToggleVirtualMic,
+                        )
+                    }
+                }
+                StageBarIconButton(
+                    icon = Icons.Rounded.OpenInFull,
+                    contentDescription = L10n.tr("铺满全屏"),
+                    size = 32.dp,
+                    onClick = onExpandFullscreen,
+                    modifier = Modifier.testTag("stage-tabletop-expand"),
+                )
+                StageBarIconButton(
+                    icon = OrbisSymbols.MoreHoriz,
+                    contentDescription = L10n.tr("更多"),
+                    active = moreOpen,
+                    size = 32.dp,
+                    onClick = onOpenMore,
+                )
+            }
+
+            if (cDeckMode == StageAndroidCDeckMode.Keyboard) {
+                StageAndroidPorcelainKeyboardDeck(
+                    controlEnabled = controlEnabled,
+                    isMacHost = isMacHost,
+                    imeOpen = imeOpen,
+                    stickyModifiers = stickyModifiers,
+                    lockedModifiers = lockedModifiers,
+                    displayId = displayId,
+                    controller = controller,
+                    onToggleSystemIme = onToggleSystemIme,
+                    onShowNotice = onShowNotice,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .testTag("stage-cdeck-keyboard"),
+                )
+            } else {
+            // 2. Center Multi-Touch Precision Glass Trackpad + Left / Middle / Right Click Bar
+            NeumorphSurface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .testTag("stage-tabletop-trackpad"),
+                shape = RoundedCornerShape(18.dp),
+                style = NeumorphStyle.Pressed,
+                shadowScale = 0.56f,
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(controlEnabled) {
+                                if (!controlEnabled) return@pointerInput
+                                var lastTapMs = 0L
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val downMs = SystemClock.uptimeMillis()
+                                    var prevPrimary = down.position
+                                    var prevTwoCentroid: Offset? = null
+                                    var maxPointers = 1
+                                    var totalMovePx = 0f
+                                    var scrollStarted = false
+
+                                    do {
+                                        val ev = awaitPointerEvent()
+                                        val pressed = ev.changes.filter { it.pressed }
+                                        if (pressed.size > maxPointers) {
+                                            maxPointers = pressed.size
+                                        }
+                                        if (pressed.size >= 2) {
+                                            val c = Offset(
+                                                (pressed[0].position.x + pressed[1].position.x) * 0.5f,
+                                                (pressed[0].position.y + pressed[1].position.y) * 0.5f,
+                                            )
+                                            val prevC = prevTwoCentroid
+                                            if (prevC != null) {
+                                                val dx = c.x - prevC.x
+                                                val dy = c.y - prevC.y
+                                                totalMovePx += hypot(dx, dy)
+                                                if (hypot(dx, dy) >= 0.8f) {
+                                                    val ctrl = currentController
+                                                    if (ctrl != null) {
+                                                        val phase = if (!scrollStarted) {
+                                                            scrollStarted = true
+                                                            "began"
+                                                        } else {
+                                                            "changed"
+                                                        }
+                                                        ctrl.sendInputEvents(
+                                                            listOf(
+                                                                RemoteDesktopInputEvent.Mouse(
+                                                                    action = "scroll",
+                                                                    displayId = currentDisplayId,
+                                                                    normX = ctrl.localCursorNormX.toDouble(),
+                                                                    normY = ctrl.localCursorNormY.toDouble(),
+                                                                    scrollX = (dx * 0.45f).toDouble(),
+                                                                    scrollY = (dy * 0.45f).toDouble(),
+                                                                    scrollPhase = phase,
+                                                                ),
+                                                            ),
+                                                        )
+                                                    }
+                                                    pressed.forEach { it.consume() }
+                                                }
+                                            }
+                                            prevTwoCentroid = c
+                                        } else if (pressed.size == 1 && maxPointers == 1) {
+                                            val cur = pressed[0].position
+                                            val dx = cur.x - prevPrimary.x
+                                            val dy = cur.y - prevPrimary.y
+                                            prevPrimary = cur
+                                            val stepDist = hypot(dx, dy)
+                                            totalMovePx += stepDist
+                                            if (stepDist >= 0.35f) {
+                                                val ctrl = currentController
+                                                if (ctrl != null) {
+                                                    val refW = currentCanvasSize.width.coerceAtLeast(320).toFloat()
+                                                    val refH = currentCanvasSize.height.coerceAtLeast(180).toFloat()
+                                                    val gain = (1.15f + (stepDist / 24f).coerceIn(0f, 1.35f))
+                                                    val nextNormX = (ctrl.localCursorNormX + (dx / refW) * 1000f * gain)
+                                                        .coerceIn(0f, 1000f)
+                                                    val nextNormY = (ctrl.localCursorNormY + (dy / refH) * 1000f * gain)
+                                                        .coerceIn(0f, 1000f)
+                                                    val dW = currentDispW.coerceAtLeast(640).toDouble()
+                                                    val dH = currentDispH.coerceAtLeast(360).toDouble()
+                                                    val logicalDx = ((nextNormX - ctrl.localCursorNormX) / 1000.0) * dW
+                                                    val logicalDy = ((nextNormY - ctrl.localCursorNormY) / 1000.0) * dH
+                                                    ctrl.queueMouseMove(
+                                                        displayId = currentDisplayId,
+                                                        normX = nextNormX,
+                                                        normY = nextNormY,
+                                                        deltaX = logicalDx,
+                                                        deltaY = logicalDy,
+                                                    )
+                                                    currentOnCursorMoved()
+                                                }
+                                                pressed[0].consume()
+                                            }
+                                        }
+                                    } while (ev.changes.any { it.pressed })
+
+                                    if (scrollStarted) {
+                                        val ctrl = currentController
+                                        ctrl?.sendInputEvents(
+                                            listOf(
+                                                RemoteDesktopInputEvent.Mouse(
+                                                    action = "scroll",
+                                                    displayId = currentDisplayId,
+                                                    normX = ctrl.localCursorNormX.toDouble(),
+                                                    normY = ctrl.localCursorNormY.toDouble(),
+                                                    scrollX = 0.0,
+                                                    scrollY = 0.0,
+                                                    scrollPhase = "ended",
+                                                ),
+                                            ),
+                                        )
+                                    } else {
+                                        val elapsed = SystemClock.uptimeMillis() - downMs
+                                        if (elapsed < 260L && totalMovePx < viewConfiguration.touchSlop * 0.9f) {
+                                            val ctrl = currentController
+                                            if (ctrl != null) {
+                                                if (maxPointers >= 2) {
+                                                    performStageHapticTick(view, strong = true)
+                                                    ctrl.sendInputEvents(
+                                                        listOf(
+                                                            RemoteDesktopInputEvent.Mouse(
+                                                                action = "click",
+                                                                button = "right",
+                                                                displayId = currentDisplayId,
+                                                                normX = ctrl.localCursorNormX.toDouble(),
+                                                                normY = ctrl.localCursorNormY.toDouble(),
+                                                            ),
+                                                        ),
+                                                        clearStickyAfter = true,
+                                                    )
+                                                } else {
+                                                    val now = SystemClock.uptimeMillis()
+                                                    val isDouble = (now - lastTapMs) < 280L
+                                                    lastTapMs = if (isDouble) 0L else now
+                                                    performStageHapticTick(view, strong = false)
+                                                    ctrl.sendInputEvents(
+                                                        listOf(
+                                                            RemoteDesktopInputEvent.Mouse(
+                                                                action = if (isDouble) "double_click" else "click",
+                                                                button = "left",
+                                                                displayId = currentDisplayId,
+                                                                normX = ctrl.localCursorNormX.toDouble(),
+                                                                normY = ctrl.localCursorNormY.toDouble(),
+                                                            ),
+                                                        ),
+                                                        clearStickyAfter = true,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(bottom = 28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.TouchApp,
+                                contentDescription = null,
+                                tint = palette.muted.copy(alpha = 0.45f),
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = L10n.tr("单指移动点按  双指滚动与右键"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.muted.copy(alpha = 0.58f),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        fun clickMouseButton(button: String) {
+                            val ctrl = currentController ?: return
+                            if (!controlEnabled) return
+                            performStageHapticTick(view, strong = button != "left")
+                            ctrl.sendInputEvents(
+                                listOf(
+                                    RemoteDesktopInputEvent.Mouse(
+                                        action = "click",
+                                        button = button,
+                                        displayId = currentDisplayId,
+                                        normX = ctrl.localCursorNormX.toDouble(),
+                                        normY = ctrl.localCursorNormY.toDouble(),
+                                    ),
+                                ),
+                                clearStickyAfter = true,
+                            )
+                        }
+                        NeumorphSurface(
+                            modifier = Modifier.weight(1f).height(28.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            style = NeumorphStyle.Raised,
+                            shadowScale = 0.42f,
+                            enabled = controlEnabled,
+                            onClick = { clickMouseButton("left") },
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = L10n.tr("左键"),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = palette.ink,
+                                )
+                            }
+                        }
+                        NeumorphSurface(
+                            modifier = Modifier.width(84.dp).height(28.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            style = NeumorphStyle.Raised,
+                            shadowScale = 0.42f,
+                            enabled = controlEnabled,
+                            onClick = { clickMouseButton("middle") },
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = L10n.tr("中键"),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = palette.ink,
+                                )
+                            }
+                        }
+                        NeumorphSurface(
+                            modifier = Modifier.weight(1f).height(28.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            style = NeumorphStyle.Raised,
+                            shadowScale = 0.42f,
+                            enabled = controlEnabled,
+                            onClick = { clickMouseButton("right") },
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = L10n.tr("右键"),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = palette.ink,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Bottom Tactile Porcelain Modifier & Shortcut Keycap Strip
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val primaryMod = controller?.primaryShortcutModifier() ?: if (isMacHost) {
+                    RemoteDesktopModifier.Meta
+                } else {
+                    RemoteDesktopModifier.Ctrl
+                }
+                StageKeyCap(label = "Esc", onClick = { controller?.sendKeyPress("Escape") })
+                StageKeyCap(label = "Tab", onClick = { controller?.sendKeyPress("Tab") })
+                StageModifierCap(
+                    label = "Ctrl",
+                    armed = RemoteDesktopModifier.Ctrl in stickyModifiers,
+                    locked = RemoteDesktopModifier.Ctrl in lockedModifiers,
+                    onTap = { controller?.toggleStickyModifier(RemoteDesktopModifier.Ctrl) },
+                    onLongPress = { controller?.toggleLockModifier(RemoteDesktopModifier.Ctrl) },
+                )
+                StageModifierCap(
+                    label = if (isMacHost) "Opt" else "Alt",
+                    armed = RemoteDesktopModifier.Alt in stickyModifiers,
+                    locked = RemoteDesktopModifier.Alt in lockedModifiers,
+                    onTap = { controller?.toggleStickyModifier(RemoteDesktopModifier.Alt) },
+                    onLongPress = { controller?.toggleLockModifier(RemoteDesktopModifier.Alt) },
+                )
+                StageModifierCap(
+                    label = if (isMacHost) "⌘" else "Win",
+                    armed = RemoteDesktopModifier.Meta in stickyModifiers,
+                    locked = RemoteDesktopModifier.Meta in lockedModifiers,
+                    onTap = { controller?.toggleStickyModifier(RemoteDesktopModifier.Meta) },
+                    onLongPress = { controller?.toggleLockModifier(RemoteDesktopModifier.Meta) },
+                )
+                StageModifierCap(
+                    label = "Shift",
+                    armed = RemoteDesktopModifier.Shift in stickyModifiers,
+                    locked = RemoteDesktopModifier.Shift in lockedModifiers,
+                    onTap = { controller?.toggleStickyModifier(RemoteDesktopModifier.Shift) },
+                    onLongPress = { controller?.toggleLockModifier(RemoteDesktopModifier.Shift) },
+                )
+                StageKeyCap(
+                    label = L10n.tr("撤销"),
+                    onClick = {
+                        controller?.sendKeyPress("z", listOf(primaryMod), consumeSticky = false)
+                        onShowNotice(L10n.tr("已发送撤销"))
+                    },
+                )
+                StageKeyCap(
+                    label = L10n.tr("复制"),
+                    onClick = {
+                        controller?.copyRemoteSelectionAndRead { res ->
+                            val copied = res.getOrNull().orEmpty()
+                            if (copied.isNotEmpty()) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Orbis", copied))
+                                onShowNotice(L10n.tr("已复制并同步到手机"))
+                            } else if (res.isSuccess) {
+                                onShowNotice(L10n.tr("已发送复制"))
+                            }
+                        }
+                    },
+                )
+                StageKeyCap(
+                    label = L10n.tr("粘贴"),
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                        if (clipText.isNotEmpty()) {
+                            controller?.writeRemoteClipboardAndPaste(clipText) { res ->
+                                res.onSuccess { onShowNotice(L10n.tr("已粘入手机剪贴板")) }
+                            }
+                        } else {
+                            controller?.sendKeyPress("v", listOf(primaryMod), consumeSticky = false)
+                            onShowNotice(L10n.tr("已发送粘贴"))
+                        }
+                    },
+                )
+                StageKeyCap(label = "←", onClick = { controller?.sendKeyPress("ArrowLeft") })
+                StageKeyCap(label = "↓", onClick = { controller?.sendKeyPress("ArrowDown") })
+                StageKeyCap(label = "↑", onClick = { controller?.sendKeyPress("ArrowUp") })
+                StageKeyCap(label = "→", onClick = { controller?.sendKeyPress("ArrowRight") })
+            }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StageAndroidPorcelainKeyboardDeck(
+    controlEnabled: Boolean,
+    isMacHost: Boolean,
+    imeOpen: Boolean,
+    stickyModifiers: Set<RemoteDesktopModifier>,
+    lockedModifiers: Set<RemoteDesktopModifier>,
+    displayId: String?,
+    controller: RemoteDesktopController?,
+    onToggleSystemIme: () -> Unit,
+    onShowNotice: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalOrbisPalette.current
+    val context = LocalContext.current
+    val view = LocalView.current
+    val fnSpecs = remember(isMacHost) { stageAndroidCDeckFunctionRowSpecs(isMacHost) }
+    val ansiRows = remember(isMacHost) { stageAndroidCDeckAnsiRows(isMacHost) }
+    val shiftActive = RemoteDesktopModifier.Shift in stickyModifiers
+    val primaryMod = controller?.primaryShortcutModifier() ?: if (isMacHost) {
+        RemoteDesktopModifier.Meta
+    } else {
+        RemoteDesktopModifier.Ctrl
+    }
+
+    fun triggerSpec(spec: StageAndroidCDeckKeySpec) {
+        if (!controlEnabled) return
+        val ctrl = controller
+        when (val act = spec.action) {
+            is StageAndroidCDeckKeyAction.SendKey -> {
+                ctrl?.sendKeyPress(act.key, consumeSticky = true)
+            }
+            is StageAndroidCDeckKeyAction.ModifierKey -> {
+                ctrl?.toggleStickyModifier(act.modifier)
+            }
+            StageAndroidCDeckKeyAction.ToggleSystemIme -> {
+                onToggleSystemIme()
+            }
+            is StageAndroidCDeckKeyAction.MouseClick -> {
+                if (ctrl != null) {
+                    ctrl.sendInputEvents(
+                        listOf(
+                            RemoteDesktopInputEvent.Mouse(
+                                action = "click",
+                                button = act.button,
+                                displayId = displayId,
+                                normX = ctrl.localCursorNormX.toDouble(),
+                                normY = ctrl.localCursorNormY.toDouble(),
+                            ),
+                        ),
+                        clearStickyAfter = true,
+                    )
+                }
+            }
+            StageAndroidCDeckKeyAction.ShortcutUndo -> {
+                ctrl?.sendKeyPress("z", listOf(primaryMod), consumeSticky = false)
+                onShowNotice(L10n.tr("已发送撤销"))
+            }
+            StageAndroidCDeckKeyAction.ShortcutCopy -> {
+                ctrl?.copyRemoteSelectionAndRead { res ->
+                    val copied = res.getOrNull().orEmpty()
+                    if (copied.isNotEmpty()) {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("Orbis", copied))
+                        onShowNotice(L10n.tr("已复制并同步到手机"))
+                    } else if (res.isSuccess) {
+                        onShowNotice(L10n.tr("已发送复制"))
+                    }
+                }
+            }
+            StageAndroidCDeckKeyAction.ShortcutPaste -> {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                if (clipText.isNotEmpty()) {
+                    ctrl?.writeRemoteClipboardAndPaste(clipText) { res ->
+                        res.onSuccess { onShowNotice(L10n.tr("已粘入手机剪贴板")) }
+                    }
+                } else {
+                    ctrl?.sendKeyPress("v", listOf(primaryMod), consumeSticky = false)
+                    onShowNotice(L10n.tr("已发送粘贴"))
+                }
+            }
+        }
+    }
+
+    CompositionLocalProvider(LocalOrbisSurface provides null) {
+        NeumorphSurface(
+            modifier = modifier,
+            shape = RoundedCornerShape(16.dp),
+            style = NeumorphStyle.Pressed,
+            shadowScale = 0.50f,
+            contentPadding = 6.dp,
+        ) {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val deckMaxWidth = maxWidth
+                val rowGap = if (maxHeight < 210.dp) 3.5.dp else 5.dp
+                val keyGap = if (deckMaxWidth < 640.dp) 4.dp else 5.dp
+                val unitH = ((maxHeight - rowGap * 5) / 5.76f).coerceAtLeast(22.dp)
+                val fnRowH = (unitH * 0.76f).coerceAtLeast(20.dp)
+                val compactCaps = unitH < 34.dp
+
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(rowGap),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(fnRowH)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(keyGap),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        for (spec in fnSpecs) {
+                            StageAndroidPorcelainKeyCap(
+                                spec = spec,
+                                compact = true,
+                                shiftActive = shiftActive,
+                                armed = false,
+                                locked = false,
+                                enabled = controlEnabled,
+                                onTrigger = {
+                                    performStageHapticTick(view, strong = false)
+                                    triggerSpec(spec)
+                                },
+                                onLongPress = null,
+                                modifier = Modifier
+                                    .width((deckMaxWidth / 14.5f) * spec.weight * 0.94f)
+                                    .fillMaxHeight(),
+                            )
+                        }
+                    }
+
+                    for (row in ansiRows) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(unitH),
+                            horizontalArrangement = Arrangement.spacedBy(keyGap),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            for (spec in row) {
+                                val modKey = (spec.action as? StageAndroidCDeckKeyAction.ModifierKey)?.modifier
+                                val armed = (modKey != null && modKey in stickyModifiers) ||
+                                    (spec.action == StageAndroidCDeckKeyAction.ToggleSystemIme && imeOpen)
+                                val locked = modKey != null && modKey in lockedModifiers
+                                StageAndroidPorcelainKeyCap(
+                                    spec = spec,
+                                    compact = compactCaps,
+                                    shiftActive = shiftActive,
+                                    armed = armed,
+                                    locked = locked,
+                                    enabled = controlEnabled,
+                                    onTrigger = {
+                                        performStageHapticTick(view, strong = false)
+                                        triggerSpec(spec)
+                                    },
+                                    onLongPress = if (modKey != null) {
+                                        {
+                                            performStageHapticTick(view, strong = true)
+                                            controller?.toggleLockModifier(modKey)
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    modifier = Modifier
+                                        .weight(spec.weight)
+                                        .fillMaxHeight(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun StageAndroidPorcelainKeyCap(
+    spec: StageAndroidCDeckKeySpec,
+    compact: Boolean,
+    shiftActive: Boolean,
+    armed: Boolean,
+    locked: Boolean,
+    enabled: Boolean,
+    onTrigger: () -> Unit,
+    onLongPress: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalOrbisPalette.current
+    val currentOnTrigger by rememberUpdatedState(onTrigger)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val shape = RoundedCornerShape(if (compact) 6.5.dp else 8.5.dp)
+    var pressed by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pressed, spec.repeatable, enabled) {
+        if (!pressed || !spec.repeatable || !enabled) return@LaunchedEffect
+        delay(340L)
+        while (pressed && enabled) {
+            currentOnTrigger()
+            delay(65L)
+        }
+    }
+
+    CompositionLocalProvider(LocalOrbisSurface provides null) {
+        NeumorphSurface(
+            modifier = modifier
+                .pointerInput(enabled, spec.id) {
+                    if (!enabled) return@pointerInput
+                    detectTapGestures(
+                        onPress = {
+                            pressed = true
+                            try {
+                                val released = tryAwaitRelease()
+                                pressed = false
+                                if (released && currentOnLongPress != null) {
+                                    // Handled in onTap below
+                                }
+                            } finally {
+                                pressed = false
+                            }
+                        },
+                        onTap = {
+                            currentOnTrigger()
+                        },
+                        onLongPress = if (onLongPress != null) {
+                            { currentOnLongPress?.invoke() }
+                        } else {
+                            null
+                        },
+                    )
+                },
+            shape = shape,
+            style = if (pressed || armed) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+            shadowScale = if (locked) 0.56f else 0.38f,
+        ) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val sec = spec.secondary
+                if (sec != null) {
+                    if (compact) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = if (shiftActive) sec else spec.primary,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (enabled) palette.ink else palette.faint,
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = if (shiftActive) spec.primary else sec,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.muted.copy(alpha = 0.72f),
+                                maxLines = 1,
+                            )
+                        }
+                    } else {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                text = sec,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = if (shiftActive) FontWeight.Bold else FontWeight.Medium,
+                                ),
+                                color = if (shiftActive) palette.accent else palette.muted.copy(alpha = 0.76f),
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = spec.primary,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = if (shiftActive) FontWeight.Medium else FontWeight.SemiBold,
+                                ),
+                                color = if (!enabled) palette.faint else if (shiftActive) palette.muted else palette.ink,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = spec.primary,
+                        style = (if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium).copy(
+                            fontWeight = if (armed || spec.isAccent) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = when {
+                            !enabled -> palette.faint
+                            armed -> palette.accent
+                            else -> palette.ink
+                        },
+                        maxLines = 1,
+                    )
+                }
+                if (locked) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 2.5.dp)
+                            .width(14.dp)
+                            .height(2.5.dp)
+                            .clip(CircleShape)
+                            .background(palette.accent),
+                    )
                 }
             }
         }

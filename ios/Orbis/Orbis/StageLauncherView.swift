@@ -53,13 +53,12 @@ private struct StageWindowThumbnailCard: View {
     let window: StageLauncherWindow
     let isActive: Bool
     var isSecondary: Bool = false
+    var cardWidth: CGFloat = 148
+    var previewHeight: CGFloat = 86
     let onSelect: () -> Void
     var onSnapSecondary: (() -> Void)? = nil
     var onQuit: (() -> Void)? = nil
     let onClose: () -> Void
-
-    private let cardWidth: CGFloat = 148
-    private let previewHeight: CGFloat = 86
 
     var body: some View {
         let p = stagePorcelainPalette(scheme)
@@ -249,6 +248,13 @@ struct StageInteractiveLauncherSheetView: View {
     var keyboardBottomInset: CGFloat = 0
     var dockCustomState: StageDockCustomState = StageDockCustomState()
     var initialEditingDock: Bool = false
+    var cardMaxWidthPt: CGFloat? = nil
+    var horizontalAlignment: StageLauncherHorizontalAlignment = .fill
+    var horizontalMarginPt: CGFloat = 0
+    var gridColumnCount: Int = 4
+    var windowCardWidthPt: CGFloat = 148
+    var windowPreviewHeightPt: CGFloat = 86
+    var bottomSafeInsetPt: CGFloat = 0
     let onSheetDragChanged: (CGFloat, StageLauncherPresentation) -> Void
     let onSheetDragEnded: (CGFloat, CGFloat, StageLauncherPresentation) -> Void
     let onPresentationChange: (StageLauncherPresentation) -> Void
@@ -269,7 +275,10 @@ struct StageInteractiveLauncherSheetView: View {
     @State private var bodyDragOrigin: StageLauncherPresentation? = nil
     @FocusState private var searchFocused: Bool
 
-    private let appColumns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
+    private var appColumns: [GridItem] {
+        let count = max(3, min(8, gridColumnCount))
+        return Array(repeating: GridItem(.flexible(), spacing: 12), count: count)
+    }
 
     var body: some View {
         let p = stagePorcelainPalette(scheme)
@@ -368,7 +377,14 @@ struct StageInteractiveLauncherSheetView: View {
                 onSheetDragEnded(value.translation.height, -value.velocity.height, origin)
             }
 
-        ZStack(alignment: .bottom) {
+        let zAlignment: Alignment = {
+            switch horizontalAlignment {
+            case .trailingLeaf: return .bottomTrailing
+            case .center, .fill: return .bottom
+            }
+        }()
+
+        ZStack(alignment: zAlignment) {
             p.scrim
                 .opacity(Double(scrimAlpha))
                 .ignoresSafeArea()
@@ -436,7 +452,7 @@ struct StageInteractiveLauncherSheetView: View {
 
                 searchWellSection(p: p)
             }
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: cardMaxWidthPt ?? .infinity)
             .frame(height: cardHeightPt, alignment: .top)
             .background(sheetShape.fill(p.base))
             .clipShape(sheetShape)
@@ -456,6 +472,8 @@ struct StageInteractiveLauncherSheetView: View {
                 x: 0,
                 y: -4
             )
+            .padding(.trailing, horizontalAlignment == .trailingLeaf ? horizontalMarginPt : 0)
+            .padding(.horizontal, horizontalAlignment == .center ? horizontalMarginPt : 0)
             .offset(y: cardOffsetYPt)
             .allowsHitTesting(isOpen)
         }
@@ -614,6 +632,8 @@ struct StageInteractiveLauncherSheetView: View {
                                 window: window,
                                 isActive: window.windowId == activeWindowId || window.isFocused,
                                 isSecondary: window.windowId == secondaryWindowId,
+                                cardWidth: windowCardWidthPt,
+                                previewHeight: windowPreviewHeightPt,
                                 onSelect: { onSelectWindow(window) },
                                 onSnapSecondary: (canSnapSplit && onSnapSecondaryWindow != nil)
                                     ? { onSnapSecondaryWindow?(window) }
@@ -630,7 +650,7 @@ struct StageInteractiveLauncherSheetView: View {
                     .padding(.vertical, 4)
                 }
                 .scrollDisabled(false)
-                .frame(height: 128)
+                .frame(height: windowPreviewHeightPt + 42)
             }
         }
     }
@@ -964,7 +984,7 @@ struct StageInteractiveLauncherSheetView: View {
         }
         .padding(.horizontal, 18)
         .padding(.top, 8)
-        .padding(.bottom, max(22, keyboardBottomInset > 1 ? keyboardBottomInset + 10 : 22))
+        .padding(.bottom, max(max(18, bottomSafeInsetPt + 6), keyboardBottomInset > 1 ? keyboardBottomInset + 10 : max(20, bottomSafeInsetPt + 6)))
     }
 }
 #endif

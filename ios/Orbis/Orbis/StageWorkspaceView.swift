@@ -1,7 +1,10 @@
 #if canImport(UIKit)
 import AVFoundation
+import os
 import SwiftUI
 import UIKit
+
+private let stageSceneLogger = Logger(subsystem: "com.orbising.orbis.ios", category: "StageScene")
 
 // MARK: - Shared Stage Core Tactile Porcelain & Frosted Jade Helpers (v1.5 / ADR-0125 / ADR-0139)
 
@@ -214,12 +217,16 @@ struct StageWorkspaceView: View {
     let onVoicePressDrag: (CGFloat, CGFloat, RemoteDesktopVoiceAnchor) -> Void
     let onVoicePressRelease: (CGFloat, CGFloat, RemoteDesktopVoiceAnchor) -> Void
     let onVoicePressCancel: () -> Void
+    var onVoiceToggleHandsFree: (() -> Void)? = nil
     let onSwitchToChat: () -> Void
     let onDisconnect: () -> Void
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisReduceMotion) private var reduced
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var stageOverlay = StageOverlayPresentation.shared
+    @State private var hostingSceneEpoch: Int = 0
     @State private var zoomScale: CGFloat = 1.0
     @State private var resetZoomToken: Int = 0
     @State private var toggleOverviewToken: Int = 0
@@ -245,9 +252,20 @@ struct StageWorkspaceView: View {
     @State private var armedMouseButton: String? = nil
     @State private var localActionToast: String? = nil
     @State private var localActionToastTask: Task<Void, Never>? = nil
+    @State private var hostingWindowBox = StageHostingWindowWeakBox()
+    @State private var systemVerticalBarEdge: StageRailHorizontalEdge? = nil
+    @State private var tabletopDeckCollapsed = false
+    @State private var manualHalfScreenDeck = false
+    @State private var cDeckMode: StageCDeckMode = .keyboard
+    @State private var isLargeFormatContainer = false
+    @State private var isSystemVerticalToolbarChrome = false
+    @State private var canToggleHalfScreenDeckState = false
+    @State private var containerHeightState: CGFloat = 669
     @State private var radialFanOpen = false
     @State private var radialAnchorPt: CGPoint = .zero
     @State private var radialEverEngaged = false
+    @State private var radialRailEdge: StageRailHorizontalEdge = .trailing
+    @State private var radialIsHorizontalRail = false
     @State private var radialHit = StageRadialFanHit(
         action: nil,
         inDeadZone: true,
@@ -276,10 +294,25 @@ struct StageWorkspaceView: View {
         keyboardFocused || keyboardVisibleHeight > 1
     }
 
+    private var ownsActiveStageViewport: Bool {
+        let _ = hostingSceneEpoch
+        guard isForegroundVisible, scenePhase == .active else { return false }
+        guard let window = hostingWindowBox.probeView?.window,
+              let windowScene = window.windowScene else {
+            return true
+        }
+        guard windowScene.activationState == .foregroundActive else { return false }
+        if let activeId = stageOverlay.activeSceneId {
+            return activeId == ObjectIdentifier(windowScene)
+        }
+        return true
+    }
+
     private var activeImePanY: CGFloat {
         guard keyboardActive else { return 0 }
         let focusNormY = desktop.stageTextFocus.caretNormRect?.centerNormY ?? desktop.stageLastTapNormY
         let effectiveKeyboardOverlap = max(0, keyboardVisibleHeight - canvasBottomChromeInset)
+        guard effectiveKeyboardOverlap > 1 else { return 0 }
         return computeStageImePanY(
             canvasHeight: canvasViewportSize.height,
             keyboardHeight: effectiveKeyboardOverlap,
@@ -350,542 +383,747 @@ struct StageWorkspaceView: View {
         ZStack {
             p.base.ignoresSafeArea(.all)
 
-            // Porcelain-framed Stage canvas placed inside `.ignoresSafeArea(.keyboard)` so
-            // opening/closing the soft keyboard NEVER changes `viewportPoints`.
-            GeometryReader { geo in
-                let isLandscape = geo.size.width > geo.size.height
-                let bottomChromeInset = geo.safeAreaInsets.bottom + (isLandscape ? 0 : 66)
-                let bedCorner: CGFloat = isLandscape ? 8 : 12
-                let bedShape = RoundedRectangle(cornerRadius: bedCorner, style: .continuous)
-                let dockAppsCount = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState).count
-                let hasLauncherWindows = !desktop.stageLauncherWindows.isEmpty
-                let showLauncherDock = dockAppsCount > 0 || !desktop.stageLauncherApps.isEmpty
-                let basePeekPt: CGFloat = {
-                    if showLauncherDock && hasLauncherWindows { return 372 }
-                    if showLauncherDock { return 324 }
-                    return 248
-                }()
-                let launcherFullTargetPt = max(
-                    260,
-                    geo.size.height + geo.safeAreaInsets.bottom - 8
+            StageHostingWindowProbe(
+                box: hostingWindowBox,
+                onSceneStateChanged: {
+                    hostingSceneEpoch &+= 1
+                }
+            )
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
+            // Outer safe-area probe captures true system safeAreaInsets (including iOS 27.1 vertical bars)
+            // while inner full-container GeometryReader operates in unified (0..W, 0..H) window coordinates
+            // alongside `ReservedRegion` occlusion & fold division frames.
+            GeometryReader { safeProbe in
+                let rawSafeInsets = StageSafeEdgeInsets(
+                    top: safeProbe.safeAreaInsets.top,
+                    leading: safeProbe.safeAreaInsets.leading,
+                    bottom: safeProbe.safeAreaInsets.bottom,
+                    trailing: safeProbe.safeAreaInsets.trailing
                 )
-                let launcherPeekTargetPt = max(
-                    min(200, launcherFullTargetPt),
-                    min(launcherFullTargetPt * 0.66, basePeekPt + geo.safeAreaInsets.bottom)
-                )
-                let liveLauncherHeightPt: CGFloat = {
-                    if isPullingBottomBar {
-                        return clampStageSheetHeight(
-                            unclampedHeightPt: max(0, -pullDragOffset),
-                            fullPt: launcherFullTargetPt
+
+                GeometryReader { geo in
+                    let reserved = stageQueryReservedRegionFrames(in: geo)
+                    let layout = resolveStageAdaptiveLayout(
+                        containerSize: geo.size,
+                        safeInsets: rawSafeInsets,
+                        occlusionFrames: reserved.occlusions,
+                        divisionFrames: reserved.divisions,
+                        systemVerticalBarEdge: systemVerticalBarEdge,
+                        tabletopDeckCollapsed: tabletopDeckCollapsed,
+                        manualHalfScreenDeck: manualHalfScreenDeck
+                    )
+                    let effSafe = layout.effectiveSafeInsets
+                    let isRailChrome: Bool = {
+                        if case .verticalRail = layout.chromeMode { return true }
+                        return false
+                    }()
+                    let isSystemVerticalToolbar: Bool = {
+                        if case .systemVerticalToolbar = layout.chromeMode { return true }
+                        return false
+                    }()
+                    let activeRailEdge: StageRailHorizontalEdge = {
+                        switch layout.chromeMode {
+                        case .verticalRail(let edge), .systemVerticalToolbar(let edge):
+                            return edge
+                        default:
+                            return .trailing
+                        }
+                    }()
+                    let isTabletopMode = layout.chromeMode == .tabletopDeck
+                    let hasHorizontalFold: Bool = {
+                        if case .horizontal = layout.foldDivision { return true }
+                        return false
+                    }()
+                    let bottomChromeInset: CGFloat = {
+                        switch layout.chromeMode {
+                        case .tabletopDeck:
+                            if case .horizontal(let divRect) = layout.foldDivision {
+                                return max(0, geo.size.height - divRect.minY)
+                            }
+                            let bottomPad = max(6, effSafe.bottom > 0 ? effSafe.bottom : 8)
+                            let usableVert = max(260, geo.size.height - max(3, effSafe.top + 2) - bottomPad)
+                            return bottomPad + computeStageFlatCDeckHeightPt(usableHeightPt: usableVert) + 8
+                        case .bottomBar:
+                            return effSafe.bottom + 54
+                        case .verticalRail, .systemVerticalToolbar:
+                            return min(effSafe.bottom, 8) + 3
+                        }
+                    }()
+                    let bedCorner: CGFloat = (isRailChrome || isSystemVerticalToolbar || isTabletopMode) ? 10 : 12
+                    let dockAppsCount = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState).count
+                    let hasLauncherWindows = !desktop.stageLauncherWindows.isEmpty
+                    let showLauncherDock = dockAppsCount > 0 || !desktop.stageLauncherApps.isEmpty
+                    let basePeekPt: CGFloat = {
+                        if showLauncherDock && hasLauncherWindows { return 372 }
+                        if showLauncherDock { return 324 }
+                        return 248
+                    }()
+                    let launcherFullTargetPt = layout.launcherMaxFullHeightPt
+                    let launcherPeekTargetPt = max(
+                        min(200, launcherFullTargetPt),
+                        min(launcherFullTargetPt * 0.68, basePeekPt + effSafe.bottom)
+                    )
+                    let liveLauncherHeightPt: CGFloat = {
+                        if isPullingBottomBar {
+                            return clampStageSheetHeight(
+                                unclampedHeightPt: max(0, -pullDragOffset),
+                                fullPt: launcherFullTargetPt
+                            )
+                        }
+                        if let draggingH = activeSheetDragHeightPt {
+                            return draggingH
+                        }
+                        switch launcherState {
+                        case .closed:
+                            return 0
+                        case .quickPeek:
+                            return launcherPeekTargetPt
+                        case .full:
+                            return launcherFullTargetPt
+                        }
+                    }()
+                    let livePeekFraction = launcherPeekTargetPt > 1
+                        ? min(1, max(0, liveLauncherHeightPt / launcherPeekTargetPt))
+                        : 0
+
+                    let railWidthReserve: CGFloat = (!landscapeRailHidden && isRailChrome && !layout.railTuckedInSafeGutter)
+                        ? (layout.railCompact ? 50 : 54)
+                        : 0
+                    let canvasLeadPad: CGFloat = {
+                        if isRailChrome && activeRailEdge == .leading && (railWidthReserve > 0 || layout.railTuckedInSafeGutter) {
+                            return max(6, effSafe.leading + 4) + railWidthReserve
+                        }
+                        return effSafe.leading > 0 ? effSafe.leading + 2 : 2
+                    }()
+                    let canvasTrailPad: CGFloat = {
+                        if isRailChrome && activeRailEdge == .trailing && (railWidthReserve > 0 || layout.railTuckedInSafeGutter) {
+                            return max(6, effSafe.trailing + 4) + railWidthReserve
+                        }
+                        return effSafe.trailing > 0 ? effSafe.trailing + 2 : 2
+                    }()
+                    let canvasTopPad: CGFloat = effSafe.top > 0
+                        ? effSafe.top + ((isRailChrome || isSystemVerticalToolbar) ? 2 : 1)
+                        : 2
+                    let canvasBottomPad: CGFloat = (isRailChrome || isSystemVerticalToolbar)
+                        ? max(2, min(effSafe.bottom, 6) + 2)
+                        : 2
+
+                    ZStack {
+                        p.base
+
+                        StageDirectImeProxy(
+                            isFocused: Binding(
+                                get: { ownsActiveStageViewport && keyboardFocused && desktop.controlEnabled && launcherState == .closed },
+                                set: { next in
+                                    keyboardFocused = next
+                                    if !next {
+                                        manualKeyboardOpen = false
+                                        composingPreview = ""
+                                    }
+                                }
+                            ),
+                            resetToken: desktop.stageTextResetToken,
+                            isSecureTextTarget: desktop.stageTextFocus.secure,
+                            hasActiveCommandModifiers: desktop.stickyModifiers.hasNonShiftArmed,
+                            onCommitDelta: { delta in
+                                desktop.sendStageTextCommit(text: delta.text, backspacesBefore: delta.backspacesBefore)
+                            },
+                            onPressCommandChar: { ch in
+                                desktop.sendKeyPress(ch)
+                            },
+                            onBackspace: {
+                                desktop.sendKeyPress("Backspace")
+                            },
+                            onPressKey: { key in
+                                desktop.sendKeyPress(key)
+                            },
+                            onComposingChanged: { preview in
+                                composingPreview = preview
+                            }
                         )
-                    }
-                    if let draggingH = activeSheetDragHeightPt {
-                        return draggingH
-                    }
-                    switch launcherState {
-                    case .closed:
-                        return 0
-                    case .quickPeek:
-                        return launcherPeekTargetPt
-                    case .full:
-                        return launcherFullTargetPt
-                    }
-                }()
-                let livePeekFraction = launcherPeekTargetPt > 1
-                    ? min(1, max(0, liveLauncherHeightPt / launcherPeekTargetPt))
-                    : 0
+                        .frame(width: 1, height: 1)
+                        .opacity(0.01)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
 
-                ZStack {
-                    p.base
+                        if isTabletopMode {
+                            let deckBottomPad = max(6, effSafe.bottom > 0 ? effSafe.bottom : 8)
+                            let tabletopSplit: (topPaneHeight: CGFloat, seamHeight: CGFloat, physicalFold: Bool) = {
+                                if case .horizontal(let divRect) = layout.foldDivision {
+                                    return (
+                                        max(120, divRect.minY - canvasTopPad - 3),
+                                        max(8, divRect.height),
+                                        true
+                                    )
+                                }
+                                let usableVert = max(260, geo.size.height - canvasTopPad - deckBottomPad)
+                                let seamH: CGFloat = 8
+                                let deckH = computeStageFlatCDeckHeightPt(usableHeightPt: usableVert)
+                                return (
+                                    max(120, usableVert - deckH - seamH),
+                                    seamH,
+                                    false
+                                )
+                            }()
+                            VStack(spacing: 0) {
+                                stageFramedCanvasBed(
+                                    p: p,
+                                    bedCorner: bedCorner,
+                                    forceShowCursor: true
+                                )
+                                .frame(maxWidth: .infinity)
+                                .frame(height: tabletopSplit.topPaneHeight)
+                                .padding(.top, canvasTopPad)
+                                .padding(.leading, canvasLeadPad)
+                                .padding(.trailing, canvasTrailPad)
+                                .padding(.bottom, tabletopSplit.physicalFold ? 3 : 0)
 
-                    StageDirectImeProxy(
-                        isFocused: Binding(
-                            get: { isForegroundVisible && keyboardFocused && desktop.controlEnabled && launcherState == .closed },
-                            set: { next in
-                                keyboardFocused = next
-                                if !next {
-                                    manualKeyboardOpen = false
-                                    composingPreview = ""
+                                if tabletopSplit.physicalFold {
+                                    // Physical folding crease gutter (`ReservedRegion.division`) — zero UI crosses the bend
+                                    Color.clear
+                                        .frame(height: tabletopSplit.seamHeight)
+                                        .accessibilityIdentifier("stage-fold-division-gutter")
+                                } else {
+                                    ZStack {
+                                        Color.clear
+                                        StageRecessedGrip(palette: p, width: 42, height: 3.5, emphasized: false)
+                                    }
+                                    .frame(height: tabletopSplit.seamHeight)
+                                    .accessibilityIdentifier("stage-halfscreen-deck-seam")
+                                }
+
+                                StageTabletopControlDeckView(
+                                    palette: p,
+                                    desktop: desktop,
+                                    platform: platform,
+                                    isMacHost: isMacHost,
+                                    cDeckMode: $cDeckMode,
+                                    viewportSize: geo.size,
+                                    canvasSize: canvasViewportSize,
+                                    menuSheetOpen: menuSheetOpen,
+                                    moreSheetOpen: moreSheetOpen,
+                                    keyboardActive: keyboardActive,
+                                    supportsSharedWorkspace: supportsSharedWorkspace && onOpenSharedWorkspace != nil,
+                                    sharedWorkspaceOpen: sharedWorkspaceOpen,
+                                    fileInputMenuItems: fileInputMenuItems,
+                                    onOpenLauncher: {
+                                        OrbisHaptics.selectionChanged()
+                                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                                            launcherState = .quickPeek
+                                        }
+                                    },
+                                    onOpenMenu: {
+                                        OrbisHaptics.selectionChanged()
+                                        manualKeyboardOpen = false
+                                        keyboardFocused = false
+                                        activeSheetDragHeightPt = nil
+                                        launcherState = .closed
+                                        desktop.requestStageMenuList()
+                                        menuSheetOpen = true
+                                    },
+                                    onToggleSystemIme: {
+                                        OrbisHaptics.selectionChanged()
+                                        withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
+                                            if keyboardActive {
+                                                manualKeyboardOpen = false
+                                                keyboardFocused = false
+                                            } else {
+                                                manualKeyboardOpen = true
+                                                keyboardFocused = true
+                                            }
+                                        }
+                                    },
+                                    keyboardButton: {
+                                        stageKeyboardRadialButton(
+                                            p: p,
+                                            size: 32,
+                                            isLandscape: false,
+                                            railEdge: .trailing,
+                                            viewportSize: geo.size
+                                        )
+                                        .accessibilityIdentifier("stage-tabletop-keyboard")
+                                    },
+                                    voiceButton: {
+                                        stageVoiceHoldButton(anchor: .bottomDock, size: 32)
+                                            .accessibilityIdentifier("stage-tabletop-voice")
+                                    },
+                                    virtualMicButton: {
+                                        if desktop.micEnabled {
+                                            stageVirtualMicActiveButton(p: p, size: 32)
+                                        }
+                                    },
+                                    onOpenSharedWorkspace: {
+                                        manualKeyboardOpen = false
+                                        keyboardFocused = false
+                                        moreSheetOpen = false
+                                        menuSheetOpen = false
+                                        onOpenSharedWorkspace?()
+                                    },
+                                    onExpandFullscreen: {
+                                        OrbisHaptics.selectionChanged()
+                                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                                            manualHalfScreenDeck = false
+                                            if hasHorizontalFold {
+                                                tabletopDeckCollapsed = true
+                                            }
+                                        }
+                                    },
+                                    onOpenMore: {
+                                        OrbisHaptics.selectionChanged()
+                                        manualKeyboardOpen = false
+                                        keyboardFocused = false
+                                        activeSheetDragHeightPt = nil
+                                        launcherState = .closed
+                                        moreSheetOpen = true
+                                    },
+                                    onShowToast: { msg in
+                                        showLocalStageToast(msg)
+                                    }
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .padding(.leading, max(8, effSafe.leading + 6))
+                                .padding(.trailing, max(8, effSafe.trailing + 6))
+                                .padding(.bottom, deckBottomPad)
+                            }
+                        } else {
+                            VStack(spacing: 0) {
+                                stageFramedCanvasBed(
+                                    p: p,
+                                    bedCorner: bedCorner,
+                                    forceShowCursor: false
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .padding(.leading, canvasLeadPad)
+                                .padding(.trailing, canvasTrailPad)
+                                .padding(.top, canvasTopPad)
+                                .padding(.bottom, canvasBottomPad)
+
+                                if layout.chromeMode == .bottomBar {
+                                    let barFade = max(0, min(1, 1.0 - Double(livePeekFraction) * 1.45))
+                                    let barLift = -min(18, liveLauncherHeightPt * 0.14)
+                                    portraitBottomBar(
+                                        p: p,
+                                        viewportSize: geo.size,
+                                        peekTargetPt: launcherPeekTargetPt,
+                                        fullTargetPt: launcherFullTargetPt,
+                                        compact: layout.compactBottomBar,
+                                        maxBarWidthPt: layout.bottomBarMaxWidthPt,
+                                        showPointerToggle: layout.showBottomBarPointerToggle,
+                                        showHalfScreenToggle: layout.canToggleHalfScreenDeck,
+                                        barFade: keyboardActive ? 0 : barFade,
+                                        barLiftPt: barLift
+                                    )
+                                    .padding(.leading, layout.compactBottomBar ? max(8, effSafe.leading + 6) : max(12, effSafe.leading + 10))
+                                    .padding(.trailing, layout.compactBottomBar ? max(8, effSafe.trailing + 6) : max(12, effSafe.trailing + 10))
+                                    .padding(.top, 2)
+                                    .padding(.bottom, max(4, effSafe.bottom > 0 ? effSafe.bottom - 4 : 6))
+                                    .offset(y: keyboardActive ? 14 : 0)
+                                    .scaleEffect(keyboardActive ? 0.96 : 1.0)
+                                    .animation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90), value: keyboardActive)
+                                    .allowsHitTesting(!keyboardActive && launcherState == .closed)
+                                    .accessibilityHidden(keyboardActive || launcherState != .closed)
                                 }
                             }
-                        ),
-                        resetToken: desktop.stageTextResetToken,
-                        isSecureTextTarget: desktop.stageTextFocus.secure,
-                        hasActiveCommandModifiers: desktop.stickyModifiers.hasNonShiftArmed,
-                        onCommitDelta: { delta in
-                            desktop.sendStageTextCommit(text: delta.text, backspacesBefore: delta.backspacesBefore)
-                        },
-                        onPressCommandChar: { ch in
-                            desktop.sendKeyPress(ch)
-                        },
-                        onBackspace: {
-                            desktop.sendKeyPress("Backspace")
-                        },
-                        onPressKey: { key in
-                            desktop.sendKeyPress(key)
-                        },
-                        onComposingChanged: { preview in
-                            composingPreview = preview
                         }
-                    )
-                    .frame(width: 1, height: 1)
-                    .opacity(0.01)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
 
-                    VStack(spacing: 0) {
-                        ZStack {
-                            RemoteDesktopCanvasRepresentable(
-                                desktop: desktop,
-                                isMacHost: isMacHost,
-                                wheelModeLocked: false,
-                                zoomScale: $zoomScale,
-                                resetZoomToken: resetZoomToken,
-                                toggleOverviewToken: toggleOverviewToken,
-                                imePanY: activeImePanY,
-                                isStageMode: true,
-                                onStageDirectTapNormY: { normY in
-                                    desktop.recordStageTapNormY(normY)
-                                },
-                                onWideViewportChanged: { indicator in
-                                    wideViewportIndicator = indicator
-                                    widePillHideTask?.cancel()
-                                    if indicator != nil {
-                                        withAnimation(.easeOut(duration: 0.14)) {
-                                            widePillVisible = true
-                                        }
-                                        widePillHideTask = Task { @MainActor in
-                                            try? await Task.sleep(for: .milliseconds(1200))
-                                            guard !Task.isCancelled else { return }
-                                            withAnimation(.easeOut(duration: 0.22)) {
-                                                widePillVisible = false
-                                            }
-                                        }
-                                    } else {
-                                        widePillVisible = false
-                                    }
-                                },
-                                armedMouseButton: armedMouseButton,
-                                onConsumeArmedMouseButton: {
-                                    armedMouseButton = nil
-                                }
+                        if isRailChrome && !keyboardActive && launcherState == .closed {
+                            landscapeRightRailOverlay(
+                                p: p,
+                                railEdge: activeRailEdge,
+                                compact: layout.railCompact,
+                                tuckedInSafeGutter: layout.railTuckedInSafeGutter,
+                                topInsetPt: layout.railTopInsetPt,
+                                bottomInsetPt: layout.railBottomInsetPt,
+                                maxRailHeightPt: layout.availableRailHeightPt,
+                                safeInsets: effSafe,
+                                viewportSize: geo.size,
+                                showHalfScreenToggle: layout.canToggleHalfScreenDeck
                             )
+                            .transition(
+                                .move(edge: activeRailEdge == .leading ? .leading : .trailing)
+                                    .combined(with: .opacity)
+                            )
+                        }
 
-                            if let wide = wideViewportIndicator,
-                               widePillVisible,
-                               composingPreview.isEmpty,
-                               desktop.stageSwitchingTarget == nil,
-                               !desktop.stageLayoutSettling,
-                               desktop.hasReceivedFrame,
-                               desktop.stageState?.mode == .stage {
-                                VStack {
+                        // 1-tap restore chip when user expanded fullscreen while iPhone Duo is still Partially Open
+                        if hasHorizontalFold && tabletopDeckCollapsed && !keyboardActive && launcherState == .closed {
+                            VStack {
+                                HStack {
+                                    Spacer()
                                     Button {
-                                        toggleOverviewToken += 1
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            let trackW: CGFloat = 28.0
-                                            let spanFrac = min(1.0, max(0.16, wide.endFraction - wide.startFraction))
-                                            let thumbOffset = min(trackW * (1.0 - spanFrac), max(0.0, trackW * wide.startFraction))
-                                            let thumbW = min(trackW, max(4.5, trackW * spanFrac))
-                                            ZStack(alignment: .leading) {
-                                                Capsule()
-                                                    .fill(Color.white.opacity(0.24))
-                                                    .frame(width: trackW, height: 4)
-                                                Capsule()
-                                                    .fill(Color.white.opacity(0.94))
-                                                    .frame(width: thumbW, height: 4)
-                                                    .offset(x: thumbOffset)
-                                            }
-                                            Text(wide.isOverview ? "1:1" : L10n.tr("整窗"))
-                                                .font(.system(size: 10.5, weight: .semibold))
-                                                .foregroundStyle(Color.white)
+                                        OrbisHaptics.selectionChanged()
+                                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                                            tabletopDeckCollapsed = false
                                         }
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 4)
-                                        .background(Color.black.opacity(0.58), in: Capsule())
-                                        .overlay(
-                                            Capsule()
-                                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
-                                        )
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "laptopcomputer")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                                .foregroundStyle(p.accent)
+                                            Text(L10n.tr("折痕操控台"))
+                                                .font(.orbisCaption(.semibold))
+                                                .foregroundStyle(p.text)
+                                        }
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .stageFrostedCapsule(palette: p, shadowScale: 0.6)
                                     }
                                     .buttonStyle(.plain)
-                                    .accessibilityIdentifier("remote-desktop-wide-overview-pill")
-                                    .padding(.top, 6)
-                                    Spacer()
+                                    .accessibilityIdentifier("stage-restore-tabletop-pill")
+                                    .padding(.trailing, canvasTrailPad + 8)
+                                    .padding(.top, canvasTopPad + 8)
                                 }
-                            }
-
-                            if desktop.stageSwitchingTarget != nil
-                                || desktop.stageLayoutSettling
-                                || !desktop.hasReceivedFrame
-                                || desktop.stageState?.mode != .stage {
-                                stageCurtainOverlay(p: p)
-                            }
-
-                            if !desktop.controlEnabled {
-                                VStack {
-                                    HStack {
-                                        Text(L10n.tr("仅查看"))
-                                            .font(.orbisCaption(.semibold))
-                                            .foregroundStyle(p.secondary)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .stageFrostedCapsule(palette: p, shadowScale: 0.45)
-                                        Spacer()
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.top, 10)
-                                    Spacer()
-                                }
-                                .allowsHitTesting(false)
+                                Spacer()
                             }
                         }
-                        .clipShape(bedShape)
-                        .overlay {
-                            ZStack {
-                                // Seal 1pt remote window chrome bleed around the outer perimeter
-                                bedShape.strokeBorder(p.base, lineWidth: 1.0)
-                                // Continuous, uniform porcelain hairline border seated flush on the inner rim
-                                RoundedRectangle(cornerRadius: max(0, bedCorner - 1.0), style: .continuous)
-                                    .inset(by: 1.0)
-                                    .strokeBorder(
-                                        p.outline.opacity(p.dark ? 0.58 : 0.78),
-                                        lineWidth: 0.75
-                                    )
+
+                        let overlayCenterX = layout.primaryOverlayFrame.midX
+                        let overlayShiftX = overlayCenterX - geo.size.width * 0.5
+
+                        // Single-shot armed Right / Middle click banner (DirectTouch precision override)
+                        if let armed = armedMouseButton, desktop.controlEnabled, launcherState == .closed {
+                            let bannerText = armed == "middle"
+                                ? L10n.tr("点画面任意处触发中键")
+                                : L10n.tr("点画面任意处触发右键")
+                            VStack {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "computermouse.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(p.accent)
+                                    Text(bannerText)
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(p.text)
+                                        .lineLimit(1)
+                                    Button {
+                                        OrbisHaptics.selectionChanged()
+                                        armedMouseButton = nil
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 10.5, weight: .bold))
+                                            .foregroundStyle(p.secondary)
+                                            .frame(width: 24, height: 24)
+                                    }
+                                    .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, intensity: 0.36))
+                                    .accessibilityLabel(L10n.tr("取消"))
+                                }
+                                .padding(.leading, 13)
+                                .padding(.trailing, 6)
+                                .padding(.vertical, 6)
+                                .stageFrostedCapsule(palette: p, shadowScale: 0.72)
+                                .padding(.top, canvasTopPad + 10)
+                                .offset(x: overlayShiftX)
+                                Spacer()
+                            }
+                            .accessibilityIdentifier("stage-armed-mouse-pill")
+                        }
+
+                        // Minimal center-screen live voice draft over Frosted Jade pill for Light & Dark legibility
+                        if voiceActive {
+                            let draftText: String = {
+                                if voiceHoldCancelArmed { return L10n.tr("松手取消") }
+                                if !voiceLiveText.isEmpty { return voiceLiveText }
+                                if voiceFinalizing { return L10n.tr("正在整理语音") }
+                                return L10n.tr("正在聆听…")
+                            }()
+                            Text(draftText)
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(voiceHoldCancelArmed ? p.error : p.text)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(6)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 12)
+                                .stageFrostedRounded(radius: 18, palette: p, shadowScale: 0.75)
+                                .padding(.horizontal, 28)
+                                .frame(
+                                    width: layout.primaryOverlayFrame.width,
+                                    height: layout.primaryOverlayFrame.height,
+                                    alignment: .center
+                                )
+                                .position(
+                                    x: layout.primaryOverlayFrame.midX,
+                                    y: layout.primaryOverlayFrame.midY
+                                )
+                                .allowsHitTesting(false)
+                                .accessibilityIdentifier("stage-voice-draft")
+                        }
+
+                        if let toast = activeToastMessage ?? (desktop.fileInputBusy ? (L10n.tr("正在输入 {0}…", desktop.fileInputLabel ?? L10n.tr("文件")) + " (\(min(100, max(0, Int(((desktop.fileInputProgress ?? 0) * 100.0).rounded()))))%)") : nil), launcherState == .closed {
+                            let toastBottom: CGFloat = {
+                                if keyboardActive { return keyboardVisibleHeight + 56 }
+                                if isTabletopMode {
+                                    return max(18, geo.size.height - layout.primaryOverlayFrame.maxY + 14)
+                                }
+                                if isRailChrome || isSystemVerticalToolbar { return max(18, effSafe.bottom + 12) }
+                                return effSafe.bottom + 78
+                            }()
+                            VStack {
+                                Spacer()
+                                Text(toast)
+                                    .font(.orbisLabel(.medium))
+                                    .foregroundStyle(p.text)
+                                    .lineLimit(2)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                    .stageFrostedCapsule(palette: p, shadowScale: 0.65)
+                                    .offset(x: overlayShiftX)
+                                    .padding(.bottom, toastBottom)
+                                    .animation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90), value: keyboardActive)
                             }
                             .allowsHitTesting(false)
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(
-                            GeometryReader { canvasGeo in
-                                Color.clear
-                                    .onAppear {
-                                        syncViewportSize(canvasGeo.size)
-                                    }
-                                    .onChange(of: canvasGeo.size) { _, nextSize in
-                                        syncViewportSize(nextSize)
-                                    }
-                            }
-                        )
-                        .padding(.horizontal, 3)
-                        .padding(.top, isLandscape ? 3 : 2)
-                        .padding(.bottom, isLandscape ? 3 : 2)
-                        .ignoresSafeArea(.container, edges: isLandscape ? .all : .horizontal)
 
-                        if !isLandscape {
-                            let barFade = max(0, min(1, 1.0 - Double(livePeekFraction) * 1.45))
-                            let barLift = -min(18, liveLauncherHeightPt * 0.14)
-                            portraitBottomBar(
-                                p: p,
+                        if radialFanOpen && desktop.controlEnabled {
+                            let clampedCenter = clampStageRadialFanCenter(
+                                anchor: radialAnchorPt,
                                 viewportSize: geo.size,
+                                isLandscape: radialIsHorizontalRail,
+                                railEdge: radialRailEdge
+                            )
+                            StageKeyboardRadialFanOverlay(
+                                palette: p,
+                                center: clampedCenter,
+                                viewportSize: geo.size,
+                                hit: radialHit,
+                                everEngaged: radialEverEngaged,
+                                isLandscape: radialIsHorizontalRail,
+                                railEdge: radialRailEdge,
+                                isMacHost: isMacHost
+                            )
+                            .allowsHitTesting(false)
+                            .accessibilityIdentifier("stage-keyboard-radial-fan")
+                        }
+
+                        // Single-surface 3-detent Stage Launcher (closed <-> quickPeek <-> full)
+                        if launcherState != .closed || isPullingBottomBar || activeSheetDragHeightPt != nil || liveLauncherHeightPt > 1 {
+                            StageInteractiveLauncherSheetView(
+                                desktop: desktop,
+                                presentation: launcherState,
+                                liveHeightPt: liveLauncherHeightPt,
                                 peekTargetPt: launcherPeekTargetPt,
                                 fullTargetPt: launcherFullTargetPt,
-                                barFade: keyboardActive ? 0 : barFade,
-                                barLiftPt: barLift
-                            )
-                                .padding(.horizontal, 12)
-                                .padding(.top, 8)
-                                .padding(.bottom, max(6, geo.safeAreaInsets.bottom > 0 ? 4 : 8))
-                                .offset(y: keyboardActive ? 14 : 0)
-                                .scaleEffect(keyboardActive ? 0.96 : 1.0)
-                                .animation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90), value: keyboardActive)
-                                .allowsHitTesting(!keyboardActive && launcherState == .closed)
-                                .accessibilityHidden(keyboardActive || launcherState != .closed)
-                        }
-                    }
-
-                    if isLandscape && !keyboardActive && launcherState == .closed {
-                        landscapeRightRailOverlay(p: p, isLandscape: isLandscape, viewportSize: geo.size)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
-
-                    // Single-shot armed Right / Middle click banner (DirectTouch precision override)
-                    if let armed = armedMouseButton, desktop.controlEnabled, launcherState == .closed {
-                        let bannerText = armed == "middle"
-                            ? L10n.tr("点画面任意处触发中键")
-                            : L10n.tr("点画面任意处触发右键")
-                        VStack {
-                            HStack(spacing: 8) {
-                                Image(systemName: "computermouse.fill")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(p.accent)
-                                Text(bannerText)
-                                    .font(.orbisLabel(.semibold))
-                                    .foregroundStyle(p.text)
-                                    .lineLimit(1)
-                                Button {
+                                isDraggingExternal: isPullingBottomBar,
+                                externalDetentZone: dragDetentZone,
+                                keyboardBottomInset: keyboardVisibleHeight,
+                                dockCustomState: dockCustomState,
+                                initialEditingDock: openFullLauncherInDockEdit,
+                                cardMaxWidthPt: layout.launcherCardMaxWidthPt,
+                                horizontalAlignment: layout.launcherHorizontalAlignment,
+                                horizontalMarginPt: layout.launcherHorizontalMarginPt,
+                                gridColumnCount: layout.launcherGridColumns,
+                                windowCardWidthPt: layout.launcherWindowCardWidthPt,
+                                windowPreviewHeightPt: layout.launcherWindowPreviewHeightPt,
+                                bottomSafeInsetPt: effSafe.bottom,
+                                onSheetDragChanged: { translationY, origin in
+                                    let originHeight: CGFloat = origin == .full ? launcherFullTargetPt : launcherPeekTargetPt
+                                    let nextH = clampStageSheetHeight(
+                                        unclampedHeightPt: originHeight - translationY,
+                                        fullPt: launcherFullTargetPt
+                                    )
+                                    activeSheetDragHeightPt = nextH
+                                    let nextZone = resolveStageLauncherDetent(
+                                        heightPt: nextH,
+                                        velocityUpPtPerSec: 0,
+                                        peekPt: launcherPeekTargetPt,
+                                        fullPt: launcherFullTargetPt,
+                                        origin: origin,
+                                        stepFlingVelocityPtPerSec: 340,
+                                        fastFlingVelocityPtPerSec: 1350,
+                                        minFlingPullPt: 18
+                                    )
+                                    if nextZone != dragDetentZone {
+                                        dragDetentZone = nextZone
+                                        if nextZone == .full {
+                                            OrbisHaptics.commit()
+                                        } else {
+                                            OrbisHaptics.selectionChanged()
+                                        }
+                                    }
+                                },
+                                onSheetDragEnded: { translationY, velocityUpPtPerSec, origin in
+                                    let originHeight: CGFloat = origin == .full ? launcherFullTargetPt : launcherPeekTargetPt
+                                    let currentH = activeSheetDragHeightPt ?? clampStageSheetHeight(
+                                        unclampedHeightPt: originHeight - translationY,
+                                        fullPt: launcherFullTargetPt
+                                    )
+                                    let target = resolveStageLauncherDetent(
+                                        heightPt: currentH,
+                                        velocityUpPtPerSec: velocityUpPtPerSec,
+                                        peekPt: launcherPeekTargetPt,
+                                        fullPt: launcherFullTargetPt,
+                                        origin: origin,
+                                        stepFlingVelocityPtPerSec: 340,
+                                        fastFlingVelocityPtPerSec: 1350,
+                                        minFlingPullPt: 18
+                                    )
+                                    let destH: CGFloat = {
+                                        switch target {
+                                        case .closed: return 0
+                                        case .quickPeek: return launcherPeekTargetPt
+                                        case .full: return launcherFullTargetPt
+                                        }
+                                    }()
+                                    let distance = max(1, abs(destH - currentH))
+                                    let initialSpringVel = min(6.0, max(-6.0, (velocityUpPtPerSec / distance) * (destH >= currentH ? 1 : -1)))
+                                    if target != .full {
+                                        openFullLauncherInDockEdit = false
+                                    }
+                                    withAnimation(
+                                        reduced
+                                            ? nil
+                                            : .interpolatingSpring(
+                                                mass: 1.0,
+                                                stiffness: target == .closed ? 360 : 300,
+                                                damping: target == .closed ? 36 : 31,
+                                                initialVelocity: initialSpringVel
+                                            )
+                                    ) {
+                                        activeSheetDragHeightPt = nil
+                                        dragDetentZone = target
+                                        launcherState = target
+                                    }
+                                },
+                                onPresentationChange: { next in
+                                    if next != .full {
+                                        openFullLauncherInDockEdit = false
+                                    }
+                                    withAnimation(
+                                        reduced
+                                            ? nil
+                                            : .spring(
+                                                response: next == .closed ? 0.28 : 0.32,
+                                                dampingFraction: next == .closed ? 0.92 : 0.88
+                                            )
+                                    ) {
+                                        activeSheetDragHeightPt = nil
+                                        dragDetentZone = next
+                                        launcherState = next
+                                    }
+                                },
+                                onSelectWindow: { win in
                                     OrbisHaptics.selectionChanged()
-                                    armedMouseButton = nil
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 10.5, weight: .bold))
-                                        .foregroundStyle(p.secondary)
-                                        .frame(width: 24, height: 24)
-                                }
-                                .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, intensity: 0.36))
-                                .accessibilityLabel(L10n.tr("取消"))
-                            }
-                            .padding(.leading, 13)
-                            .padding(.trailing, 6)
-                            .padding(.vertical, 6)
-                            .stageFrostedCapsule(palette: p, shadowScale: 0.72)
-                            .padding(.top, 10)
-                            Spacer()
-                        }
-                        .accessibilityIdentifier("stage-armed-mouse-pill")
-                    }
-
-                    // Minimal center-screen live voice draft over Frosted Jade pill for Light & Dark legibility
-                    if voiceActive {
-                        let draftText: String = {
-                            if voiceHoldCancelArmed { return L10n.tr("松手取消") }
-                            if !voiceLiveText.isEmpty { return voiceLiveText }
-                            if voiceFinalizing { return L10n.tr("正在整理语音") }
-                            return L10n.tr("正在聆听…")
-                        }()
-                        Text(draftText)
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(voiceHoldCancelArmed ? p.error : p.text)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(6)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 12)
-                            .stageFrostedRounded(radius: 18, palette: p, shadowScale: 0.75)
-                            .padding(.horizontal, 28)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                            .allowsHitTesting(false)
-                            .accessibilityIdentifier("stage-voice-draft")
-                    }
-
-                    if let toast = activeToastMessage ?? (desktop.fileInputBusy ? (L10n.tr("正在输入 {0}…", desktop.fileInputLabel ?? L10n.tr("文件")) + " (\(min(100, max(0, Int(((desktop.fileInputProgress ?? 0) * 100.0).rounded()))))%)") : nil), launcherState == .closed {
-                        VStack {
-                            Spacer()
-                            Text(toast)
-                                .font(.orbisLabel(.medium))
-                                .foregroundStyle(p.text)
-                                .lineLimit(2)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 9)
-                                .stageFrostedCapsule(palette: p, shadowScale: 0.65)
-                                .padding(.bottom, keyboardActive ? (keyboardVisibleHeight + 56) : (isLandscape ? 18 : 78))
-                                .animation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90), value: keyboardActive)
-                        }
-                        .allowsHitTesting(false)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    }
-
-                    if radialFanOpen && desktop.controlEnabled {
-                        let clampedCenter = clampStageRadialFanCenter(
-                            anchor: radialAnchorPt,
-                            viewportSize: geo.size,
-                            isLandscape: isLandscape
-                        )
-                        StageKeyboardRadialFanOverlay(
-                            palette: p,
-                            center: clampedCenter,
-                            viewportSize: geo.size,
-                            hit: radialHit,
-                            everEngaged: radialEverEngaged,
-                            isLandscape: isLandscape,
-                            isMacHost: isMacHost
-                        )
-                        .allowsHitTesting(false)
-                        .accessibilityIdentifier("stage-keyboard-radial-fan")
-                    }
-
-                    // Single-surface 3-detent Stage Launcher (closed <-> quickPeek <-> full)
-                    if launcherState != .closed || isPullingBottomBar || activeSheetDragHeightPt != nil || liveLauncherHeightPt > 1 {
-                        StageInteractiveLauncherSheetView(
-                            desktop: desktop,
-                            presentation: launcherState,
-                            liveHeightPt: liveLauncherHeightPt,
-                            peekTargetPt: launcherPeekTargetPt,
-                            fullTargetPt: launcherFullTargetPt,
-                            isDraggingExternal: isPullingBottomBar,
-                            externalDetentZone: dragDetentZone,
-                            keyboardBottomInset: keyboardVisibleHeight,
-                            dockCustomState: dockCustomState,
-                            initialEditingDock: openFullLauncherInDockEdit,
-                            onSheetDragChanged: { translationY, origin in
-                                let originHeight: CGFloat = origin == .full ? launcherFullTargetPt : launcherPeekTargetPt
-                                let nextH = clampStageSheetHeight(
-                                    unclampedHeightPt: originHeight - translationY,
-                                    fullPt: launcherFullTargetPt
-                                )
-                                activeSheetDragHeightPt = nextH
-                                let nextZone = resolveStageLauncherDetent(
-                                    heightPt: nextH,
-                                    velocityUpPtPerSec: 0,
-                                    peekPt: launcherPeekTargetPt,
-                                    fullPt: launcherFullTargetPt,
-                                    origin: origin,
-                                    stepFlingVelocityPtPerSec: 340,
-                                    fastFlingVelocityPtPerSec: 1350,
-                                    minFlingPullPt: 18
-                                )
-                                if nextZone != dragDetentZone {
-                                    dragDetentZone = nextZone
-                                    if nextZone == .full {
-                                        OrbisHaptics.commit()
-                                    } else {
-                                        OrbisHaptics.selectionChanged()
-                                    }
-                                }
-                            },
-                            onSheetDragEnded: { translationY, velocityUpPtPerSec, origin in
-                                let originHeight: CGFloat = origin == .full ? launcherFullTargetPt : launcherPeekTargetPt
-                                let currentH = activeSheetDragHeightPt ?? clampStageSheetHeight(
-                                    unclampedHeightPt: originHeight - translationY,
-                                    fullPt: launcherFullTargetPt
-                                )
-                                let target = resolveStageLauncherDetent(
-                                    heightPt: currentH,
-                                    velocityUpPtPerSec: velocityUpPtPerSec,
-                                    peekPt: launcherPeekTargetPt,
-                                    fullPt: launcherFullTargetPt,
-                                    origin: origin,
-                                    stepFlingVelocityPtPerSec: 340,
-                                    fastFlingVelocityPtPerSec: 1350,
-                                    minFlingPullPt: 18
-                                )
-                                let destH: CGFloat = {
-                                    switch target {
-                                    case .closed: return 0
-                                    case .quickPeek: return launcherPeekTargetPt
-                                    case .full: return launcherFullTargetPt
-                                    }
-                                }()
-                                let distance = max(1, abs(destH - currentH))
-                                let initialSpringVel = min(6.0, max(-6.0, (velocityUpPtPerSec / distance) * (destH >= currentH ? 1 : -1)))
-                                if target != .full {
                                     openFullLauncherInDockEdit = false
-                                }
-                                withAnimation(
-                                    reduced
-                                        ? nil
-                                        : .interpolatingSpring(
-                                            mass: 1.0,
-                                            stiffness: target == .closed ? 360 : 300,
-                                            damping: target == .closed ? 36 : 31,
-                                            initialVelocity: initialSpringVel
-                                        )
-                                ) {
-                                    activeSheetDragHeightPt = nil
-                                    dragDetentZone = target
-                                    launcherState = target
-                                }
-                            },
-                            onPresentationChange: { next in
-                                if next != .full {
+                                    withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.92)) {
+                                        activeSheetDragHeightPt = nil
+                                        launcherState = .closed
+                                    }
+                                    desktop.focusStageWindow(win)
+                                },
+                                onSnapSecondaryWindow: { win in
+                                    OrbisHaptics.commit()
                                     openFullLauncherInDockEdit = false
+                                    withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.92)) {
+                                        activeSheetDragHeightPt = nil
+                                        launcherState = .closed
+                                    }
+                                    _ = desktop.snapSecondaryStageWindow(win)
+                                },
+                                onCloseWindow: { win in
+                                    OrbisHaptics.selectionChanged()
+                                    desktop.closeStageWindow(win)
+                                },
+                                onQuitApp: { winId, pid, bundleId, appId, appName in
+                                    OrbisHaptics.commit()
+                                    _ = desktop.quitStageApp(
+                                        windowId: winId,
+                                        pid: pid,
+                                        bundleId: bundleId,
+                                        appId: appId,
+                                        appName: appName
+                                    )
+                                },
+                                onNewWindow: { group in
+                                    OrbisHaptics.selectionChanged()
+                                    openFullLauncherInDockEdit = false
+                                    withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.92)) {
+                                        activeSheetDragHeightPt = nil
+                                        launcherState = .closed
+                                    }
+                                    desktop.openNewStageWindow(
+                                        bundleId: group.bundleId,
+                                        appId: group.bundleId,
+                                        appName: group.appName,
+                                        pid: group.pid
+                                    )
+                                },
+                                onSelectApp: { app in
+                                    OrbisHaptics.selectionChanged()
+                                    openFullLauncherInDockEdit = false
+                                    withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.92)) {
+                                        activeSheetDragHeightPt = nil
+                                        launcherState = .closed
+                                    }
+                                    desktop.openStageApp(app)
+                                },
+                                onToggleDockApp: { app in
+                                    let result = StageDockStore.toggle(app: app, hostId: hostIdentityKey)
+                                    dockCustomState = result.state
+                                },
+                                onResetDock: {
+                                    dockCustomState = StageDockStore.reset(hostId: hostIdentityKey)
                                 }
-                                withAnimation(
-                                    reduced
-                                        ? nil
-                                        : .spring(
-                                            response: next == .closed ? 0.28 : 0.32,
-                                            dampingFraction: next == .closed ? 0.92 : 0.88
-                                        )
-                                ) {
-                                    activeSheetDragHeightPt = nil
-                                    dragDetentZone = next
-                                    launcherState = next
-                                }
-                            },
-                            onSelectWindow: { win in
-                                OrbisHaptics.selectionChanged()
-                                openFullLauncherInDockEdit = false
-                                withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.92)) {
-                                    activeSheetDragHeightPt = nil
-                                    launcherState = .closed
-                                }
-                                desktop.focusStageWindow(win)
-                            },
-                            onSnapSecondaryWindow: { win in
-                                OrbisHaptics.commit()
-                                openFullLauncherInDockEdit = false
-                                withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.92)) {
-                                    activeSheetDragHeightPt = nil
-                                    launcherState = .closed
-                                }
-                                _ = desktop.snapSecondaryStageWindow(win)
-                            },
-                            onCloseWindow: { win in
-                                OrbisHaptics.selectionChanged()
-                                desktop.closeStageWindow(win)
-                            },
-                            onQuitApp: { winId, pid, bundleId, appId, appName in
-                                OrbisHaptics.commit()
-                                _ = desktop.quitStageApp(
-                                    windowId: winId,
-                                    pid: pid,
-                                    bundleId: bundleId,
-                                    appId: appId,
-                                    appName: appName
-                                )
-                            },
-                            onNewWindow: { group in
-                                OrbisHaptics.selectionChanged()
-                                openFullLauncherInDockEdit = false
-                                withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.92)) {
-                                    activeSheetDragHeightPt = nil
-                                    launcherState = .closed
-                                }
-                                desktop.openNewStageWindow(
-                                    bundleId: group.bundleId,
-                                    appId: group.bundleId,
-                                    appName: group.appName,
-                                    pid: group.pid
-                                )
-                            },
-                            onSelectApp: { app in
-                                OrbisHaptics.selectionChanged()
-                                openFullLauncherInDockEdit = false
-                                withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.92)) {
-                                    activeSheetDragHeightPt = nil
-                                    launcherState = .closed
-                                }
-                                desktop.openStageApp(app)
-                            },
-                            onToggleDockApp: { app in
-                                let result = StageDockStore.toggle(app: app, hostId: hostIdentityKey)
-                                dockCustomState = result.state
-                            },
-                            onResetDock: {
-                                dockCustomState = StageDockStore.reset(hostId: hostIdentityKey)
-                            }
-                        )
-                        .allowsHitTesting(!isPullingBottomBar)
-                        .zIndex(10)
+                            )
+                            .allowsHitTesting(!isPullingBottomBar)
+                            .zIndex(10)
+                        }
+                    }
+                    .coordinateSpace(name: stageWorkspaceCoordSpaceName)
+                    .onAppear {
+                        canvasBottomChromeInset = bottomChromeInset
+                        isLargeFormatContainer = layout.isLargeFormat
+                        isSystemVerticalToolbarChrome = isSystemVerticalToolbar
+                        canToggleHalfScreenDeckState = layout.canToggleHalfScreenDeck
+                        containerHeightState = geo.size.height
+                    }
+                    .onChange(of: geo.size.height) { _, next in
+                        containerHeightState = next
+                    }
+                    .onChange(of: bottomChromeInset) { _, next in
+                        canvasBottomChromeInset = next
+                    }
+                    .onChange(of: layout.isLargeFormat) { _, next in
+                        isLargeFormatContainer = next
+                    }
+                    .onChange(of: isSystemVerticalToolbar) { _, next in
+                        isSystemVerticalToolbarChrome = next
+                    }
+                    .onChange(of: layout.canToggleHalfScreenDeck) { _, next in
+                        canToggleHalfScreenDeckState = next
+                        if !next && manualHalfScreenDeck {
+                            manualHalfScreenDeck = false
+                        }
+                    }
+                    .onChange(of: layout.foldDivision) { _, nextDiv in
+                        if case .horizontal = nextDiv {
+                            // Keep user's explicit expand state while remaining in horizontal clamshell
+                        } else if tabletopDeckCollapsed {
+                            tabletopDeckCollapsed = false
+                        }
+                    }
+                    .onChange(of: desktop.controlEnabled) { _, enabled in
+                        if !enabled {
+                            manualKeyboardOpen = false
+                            keyboardFocused = false
+                            armedMouseButton = nil
+                            radialFanOpen = false
+                            radialEverEngaged = false
+                        }
+                    }
+                    .onChange(of: isForegroundVisible) { _, visible in
+                        if !visible {
+                            armedMouseButton = nil
+                            radialFanOpen = false
+                            radialEverEngaged = false
+                        }
                     }
                 }
-                .coordinateSpace(name: stageWorkspaceCoordSpaceName)
-                .onAppear {
-                    canvasBottomChromeInset = bottomChromeInset
-                }
-                .onChange(of: bottomChromeInset) { _, next in
-                    canvasBottomChromeInset = next
-                }
-                .onChange(of: desktop.controlEnabled) { _, enabled in
-                    if !enabled {
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
-                        armedMouseButton = nil
-                        radialFanOpen = false
-                        radialEverEngaged = false
-                    }
-                }
-                .onChange(of: isForegroundVisible) { _, visible in
-                    if !visible {
-                        armedMouseButton = nil
-                        radialFanOpen = false
-                        radialEverEngaged = false
-                    }
-                }
+                .ignoresSafeArea(.container, edges: .all)
+                .ignoresSafeArea(.keyboard, edges: .bottom)
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
-            .ignoresSafeArea(.container, edges: .horizontal)
 
             // Floating single-row porcelain keycap modifier & arrow bar OUTSIDE `.ignoresSafeArea(.keyboard)`
             // so it rides flush above the iOS soft keyboard.
@@ -958,10 +1196,11 @@ struct StageWorkspaceView: View {
                     onDisconnect()
                 }
             )
-            .presentationDetents([.fraction(0.68), .large])
+            .presentationDetents([.fraction(isLargeFormatContainer ? 0.84 : 0.78), .large])
             .presentationDragIndicator(.hidden)
             .presentationCornerRadius(OrbisRadius.sheet)
             .presentationBackground(p.base)
+            .modifier(StageAdaptiveFormSheetModifier(isLargeFormat: isLargeFormatContainer))
         }
         .sheet(isPresented: $menuSheetOpen) {
             StageAppMenuSheet(
@@ -971,6 +1210,7 @@ struct StageWorkspaceView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .presentationBackground(p.base)
+            .modifier(StageAdaptiveFormSheetModifier(isLargeFormat: isLargeFormatContainer))
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             updateKeyboardHeight(from: note, hiding: false)
@@ -989,9 +1229,31 @@ struct StageWorkspaceView: View {
                 onVoicePressCancel()
             }
         }
+        .onChange(of: ownsActiveStageViewport) { _, active in
+            if active && canvasViewportSize.width >= 80 && canvasViewportSize.height >= 80 {
+                syncViewportSize(canvasViewportSize)
+            } else if !active {
+                manualKeyboardOpen = false
+                keyboardFocused = false
+                keyboardVisibleHeight = 0
+                composingPreview = ""
+                moreSheetOpen = false
+                menuSheetOpen = false
+            }
+        }
+        .onChange(of: stageOverlay.activeSceneId) { _, _ in
+            if ownsActiveStageViewport && canvasViewportSize.width >= 80 && canvasViewportSize.height >= 80 {
+                syncViewportSize(canvasViewportSize)
+            }
+        }
+        .onChange(of: displayScale) { _, _ in
+            if ownsActiveStageViewport && canvasViewportSize.width >= 80 && canvasViewportSize.height >= 80 {
+                syncViewportSize(canvasViewportSize)
+            }
+        }
         .onChange(of: desktop.stageTapFocusSettlement) { _, settlement in
             guard let settlement,
-                  isForegroundVisible,
+                  ownsActiveStageViewport,
                   desktop.controlEnabled,
                   launcherState == .closed,
                   !moreSheetOpen,
@@ -1056,8 +1318,246 @@ struct StageWorkspaceView: View {
                 launcherState = .full
             }
         }
+        .modifier(
+            StageFoldableEnvironmentAdapter(
+                systemVerticalBarEdge: $systemVerticalBarEdge,
+                duoToolbar: StageDuoSystemToolbarContext(
+                    isActive: isSystemVerticalToolbarChrome && !keyboardActive && launcherState == .closed,
+                    controlEnabled: desktop.controlEnabled,
+                    canToggleHalfScreenDeck: canToggleHalfScreenDeckState,
+                    compactVerticalSpan: containerHeightState < 540,
+                    hasSplitWindow: desktop.hasStageSecondaryWindow,
+                    keyboardActive: keyboardActive,
+                    menuSheetOpen: menuSheetOpen,
+                    moreSheetOpen: moreSheetOpen,
+                    voiceActive: voiceActive,
+                    micEnabled: desktop.micEnabled,
+                    pointerMode: desktop.pointerMode,
+                    supportsSharedWorkspace: supportsSharedWorkspace && onOpenSharedWorkspace != nil,
+                    sharedWorkspaceOpen: sharedWorkspaceOpen,
+                    fileInputBusy: desktop.fileInputBusy,
+                    appId: desktop.currentStageAppId,
+                    bundleId: desktop.currentStageBundleId,
+                    appName: desktop.currentStageAppName,
+                    iconPngBase64: desktop.stageSwitchingTarget?.iconPngBase64 ?? desktop.activeStageWindow?.iconPngBase64,
+                    fileInputMenuItems: fileInputMenuItems,
+                    onOpenLauncher: {
+                        OrbisHaptics.selectionChanged()
+                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                            launcherState = canToggleHalfScreenDeckState ? .full : .quickPeek
+                        }
+                    },
+                    onExitSplit: {
+                        OrbisHaptics.commit()
+                        _ = desktop.unsnapSecondaryStageWindow()
+                    },
+                    onEnableHalfScreenDeck: {
+                        OrbisHaptics.selectionChanged()
+                        manualKeyboardOpen = false
+                        keyboardFocused = false
+                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                            tabletopDeckCollapsed = false
+                            manualHalfScreenDeck = true
+                        }
+                    },
+                    onToggleKeyboard: {
+                        OrbisHaptics.selectionChanged()
+                        withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
+                            if keyboardActive {
+                                manualKeyboardOpen = false
+                                keyboardFocused = false
+                            } else {
+                                manualKeyboardOpen = true
+                                keyboardFocused = true
+                            }
+                        }
+                    },
+                    onQuickRadialAction: { action in
+                        triggerRadialFanAction(action)
+                    },
+                    onOpenMenu: {
+                        OrbisHaptics.selectionChanged()
+                        manualKeyboardOpen = false
+                        keyboardFocused = false
+                        activeSheetDragHeightPt = nil
+                        launcherState = .closed
+                        desktop.requestStageMenuList()
+                        menuSheetOpen = true
+                    },
+                    onOpenSharedWorkspace: {
+                        manualKeyboardOpen = false
+                        keyboardFocused = false
+                        moreSheetOpen = false
+                        menuSheetOpen = false
+                        onOpenSharedWorkspace?()
+                    },
+                    onToggleVoice: {
+                        if let toggleVoice = onVoiceToggleHandsFree {
+                            toggleVoice()
+                        } else if voiceActive {
+                            onVoicePressRelease(0, 0, .rightEdge)
+                        } else {
+                            onVoicePressStart(.rightEdge)
+                        }
+                    },
+                    onToggleVirtualMic: {
+                        OrbisHaptics.selectionChanged()
+                        desktop.toggleVirtualMic()
+                    },
+                    onTogglePointerMode: {
+                        OrbisHaptics.selectionChanged()
+                        desktop.setPointerMode(desktop.pointerMode == .direct ? .trackpad : .direct)
+                    },
+                    onOpenMore: {
+                        OrbisHaptics.selectionChanged()
+                        manualKeyboardOpen = false
+                        keyboardFocused = false
+                        activeSheetDragHeightPt = nil
+                        launcherState = .closed
+                        moreSheetOpen = true
+                    }
+                ),
+                onReturnedToPartiallyOpen: {
+                    tabletopDeckCollapsed = false
+                }
+            )
+        )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("stage-workspace-view")
+    }
+
+    @ViewBuilder
+    private func stageFramedCanvasBed(
+        p: OrbisPalette,
+        bedCorner: CGFloat,
+        forceShowCursor: Bool
+    ) -> some View {
+        let bedShape = RoundedRectangle(cornerRadius: bedCorner, style: .continuous)
+        ZStack {
+            RemoteDesktopCanvasRepresentable(
+                desktop: desktop,
+                isMacHost: isMacHost,
+                wheelModeLocked: false,
+                zoomScale: $zoomScale,
+                resetZoomToken: resetZoomToken,
+                toggleOverviewToken: toggleOverviewToken,
+                imePanY: activeImePanY,
+                isStageMode: true,
+                forceShowCursor: forceShowCursor,
+                onStageDirectTapNormY: { normY in
+                    desktop.recordStageTapNormY(normY)
+                },
+                onWideViewportChanged: { indicator in
+                    wideViewportIndicator = indicator
+                    widePillHideTask?.cancel()
+                    if indicator != nil {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            widePillVisible = true
+                        }
+                        widePillHideTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(1200))
+                            guard !Task.isCancelled else { return }
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                widePillVisible = false
+                            }
+                        }
+                    } else {
+                        widePillVisible = false
+                    }
+                },
+                armedMouseButton: armedMouseButton,
+                onConsumeArmedMouseButton: {
+                    armedMouseButton = nil
+                }
+            )
+
+            if let wide = wideViewportIndicator,
+               widePillVisible,
+               composingPreview.isEmpty,
+               desktop.stageSwitchingTarget == nil,
+               !desktop.stageLayoutSettling,
+               desktop.hasReceivedFrame,
+               desktop.stageState?.mode == .stage {
+                VStack {
+                    Button {
+                        toggleOverviewToken += 1
+                    } label: {
+                        HStack(spacing: 6) {
+                            let trackW: CGFloat = 28.0
+                            let spanFrac = min(1.0, max(0.16, wide.endFraction - wide.startFraction))
+                            let thumbOffset = min(trackW * (1.0 - spanFrac), max(0.0, trackW * wide.startFraction))
+                            let thumbW = min(trackW, max(4.5, trackW * spanFrac))
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.24))
+                                    .frame(width: trackW, height: 4)
+                                Capsule()
+                                    .fill(Color.white.opacity(0.94))
+                                    .frame(width: thumbW, height: 4)
+                                    .offset(x: thumbOffset)
+                            }
+                            Text(wide.isOverview ? "1:1" : L10n.tr("整窗"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.white)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.58), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("remote-desktop-wide-overview-pill")
+                    .padding(.top, 6)
+                    Spacer()
+                }
+            }
+
+            if desktop.stageSwitchingTarget != nil
+                || desktop.stageLayoutSettling
+                || !desktop.hasReceivedFrame
+                || desktop.stageState?.mode != .stage {
+                stageCurtainOverlay(p: p)
+            }
+
+            if !desktop.controlEnabled {
+                VStack {
+                    HStack {
+                        Text(L10n.tr("仅查看"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(p.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .stageFrostedCapsule(palette: p, shadowScale: 0.45)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .clipShape(bedShape)
+        .overlay {
+            ZStack {
+                bedShape.strokeBorder(p.base, lineWidth: 1.0)
+                RoundedRectangle(cornerRadius: max(0, bedCorner - 1.0), style: .continuous)
+                    .inset(by: 1.0)
+                    .strokeBorder(
+                        p.outline.opacity(p.dark ? 0.58 : 0.78),
+                        lineWidth: 0.75
+                    )
+            }
+            .allowsHitTesting(false)
+        }
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { nextSize in
+            syncViewportSize(nextSize)
+        }
     }
 
     // MARK: - Portrait Bottom Floating Frosted Jade Bar
@@ -1067,12 +1567,16 @@ struct StageWorkspaceView: View {
         viewportSize: CGSize,
         peekTargetPt: CGFloat,
         fullTargetPt: CGFloat,
+        compact: Bool = false,
+        maxBarWidthPt: CGFloat? = nil,
+        showPointerToggle: Bool = false,
+        showHalfScreenToggle: Bool = false,
         barFade: Double = 1.0,
         barLiftPt: CGFloat = 0
     ) -> some View {
         let hasSplit = desktop.hasStageSecondaryWindow
-        let discSize: CGFloat = hasSplit ? 34 : 36
-        let itemSpacing: CGFloat = hasSplit ? 5 : 7
+        let discSize: CGFloat = (hasSplit || compact) ? 33 : 36
+        let itemSpacing: CGFloat = (hasSplit || compact) ? 5 : 7
 
         return VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
@@ -1080,13 +1584,13 @@ struct StageWorkspaceView: View {
                 StageRecessedGrip(
                     palette: p,
                     width: isPullingBottomBar ? 46 : 36,
-                    height: 4.5,
+                    height: 4.0,
                     emphasized: isPullingBottomBar && dragDetentZone == .full
                 )
-                .padding(.bottom, 6)
+                .padding(.bottom, 2)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 26)
+            .frame(height: 10)
             .contentShape(Rectangle())
             .onTapGesture {
                 OrbisHaptics.selectionChanged()
@@ -1121,9 +1625,9 @@ struct StageWorkspaceView: View {
                             .foregroundStyle(p.secondary)
                     }
                     // CAPSULE-OPTICAL-01: concentric icon-side padding (9pt), wider text/chevron side (12pt)
-                    .padding(.leading, 9)
-                    .padding(.trailing, 12)
-                    .frame(height: 40)
+                    .padding(.leading, compact ? 8 : 9)
+                    .padding(.trailing, compact ? 9 : 12)
+                    .frame(height: compact ? 38 : 40)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.4))
@@ -1155,6 +1659,8 @@ struct StageWorkspaceView: View {
                     OrbisHaptics.selectionChanged()
                     manualKeyboardOpen = false
                     keyboardFocused = false
+                    activeSheetDragHeightPt = nil
+                    launcherState = .closed
                     desktop.requestStageMenuList()
                     menuSheetOpen = true
                 }
@@ -1166,6 +1672,25 @@ struct StageWorkspaceView: View {
                     viewportSize: viewportSize
                 )
                 .accessibilityIdentifier("stage-bottom-keyboard")
+
+                if showHalfScreenToggle {
+                    stageCircleBarButton(
+                        p: p,
+                        symbol: "laptopcomputer",
+                        label: L10n.tr("半屏键盘"),
+                        size: discSize,
+                        active: manualHalfScreenDeck
+                    ) {
+                        OrbisHaptics.selectionChanged()
+                        manualKeyboardOpen = false
+                        keyboardFocused = false
+                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                            tabletopDeckCollapsed = false
+                            manualHalfScreenDeck = true
+                        }
+                    }
+                    .accessibilityIdentifier("stage-bottom-halfscreen-deck")
+                }
 
                 if desktop.controlEnabled || (supportsSharedWorkspace && onOpenSharedWorkspace != nil) {
                     StageWorkspaceMenuDiscButton(
@@ -1195,6 +1720,20 @@ struct StageWorkspaceView: View {
                         .accessibilityIdentifier("stage-bottom-virtual-mic")
                 }
 
+                if showPointerToggle && desktop.controlEnabled {
+                    stageCircleBarButton(
+                        p: p,
+                        symbol: desktop.pointerMode == .direct ? "hand.tap" : "rectangle.and.hand.point.up.left",
+                        label: desktop.pointerMode == .direct ? L10n.tr("直点触控") : L10n.tr("玻璃触控板"),
+                        size: discSize,
+                        active: desktop.pointerMode == .trackpad
+                    ) {
+                        OrbisHaptics.selectionChanged()
+                        desktop.setPointerMode(desktop.pointerMode == .direct ? .trackpad : .direct)
+                    }
+                    .accessibilityIdentifier("stage-bottom-pointer-mode")
+                }
+
                 stageCircleBarButton(
                     p: p,
                     symbol: "ellipsis",
@@ -1203,13 +1742,18 @@ struct StageWorkspaceView: View {
                     active: moreSheetOpen
                 ) {
                     OrbisHaptics.selectionChanged()
+                    keyboardFocused = false
+                    activeSheetDragHeightPt = nil
+                    launcherState = .closed
                     moreSheetOpen = true
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, compact ? 6 : 8)
+            .padding(.vertical, compact ? 5 : 6)
             .stageFrostedCapsule(palette: p, shadowScale: 0.9)
         }
+        .frame(maxWidth: maxBarWidthPt ?? .infinity)
+        .frame(maxWidth: .infinity, alignment: .center)
         .opacity(barFade)
         .offset(y: barLiftPt)
         .gesture(
@@ -1348,6 +1892,7 @@ struct StageWorkspaceView: View {
         p: OrbisPalette,
         size: CGFloat,
         isLandscape: Bool,
+        railEdge: StageRailHorizontalEdge = .trailing,
         viewportSize: CGSize
     ) -> some View {
         StageKeyboardRadialGestureView(
@@ -1368,11 +1913,14 @@ struct StageWorkspaceView: View {
             },
             onFanOpen: { center, fingerPt in
                 radialAnchorPt = center
+                radialIsHorizontalRail = isLandscape
+                radialRailEdge = railEdge
                 let initialHit = resolveStageRadialFanTouchHit(
                     anchor: center,
                     fingerPoint: fingerPt,
                     viewportSize: viewportSize,
-                    isLandscape: isLandscape
+                    isLandscape: isLandscape,
+                    railEdge: railEdge
                 )
                 radialEverEngaged = initialHit.action != nil || !initialHit.inDeadZone
                 radialHit = initialHit
@@ -1388,7 +1936,8 @@ struct StageWorkspaceView: View {
                     anchor: radialAnchorPt,
                     fingerPoint: fingerPt,
                     viewportSize: viewportSize,
-                    isLandscape: isLandscape
+                    isLandscape: radialIsHorizontalRail,
+                    railEdge: radialRailEdge
                 )
                 if nextHit.action != nil || !nextHit.inDeadZone {
                     radialEverEngaged = true
@@ -1407,7 +1956,8 @@ struct StageWorkspaceView: View {
                     anchor: radialAnchorPt,
                     fingerPoint: fingerPt,
                     viewportSize: viewportSize,
-                    isLandscape: isLandscape
+                    isLandscape: radialIsHorizontalRail,
+                    railEdge: radialRailEdge
                 )
                 radialFanOpen = false
                 radialEverEngaged = false
@@ -1422,15 +1972,145 @@ struct StageWorkspaceView: View {
         )
     }
 
-    // MARK: - Landscape Compact Right Vertical Frosted Jade Rail
+    // MARK: - Landscape Compact Vertical Frosted Jade Rail (Overflow-Safe & Occlusion-Clear)
 
     private func landscapeRightRailOverlay(
         p: OrbisPalette,
-        isLandscape: Bool,
-        viewportSize: CGSize
+        railEdge: StageRailHorizontalEdge,
+        compact: Bool,
+        tuckedInSafeGutter: Bool = false,
+        topInsetPt: CGFloat = 6,
+        bottomInsetPt: CGFloat = 6,
+        maxRailHeightPt: CGFloat,
+        safeInsets: StageSafeEdgeInsets,
+        viewportSize: CGSize,
+        showHalfScreenToggle: Bool = false
     ) -> some View {
-        HStack {
-            Spacer()
+        let btnSize: CGFloat = compact ? 30 : 34
+        let spacing: CGFloat = compact ? 4 : 6
+        let railOuterWidth: CGFloat = btnSize + (compact ? 10 : 12)
+        let activeGutterWidth: CGFloat = railEdge == .leading ? safeInsets.leading : safeInsets.trailing
+        let edgePad: CGFloat = {
+            if tuckedInSafeGutter && activeGutterWidth >= railOuterWidth {
+                return max(4, (activeGutterWidth - railOuterWidth) * 0.5)
+            }
+            return railEdge == .leading
+                ? max(6, safeInsets.leading + 4)
+                : max(6, safeInsets.trailing + 4)
+        }()
+
+        @ViewBuilder
+        var railButtonsStack: some View {
+            VStack(spacing: spacing) {
+                railButton(p: p, symbol: "square.grid.2x2", label: L10n.tr("应用与窗口"), size: btnSize) {
+                    withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                        launcherState = .full
+                    }
+                }
+                if showHalfScreenToggle {
+                    railButton(
+                        p: p,
+                        symbol: "laptopcomputer",
+                        label: L10n.tr("半屏键盘"),
+                        size: btnSize,
+                        active: manualHalfScreenDeck
+                    ) {
+                        manualKeyboardOpen = false
+                        keyboardFocused = false
+                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                            tabletopDeckCollapsed = false
+                            manualHalfScreenDeck = true
+                        }
+                    }
+                    .accessibilityIdentifier("stage-rail-halfscreen-deck")
+                }
+                railButton(
+                    p: p,
+                    symbol: "menubar.rectangle",
+                    label: L10n.tr("应用菜单"),
+                    size: btnSize,
+                    active: menuSheetOpen,
+                    disabled: !desktop.controlEnabled
+                ) {
+                    manualKeyboardOpen = false
+                    keyboardFocused = false
+                    activeSheetDragHeightPt = nil
+                    launcherState = .closed
+                    desktop.requestStageMenuList()
+                    menuSheetOpen = true
+                }
+                stageKeyboardRadialButton(
+                    p: p,
+                    size: btnSize,
+                    isLandscape: true,
+                    railEdge: railEdge,
+                    viewportSize: viewportSize
+                )
+                .accessibilityIdentifier("stage-rail-keyboard")
+                if desktop.controlEnabled || (supportsSharedWorkspace && onOpenSharedWorkspace != nil) {
+                    StageWorkspaceMenuDiscButton(
+                        palette: p,
+                        size: btnSize,
+                        controlEnabled: desktop.controlEnabled,
+                        fileInputBusy: desktop.fileInputBusy,
+                        supportsSharedWorkspace: supportsSharedWorkspace && onOpenSharedWorkspace != nil,
+                        sharedWorkspaceOpen: sharedWorkspaceOpen,
+                        items: fileInputMenuItems,
+                        onOpenSharedWorkspace: {
+                            manualKeyboardOpen = false
+                            keyboardFocused = false
+                            moreSheetOpen = false
+                            menuSheetOpen = false
+                            onOpenSharedWorkspace?()
+                        }
+                    )
+                    .accessibilityIdentifier("stage-rail-file-input")
+                }
+                stageVoiceHoldButton(anchor: .rightEdge, size: btnSize)
+                    .accessibilityIdentifier("stage-rail-voice")
+                if desktop.micEnabled {
+                    stageVirtualMicActiveButton(p: p, size: btnSize)
+                        .accessibilityIdentifier("stage-rail-virtual-mic")
+                }
+                railButton(
+                    p: p,
+                    symbol: desktop.pointerMode == .direct ? "hand.tap" : "rectangle.and.hand.point.up.left",
+                    label: desktop.pointerMode == .direct ? L10n.tr("直点触控") : L10n.tr("玻璃触控板"),
+                    size: btnSize,
+                    active: desktop.pointerMode == .trackpad
+                ) {
+                    desktop.setPointerMode(desktop.pointerMode == .direct ? .trackpad : .direct)
+                }
+                railButton(p: p, symbol: "doc.on.doc", label: L10n.tr("复制"), size: btnSize, disabled: !desktop.controlEnabled) {
+                    _ = desktop.copySelectionAndSyncClipboard()
+                }
+                railButton(p: p, symbol: "doc.on.clipboard", label: L10n.tr("粘贴"), size: btnSize, disabled: !desktop.controlEnabled) {
+                    _ = desktop.writeHostClipboardFromSystemAndPaste()
+                }
+                railButton(
+                    p: p,
+                    symbol: railEdge == .leading ? "chevron.left.to.line" : "chevron.right.to.line",
+                    label: L10n.tr("收起工具栏"),
+                    size: btnSize
+                ) {
+                    withAnimation(reduced ? nil : .easeOut(duration: 0.2)) {
+                        landscapeRailHidden = true
+                    }
+                }
+                railButton(p: p, symbol: "ellipsis", label: L10n.tr("更多操作"), size: btnSize, active: moreSheetOpen) {
+                    manualKeyboardOpen = false
+                    keyboardFocused = false
+                    activeSheetDragHeightPt = nil
+                    launcherState = .closed
+                    moreSheetOpen = true
+                }
+            }
+        }
+
+        return HStack {
+            if railEdge == .trailing {
+                Spacer()
+            }
             if landscapeRailHidden {
                 Button {
                     OrbisHaptics.selectionChanged()
@@ -1438,87 +2118,34 @@ struct StageWorkspaceView: View {
                         landscapeRailHidden = false
                     }
                 } label: {
-                    Image(systemName: "chevron.left")
+                    Image(systemName: railEdge == .leading ? "chevron.right" : "chevron.left")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(p.secondary)
                         .frame(width: 24, height: 54)
                         .stageFrostedCapsule(palette: p, shadowScale: 0.65)
                 }
                 .buttonStyle(.plain)
-                .padding(.trailing, 4)
+                .padding(railEdge == .leading ? .leading : .trailing, max(4, edgePad - 2))
                 .accessibilityLabel(L10n.tr("显示工具栏"))
             } else {
-                VStack(spacing: 6) {
-                    railButton(p: p, symbol: "square.grid.2x2", label: L10n.tr("应用与窗口")) {
-                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
-                            launcherState = .full
-                        }
+                ViewThatFits(in: .vertical) {
+                    railButtonsStack
+                        .padding(.vertical, compact ? 6 : 8)
+                        .padding(.horizontal, compact ? 5 : 6)
+                    ScrollView(.vertical, showsIndicators: false) {
+                        railButtonsStack
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 5)
                     }
-                    railButton(p: p, symbol: "menubar.rectangle", label: L10n.tr("应用菜单"), active: menuSheetOpen, disabled: !desktop.controlEnabled) {
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
-                        desktop.requestStageMenuList()
-                        menuSheetOpen = true
-                    }
-                    stageKeyboardRadialButton(
-                        p: p,
-                        size: 34,
-                        isLandscape: isLandscape,
-                        viewportSize: viewportSize
-                    )
-                    .accessibilityIdentifier("stage-rail-keyboard")
-                    if desktop.controlEnabled || (supportsSharedWorkspace && onOpenSharedWorkspace != nil) {
-                        StageWorkspaceMenuDiscButton(
-                            palette: p,
-                            size: 34,
-                            controlEnabled: desktop.controlEnabled,
-                            fileInputBusy: desktop.fileInputBusy,
-                            supportsSharedWorkspace: supportsSharedWorkspace && onOpenSharedWorkspace != nil,
-                            sharedWorkspaceOpen: sharedWorkspaceOpen,
-                            items: fileInputMenuItems,
-                            onOpenSharedWorkspace: {
-                                manualKeyboardOpen = false
-                                keyboardFocused = false
-                                moreSheetOpen = false
-                                menuSheetOpen = false
-                                onOpenSharedWorkspace?()
-                            }
-                        )
-                        .accessibilityIdentifier("stage-rail-file-input")
-                    }
-                    stageVoiceHoldButton(anchor: .rightEdge, size: 34)
-                        .accessibilityIdentifier("stage-rail-voice")
-                    if desktop.micEnabled {
-                        stageVirtualMicActiveButton(p: p, size: 34)
-                            .accessibilityIdentifier("stage-rail-virtual-mic")
-                    }
-                    railButton(
-                        p: p,
-                        symbol: desktop.pointerMode == .direct ? "hand.tap" : "rectangle.and.hand.point.up.left",
-                        label: desktop.pointerMode == .direct ? L10n.tr("直点触控") : L10n.tr("玻璃触控板"),
-                        active: desktop.pointerMode == .trackpad
-                    ) {
-                        desktop.setPointerMode(desktop.pointerMode == .direct ? .trackpad : .direct)
-                    }
-                    railButton(p: p, symbol: "doc.on.doc", label: L10n.tr("复制"), disabled: !desktop.controlEnabled) {
-                        _ = desktop.copySelectionAndSyncClipboard()
-                    }
-                    railButton(p: p, symbol: "doc.on.clipboard", label: L10n.tr("粘贴"), disabled: !desktop.controlEnabled) {
-                        _ = desktop.writeHostClipboardFromSystemAndPaste()
-                    }
-                    railButton(p: p, symbol: "chevron.right.to.line", label: L10n.tr("收起工具栏")) {
-                        withAnimation(reduced ? nil : .easeOut(duration: 0.2)) {
-                            landscapeRailHidden = true
-                        }
-                    }
-                    railButton(p: p, symbol: "ellipsis", label: L10n.tr("更多操作"), active: moreSheetOpen) {
-                        moreSheetOpen = true
-                    }
+                    .frame(maxHeight: maxRailHeightPt)
                 }
-                .padding(.vertical, 8)
-                .padding(.horizontal, 6)
                 .stageFrostedCapsule(palette: p, shadowScale: 0.85)
-                .padding(.trailing, 8)
+                .padding(railEdge == .leading ? .leading : .trailing, edgePad)
+                .padding(.top, topInsetPt)
+                .padding(.bottom, bottomInsetPt)
+            }
+            if railEdge == .leading {
+                Spacer()
             }
         }
     }
@@ -1527,6 +2154,7 @@ struct StageWorkspaceView: View {
         p: OrbisPalette,
         symbol: String,
         label: String,
+        size: CGFloat = 34,
         active: Bool = false,
         disabled: Bool = false,
         action: @escaping () -> Void
@@ -1536,9 +2164,9 @@ struct StageWorkspaceView: View {
             action()
         } label: {
             Image(systemName: symbol)
-                .font(.system(size: 13.5, weight: .semibold))
+                .font(.system(size: size <= 30 ? 12.5 : 13.5, weight: .semibold))
                 .foregroundStyle(disabled ? p.faint : (active ? p.accent : p.secondary))
-                .frame(width: 34, height: 34)
+                .frame(width: size, height: size)
         }
         .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: active, intensity: 0.4))
         .disabled(disabled)
@@ -1724,13 +2352,25 @@ struct StageWorkspaceView: View {
     // MARK: - Viewport & Keyboard Sync
 
     private func syncViewportSize(_ size: CGSize) {
-        guard size.width >= 100, size.height >= 100 else { return }
+        guard size.width >= 80, size.height >= 80 else { return }
         if abs(canvasViewportSize.width - size.width) > 0.5 || abs(canvasViewportSize.height - size.height) > 0.5 {
             canvasViewportSize = size
         }
-        guard !keyboardActive else { return }
-        let scale = min(4.0, max(1.0, Double(displayScale)))
-        desktop.updateStageViewport(width: Double(size.width), height: Double(size.height), scale: scale)
+        let ws = hostingWindowBox.probeView?.window?.windowScene
+        let screenSize = ws?.screen.bounds.size ?? .zero
+        let actState = ws?.activationState.rawValue ?? -1
+        let owns = ownsActiveStageViewport
+        stageSceneLogger.debug(
+            "syncViewport canvas=\(Int(size.width), privacy: .public)x\(Int(size.height), privacy: .public) screen=\(Int(screenSize.width), privacy: .public)x\(Int(screenSize.height), privacy: .public) vBar=\(String(describing: systemVerticalBarEdge), privacy: .public) act=\(actState, privacy: .public) owns=\(owns, privacy: .public)"
+        )
+        guard owns else { return }
+        let rawScale = Double(ws?.screen.scale ?? displayScale)
+        let clampedScale = min(4.0, max(1.0, rawScale.isFinite ? rawScale : 2.0))
+        desktop.updateStageViewport(
+            width: Double(size.width),
+            height: Double(size.height),
+            scale: clampedScale
+        )
     }
 
     private func updateKeyboardHeight(from note: Notification, hiding: Bool) {
@@ -1748,12 +2388,19 @@ struct StageWorkspaceView: View {
         guard let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
             return
         }
-        let windowScene = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first(where: { $0.activationState == .foregroundActive })
-            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        let screenHeight = windowScene?.screen.bounds.height ?? UIScreen.main.bounds.height
-        let overlap = max(0, screenHeight - endFrame.minY)
+        let overlap: CGFloat
+        if let probeView = hostingWindowBox.probeView,
+           let window = probeView.window {
+            let kbInWindow = window.convert(endFrame, from: window.screen.coordinateSpace)
+            overlap = max(0, window.bounds.maxY - kbInWindow.minY)
+        } else {
+            let windowScene = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first(where: { $0.activationState == .foregroundActive })
+                ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            let screenHeight = windowScene?.screen.bounds.height ?? UIScreen.main.bounds.height
+            overlap = max(0, screenHeight - endFrame.minY)
+        }
         withAnimation(reduced ? nil : .easeOut(duration: 0.22)) {
             keyboardVisibleHeight = overlap
         }
@@ -2524,6 +3171,8 @@ private struct StageMoreSheet: View {
                 .padding(.horizontal, 18)
                 .padding(.top, 0)
                 .padding(.bottom, 16)
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -3418,6 +4067,7 @@ private struct StageAppMenuSheet: View {
             }
         }
         .padding(18)
+        .frame(maxWidth: 560)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(p.base.ignoresSafeArea())
         .environment(\.orbisAppearance, OrbisAppearance.mist.rawValue)
@@ -3839,6 +4489,7 @@ private struct StageRoundedAnnularWedgeShape: Shape {
 private struct StageRadialDialChassisShape: Shape {
     let center: CGPoint
     let isLandscape: Bool
+    var railEdge: StageRailHorizontalEdge = .trailing
 
     func path(in _: CGRect) -> Path {
         let hubR: CGFloat = 35
@@ -3849,11 +4500,19 @@ private struct StageRadialDialChassisShape: Shape {
             height: hubR * 2
         )
         let hubCG = CGPath(ellipseIn: hubRect, transform: nil)
+        let fanStart: CGFloat = {
+            if !isLandscape { return -170 }
+            return railEdge == .leading ? -80 : 100
+        }()
+        let crownStart: CGFloat = {
+            if !isLandscape { return -129 }
+            return railEdge == .leading ? -39 : 141
+        }()
         let fanBed = buildStageRoundedAnnularSectorPath(
             center: center,
             innerRadius: 24,
             outerRadius: stageRadialInnerMaxPt + 7,
-            startDeg: isLandscape ? 100 : -170,
+            startDeg: fanStart,
             sweepDeg: 160,
             cornerRadius: 14
         ).cgPath
@@ -3861,7 +4520,7 @@ private struct StageRadialDialChassisShape: Shape {
             center: center,
             innerRadius: stageRadialInnerMaxPt - 8,
             outerRadius: stageRadialOuterMaxPt + 7,
-            startDeg: isLandscape ? 141 : -129,
+            startDeg: crownStart,
             sweepDeg: 78,
             cornerRadius: 14
         ).cgPath
@@ -3878,6 +4537,7 @@ private struct StageKeyboardRadialFanOverlay: View {
     let hit: StageRadialFanHit
     let everEngaged: Bool
     let isLandscape: Bool
+    var railEdge: StageRailHorizontalEdge = .trailing
     let isMacHost: Bool
 
     @State private var bloomed = false
@@ -3971,13 +4631,13 @@ private struct StageKeyboardRadialFanOverlay: View {
     }
 
     var body: some View {
-        let innerSectors = stageRadialInnerSectors(isLandscape: isLandscape)
-        let outerSector = stageRadialOuterPasteSector(isLandscape: isLandscape)
+        let innerSectors = stageRadialInnerSectors(isLandscape: isLandscape, railEdge: railEdge)
+        let outerSector = stageRadialOuterPasteSector(isLandscape: isLandscape, railEdge: railEdge)
         let frostAlpha = palette.dark
             ? VitalityGeometry.frostedDarkOpacity
             : VitalityGeometry.frostedLightOpacity
         let outerSelected = hit.action == .pasteFromPhone
-        let chassisShape = StageRadialDialChassisShape(center: center, isLandscape: isLandscape)
+        let chassisShape = StageRadialDialChassisShape(center: center, isLandscape: isLandscape, railEdge: railEdge)
         let chassisRim = LinearGradient(
             stops: [
                 .init(color: palette.light.opacity(palette.dark ? 0.48 : 0.78), location: 0.0),
@@ -4133,9 +4793,12 @@ private struct StageKeyboardRadialFanOverlay: View {
                 return nil
             }()
             if let calloutText {
-                let rawX: CGFloat = isLandscape
-                    ? (center.x - stageRadialOuterMaxPt - 74)
-                    : center.x
+                let rawX: CGFloat = {
+                    if !isLandscape { return center.x }
+                    return railEdge == .leading
+                        ? (center.x + stageRadialOuterMaxPt + 74)
+                        : (center.x - stageRadialOuterMaxPt - 74)
+                }()
                 let rawY: CGFloat = isLandscape
                     ? center.y
                     : (center.y - stageRadialOuterMaxPt - 28)
@@ -4151,6 +4814,1197 @@ private struct StageKeyboardRadialFanOverlay: View {
                     .position(x: safeX, y: safeY)
             }
         }
+    }
+}
+
+// MARK: - Scene-Accurate Hosting Window Probe & iOS 27.1 Foldable / iPhone Duo Support
+
+private final class StageHostingWindowWeakBox {
+    weak var probeView: UIView?
+}
+
+private final class StageHostingSceneProbeUIView: UIView {
+    var onSceneStateChanged: (() -> Void)?
+    private var tokens: [NSObjectProtocol] = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        let nc = NotificationCenter.default
+        tokens.append(
+            nc.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let ws = note.object as? UIWindowScene, ws === self.window?.windowScene {
+                        StageOverlayPresentation.shared.claimActiveScene(ObjectIdentifier(ws))
+                    }
+                    self.onSceneStateChanged?()
+                }
+            }
+        )
+        let passiveNames: [Notification.Name] = [
+            UIScene.willDeactivateNotification,
+            UIScene.willEnterForegroundNotification,
+        ]
+        for name in passiveNames {
+            tokens.append(
+                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.onSceneStateChanged?()
+                    }
+                }
+            )
+        }
+        for name in [UIScene.didEnterBackgroundNotification, UIScene.didDisconnectNotification] {
+            tokens.append(
+                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        if let ws = note.object as? UIWindowScene, ws === self.window?.windowScene {
+                            StageOverlayPresentation.shared.relinquishActiveScene(ObjectIdentifier(ws))
+                        }
+                        self.onSceneStateChanged?()
+                    }
+                }
+            )
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        for tok in tokens {
+            NotificationCenter.default.removeObserver(tok)
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if let ws = window?.windowScene, ws.activationState == .foregroundActive {
+            StageOverlayPresentation.shared.claimActiveScene(ObjectIdentifier(ws))
+        }
+        onSceneStateChanged?()
+    }
+}
+
+private struct StageHostingWindowProbe: UIViewRepresentable {
+    let box: StageHostingWindowWeakBox
+    var onSceneStateChanged: (() -> Void)? = nil
+
+    func makeUIView(context _: Context) -> StageHostingSceneProbeUIView {
+        let view = StageHostingSceneProbeUIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.onSceneStateChanged = onSceneStateChanged
+        box.probeView = view
+        return view
+    }
+
+    func updateUIView(_ uiView: StageHostingSceneProbeUIView, context _: Context) {
+        uiView.onSceneStateChanged = onSceneStateChanged
+        box.probeView = uiView
+    }
+}
+
+private func stageQueryReservedRegionFrames(
+    in geo: GeometryProxy
+) -> (occlusions: [CGRect], divisions: [CGRect]) {
+    if #available(iOS 27.1, *) {
+        let occlusions = geo.reservedRegions(kind: .occlusion)
+            .filter(\.isActive)
+            .map(\.frame)
+        let divisions = geo.reservedRegions(kind: .division)
+            .filter(\.isActive)
+            .map(\.frame)
+        return (occlusions, divisions)
+    }
+    return ([], [])
+}
+
+private struct StageAdaptiveFormSheetModifier: ViewModifier {
+    let isLargeFormat: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *), isLargeFormat {
+            content.presentationSizing(.form)
+        } else {
+            content
+        }
+    }
+}
+
+private struct StageDuoSystemToolbarContext {
+    let isActive: Bool
+    let controlEnabled: Bool
+    let canToggleHalfScreenDeck: Bool
+    let compactVerticalSpan: Bool
+    let hasSplitWindow: Bool
+    let keyboardActive: Bool
+    let menuSheetOpen: Bool
+    let moreSheetOpen: Bool
+    let voiceActive: Bool
+    let micEnabled: Bool
+    let pointerMode: RemoteDesktopPointerMode
+    let supportsSharedWorkspace: Bool
+    let sharedWorkspaceOpen: Bool
+    let fileInputBusy: Bool
+    let appId: String?
+    let bundleId: String?
+    let appName: String?
+    let iconPngBase64: String?
+    let fileInputMenuItems: () -> [OrbisMenuItem]
+    let onOpenLauncher: () -> Void
+    let onExitSplit: () -> Void
+    let onEnableHalfScreenDeck: () -> Void
+    let onToggleKeyboard: () -> Void
+    let onQuickRadialAction: (StageRadialFanAction) -> Void
+    let onOpenMenu: () -> Void
+    let onOpenSharedWorkspace: () -> Void
+    let onToggleVoice: () -> Void
+    let onToggleVirtualMic: () -> Void
+    let onTogglePointerMode: () -> Void
+    let onOpenMore: () -> Void
+}
+
+private struct StageFoldableEnvironmentAdapter: ViewModifier {
+    @Binding var systemVerticalBarEdge: StageRailHorizontalEdge?
+    let duoToolbar: StageDuoSystemToolbarContext
+    let onReturnedToPartiallyOpen: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27.1, *) {
+            StageFoldableEnvironmentReader27(
+                systemVerticalBarEdge: $systemVerticalBarEdge,
+                duoToolbar: duoToolbar,
+                onReturnedToPartiallyOpen: onReturnedToPartiallyOpen
+            ) {
+                content
+            }
+        } else {
+            content
+        }
+    }
+}
+
+@available(iOS 27.1, *)
+private struct StageFoldableEnvironmentReader27<Content: View>: View {
+    @Binding var systemVerticalBarEdge: StageRailHorizontalEdge?
+    let duoToolbar: StageDuoSystemToolbarContext
+    let onReturnedToPartiallyOpen: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        NavigationStack {
+            StageFoldableInnerToolbarContent27(
+                systemVerticalBarEdge: $systemVerticalBarEdge,
+                duoToolbar: duoToolbar,
+                content: content
+            )
+        }
+        .onHingeChange { oldCtx, newCtx in
+            let statusDesc: String = {
+                guard let h = newCtx.hinge else { return "nil" }
+                if h.status == .closed { return "closed" }
+                if h.status == .partiallyOpen { return "partiallyOpen" }
+                if h.status == .fullyOpen { return "fullyOpen" }
+                return "other"
+            }()
+            stageSceneLogger.debug("onHingeChange status=\(statusDesc, privacy: .public)")
+            if oldCtx.hinge?.status != .partiallyOpen && newCtx.hinge?.status == .partiallyOpen {
+                onReturnedToPartiallyOpen()
+            }
+        }
+    }
+}
+
+@available(iOS 27.1, *)
+private struct StageFoldableInnerToolbarContent27<Content: View>: View {
+    @Environment(\.toolbarVerticalEdge) private var toolbarVerticalEdge
+    @Binding var systemVerticalBarEdge: StageRailHorizontalEdge?
+    let duoToolbar: StageDuoSystemToolbarContext
+    @ViewBuilder let content: () -> Content
+
+    private var mappedEdge: StageRailHorizontalEdge? {
+        switch toolbarVerticalEdge {
+        case .leading: return .leading
+        case .trailing: return .trailing
+        case nil: return nil
+        @unknown default: return nil
+        }
+    }
+
+    private var hasVerticalSystemBar: Bool {
+        mappedEdge != nil
+    }
+
+    private var showToolbarActions: Bool {
+        hasVerticalSystemBar && duoToolbar.isActive
+    }
+
+    var body: some View {
+        duoDecoratedContent
+            .orbisSystemNavigationBarChrome(visible: showToolbarActions)
+            .navigationBarHidden(!showToolbarActions)
+            .orbisConfigureVerticalTabBar()
+            .onChange(of: mappedEdge, initial: true) { _, next in
+                if systemVerticalBarEdge != next {
+                    systemVerticalBarEdge = next
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var duoDecoratedContent: some View {
+        #if compiler(>=6.4)
+        content()
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if showToolbarActions {
+                    ToolbarItem(placement: .topBarLeading) {
+                        duoAppLauncherButton
+                    }
+                    .axisBehavior(.verticalPreferred)
+                    .visibilityPriority(.high)
+
+                    if duoToolbar.canToggleHalfScreenDeck {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button(action: duoToolbar.onEnableHalfScreenDeck) {
+                                Label(L10n.tr("半屏键盘"), systemImage: "laptopcomputer")
+                            }
+                            .accessibilityIdentifier("stage-duo-toolbar-halfscreen")
+                            .accessibilityLabel(L10n.tr("半屏键盘"))
+                        }
+                        .axisBehavior(.verticalPreferred)
+                        .visibilityPriority(.high)
+                    }
+
+                    ToolbarItem(placement: .topBarTrailing) {
+                        duoKeyboardButton
+                    }
+                    .axisBehavior(.verticalPreferred)
+                    .visibilityPriority(.high)
+
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(action: duoToolbar.onOpenMenu) {
+                            Label(L10n.tr("应用菜单"), systemImage: "menubar.rectangle")
+                        }
+                        .disabled(!duoToolbar.controlEnabled)
+                        .accessibilityIdentifier("stage-duo-toolbar-menu")
+                        .accessibilityLabel(L10n.tr("应用菜单"))
+                    }
+                    .axisBehavior(.verticalPreferred)
+                    .visibilityPriority(.high)
+
+                    if !duoToolbar.compactVerticalSpan && (duoToolbar.controlEnabled || duoToolbar.supportsSharedWorkspace) {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            duoWorkspaceMenu
+                        }
+                        .axisBehavior(.verticalPreferred)
+                    }
+
+                    ToolbarItem(placement: .topBarTrailing) {
+                        duoVoiceButton
+                    }
+                    .axisBehavior(.verticalPreferred)
+
+                    if !duoToolbar.compactVerticalSpan && !duoToolbar.canToggleHalfScreenDeck {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button(action: duoToolbar.onTogglePointerMode) {
+                                Label(
+                                    duoToolbar.pointerMode == .direct ? L10n.tr("直点触控") : L10n.tr("玻璃触控板"),
+                                    systemImage: duoToolbar.pointerMode == .direct
+                                        ? "hand.tap"
+                                        : "rectangle.and.hand.point.up.left"
+                                )
+                            }
+                            .disabled(!duoToolbar.controlEnabled)
+                            .accessibilityIdentifier("stage-duo-toolbar-pointer")
+                            .accessibilityLabel(
+                                duoToolbar.pointerMode == .direct ? L10n.tr("直点触控") : L10n.tr("玻璃触控板")
+                            )
+                        }
+                        .axisBehavior(.verticalPreferred)
+                    }
+
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(action: duoToolbar.onOpenMore) {
+                            Label(L10n.tr("更多操作"), systemImage: "ellipsis")
+                        }
+                        .accessibilityIdentifier("stage-duo-toolbar-more")
+                        .accessibilityLabel(L10n.tr("更多操作"))
+                    }
+                    .axisBehavior(.verticalPreferred)
+                    .visibilityPriority(.high)
+                }
+            }
+        #else
+        content()
+        #endif
+    }
+
+    private var duoAppLauncherButton: some View {
+        let appTitle = (duoToolbar.appName?.isEmpty == false)
+            ? duoToolbar.appName!
+            : L10n.tr("切换窗口与应用")
+        return Button(action: duoToolbar.onOpenLauncher) {
+            Label(appTitle, systemImage: "macwindow.on.rectangle")
+        }
+        .accessibilityIdentifier("stage-duo-toolbar-launcher")
+        .accessibilityLabel(appTitle)
+        .contextMenu {
+            Button(action: duoToolbar.onOpenLauncher) {
+                Label(L10n.tr("切换窗口与应用"), systemImage: "square.grid.2x2")
+            }
+            if duoToolbar.hasSplitWindow {
+                Button(action: duoToolbar.onExitSplit) {
+                    Label(L10n.tr("退出分屏"), systemImage: "rectangle.compress.vertical")
+                }
+            }
+        }
+        .accessibilityIdentifier("stage-duo-toolbar-launcher")
+        .accessibilityLabel(L10n.tr("应用与窗口"))
+    }
+
+    private var duoKeyboardButton: some View {
+        Button(action: duoToolbar.onToggleKeyboard) {
+            Label(
+                duoToolbar.keyboardActive ? L10n.tr("收起键盘") : L10n.tr("键盘"),
+                systemImage: duoToolbar.keyboardActive ? "keyboard.chevron.compact.down" : "keyboard"
+            )
+        }
+        .disabled(!duoToolbar.controlEnabled)
+        .contextMenu {
+            Button { duoToolbar.onQuickRadialAction(.undo) } label: {
+                Label(L10n.tr("撤销"), systemImage: "arrow.uturn.backward")
+            }
+            Button { duoToolbar.onQuickRadialAction(.copySync) } label: {
+                Label(L10n.tr("复制并同步"), systemImage: "doc.on.doc")
+            }
+            Button { duoToolbar.onQuickRadialAction(.paste) } label: {
+                Label(L10n.tr("粘贴"), systemImage: "doc.on.clipboard")
+            }
+            Button { duoToolbar.onQuickRadialAction(.pasteFromPhone) } label: {
+                Label(L10n.tr("粘贴手机剪贴板"), systemImage: "iphone.and.arrow.forward")
+            }
+            Divider()
+            Button { duoToolbar.onQuickRadialAction(.rightClick) } label: {
+                Label(L10n.tr("右键点击"), systemImage: "computermouse")
+            }
+            Button { duoToolbar.onQuickRadialAction(.middleClick) } label: {
+                Label(L10n.tr("中键点击"), systemImage: "computermouse.fill")
+            }
+        }
+        .accessibilityIdentifier("stage-duo-toolbar-keyboard")
+        .accessibilityLabel(L10n.tr("键盘"))
+    }
+
+    private var duoWorkspaceMenu: some View {
+        let menuItems = duoToolbar.fileInputMenuItems()
+        let symbol = duoToolbar.sharedWorkspaceOpen
+            ? "folder.fill"
+            : (duoToolbar.supportsSharedWorkspace ? "folder" : "paperclip")
+        return Menu {
+            if duoToolbar.supportsSharedWorkspace && !duoToolbar.controlEnabled {
+                Button(action: duoToolbar.onOpenSharedWorkspace) {
+                    Label(L10n.tr("共享工作区"), systemImage: "folder")
+                }
+            } else {
+                ForEach(menuItems) { item in
+                    if item.isDivider {
+                        Divider()
+                    } else {
+                        Button(role: item.destructive ? .destructive : nil) {
+                            item.action()
+                        } label: {
+                            if let sym = item.symbol, !sym.isEmpty {
+                                Label(item.title, systemImage: sym)
+                            } else {
+                                Text(item.title)
+                            }
+                        }
+                        .disabled(item.disabled)
+                    }
+                }
+            }
+        } label: {
+            Label(
+                duoToolbar.supportsSharedWorkspace ? L10n.tr("文件与工作区") : L10n.tr("输入图片或文件"),
+                systemImage: symbol
+            )
+        }
+        .disabled(!duoToolbar.supportsSharedWorkspace && (!duoToolbar.controlEnabled || duoToolbar.fileInputBusy))
+        .accessibilityIdentifier("stage-duo-toolbar-workspace")
+    }
+
+    private var duoVoiceButton: some View {
+        let symbol: String = {
+            if duoToolbar.voiceActive { return "stop.circle.fill" }
+            if duoToolbar.micEnabled { return "headphones" }
+            return "waveform"
+        }()
+        return Button(action: duoToolbar.onToggleVoice) {
+            Label(duoToolbar.voiceActive ? L10n.tr("完成语音") : L10n.tr("语音输入"), systemImage: symbol)
+        }
+        .disabled(!duoToolbar.controlEnabled)
+        .contextMenu {
+            Button(action: duoToolbar.onToggleVoice) {
+                Label(
+                    duoToolbar.voiceActive ? L10n.tr("完成语音输入") : L10n.tr("免提语音输入"),
+                    systemImage: "waveform"
+                )
+            }
+            Button(action: duoToolbar.onToggleVirtualMic) {
+                Label(
+                    duoToolbar.micEnabled ? L10n.tr("关闭电脑麦克风") : L10n.tr("开启电脑麦克风"),
+                    systemImage: "headphones"
+                )
+            }
+        }
+        .accessibilityIdentifier("stage-duo-toolbar-voice")
+        .accessibilityLabel(L10n.tr("语音输入"))
+    }
+}
+
+// MARK: - Tactile Porcelain Tabletop Mini-Laptop Control Deck (iPhone Duo Partially Open)
+
+private struct StageTabletopTrackpadSurface: UIViewRepresentable {
+    let isEnabled: Bool
+    let onMove: (CGSize) -> Void
+    let onClick: (String, Bool) -> Void
+    let onScroll: (Double, Double, StageScrollPhase) -> Void
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: StageTabletopTrackpadSurface
+        var lastOneFingerPt: CGPoint = .zero
+        var lastTwoFingerPt: CGPoint = .zero
+        var lastSingleTapTime: TimeInterval = 0
+
+        init(_ parent: StageTabletopTrackpadSurface) {
+            self.parent = parent
+        }
+
+        @objc func handleOneFingerPan(_ gr: UIPanGestureRecognizer) {
+            guard parent.isEnabled, let view = gr.view else { return }
+            let pt = gr.location(in: view)
+            switch gr.state {
+            case .began:
+                lastOneFingerPt = pt
+            case .changed:
+                let dx = pt.x - lastOneFingerPt.x
+                let dy = pt.y - lastOneFingerPt.y
+                lastOneFingerPt = pt
+                parent.onMove(CGSize(width: dx, height: dy))
+            default:
+                break
+            }
+        }
+
+        @objc func handleTwoFingerPan(_ gr: UIPanGestureRecognizer) {
+            guard parent.isEnabled, let view = gr.view else { return }
+            let pt = gr.location(in: view)
+            switch gr.state {
+            case .began:
+                lastTwoFingerPt = pt
+                parent.onScroll(0, 0, .began)
+            case .changed:
+                let dx = Double(pt.x - lastTwoFingerPt.x) * 1.35
+                let dy = Double(pt.y - lastTwoFingerPt.y) * 1.35
+                lastTwoFingerPt = pt
+                parent.onScroll(dx, dy, .changed)
+            case .ended:
+                parent.onScroll(0, 0, .ended)
+            case .cancelled, .failed:
+                parent.onScroll(0, 0, .cancelled)
+            default:
+                break
+            }
+        }
+
+        @objc func handleSingleTap(_ gr: UITapGestureRecognizer) {
+            guard parent.isEnabled, gr.state == .ended else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let isDouble = (now - lastSingleTapTime) < 0.28
+            lastSingleTapTime = isDouble ? 0 : now
+            OrbisHaptics.selectionChanged()
+            parent.onClick("left", isDouble)
+        }
+
+        @objc func handleTwoFingerTap(_ gr: UITapGestureRecognizer) {
+            guard parent.isEnabled, gr.state == .ended else { return }
+            OrbisHaptics.commit()
+            parent.onClick("right", false)
+        }
+
+        func gestureRecognizer(
+            _: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = true
+
+        let onePan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleOneFingerPan(_:))
+        )
+        onePan.minimumNumberOfTouches = 1
+        onePan.maximumNumberOfTouches = 1
+        onePan.delegate = context.coordinator
+        view.addGestureRecognizer(onePan)
+
+        let twoPan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTwoFingerPan(_:))
+        )
+        twoPan.minimumNumberOfTouches = 2
+        twoPan.maximumNumberOfTouches = 2
+        twoPan.delegate = context.coordinator
+        view.addGestureRecognizer(twoPan)
+
+        let oneTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleSingleTap(_:))
+        )
+        oneTap.numberOfTouchesRequired = 1
+        oneTap.numberOfTapsRequired = 1
+        view.addGestureRecognizer(oneTap)
+
+        let twoTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTwoFingerTap(_:))
+        )
+        twoTap.numberOfTouchesRequired = 2
+        twoTap.numberOfTapsRequired = 1
+        view.addGestureRecognizer(twoTap)
+
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+        uiView.isUserInteractionEnabled = isEnabled
+    }
+}
+
+private struct StageTabletopControlDeckView<
+    KeyboardButton: View,
+    VoiceButton: View,
+    VirtualMicButton: View
+>: View {
+    let palette: OrbisPalette
+    @ObservedObject var desktop: RemoteDesktopController
+    let platform: String
+    let isMacHost: Bool
+    @Binding var cDeckMode: StageCDeckMode
+    let viewportSize: CGSize
+    let canvasSize: CGSize
+    let menuSheetOpen: Bool
+    let moreSheetOpen: Bool
+    let keyboardActive: Bool
+    let supportsSharedWorkspace: Bool
+    let sharedWorkspaceOpen: Bool
+    let fileInputMenuItems: () -> [OrbisMenuItem]
+    let onOpenLauncher: () -> Void
+    let onOpenMenu: () -> Void
+    let onToggleSystemIme: () -> Void
+    @ViewBuilder let keyboardButton: () -> KeyboardButton
+    @ViewBuilder let voiceButton: () -> VoiceButton
+    @ViewBuilder let virtualMicButton: () -> VirtualMicButton
+    let onOpenSharedWorkspace: () -> Void
+    let onExpandFullscreen: () -> Void
+    let onOpenMore: () -> Void
+    let onShowToast: (String) -> Void
+
+    var body: some View {
+        let p = palette
+        let padShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let btnShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let effectiveCanvasSize = (canvasSize.width > 80 && canvasSize.height > 80)
+            ? canvasSize
+            : CGSize(width: max(320, viewportSize.width), height: max(180, viewportSize.height * 0.46))
+        let compactHeader = viewportSize.height < 520
+
+        VStack(spacing: compactHeader ? 5 : 7) {
+            // 1. Top Window Switcher + [ ⌨ 键盘 | 🖱 触控板 ] Mode Toggle + Action Strip
+            HStack(spacing: 5) {
+                Button(action: onOpenLauncher) {
+                    HStack(spacing: 6) {
+                        StageAppIconBadge(
+                            appId: desktop.currentStageAppId,
+                            bundleId: desktop.currentStageBundleId,
+                            appName: desktop.currentStageAppName,
+                            iconPngBase64: desktop.stageSwitchingTarget?.iconPngBase64
+                                ?? desktop.activeStageWindow?.iconPngBase64,
+                            size: 20,
+                            cornerRadius: 5.5
+                        )
+                        Text(desktop.currentStageDisplayTitle)
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(p.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(p.secondary)
+                    }
+                    .padding(.leading, 8)
+                    .padding(.trailing, 10)
+                    .frame(height: compactHeader ? 30 : 34)
+                    .frame(minWidth: 96, maxWidth: 200, alignment: .leading)
+                }
+                .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.42))
+                .accessibilityIdentifier("stage-tabletop-app-pill")
+
+                StageSlidingSegmentedControl(
+                    palette: p,
+                    options: [
+                        StageSlidingSegmentedOption(id: StageCDeckMode.keyboard, title: L10n.tr("键盘")),
+                        StageSlidingSegmentedOption(id: StageCDeckMode.trackpad, title: L10n.tr("触控板")),
+                    ],
+                    selection: cDeckMode,
+                    trackCorner: 12,
+                    slotCorner: 9,
+                    minHeight: compactHeader ? 24 : 27,
+                    onSelect: { next in cDeckMode = next }
+                )
+                .frame(width: 136)
+                .accessibilityIdentifier("stage-cdeck-mode-toggle")
+
+                Spacer(minLength: 2)
+
+                deckDiscButton(
+                    p: p,
+                    symbol: "menubar.rectangle",
+                    label: L10n.tr("应用菜单"),
+                    size: compactHeader ? 30 : 32,
+                    active: menuSheetOpen,
+                    disabled: !desktop.controlEnabled,
+                    action: onOpenMenu
+                )
+
+                if cDeckMode == .trackpad || viewportSize.width >= 600 {
+                    keyboardButton()
+                }
+
+                if desktop.controlEnabled || supportsSharedWorkspace {
+                    StageWorkspaceMenuDiscButton(
+                        palette: p,
+                        size: compactHeader ? 30 : 32,
+                        controlEnabled: desktop.controlEnabled,
+                        fileInputBusy: desktop.fileInputBusy,
+                        supportsSharedWorkspace: supportsSharedWorkspace,
+                        sharedWorkspaceOpen: sharedWorkspaceOpen,
+                        items: fileInputMenuItems,
+                        onOpenSharedWorkspace: onOpenSharedWorkspace
+                    )
+                }
+
+                voiceButton()
+                virtualMicButton()
+
+                deckDiscButton(
+                    p: p,
+                    symbol: "arrow.up.left.and.arrow.down.right",
+                    label: L10n.tr("铺满全屏"),
+                    size: compactHeader ? 30 : 32,
+                    active: false,
+                    action: onExpandFullscreen
+                )
+                .accessibilityIdentifier("stage-tabletop-expand")
+
+                deckDiscButton(
+                    p: p,
+                    symbol: "ellipsis",
+                    label: L10n.tr("更多操作"),
+                    size: compactHeader ? 30 : 32,
+                    active: moreSheetOpen,
+                    action: onOpenMore
+                )
+            }
+
+            if cDeckMode == .keyboard {
+                StagePorcelainKeyboardDeckView(
+                    palette: p,
+                    desktop: desktop,
+                    platform: platform,
+                    isMacHost: isMacHost,
+                    keyboardActive: keyboardActive,
+                    onToggleSystemIme: onToggleSystemIme,
+                    onShowToast: onShowToast
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityIdentifier("stage-cdeck-keyboard")
+            } else {
+                // 2. Center Multi-Touch Precision Glass Trackpad + Physical-Feel Click Buttons
+                ZStack(alignment: .bottom) {
+                    ZStack {
+                        StageTabletopTrackpadSurface(
+                            isEnabled: desktop.controlEnabled,
+                            onMove: { delta in
+                                desktop.sendTrackpadMove(
+                                    viewDelta: delta,
+                                    videoRectSize: effectiveCanvasSize
+                                )
+                            },
+                            onClick: { button, isDouble in
+                                desktop.sendTrackpadClick(button: button, doubleClick: isDouble)
+                            },
+                            onScroll: { dx, dy, phase in
+                                desktop.sendTrackpadScroll(deltaX: dx, deltaY: dy, scrollPhase: phase)
+                            }
+                        )
+
+                        VStack(spacing: 4) {
+                            Image(systemName: "hand.point.up.left")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(p.secondary.opacity(0.45))
+                            Text(L10n.tr("单指移动点按  双指滚动与右键"))
+                                .font(.orbisCaption(.medium))
+                                .foregroundStyle(p.secondary.opacity(0.58))
+                                .lineLimit(1)
+                        }
+                        .allowsHitTesting(false)
+                        .padding(.bottom, 28)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .stagePorcelainSurface(padShape, palette: p, inset: true, intensity: 0.56)
+
+                    HStack(spacing: 8) {
+                        deckClickBarButton(p: p, shape: btnShape, title: L10n.tr("左键")) {
+                            desktop.sendTrackpadClick(button: "left")
+                        }
+                        deckClickBarButton(p: p, shape: btnShape, title: L10n.tr("中键"), maxWidth: 88) {
+                            desktop.sendTrackpadClick(button: "middle")
+                        }
+                        deckClickBarButton(p: p, shape: btnShape, title: L10n.tr("右键")) {
+                            desktop.sendTrackpadClick(button: "right")
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityIdentifier("stage-tabletop-trackpad")
+
+                // 3. Bottom Tactile Porcelain Modifier & Shortcut Keycap Strip
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        deckKeycap(p: p, title: "Esc") { desktop.sendKeyPress("Escape") }
+                        deckKeycap(p: p, title: "Tab") { desktop.sendKeyPress("Tab") }
+                        deckModifierCap(p: p, .ctrl)
+                        deckModifierCap(p: p, .alt)
+                        deckModifierCap(p: p, .meta)
+                        deckModifierCap(p: p, .shift)
+                        deckKeycap(p: p, title: L10n.tr("撤销")) {
+                            desktop.sendKeyPress("z", explicitModifiers: [desktop.primaryShortcutModifier])
+                            onShowToast(L10n.tr("已发送撤销"))
+                        }
+                        deckKeycap(p: p, title: L10n.tr("复制")) {
+                            _ = desktop.copySelectionAndSyncClipboard()
+                        }
+                        deckKeycap(p: p, title: L10n.tr("粘贴")) {
+                            _ = desktop.writeHostClipboardFromSystemAndPaste()
+                        }
+                        deckKeycap(p: p, title: "←") { desktop.sendKeyPress("ArrowLeft") }
+                        deckKeycap(p: p, title: "↓") { desktop.sendKeyPress("ArrowDown") }
+                        deckKeycap(p: p, title: "↑") { desktop.sendKeyPress("ArrowUp") }
+                        deckKeycap(p: p, title: "→") { desktop.sendKeyPress("ArrowRight") }
+                    }
+                    .padding(.horizontal, 2)
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("stage-tabletop-deck")
+    }
+
+    private func deckDiscButton(
+        p: OrbisPalette,
+        symbol: String,
+        label: String,
+        size: CGFloat = 32,
+        active: Bool,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size <= 30 ? 12.5 : 13.5, weight: .semibold))
+                .foregroundStyle(disabled ? p.faint : (active ? p.accent : p.secondary))
+                .frame(width: size, height: size)
+        }
+        .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: active, intensity: 0.4))
+        .disabled(disabled)
+        .accessibilityLabel(label)
+    }
+
+    private func deckClickBarButton(
+        p: OrbisPalette,
+        shape: RoundedRectangle,
+        title: String,
+        maxWidth: CGFloat = .infinity,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            OrbisHaptics.selectionChanged()
+            action()
+        } label: {
+            Text(title)
+                .font(.orbisCaption(.semibold))
+                .foregroundStyle(p.text)
+                .frame(maxWidth: maxWidth)
+                .frame(height: 28)
+        }
+        .buttonStyle(StagePorcelainButtonStyle(shape: shape, palette: p, selected: false, intensity: 0.44))
+        .disabled(!desktop.controlEnabled)
+    }
+
+    private func deckKeycap(p: OrbisPalette, title: String, action: @escaping () -> Void) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return Button {
+            OrbisHaptics.selectionChanged()
+            action()
+        } label: {
+            Text(title)
+                .font(.orbisCaption(.semibold))
+                .foregroundStyle(p.text)
+                .padding(.horizontal, 10)
+                .frame(minWidth: 34, minHeight: 30)
+        }
+        .buttonStyle(StagePorcelainButtonStyle(shape: shape, palette: p, selected: false, intensity: 0.4))
+        .disabled(!desktop.controlEnabled)
+    }
+
+    private func deckModifierCap(p: OrbisPalette, _ modifier: RemoteDesktopModifier) -> some View {
+        let armed = desktop.stickyModifiers.isArmed(modifier)
+        let locked = desktop.stickyModifiers.isLocked(modifier)
+        let label = modifier.keycapLabel(platform: platform)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return ZStack(alignment: .bottom) {
+            Text(label)
+                .font(.orbisCaption(armed ? .semibold : .medium))
+                .foregroundStyle(armed ? p.accent : p.text)
+                .padding(.horizontal, 9)
+                .frame(minWidth: 36, minHeight: 30)
+                .stagePorcelainSurface(shape, palette: p, inset: armed, intensity: locked ? 0.65 : 0.42)
+            if locked {
+                Capsule()
+                    .fill(p.accent)
+                    .frame(width: 14, height: 2.5)
+                    .padding(.bottom, 2.5)
+            }
+        }
+        .contentShape(shape)
+        .onTapGesture {
+            guard desktop.controlEnabled else { return }
+            OrbisHaptics.selectionChanged()
+            desktop.toggleModifier(modifier)
+        }
+        .onLongPressGesture(minimumDuration: 0.32) {
+            guard desktop.controlEnabled else { return }
+            OrbisHaptics.commit()
+            desktop.toggleLockModifier(modifier)
+        }
+    }
+}
+
+// MARK: - 6-Row Tactile Porcelain ANSI MacBook/PC Keyboard C-Deck
+
+private struct StagePorcelainKeyboardDeckView: View {
+    let palette: OrbisPalette
+    @ObservedObject var desktop: RemoteDesktopController
+    let platform: String
+    let isMacHost: Bool
+    let keyboardActive: Bool
+    let onToggleSystemIme: () -> Void
+    let onShowToast: (String) -> Void
+
+    var body: some View {
+        let p = palette
+        let bedShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let fnSpecs = stageCDeckFunctionRowSpecs(isMacHost: isMacHost)
+        let ansiRows = stageCDeckAnsiRows(isMacHost: isMacHost)
+        let shiftActive = desktop.stickyModifiers.isArmed(.shift)
+
+        GeometryReader { kbGeo in
+            let padH: CGFloat = kbGeo.size.width >= 760 ? 8 : 6
+            let padV: CGFloat = kbGeo.size.height >= 260 ? 7 : 5
+            let innerW = max(200, kbGeo.size.width - padH * 2)
+            let innerH = max(140, kbGeo.size.height - padV * 2)
+            let rowGap: CGFloat = innerH < 210 ? 3.5 : 5.0
+            let keyGap: CGFloat = innerW < 640 ? 4.0 : 5.0
+            let rawUnitH = (innerH - rowGap * 5) / 5.76
+            let mainRowH = max(22, rawUnitH)
+            let fnRowH = max(20, mainRowH * 0.76)
+            let compactCaps = mainRowH < 34
+
+            VStack(spacing: rowGap) {
+                // Row 0: Function & Quick-Action Strip (Esc, Undo, Copy, Paste, F1..F12, Home/End/PgUp/PgDn)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: keyGap) {
+                        ForEach(fnSpecs) { spec in
+                            StagePorcelainKeyCapView(
+                                palette: p,
+                                spec: spec,
+                                width: max(38, (innerW / 14.5) * spec.weight * 0.96),
+                                height: fnRowH,
+                                compact: true,
+                                shiftActive: shiftActive,
+                                isArmed: false,
+                                isLocked: false,
+                                isEnabled: desktop.controlEnabled,
+                                onTrigger: { triggerKeySpec(spec) },
+                                onLongPressModifier: nil
+                            )
+                        }
+                    }
+                    .padding(.leading, 1)
+                    .padding(.trailing, 8)
+                }
+                .frame(height: fnRowH)
+                .mask(
+                    HStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(
+                            colors: [.black, .black.opacity(0.15)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: 8)
+                    }
+                )
+
+                // Rows 1..5: Full 14.5-unit Staggered ANSI Matrix with Inverted-T Arrows
+                ForEach(Array(ansiRows.enumerated()), id: \.offset) { _, row in
+                    let totalWeight = max(1, row.reduce(CGFloat(0)) { $0 + $1.weight })
+                    let usableRowW = max(120, innerW - CGFloat(max(0, row.count - 1)) * keyGap)
+                    HStack(spacing: keyGap) {
+                        ForEach(row) { spec in
+                            let modState = modifierState(for: spec)
+                            let imeSelected: Bool = {
+                                if case .toggleSystemIme = spec.action { return keyboardActive }
+                                return false
+                            }()
+                            StagePorcelainKeyCapView(
+                                palette: p,
+                                spec: spec,
+                                width: max(20, usableRowW * (spec.weight / totalWeight)),
+                                height: mainRowH,
+                                compact: compactCaps,
+                                shiftActive: shiftActive,
+                                isArmed: modState.armed || imeSelected,
+                                isLocked: modState.locked,
+                                isEnabled: desktop.controlEnabled,
+                                onTrigger: { triggerKeySpec(spec) },
+                                onLongPressModifier: modState.modifier.map { mod in
+                                    {
+                                        OrbisHaptics.commit()
+                                        desktop.toggleLockModifier(mod)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                    .frame(width: innerW, height: mainRowH)
+                }
+            }
+            .padding(.horizontal, padH)
+            .padding(.vertical, padV)
+            .frame(width: kbGeo.size.width, height: kbGeo.size.height)
+        }
+        .stagePorcelainSurface(bedShape, palette: p, inset: true, intensity: 0.50)
+    }
+
+    private func modifierState(for spec: StageCDeckKeySpec) -> (modifier: RemoteDesktopModifier?, armed: Bool, locked: Bool) {
+        if case .modifier(let mod) = spec.action {
+            return (
+                mod,
+                desktop.stickyModifiers.isArmed(mod),
+                desktop.stickyModifiers.isLocked(mod)
+            )
+        }
+        return (nil, false, false)
+    }
+
+    private func triggerKeySpec(_ spec: StageCDeckKeySpec) {
+        guard desktop.controlEnabled else { return }
+        switch spec.action {
+        case .sendKey(let key):
+            desktop.sendKeyPress(key)
+        case .modifier(let mod):
+            desktop.toggleModifier(mod)
+        case .toggleSystemIme:
+            onToggleSystemIme()
+        case .mouseClick(let button):
+            desktop.sendTrackpadClick(button: button)
+        case .shortcutUndo:
+            desktop.sendKeyPress("z", explicitModifiers: [desktop.primaryShortcutModifier])
+            onShowToast(L10n.tr("已发送撤销"))
+        case .shortcutCopy:
+            _ = desktop.copySelectionAndSyncClipboard()
+        case .shortcutPaste:
+            _ = desktop.writeHostClipboardFromSystemAndPaste()
+        }
+    }
+}
+
+private struct StagePorcelainKeyCapView: View {
+    let palette: OrbisPalette
+    let spec: StageCDeckKeySpec
+    let width: CGFloat
+    let height: CGFloat
+    let compact: Bool
+    let shiftActive: Bool
+    let isArmed: Bool
+    let isLocked: Bool
+    let isEnabled: Bool
+    let onTrigger: () -> Void
+    let onLongPressModifier: (() -> Void)?
+
+    @State private var isPressed = false
+    @State private var repeatTask: Task<Void, Never>? = nil
+    @State private var didLongPressLock = false
+
+    var body: some View {
+        let p = palette
+        let corner: CGFloat = compact ? 6.5 : 8.5
+        let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
+        let highlightText = isArmed || spec.isAccent
+
+        ZStack(alignment: .bottom) {
+            Group {
+                if let sec = spec.secondary {
+                    if compact {
+                        HStack(spacing: 2) {
+                            Text(shiftActive ? sec : spec.primary)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(p.text)
+                            Text(shiftActive ? spec.primary : sec)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(p.secondary.opacity(0.76))
+                        }
+                    } else {
+                        VStack(spacing: 0) {
+                            Text(sec)
+                                .font(.system(size: 10, weight: shiftActive ? .bold : .medium))
+                                .foregroundStyle(shiftActive ? p.accent : p.secondary.opacity(0.78))
+                                .lineLimit(1)
+                            Text(spec.primary)
+                                .font(.system(size: 13.5, weight: shiftActive ? .medium : .semibold))
+                                .foregroundStyle(shiftActive ? p.secondary : p.text)
+                                .lineLimit(1)
+                        }
+                    }
+                } else {
+                    let isSingleGlyph = spec.primary.count <= 2
+                    let fontSize: CGFloat = {
+                        if compact { return isSingleGlyph ? 12 : 10.5 }
+                        return isSingleGlyph ? 14.5 : 12
+                    }()
+                    Text(spec.primary)
+                        .font(.system(size: fontSize, weight: highlightText ? .semibold : .medium))
+                        .foregroundStyle(
+                            !isEnabled
+                                ? p.faint
+                                : (isArmed ? p.accent : (spec.isAccent ? p.text : p.text))
+                        )
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.72)
+                        .padding(.horizontal, 3)
+                }
+            }
+            .frame(width: width, height: height)
+            .stagePorcelainSurface(
+                shape,
+                palette: p,
+                inset: isPressed || isArmed,
+                intensity: isLocked ? 0.66 : (spec.isAccent ? 0.50 : 0.42)
+            )
+            .scaleEffect(isPressed ? 0.97 : 1.0)
+
+            if isLocked {
+                Capsule()
+                    .fill(p.accent)
+                    .frame(width: min(16, width * 0.42), height: 2.5)
+                    .padding(.bottom, 2.5)
+            }
+        }
+        .contentShape(shape)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    guard isEnabled else { return }
+                    let inside = value.location.x >= -10
+                        && value.location.x <= width + 10
+                        && value.location.y >= -10
+                        && value.location.y <= height + 10
+                    if !inside {
+                        if isPressed {
+                            cancelPress()
+                        }
+                        return
+                    }
+                    guard !isPressed else { return }
+                    isPressed = true
+                    didLongPressLock = false
+                    if spec.repeatable {
+                        OrbisHaptics.selectionChanged()
+                        onTrigger()
+                        repeatTask?.cancel()
+                        repeatTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(340))
+                            while !Task.isCancelled && isPressed {
+                                onTrigger()
+                                try? await Task.sleep(for: .milliseconds(65))
+                            }
+                        }
+                    } else if let lockFn = onLongPressModifier {
+                        repeatTask?.cancel()
+                        repeatTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(320))
+                            guard !Task.isCancelled && isPressed else { return }
+                            didLongPressLock = true
+                            lockFn()
+                        }
+                    } else {
+                        OrbisHaptics.selectionChanged()
+                        onTrigger()
+                    }
+                }
+                .onEnded { _ in
+                    defer { cancelPress() }
+                    guard isEnabled, isPressed else { return }
+                    if onLongPressModifier != nil && !didLongPressLock {
+                        OrbisHaptics.selectionChanged()
+                        onTrigger()
+                    }
+                }
+        )
+        .onDisappear {
+            cancelPress()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spec.primary)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAddTraits(isArmed ? .isSelected : [])
+    }
+
+    private func cancelPress() {
+        isPressed = false
+        didLongPressLock = false
+        repeatTask?.cancel()
+        repeatTask = nil
     }
 }
 #endif

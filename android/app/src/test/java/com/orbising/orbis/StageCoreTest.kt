@@ -1830,5 +1830,99 @@ class StageCoreTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun multiDeviceFoldableAndTabletStageLayoutAdaptsAcrossPhonesFoldablesAndTablets() {
+        // 1. Standard phone portrait (393x852) & short landscape (852x393)
+        val phonePort = resolveStageAndroidAdaptiveLayout(393f, 852f)
+        assertEquals(StageAndroidChromeMode.BottomBar, phonePort.chromeMode)
+        assertEquals(StageAndroidFoldPosture.Flat, phonePort.foldPosture)
+        assertFalse(phonePort.isLargeFormat)
+        assertNull(phonePort.bottomBarMaxWidthDp)
+        assertFalse(phonePort.showBottomBarPointerToggle)
+        assertEquals(4, computeStageLauncherGridColumns(393f))
+
+        val phoneLand = resolveStageAndroidAdaptiveLayout(852f, 393f)
+        assertEquals(StageAndroidChromeMode.VerticalRail, phoneLand.chromeMode)
+        assertTrue(phoneLand.railCompact)
+
+        // 2. Foldable Half-Open Tabletop / Laptop Posture (hinge 105°, rotated 90°, 841x701)
+        val foldTabletop = resolveStageAndroidAdaptiveLayout(
+            containerWidthDp = 841f,
+            containerHeightDp = 701f,
+            hingeAngleDeg = 105f,
+            displayRotation = android.view.Surface.ROTATION_90,
+            isInMultiWindow = false,
+            tabletopDeckCollapsed = false,
+        )
+        assertEquals(StageAndroidFoldPosture.TabletopHorizontal, foldTabletop.foldPosture)
+        assertEquals(StageAndroidChromeMode.TabletopDeck, foldTabletop.chromeMode)
+
+        val foldTabletopCollapsed = resolveStageAndroidAdaptiveLayout(
+            containerWidthDp = 841f,
+            containerHeightDp = 701f,
+            hingeAngleDeg = 105f,
+            displayRotation = android.view.Surface.ROTATION_90,
+            isInMultiWindow = false,
+            tabletopDeckCollapsed = true,
+        )
+        assertEquals(StageAndroidChromeMode.VerticalRail, foldTabletopCollapsed.chromeMode)
+
+        // 3. Foldable Half-Open Book Posture (hinge 105°, rotation 0°, 701x841)
+        val foldBook = resolveStageAndroidAdaptiveLayout(
+            containerWidthDp = 701f,
+            containerHeightDp = 841f,
+            hingeAngleDeg = 105f,
+            displayRotation = android.view.Surface.ROTATION_0,
+            isInMultiWindow = false,
+        )
+        assertEquals(StageAndroidFoldPosture.BookVertical, foldBook.foldPosture)
+
+        // 4. Tablet Portrait (800x1280) & Tablet Landscape (1280x800)
+        val tabletPort = resolveStageAndroidAdaptiveLayout(800f, 1280f)
+        assertTrue(tabletPort.isLargeFormat)
+        assertEquals(StageAndroidChromeMode.BottomBar, tabletPort.chromeMode)
+        assertEquals(560f, tabletPort.bottomBarMaxWidthDp!!, 0.01f)
+        assertTrue(tabletPort.showBottomBarPointerToggle)
+        assertEquals(6, computeStageLauncherGridColumns(720f))
+
+        val tabletLand = resolveStageAndroidAdaptiveLayout(1280f, 800f)
+        assertTrue(tabletLand.isLargeFormat)
+        assertTrue(tabletLand.canToggleHalfScreenDeck)
+        assertEquals(StageAndroidChromeMode.VerticalRail, tabletLand.chromeMode)
+        assertFalse(tabletLand.railCompact)
+
+        // Manual 1-tap Half-Screen Laptop C-Deck on flat Tablet Landscape (1280x800)
+        val tabletLandHalfDeck = resolveStageAndroidAdaptiveLayout(
+            containerWidthDp = 1280f,
+            containerHeightDp = 800f,
+            manualHalfScreenDeck = true,
+        )
+        assertEquals(StageAndroidChromeMode.TabletopDeck, tabletLandHalfDeck.chromeMode)
+
+        // 5. 6-Row Porcelain ANSI C-Deck matrix balances all 5 main rows to 14.5 units & aligns Inverted-T ↑ over ↓
+        for (isMac in listOf(true, false)) {
+            val fnRow = stageAndroidCDeckFunctionRowSpecs(isMac)
+            assertTrue(fnRow.any { it.primary == "Esc" })
+            assertTrue(fnRow.any { it.primary == "F12" })
+            val rows = stageAndroidCDeckAnsiRows(isMac)
+            assertEquals(5, rows.size)
+            for (row in rows) {
+                val sum = row.sumOf { it.weight.toDouble() }.toFloat()
+                assertEquals(14.5f, sum, 0.001f)
+            }
+            val r4 = rows[3]
+            val upIdx = r4.indexOfFirst { it.id == "r4_up" }
+            assertTrue(upIdx >= 0)
+            val upStart = r4.take(upIdx).sumOf { it.weight.toDouble() }.toFloat()
+            assertEquals(12.5f, upStart, 0.001f)
+
+            val r5 = rows[4]
+            val downIdx = r5.indexOfFirst { it.id == "r5_down" }
+            assertTrue(downIdx >= 0)
+            val downStart = r5.take(downIdx).sumOf { it.weight.toDouble() }.toFloat()
+            assertEquals(12.5f, downStart, 0.001f)
+        }
+    }
 }
 
