@@ -90,6 +90,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
@@ -1039,6 +1040,9 @@ internal fun RemoteDesktopScreen(
     var fileInputSheetOpen by remember { mutableStateOf(false) }
     var barcodeScannerSheetOpen by remember { mutableStateOf(false) }
     var signaturePadSheetOpen by remember { mutableStateOf(false) }
+    var screenQrMultiSelect by remember { mutableStateOf<ScreenQrMultiSelectState?>(null) }
+    var screenQrResult by remember { mutableStateOf<ScreenQrResultSheetState?>(null) }
+    var screenQrScanning by remember { mutableStateOf(false) }
     var pendingCameraPeripheralAction by remember { mutableStateOf<String?>(null) }
     var stageSharedWorkspaceOpen by rememberSaveable { mutableStateOf(false) }
     var stageSharedWorkspaceFullScreen by rememberSaveable { mutableStateOf(false) }
@@ -1700,6 +1704,52 @@ internal fun RemoteDesktopScreen(
         }
     }
 
+    val triggerScreenQrScan: () -> Unit = {
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (!screenQrScanning) {
+            val captured = controller?.captureVisibleViewportBitmap()
+            if (captured == null) {
+                val msg = L10n.tr("当前尚无远程画面")
+                transientModeToast = msg
+                onFeedback?.invoke(msg)
+            } else {
+                screenQrScanning = true
+                ioScope.launch {
+                    val outcome = try {
+                        ScreenQrRecognizer.scan(captured)
+                    } finally {
+                        screenQrScanning = false
+                    }
+                    when (outcome) {
+                        is ScreenQrScanOutcome.Single -> {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            screenQrResult = ScreenQrResultSheetState(
+                                selectedItem = outcome.item,
+                                fallbackPaddedBitmap = null,
+                                viewportBitmap = captured,
+                                allItems = listOf(outcome.item),
+                            )
+                        }
+                        is ScreenQrScanOutcome.Multiple -> {
+                            screenQrMultiSelect = ScreenQrMultiSelectState(
+                                viewportBitmap = outcome.viewportBitmap,
+                                items = outcome.items,
+                            )
+                        }
+                        is ScreenQrScanOutcome.Fallback -> {
+                            screenQrResult = ScreenQrResultSheetState(
+                                selectedItem = null,
+                                fallbackPaddedBitmap = outcome.paddedBitmap,
+                                viewportBitmap = outcome.viewportBitmap,
+                                allItems = emptyList(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     val openBarcodeScanner: () -> Unit = {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         if (!ui.controlEnabled) {
@@ -2259,6 +2309,46 @@ internal fun RemoteDesktopScreen(
         )
     }
 
+    screenQrMultiSelect?.let { multiState ->
+        ScreenQrMultiSelectDialog(
+            state = multiState,
+            onSelect = { picked ->
+                screenQrMultiSelect = null
+                screenQrResult = ScreenQrResultSheetState(
+                    selectedItem = picked,
+                    fallbackPaddedBitmap = null,
+                    viewportBitmap = multiState.viewportBitmap,
+                    allItems = multiState.items,
+                )
+            },
+            onDismiss = { screenQrMultiSelect = null },
+        )
+    }
+
+    screenQrResult?.let { resState ->
+        ScreenQrResultBottomSheet(
+            state = resState,
+            onReselect = if (resState.allItems.size > 1) {
+                {
+                    val vp = resState.viewportBitmap
+                    val all = resState.allItems
+                    screenQrResult = null
+                    screenQrMultiSelect = ScreenQrMultiSelectState(
+                        viewportBitmap = vp,
+                        items = all,
+                    )
+                }
+            } else {
+                null
+            },
+            onFeedback = { msg ->
+                transientModeToast = msg
+                onFeedback?.invoke(msg)
+            },
+            onDismiss = { screenQrResult = null },
+        )
+    }
+
     if (isStageActive) {
         StageWorkspace(
             state = state,
@@ -2303,6 +2393,7 @@ internal fun RemoteDesktopScreen(
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 signaturePadSheetOpen = true
             },
+            onScanScreenQr = triggerScreenQrScan,
             onFeedback = onFeedback,
         )
     } else if (isImmersive) {
@@ -3673,6 +3764,49 @@ internal fun RemoteDesktopScreen(
             onDismiss = { clipboardSheetOpen = false },
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val canScanScreenQr = ui.sessionId != null && !screenQrScanning
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("remote-desktop-clipboard-scan-screen-qr"),
+                    shape = RoundedCornerShape(14.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.4f,
+                    enabled = canScanScreenQr,
+                    onClick = {
+                        clipboardSheetOpen = false
+                        triggerScreenQrScan()
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = if (canScanScreenQr) 0.12f else 0.05f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.QrCode2,
+                                contentDescription = null,
+                                tint = if (canScanScreenQr) MaterialTheme.colorScheme.primary else palette.faint,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        Text(
+                            L10n.tr("识别屏幕码"),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (canScanScreenQr) MaterialTheme.colorScheme.onSurface else palette.faint,
+                        )
+                    }
+                }
+
                 val canRead = !ui.clipboardBusy && ui.sessionId != null
                 NeumorphSurface(
                     modifier = Modifier
@@ -3927,6 +4061,49 @@ internal fun RemoteDesktopScreen(
                                 )
                             }
                         }
+                    }
+                }
+
+                val canScanFileSheetQr = ui.sessionId != null && !screenQrScanning
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("remote-desktop-scan-screen-qr"),
+                    shape = RoundedCornerShape(14.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.4f,
+                    enabled = canScanFileSheetQr,
+                    onClick = {
+                        fileInputSheetOpen = false
+                        triggerScreenQrScan()
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = if (canScanFileSheetQr) 0.12f else 0.05f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.QrCode2,
+                                contentDescription = null,
+                                tint = if (canScanFileSheetQr) MaterialTheme.colorScheme.primary else palette.faint,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        Text(
+                            L10n.tr("识别屏幕码"),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (canScanFileSheetQr) MaterialTheme.colorScheme.onSurface else palette.faint,
+                        )
                     }
                 }
 
@@ -4634,6 +4811,7 @@ internal fun RemoteDesktopViewport(
     var cameraFlingJob by remember { mutableStateOf<Job?>(null) }
     var lastFramedStageWindowId by remember { mutableStateOf<String?>(null) }
     var wasBaseHorizontallyPannable by remember { mutableStateOf(false) }
+    var activeTextureView by remember { mutableStateOf<TextureView?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -4674,6 +4852,42 @@ internal fun RemoteDesktopViewport(
             stageState = stageState,
             viewportDensity = density.density,
         )
+    }
+
+    val qrCaptureTextureView by rememberUpdatedState(activeTextureView)
+    val qrCaptureJpegBitmap by rememberUpdatedState(jpegBitmap)
+    val qrCaptureActiveCodec by rememberUpdatedState(ui.activeCodec)
+    val qrCaptureVideoW by rememberUpdatedState(ui.videoWidth)
+    val qrCaptureVideoH by rememberUpdatedState(ui.videoHeight)
+    val qrCaptureViewportSize by rememberUpdatedState(viewportSize)
+    val qrCaptureFitRect by rememberUpdatedState(fitRect)
+    val qrCaptureZoomScale by rememberUpdatedState(zoomScale)
+    val qrCapturePanX by rememberUpdatedState(panX)
+    val qrCapturePanY by rememberUpdatedState(panY)
+    val qrCaptureExtraPanY by rememberUpdatedState(extraPanY)
+
+    DisposableEffect(controller) {
+        val ctrl = controller
+        val token = UUID.randomUUID()
+        ctrl?.registerViewportBitmapCapturer(token) {
+            captureRemoteDesktopVisibleBitmap(
+                textureView = qrCaptureTextureView,
+                jpegBitmap = qrCaptureJpegBitmap,
+                activeCodec = qrCaptureActiveCodec,
+                streamWidth = qrCaptureVideoW,
+                streamHeight = qrCaptureVideoH,
+                viewportWidth = qrCaptureViewportSize.width.toFloat(),
+                viewportHeight = qrCaptureViewportSize.height.toFloat(),
+                fitRect = qrCaptureFitRect,
+                zoomScale = qrCaptureZoomScale,
+                panX = qrCapturePanX,
+                panY = qrCapturePanY,
+                extraPanY = qrCaptureExtraPanY,
+            )
+        }
+        onDispose {
+            ctrl?.unregisterViewportBitmapCapturer(token)
+        }
     }
 
     LaunchedEffect(exitWideOverviewToken) {
@@ -6239,6 +6453,7 @@ internal fun RemoteDesktopViewport(
                             factory = { ctx ->
                                 val slot = RemoteDesktopTextureSurfaceSlot()
                                 TextureView(ctx).apply {
+                                    activeTextureView = this
                                     tag = slot
                                     isOpaque = false
                                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -6279,6 +6494,9 @@ internal fun RemoteDesktopViewport(
                                 }
                             },
                             update = { tv ->
+                                if (activeTextureView !== tv) {
+                                    activeTextureView = tv
+                                }
                                 val slot = tv.tag as? RemoteDesktopTextureSurfaceSlot ?: return@AndroidView
                                 val st = tv.surfaceTexture
                                 if (tv.isAvailable && st != null) {
@@ -6312,6 +6530,9 @@ internal fun RemoteDesktopViewport(
                                 }
                             },
                             onRelease = { tv ->
+                                if (activeTextureView === tv) {
+                                    activeTextureView = null
+                                }
                                 val slot = tv.tag as? RemoteDesktopTextureSurfaceSlot
                                 val leaving = slot?.surface
                                 if (slot != null) {

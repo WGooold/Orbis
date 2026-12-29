@@ -6646,6 +6646,29 @@ internal class RemoteDesktopController(
     private val mutableJpegFrame = MutableStateFlow<ImageBitmap?>(null)
     val jpegFrame: StateFlow<ImageBitmap?> = mutableJpegFrame.asStateFlow()
 
+    private val viewportCapturersLock = Any()
+    private val viewportBitmapCapturers = LinkedHashMap<UUID, () -> android.graphics.Bitmap?>()
+
+    fun registerViewportBitmapCapturer(token: UUID, capturer: () -> android.graphics.Bitmap?) {
+        synchronized(viewportCapturersLock) {
+            viewportBitmapCapturers.remove(token)
+            viewportBitmapCapturers[token] = capturer
+        }
+    }
+
+    fun unregisterViewportBitmapCapturer(token: UUID) {
+        synchronized(viewportCapturersLock) {
+            viewportBitmapCapturers.remove(token)
+        }
+    }
+
+    fun captureVisibleViewportBitmap(): android.graphics.Bitmap? {
+        val active = synchronized(viewportCapturersLock) {
+            viewportBitmapCapturers.entries.lastOrNull()?.value
+        } ?: return null
+        return active()
+    }
+
     private val pendingClipboardReads = java.util.concurrent.ConcurrentHashMap<String, (Result<String>) -> Unit>()
     private val pendingClipboardWrites = java.util.concurrent.ConcurrentHashMap<String, (Result<Unit>) -> Unit>()
     private var copySyncReadJob: Job? = null

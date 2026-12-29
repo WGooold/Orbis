@@ -209,6 +209,7 @@ struct StageWorkspaceView: View {
     var onOpenSharedWorkspace: (() -> Void)? = nil
     var onOpenBarcodeScanner: (() -> Void)? = nil
     var onOpenSignaturePad: (() -> Void)? = nil
+    var onScanScreenQr: (() -> Void)? = nil
     let voiceActive: Bool
     let voiceLiveText: String
     let voiceHoldCancelArmed: Bool
@@ -1177,6 +1178,14 @@ struct StageWorkspaceView: View {
                     }
                 },
                 onOpenSignaturePad: onOpenSignaturePad.map { fn in
+                    {
+                        moreSheetOpen = false
+                        manualKeyboardOpen = false
+                        keyboardFocused = false
+                        fn()
+                    }
+                },
+                onScanScreenQr: onScanScreenQr.map { fn in
                     {
                         moreSheetOpen = false
                         manualKeyboardOpen = false
@@ -2551,6 +2560,7 @@ private struct StageMoreSheet: View {
     var onOpenSharedWorkspace: (() -> Void)? = nil
     var onOpenBarcodeScanner: (() -> Void)? = nil
     var onOpenSignaturePad: (() -> Void)? = nil
+    var onScanScreenQr: (() -> Void)? = nil
     let onSwitchToChat: () -> Void
     let onDismiss: () -> Void
     let onDisconnect: () -> Void
@@ -2934,6 +2944,37 @@ private struct StageMoreSheet: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("stage-more-workspace")
+
+                            Rectangle()
+                                .fill(p.outline.opacity(0.55))
+                                .frame(height: 0.55)
+                                .padding(.horizontal, 14)
+                        }
+
+                        if let onScanScreenQr {
+                            Button {
+                                OrbisHaptics.selectionChanged()
+                                onScanScreenQr()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "qrcode")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(p.accent)
+                                        .frame(width: 22)
+                                    Text(L10n.tr("识别屏幕码"))
+                                        .font(.orbisLabel(.medium))
+                                        .foregroundStyle(p.text)
+                                    Spacer(minLength: 8)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(p.faint)
+                                }
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 42)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("stage-more-screen-qr")
 
                             Rectangle()
                                 .fill(p.outline.opacity(0.55))
@@ -5205,26 +5246,20 @@ private struct StageFoldableInnerToolbarContent27<Content: View>: View {
             ? "folder.fill"
             : (duoToolbar.supportsSharedWorkspace ? "folder" : "paperclip")
         return Menu {
-            if duoToolbar.supportsSharedWorkspace && !duoToolbar.controlEnabled {
-                Button(action: duoToolbar.onOpenSharedWorkspace) {
-                    Label(L10n.tr("共享工作区"), systemImage: "folder")
-                }
-            } else {
-                ForEach(menuItems) { item in
-                    if item.isDivider {
-                        Divider()
-                    } else {
-                        Button(role: item.destructive ? .destructive : nil) {
-                            item.action()
-                        } label: {
-                            if let sym = item.symbol, !sym.isEmpty {
-                                Label(item.title, systemImage: sym)
-                            } else {
-                                Text(item.title)
-                            }
+            ForEach(menuItems) { item in
+                if item.isDivider {
+                    Divider()
+                } else {
+                    Button(role: item.destructive ? .destructive : nil) {
+                        item.action()
+                    } label: {
+                        if let sym = item.symbol, !sym.isEmpty {
+                            Label(item.title, systemImage: sym)
+                        } else {
+                            Text(item.title)
                         }
-                        .disabled(item.disabled)
                     }
+                    .disabled(item.disabled)
                 }
             }
         } label: {

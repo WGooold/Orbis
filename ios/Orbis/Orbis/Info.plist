@@ -104,6 +104,8 @@
 	<string>用于将语音转换为文字。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>用于扫描电脑上的 Orbis 配对二维码。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>用于将识别出的屏幕二维码保存到系统相册。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于通过加密直连访问局域网内已配对的 Orbis Host。</string>
 	<key>UIApplicationSceneManifest</key>

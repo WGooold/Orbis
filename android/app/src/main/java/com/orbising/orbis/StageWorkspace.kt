@@ -89,6 +89,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AttachFile
@@ -105,6 +106,7 @@ import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Videocam
@@ -712,6 +714,7 @@ internal fun StageWorkspace(
     onSwitchCameraFacing: () -> Unit = {},
     onOpenBarcodeScanner: () -> Unit = {},
     onOpenSignaturePad: () -> Unit = {},
+    onScanScreenQr: () -> Unit = {},
     onFeedback: ((String) -> Unit)?,
 ) {
     val dark = LocalOrbisDarkTheme.current
@@ -754,6 +757,7 @@ internal fun StageWorkspace(
                 onSwitchCameraFacing = onSwitchCameraFacing,
                 onOpenBarcodeScanner = onOpenBarcodeScanner,
                 onOpenSignaturePad = onOpenSignaturePad,
+                onScanScreenQr = onScanScreenQr,
                 onFeedback = onFeedback,
             )
         }
@@ -791,6 +795,7 @@ private fun StageWorkspaceContent(
     onSwitchCameraFacing: () -> Unit,
     onOpenBarcodeScanner: () -> Unit,
     onOpenSignaturePad: () -> Unit,
+    onScanScreenQr: () -> Unit,
     onFeedback: ((String) -> Unit)?,
 ) {
     val palette = LocalOrbisPalette.current
@@ -2440,6 +2445,10 @@ private fun StageWorkspaceContent(
                     moreSheetOpen = false
                     onOpenSignaturePad()
                 },
+                onScanScreenQr = {
+                    moreSheetOpen = false
+                    onScanScreenQr()
+                },
                 onToggleClipboardSync = { enabled ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     controller?.setClipboardSyncEnabled(enabled)
@@ -4019,6 +4028,7 @@ private fun StageMoreSheet(
     onOpenSharedWorkspace: (() -> Unit)? = null,
     onOpenBarcodeScanner: () -> Unit = {},
     onOpenSignaturePad: () -> Unit = {},
+    onScanScreenQr: () -> Unit = {},
     onToggleClipboardSync: (Boolean) -> Unit = {},
     onSwitchToChat: (() -> Unit)? = null,
     onDisconnect: () -> Unit,
@@ -4689,6 +4699,45 @@ private fun StageMoreSheet(
                                 .background(palette.hairline.copy(alpha = 0.55f)),
                         )
                     }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 42.dp)
+                            .clickable(role = Role.Button, onClick = onScanScreenQr)
+                            .padding(horizontal = 14.dp, vertical = 9.dp)
+                            .testTag("stage-more-screen-qr"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCode2,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = L10n.tr("识别屏幕码"),
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                            color = palette.ink,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = palette.muted,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp)
+                            .height(0.55.dp)
+                            .background(palette.hairline.copy(alpha = 0.55f)),
+                    )
 
                     if (ui.controlEnabled) {
                         Row(

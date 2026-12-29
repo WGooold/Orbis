@@ -6827,6 +6827,9 @@ final class RemoteDesktopController: ObservableObject {
     private(set) var decodedAudioPacketCount: Int = 0
     var onFrameRendered: ((RemoteDesktopVideoDecoder.DecodedDesktopFrame) -> Void)?
     private var frameRenderObservers: [UUID: (RemoteDesktopVideoDecoder.DecodedDesktopFrame) -> Void] = [:]
+    private var viewportRectProviders: [UUID: () -> ScreenQrNormalizedRect] = [:]
+    private var latestViewportProviderOrder: [UUID] = []
+    private let screenQrCiContext = CIContext(options: [.useSoftwareRenderer: false])
     var onAudioPacketReceived: ((RemoteDesktopAudioPacket) -> Void)?
 
     @discardableResult
@@ -6840,10 +6843,48 @@ final class RemoteDesktopController: ObservableObject {
 
     func removeFrameRenderObserver(_ token: UUID) {
         frameRenderObservers.removeValue(forKey: token)
+        viewportRectProviders.removeValue(forKey: token)
+        latestViewportProviderOrder.removeAll { $0 == token }
     }
 
     func hasFrameRenderObserver(_ token: UUID) -> Bool {
         frameRenderObservers[token] != nil
+    }
+
+    func setViewportRectProvider(_ token: UUID, provider: @escaping () -> ScreenQrNormalizedRect) {
+        viewportRectProviders[token] = provider
+        latestViewportProviderOrder.removeAll { $0 == token }
+        latestViewportProviderOrder.append(token)
+    }
+
+    func captureFullFrameCGImage() -> CGImage? {
+        if let cgImage = latestFrameImage {
+            return cgImage
+        }
+        if let sampleBuffer = latestDisplaySampleBuffer,
+           let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            let width = CVPixelBufferGetWidth(pixelBuffer)
+            let height = CVPixelBufferGetHeight(pixelBuffer)
+            guard width >= 8, height >= 8 else {
+                return nil
+            }
+            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+            return screenQrCiContext.createCGImage(
+                ciImage,
+                from: CGRect(x: 0, y: 0, width: width, height: height)
+            )
+        }
+        return latestDecodedFrame?.cgImage
+    }
+
+    func captureVisibleViewportCGImage() -> CGImage? {
+        guard let fullImage = captureFullFrameCGImage() else {
+            return nil
+        }
+        let activeRect = latestViewportProviderOrder.last
+            .flatMap { viewportRectProviders[$0]?() }
+            ?? .full
+        return ScreenQrRecognizer.cropNormalized(fullImage, rect: activeRect)
     }
 
     var isReady: (() -> Bool)?

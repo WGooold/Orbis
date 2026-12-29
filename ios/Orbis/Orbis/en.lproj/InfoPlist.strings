@@ -1,4 +1,5 @@
 "NSCameraUsageDescription" = "Scan the Orbis pairing QR code on your computer.";
+"NSPhotoLibraryAddUsageDescription" = "Save recognized on-screen QR codes to your photo library.";
 "NSLocalNetworkUsageDescription" = "Connect securely to your paired Orbis Host on the local network.";
 
 NSMicrophoneUsageDescription = "Used for voice input.";

@@ -185,6 +185,9 @@ private struct RemoteDesktopSessionContent: View {
     @State private var cameraPickerOpen = false
     @State private var barcodeScannerOpen = false
     @State private var signaturePadOpen = false
+    @State private var screenQrMultiSelect: ScreenQrMultiSelectPresentation? = nil
+    @State private var screenQrResult: ScreenQrResultSheetPresentation? = nil
+    @State private var screenQrScanning = false
     @State private var pickedPhotoItems: [PhotosPickerItem] = []
     @State private var fileImporterOpen = false
     @State private var pendingFilePasteMode = "auto"
@@ -365,6 +368,9 @@ private struct RemoteDesktopSessionContent: View {
                     onOpenSignaturePad: {
                         signaturePadOpen = true
                     },
+                    onScanScreenQr: {
+                        triggerScreenQrScan()
+                    },
                     voiceActive: voiceController.isActive,
                     voiceLiveText: voiceController.liveDisplayText,
                     voiceHoldCancelArmed: voiceController.isActive && voiceController.holdIntent == .cancel,
@@ -379,6 +385,40 @@ private struct RemoteDesktopSessionContent: View {
                 )
             } else {
                 legacyDesktopBody(palette: palette, darkHud: darkHud, activePanel: activePanel)
+            }
+
+            if stageActive, let toast = transientModeToast, !toast.isEmpty {
+                VStack {
+                    Text(toast)
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .stageFrostedCapsule(palette: palette, shadowScale: 0.65)
+                        .padding(.top, 12)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .zIndex(85)
+            }
+
+            if let multiSelect = screenQrMultiSelect {
+                ScreenQrMultiSelectOverlay(
+                    presentation: multiSelect,
+                    onSelect: { picked in
+                        screenQrMultiSelect = nil
+                        screenQrResult = ScreenQrResultSheetPresentation(
+                            selectedItem: picked,
+                            fallbackPaddedImage: nil,
+                            viewportImage: multiSelect.viewportImage,
+                            allItems: multiSelect.items
+                        )
+                    },
+                    onDismiss: {
+                        screenQrMultiSelect = nil
+                    }
+                )
             }
         }
         .onAppear {
@@ -513,6 +553,27 @@ private struct RemoteDesktopSessionContent: View {
                     handleCapturedSignaturePng(pngData)
                 },
                 onDismiss: { signaturePadOpen = false }
+            )
+            .presentationDetents([.medium, .large])
+        }
+        .sheet(item: $screenQrResult) { presentation in
+            ScreenQrResultSheet(
+                presentation: presentation,
+                onReselect: presentation.allItems.count > 1 ? {
+                    let viewportImg = presentation.viewportImage
+                    let items = presentation.allItems
+                    screenQrResult = nil
+                    screenQrMultiSelect = ScreenQrMultiSelectPresentation(
+                        viewportImage: viewportImg,
+                        items: items
+                    )
+                } : nil,
+                onFeedback: { msg in
+                    showTransientToast(msg)
+                },
+                onDismiss: {
+                    screenQrResult = nil
+                }
             )
             .presentationDetents([.medium, .large])
         }
@@ -2167,6 +2228,19 @@ private struct RemoteDesktopSessionContent: View {
             )
             items.append(OrbisMenuItem(title: "", isDivider: true))
         }
+        items.append(
+            OrbisMenuItem(
+                title: L10n.tr("识别屏幕码"),
+                symbol: "qrcode",
+                disabled: previewMode || screenQrScanning,
+                identifier: "rd-scan-screen-qr"
+            ) {
+                OrbisHaptics.selectionChanged()
+                afterSelect?()
+                triggerScreenQrScan()
+            }
+        )
+        items.append(OrbisMenuItem(title: "", isDivider: true))
         if UIImagePickerController.isSourceTypeAvailable(.camera) {
             items.append(
                 OrbisMenuItem(
@@ -2234,6 +2308,45 @@ private struct RemoteDesktopSessionContent: View {
             }
         )
         return items
+    }
+
+    private func triggerScreenQrScan() {
+        guard !screenQrScanning else { return }
+        guard let viewportImage = desktop.captureVisibleViewportCGImage() else {
+            showTransientToast(L10n.tr("当前尚无远程画面"))
+            return
+        }
+        screenQrScanning = true
+        Task.detached(priority: .userInitiated) {
+            let outcome = ScreenQrRecognizer.scan(viewportImage: viewportImage)
+            await MainActor.run {
+                screenQrScanning = false
+                switch outcome {
+                case .single(let item):
+                    OrbisHaptics.commit()
+                    screenQrResult = ScreenQrResultSheetPresentation(
+                        selectedItem: item,
+                        fallbackPaddedImage: nil,
+                        viewportImage: viewportImage,
+                        allItems: [item]
+                    )
+                case .multiple(let vpImg, let items):
+                    OrbisHaptics.selectionChanged()
+                    screenQrMultiSelect = ScreenQrMultiSelectPresentation(
+                        viewportImage: vpImg,
+                        items: items
+                    )
+                case .fallback(let vpImg, let padded):
+                    OrbisHaptics.selectionChanged()
+                    screenQrResult = ScreenQrResultSheetPresentation(
+                        selectedItem: nil,
+                        fallbackPaddedImage: padded,
+                        viewportImage: vpImg,
+                        allItems: []
+                    )
+                }
+            }
+        }
     }
 
     private func handleCapturedCameraImage(_ image: UIImage) {
@@ -5386,6 +5499,18 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         frameObserverToken = controller.addFrameRenderObserver { [weak self] decoded in
             guard let self else { return }
             self.renderDecodedFrame(decoded)
+        }
+        if let token = frameObserverToken {
+            controller.setViewportRectProvider(token) { [weak self] in
+                guard let self else { return .full }
+                return ScreenQrRecognizer.computeVisibleNormalizedRect(
+                    containerSize: self.bounds.size,
+                    videoRect: self.fittedRect,
+                    scale: self.scale,
+                    translation: self.translation,
+                    extraPanY: self.imePanY
+                )
+            }
         }
 
         if let activeSid = controller.activeSessionId,
