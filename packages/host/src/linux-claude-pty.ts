@@ -19,7 +19,7 @@ export type LinuxClaudeTmuxSocket = {
 
 async function isExecutableFile(candidate: string): Promise<boolean> {
   try {
-    await access(candidate, constants.X_OK);
+    await access(candidate, process.platform === "win32" ? constants.F_OK : constants.X_OK);
     return (await stat(candidate)).isFile();
   } catch {
     return false;
@@ -39,7 +39,7 @@ export async function findTmuxExecutable(
     if (override.length === 0) return undefined;
     return await isExecutableFile(override) ? override : undefined;
   }
-  const dirs = [...cliPathDirs(env, "linux")];
+  const dirs = [...cliPathDirs(env)];
   if (!env.ORBIS_QA_HOME) {
     dirs.push(
       join(home, ".local", "bin"),

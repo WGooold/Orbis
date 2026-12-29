@@ -222,6 +222,12 @@ struct CachedSessionGraph: Codable {
         set { _foldedSpanVersions = newValue.isEmpty ? nil : newValue }
     }
 
+    init(sessionId: String, epoch: String? = nil, leafId: String? = nil) {
+        self.sessionId = sessionId
+        self.epoch = epoch
+        self.leafId = leafId
+    }
+
     func effectiveParentId(of entry: Entry) -> String? {
         if let raw = entry.parentId, entries[raw] != nil { return raw }
         if let span = foldedSpans[entry.entryId], entries[span.parentEntryId] != nil { return span.parentEntryId }

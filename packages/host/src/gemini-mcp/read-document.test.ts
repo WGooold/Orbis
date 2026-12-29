@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -856,11 +856,17 @@ describe("Gemini MCP read_document & binary guards", () => {
         helperExecutable = HELPER_PATH;
       } else {
         helperExecutable = join(workDir, "orbis-desktop-helper");
-        const swiftSource = resolve(REPO_ROOT, "packages/windows-host/macos/orbis-desktop-helper.swift");
+        const macosDir = resolve(REPO_ROOT, "packages/windows-host/macos");
+        const swiftSource = join(macosDir, "orbis-desktop-helper.swift");
+        const stageDir = join(macosDir, "stage");
+        const stageSources = (await readdir(stageDir))
+          .filter((f) => f.endsWith(".swift"))
+          .sort()
+          .map((f) => join(stageDir, f));
         const targetArch = process.arch === "arm64" ? "arm64" : "x86_64";
         await execFileAsync(
           "/usr/bin/swiftc",
-          ["-O", "-swift-version", "5", "-target", `${targetArch}-apple-macos12.0`, swiftSource, "-o", helperExecutable],
+          ["-O", "-swift-version", "5", "-target", `${targetArch}-apple-macos12.0`, swiftSource, ...stageSources, "-o", helperExecutable],
           { timeout: 90_000 },
         );
       }

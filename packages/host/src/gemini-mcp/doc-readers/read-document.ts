@@ -319,8 +319,9 @@ async function compressSingleImageBuffer(
   signal?: AbortSignal,
 ): Promise<ExtractedVisualImage> {
   if (process.platform !== "darwin" && process.platform !== "win32") return img;
-  const workDir = await mkdtemp(join(getSafeTempRoot(elevated), "orbis-mcp-docimg-"));
+  let workDir: string | undefined;
   try {
+    workDir = await mkdtemp(join(getSafeTempRoot(elevated), "orbis-mcp-docimg-"));
     const ext = img.mimeType === "image/png" ? ".png" : img.mimeType === "image/gif" ? ".gif" : ".jpg";
     const inPath = join(workDir, `in${ext}`);
     const outPath = join(workDir, "out.jpg");
@@ -331,7 +332,7 @@ async function compressSingleImageBuffer(
         "/usr/bin/sips",
         ["-Z", String(targetDim), "-s", "format", "jpeg", "-s", "formatOptions", String(quality), inPath, "--out", outPath],
         {
-          timeout: 15_000,
+          timeout: 12_000,
           ...(elevated ? { env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: workDir, TMPDIR: workDir } } : {}),
           ...(signal ? { signal } : {}),
         },
@@ -357,8 +358,12 @@ async function compressSingleImageBuffer(
       ].join("; ");
       const baseEnv: NodeJS.ProcessEnv = elevated
         ? {
+            SystemDrive: process.env.SystemDrive || "C:",
             SystemRoot: "C:\\Windows",
             WINDIR: "C:\\Windows",
+            ComSpec: "C:\\Windows\\System32\\cmd.exe",
+            PATHEXT: ".COM;.EXE;.BAT;.CMD",
+            ProgramData: process.env.ProgramData || "C:\\ProgramData",
             PATH: "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
             TEMP: workDir,
             TMP: workDir,
@@ -366,7 +371,7 @@ async function compressSingleImageBuffer(
         : { ...process.env };
       await execFileAsync(pwsh, ["-NoProfile", "-NonInteractive", "-Command", script], {
         windowsHide: true,
-        timeout: 15_000,
+        timeout: 12_000,
         env: {
           ...baseEnv,
           ORBIS_IMG_IN: inPath,
@@ -391,7 +396,7 @@ async function compressSingleImageBuffer(
     signal?.throwIfAborted();
     return img;
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    if (workDir) await rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 

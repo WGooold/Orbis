@@ -1844,45 +1844,49 @@ describe("Standardized P2P Multi-Network Environment Regression Matrix", () => {
         tick.unref?.();
 
         sock.on("message", (msg) => {
-          if (msg.length >= 8 && msg[4] === 8) {
-            const compound = decodeUdpKcpDatagram(msg, offer.sessionKey);
-            const now = Date.now();
-            if (!kcp.input(compound, now)) return;
-            const ordered = kcp.recv();
-            const frames = ordered ? dec.push(ordered) : [];
-            kcp.flush(now);
-            for (const r of frames) {
-              const f = JSON.parse(r) as { envelope?: EnvelopeV2 };
-              if (!f.envelope) continue;
-              const full = reasm.accept(f.envelope);
-              if (!full) continue;
-              if (full.hdr.k === "hs" && !p2pChan) {
-                const hs2 = readHandshakeEnvelope(full);
-                if (hs2.type === "hs2") {
-                  const hs3 = hs.accept(hs2);
-                  p2pChan = new E2eChannel({ keys: hs.keys, role: "device" });
-                  const w = JSON.stringify({
-                    type: "v2.frame",
-                    protocolVersion: PROTOCOL_VERSION,
-                    envelope: buildHandshakeEnvelope({
-                      room: hostId,
-                      from: deviceId,
-                      to: hostId,
-                      body: hs3,
-                    }),
-                  });
-                  kcp.send(encodeLengthPrefixedFrame(w), Date.now());
-                  kcp.flush(Date.now());
-                }
-              } else if (full.hdr.k === "data" && p2pChan) {
-                const opened = p2pChan.open(full);
-                if (opened) {
-                  p2pInbox.push(JSON.parse(Buffer.from(opened).toString("utf8")) as Record<string, unknown>);
+          try {
+            if (msg.length >= 8 && msg[4] === 8) {
+              const compound = decodeUdpKcpDatagram(msg, offer.sessionKey);
+              const now = Date.now();
+              if (!kcp.input(compound, now)) return;
+              const ordered = kcp.recv();
+              const frames = ordered ? dec.push(ordered) : [];
+              kcp.flush(now);
+              for (const r of frames) {
+                const f = JSON.parse(r) as { envelope?: EnvelopeV2 };
+                if (!f.envelope) continue;
+                const full = reasm.accept(f.envelope);
+                if (!full) continue;
+                if (full.hdr.k === "hs" && !p2pChan) {
+                  const hs2 = readHandshakeEnvelope(full);
+                  if (hs2.type === "hs2") {
+                    const hs3 = hs.accept(hs2);
+                    p2pChan = new E2eChannel({ keys: hs.keys, role: "device" });
+                    const w = JSON.stringify({
+                      type: "v2.frame",
+                      protocolVersion: PROTOCOL_VERSION,
+                      envelope: buildHandshakeEnvelope({
+                        room: hostId,
+                        from: deviceId,
+                        to: hostId,
+                        body: hs3,
+                      }),
+                    });
+                    kcp.send(encodeLengthPrefixedFrame(w), Date.now());
+                    kcp.flush(Date.now());
+                  }
+                } else if (full.hdr.k === "data" && p2pChan) {
+                  const opened = p2pChan.open(full);
+                  if (opened) {
+                    p2pInbox.push(JSON.parse(Buffer.from(opened).toString("utf8")) as Record<string, unknown>);
+                  }
                 }
               }
+            } else if (msg.length >= 8 && msg[4] === 2) {
+              decodeUdpHandshakePong(msg, offer.sessionKey, offer.token);
             }
-          } else if (msg.length >= 8 && msg[4] === 2) {
-            decodeUdpHandshakePong(msg, offer.sessionKey, offer.token);
+          } catch {
+            // Ignore unauthenticated or cross-session UDP datagrams, matching production P2P demux.
           }
         });
 

@@ -2378,10 +2378,20 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       canSendBulk: () => true,
     });
 
-    const mobileSock = createSocket("udp4");
+    const mobileSock = createSocket({
+      type: "udp4",
+      recvBufferSize: 4 * 1024 * 1024,
+      sendBufferSize: 4 * 1024 * 1024,
+    });
     const mobilePackets: Buffer[] = [];
     mobileSock.on("message", (msg) => mobilePackets.push(Buffer.from(msg)));
     await new Promise<void>((resolve) => mobileSock.bind(0, "127.0.0.1", () => resolve()));
+    try {
+      mobileSock.setRecvBufferSize(4 * 1024 * 1024);
+      mobileSock.setSendBufferSize(4 * 1024 * 1024);
+    } catch {
+      // Best-effort OS UDP socket buffer sizing for 530-chunk 4K IDR bursts.
+    }
 
     try {
       const sessionId = "orbis-desktop:2560p-idr-rescue";

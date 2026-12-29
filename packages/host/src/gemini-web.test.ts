@@ -5312,7 +5312,11 @@ describe("Gemini Web interactive requests, waiting_local_interaction lifecycle, 
     const bridgeApi = winObj.__orbisGeminiWebBridge as { dispose: () => void };
 
     try {
-      await eventually(() => (sentContextUpdates.length >= 1 ? true : undefined));
+      await eventually(() =>
+        sentContextUpdates.length >= 1 && runtime.directoryEntries()[0]?.model?.id === "helium"
+          ? true
+          : undefined,
+      );
       expect(sentContextUpdates[0]).toMatchObject({ model: "helium", modelLabel: "快速" });
       expect(sentContextUpdates[0]?.mode).toBeUndefined();
 

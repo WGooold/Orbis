@@ -2690,8 +2690,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 
         // Enabling "codex" moves it into the top enabled section above "codexDesktop" and restores the twin connector.
         auto *enableCodex = item("enableAgent-codex");
-        QVERIFY(enableCodex && QMetaObject::invokeMethod(enableCodex, "clicked"));
-        QTRY_VERIFY(sceneTop(item("agent-rail-codex")) < sceneTop(item("agent-rail-codexDesktop")));
+        QVERIFY(enableCodex);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.agentChoicesAvailable() && enableCodex->isEnabled(), 10000);
+        QVERIFY(QMetaObject::invokeMethod(enableCodex, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(sceneTop(item("agent-rail-codex")) < sceneTop(item("agent-rail-codexDesktop")), 10000);
         QVERIFY(sceneTop(item("agent-rail-geminiWeb")) < sceneTop(statusDivider));
         QVERIFY(item("agentRailTwinConnector-codex")->isVisible());
         QVERIFY(item("agentRailTwinConnector-codexDesktop")->isVisible());
