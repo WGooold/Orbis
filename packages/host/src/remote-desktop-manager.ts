@@ -2601,7 +2601,16 @@ export class RemoteDesktopManager implements DesktopMcpController {
         this.#deviceSupportsStage(deviceId) &&
         session.stageMode === "stage",
     );
-    stageSetupInFlight = wantsStageSetup;
+    const wantsDesktopPrivacySetup = Boolean(
+      !wantsStageSetup &&
+        !winLockRequiresPrimaryMirror &&
+        this.#deviceSupportsStage(deviceId) &&
+        session.stagePrivacyCover === true,
+    );
+    if (wantsStageSetup || wantsDesktopPrivacySetup) {
+      this.#stageController.adoptDeviceSession(deviceId, session.sessionId);
+    }
+    stageSetupInFlight = wantsStageSetup || wantsDesktopPrivacySetup;
     const udpAttachPromise = udpCreatePromise.then((createdUdp) => {
       if (!createdUdp) return;
       if (
@@ -2670,12 +2679,51 @@ export class RemoteDesktopManager implements DesktopMcpController {
       } finally {
         stageSetupInFlight = false;
       }
+    } else {
+      // Starting Desktop Mode must atomically tear down any lingering Stage virtual display
+      // owned by this device (or left unowned) first, while honoring an explicit Desktop Mode
+      // `privacyCover: true` request when no other active device owns Stage.
+      const stageOwnerDeviceId = this.#stageController.getOwnerDeviceId();
+      const otherDeviceOwnsStage =
+        stageOwnerDeviceId !== undefined &&
+        stageOwnerDeviceId !== deviceId &&
+        this.#sessions.has(stageOwnerDeviceId);
+      try {
+        if (!otherDeviceOwnsStage) {
+          if (wantsDesktopPrivacySetup) {
+            const desktopPrivacyOutcome = await this.#stageController.configureStage({
+              deviceId,
+              sessionId: session.sessionId,
+              stageMode: "desktop",
+              privacyCover: true,
+            });
+            session.stagePrivacyCover = desktopPrivacyOutcome.state.privacyCoverActive === true;
+            if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
+              closeEarlyUdp();
+              this.#closeSessionUdp(session);
+              await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
+              return;
+            }
+          } else {
+            await this.#stageController.ensureDesktopModeForStart(
+              stageOwnerDeviceId ?? deviceId,
+            );
+            if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
+              closeEarlyUdp();
+              this.#closeSessionUdp(session);
+              return;
+            }
+          }
+        }
+      } finally {
+        stageSetupInFlight = false;
+      }
     }
 
     await udpAttachPromise;
     if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
       this.#closeSessionUdp(session);
-      if (wantsStageSetup) {
+      if (wantsStageSetup || wantsDesktopPrivacySetup) {
         await this.#stageController.handleSessionStopped(deviceId, session.sessionId).catch(() => {});
       }
       return;
@@ -2976,7 +3024,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
         session.stageMode = stageOutcome.state.mode;
         if (request.viewportPoints !== undefined) session.stageViewportPoints = request.viewportPoints;
         if (request.targetWindowId !== undefined) session.stageTargetWindowId = request.targetWindowId;
-        if (request.privacyCover !== undefined) session.stagePrivacyCover = request.privacyCover;
+        if (request.privacyCover !== undefined) {
+          session.stagePrivacyCover = stageOutcome.state.privacyCoverActive ?? request.privacyCover;
+        }
         if (stageOutcome.state.mode === "stage" && stageOutcome.displayId && stageOutcome.displayId !== session.displayId) {
           session.displayId = stageOutcome.displayId;
           this.#helperStreamDisplayId = session.displayId;

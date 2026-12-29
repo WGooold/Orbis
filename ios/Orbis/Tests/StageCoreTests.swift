@@ -1262,6 +1262,104 @@ struct StageCoreTests {
         desktop.stopSession(sendStop: false)
     }
 
+    @Test("Desktop Mode privacy cover toggles cleanly, survives Stage <-> Desktop switches and reconnects, and resets on break-glass")
+    @MainActor
+    func desktopModePrivacyCoverLifecycle() throws {
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+
+        // Switch to classic Desktop Mode and toggle privacy cover ON
+        desktop.setStageMode(.desktop)
+        let toDeskReq = try #require(sent.last { ($0["type"] as? String) == "host.desktop.configure" })
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": toDeskReq["requestId"] as? String ?? "",
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "1", "name": "Main", "width": 1920, "height": 1080, "isPrimary": true]],
+            "activeSessionId": sid,
+            "stage": ["mode": "desktop", "backend": "desktop", "activeWindowId": NSNull()],
+        ])
+        #expect(!desktop.isStageModeActive)
+
+        sent.removeAll()
+        desktop.setStagePrivacyCover(true)
+        #expect(desktop.stagePrivacyCover == true)
+        let privacyCfg = try #require(sent.last { ($0["type"] as? String) == "host.desktop.configure" })
+        #expect(privacyCfg["privacyCover"] as? Bool == true)
+
+        // In-flight stale state snapshot without matching requestId must NOT flicker toggle back to false
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": "stale-telemetry-1",
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "1", "name": "Main", "width": 1920, "height": 1080, "isPrimary": true]],
+            "activeSessionId": sid,
+            "stage": ["mode": "desktop", "backend": "desktop", "activeWindowId": NSNull()],
+        ])
+        #expect(desktop.stagePrivacyCover == true)
+
+        // Authoritative configure ack confirms privacyCoverActive = true in Desktop Mode
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": privacyCfg["requestId"] as? String ?? "",
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "1", "name": "Main", "width": 1920, "height": 1080, "isPrimary": true]],
+            "activeSessionId": sid,
+            "stage": [
+                "mode": "desktop",
+                "backend": "desktop",
+                "activeWindowId": NSNull(),
+                "privacyCoverActive": true,
+            ],
+        ])
+        #expect(desktop.stagePrivacyCover == true)
+
+        // Switching Desktop -> Stage -> Desktop preserves privacyCover = true
+        desktop.setStageMode(.stage)
+        #expect(desktop.stagePrivacyCover == true)
+        let toStageMsg = try #require(sent.last { ($0["type"] as? String) == "host.desktop.configure" })
+        #expect(toStageMsg["privacyCover"] as? Bool == true)
+        desktop.setStageMode(.desktop)
+        #expect(desktop.stagePrivacyCover == true)
+
+        // Reconnect in Desktop Mode forwards privacyCover = true on host.desktop.start
+        sent.removeAll()
+        desktop.handleDisconnect()
+        desktop.handleConnectionNegotiated()
+        let restartMsg = try #require(sent.last { ($0["type"] as? String) == "host.desktop.start" })
+        #expect(restartMsg["privacyCover"] as? Bool == true)
+        let newSid = try #require(desktop.activeSessionId)
+
+        // Local physical double-Esc break-glass resets Desktop Mode privacy cover and surfaces notice
+        desktop.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": newSid,
+            "eventKind": "privacy_cover_changed",
+            "privacyCoverActive": false,
+        ])
+        #expect(desktop.stagePrivacyCover == false)
+        #expect(desktop.stageNotice == L10n.tr("隐私黑屏已在电脑端解除"))
+        desktop.exitScreen()
+    }
+
     @Test("Single-surface launcher kinematics track 1:1 linearly and resolve 3 detents cleanly")
     func launcherPullKinematicsAndMorphContinuity() {
         let peekPt: CGFloat = 368

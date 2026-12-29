@@ -6698,6 +6698,8 @@ internal class RemoteDesktopController(
     private var latestStageWindowActionReqId: String? = null
     @Volatile private var pendingStageModeReqId: String? = null
     @Volatile private var pendingStageModeDeadlineMs: Long = 0L
+    @Volatile private var pendingPrivacyCoverReqId: String? = null
+    @Volatile private var pendingPrivacyCoverDeadlineMs: Long = 0L
     @Volatile private var pendingMicReqId: String? = null
     @Volatile private var pendingMicDeadlineMs: Long = 0L
     @Volatile private var stageSwitchConfirmedForFrame = false
@@ -7001,12 +7003,10 @@ internal class RemoteDesktopController(
             beginStageLayoutSettling(cur.hostState?.stage?.shownArea, timeoutMs = 1_100L)
         } else {
             clearStageLayoutSettling()
-            desiredStagePrivacyCover = false
         }
         mutableUi.update { current ->
             current.copy(
                 stageMode = mode,
-                stagePrivacyCover = if (mode == RemoteDesktopStageMode.Desktop) false else current.stagePrivacyCover,
                 stageSwitchingTarget = null,
                 stageSwitchingOverlayVisible = false,
                 stageTextFocus = StageTextFocusUi(),
@@ -7034,6 +7034,7 @@ internal class RemoteDesktopController(
                     requestId = reqId,
                     stageMode = mode,
                     viewportPoints = if (mode == RemoteDesktopStageMode.Stage) stageViewportPoints else null,
+                    privacyCover = if (desiredStagePrivacyCover) true else null,
                     requestKeyframe = true,
                 ),
             )
@@ -7088,6 +7089,8 @@ internal class RemoteDesktopController(
         val sid = cur.sessionId ?: return
         if (startDispatchedSessionId != sid || !isReady()) return
         val reqId = connectionRequestId()
+        pendingPrivacyCoverReqId = reqId
+        pendingPrivacyCoverDeadlineMs = clockMs() + 2_500L
         trackedRequestIds.add(reqId)
         sendControlOffMainThread(
             buildHostDesktopConfigurePayload(
@@ -8027,12 +8030,18 @@ internal class RemoteDesktopController(
             }
             val effectivePrivacyCover = if (
                 sendStageFields &&
-                latest.stageMode == RemoteDesktopStageMode.Stage &&
                 desiredStagePrivacyCover
             ) {
                 true
             } else {
                 null
+            }
+            if (effectivePrivacyCover == true) {
+                pendingPrivacyCoverReqId = startReqId
+                pendingPrivacyCoverDeadlineMs = clockMs() + 6_000L
+            } else {
+                pendingPrivacyCoverReqId = null
+                pendingPrivacyCoverDeadlineMs = 0L
             }
             audioPlayer.setEnabled(effectiveAudio)
             val stateReqId = connectionRequestId()
@@ -8123,6 +8132,8 @@ internal class RemoteDesktopController(
         lastSentStageViewport = null
         pendingStageModeReqId = null
         pendingStageModeDeadlineMs = 0L
+        pendingPrivacyCoverReqId = null
+        pendingPrivacyCoverDeadlineMs = 0L
         pendingMicReqId = null
         pendingMicDeadlineMs = 0L
         micBackend.stop()
@@ -9627,6 +9638,15 @@ internal class RemoteDesktopController(
                 if (pendingMic != null && (parsed.requestId == pendingMic || nowWallMs >= pendingMicDeadlineMs)) {
                     pendingMicReqId = null
                 }
+                val pendingPrivacyReq = pendingPrivacyCoverReqId
+                if (pendingPrivacyReq != null && (
+                        parsed.requestId == pendingPrivacyReq ||
+                        (isAuthoritativeSessionState && (parsed.stage?.privacyCoverActive ?: false) == desiredStagePrivacyCover) ||
+                        nowWallMs >= pendingPrivacyCoverDeadlineMs
+                    )
+                ) {
+                    pendingPrivacyCoverReqId = null
+                }
                 var stopLocalMicFromHost = false
                 val prevHostStageMode = mutableUi.value.hostState?.stage?.mode
                 var matchedSwitchInState = false
@@ -9698,16 +9718,21 @@ internal class RemoteDesktopController(
                             matchedSwitchInState = true
                         }
                     }
+                    val privacyCoverLockedByPending =
+                        pendingPrivacyCoverReqId != null && nowWallMs < pendingPrivacyCoverDeadlineMs
                     val nextStagePrivacyCover = when {
-                        nextStageMode == RemoteDesktopStageMode.Desktop -> {
-                            desiredStagePrivacyCover = false
-                            false
-                        }
+                        privacyCoverLockedByPending -> current.stagePrivacyCover
                         !stageModeLockedByPending &&
                             isAuthoritativeSessionState &&
                             parsedStage?.privacyCoverActive != null -> {
                             desiredStagePrivacyCover = parsedStage.privacyCoverActive
                             parsedStage.privacyCoverActive
+                        }
+                        !stageModeLockedByPending &&
+                            isAuthoritativeSessionState &&
+                            nextStageMode == RemoteDesktopStageMode.Desktop -> {
+                            desiredStagePrivacyCover = false
+                            false
                         }
                         else -> current.stagePrivacyCover
                     }
@@ -10367,6 +10392,8 @@ internal class RemoteDesktopController(
                         }
                     }
                     StageEventKind.PrivacyCoverChanged -> {
+                        pendingPrivacyCoverReqId = null
+                        pendingPrivacyCoverDeadlineMs = 0L
                         val active = ev.privacyCoverActive ?: false
                         desiredStagePrivacyCover = active
                         mutableUi.update { current ->

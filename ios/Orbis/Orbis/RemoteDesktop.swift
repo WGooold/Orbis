@@ -6678,6 +6678,8 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var stageMenuLoading = false
     private var pendingStageModeRequestId: String?
     private var pendingStageModeDeadlineNs: UInt64 = 0
+    private var pendingPrivacyCoverRequestId: String?
+    private var pendingPrivacyCoverDeadlineNs: UInt64 = 0
     private var pendingMicRequestId: String?
     private var pendingMicDeadlineNs: UInt64 = 0
     private var pendingCameraRequestId: String?
@@ -7448,9 +7450,16 @@ final class RemoteDesktopController: ObservableObject {
         }
         let initialViewport = useStage ? lastStageViewport : nil
         let initialTargetWindow = useStage ? (stageState?.activeWindowId ?? lastStageTargetWindowId) : nil
-        let initialPrivacyCover: Bool? = (useStage && desiredStagePrivacyCover) ? true : nil
-        if useStage {
+        let initialPrivacyCover: Bool? = (supportsDesktopStage && desiredStagePrivacyCover) ? true : nil
+        if supportsDesktopStage {
             stagePrivacyCover = desiredStagePrivacyCover
+            if desiredStagePrivacyCover {
+                pendingPrivacyCoverRequestId = reqId
+                pendingPrivacyCoverDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ 6_000_000_000
+            } else {
+                pendingPrivacyCoverRequestId = nil
+                pendingPrivacyCoverDeadlineNs = 0
+            }
         }
         let payload = buildHostDesktopStartMessage(
             requestId: reqId,
@@ -7557,6 +7566,8 @@ final class RemoteDesktopController: ObservableObject {
         stageNoticeTask = nil
         pendingStageModeRequestId = nil
         pendingStageModeDeadlineNs = 0
+        pendingPrivacyCoverRequestId = nil
+        pendingPrivacyCoverDeadlineNs = 0
         clearStageSwitchingState()
         clearStageLayoutSettling()
         stageLauncherLoading = false
@@ -8975,6 +8986,14 @@ final class RemoteDesktopController: ObservableObject {
                 pendingStageModeDeadlineNs = 0
             }
             let stageModeLockedByPending = pendingStageModeRequestId != nil && nowNs < pendingStageModeDeadlineNs
+            if let pendingPrivacyReq = pendingPrivacyCoverRequestId,
+               snapshot.requestId == pendingPrivacyReq
+                || (isAuthoritativeSession && (snapshot.stage?.privacyCoverActive ?? false) == desiredStagePrivacyCover)
+                || nowNs >= pendingPrivacyCoverDeadlineNs {
+                pendingPrivacyCoverRequestId = nil
+                pendingPrivacyCoverDeadlineNs = 0
+            }
+            let privacyCoverLockedByPending = pendingPrivacyCoverRequestId != nil && nowNs < pendingPrivacyCoverDeadlineNs
             let prevStageMode = stageState?.mode
             let prevPid = stageState?.activePid
             if !stageModeLockedByPending {
@@ -8986,22 +9005,27 @@ final class RemoteDesktopController: ObservableObject {
                         desiredStageMode = actualMode
                         if actualMode == .stage {
                             lastStageTargetWindowId = snapshot.stage?.activeWindowId
-                            if let cover = snapshot.stage?.privacyCoverActive {
+                            if !privacyCoverLockedByPending, let cover = snapshot.stage?.privacyCoverActive {
                                 desiredStagePrivacyCover = cover
                                 stagePrivacyCover = cover
                             }
                         } else {
                             lastStageTargetWindowId = nil
-                            desiredStagePrivacyCover = false
-                            stagePrivacyCover = false
+                            if !privacyCoverLockedByPending {
+                                let cover = snapshot.stage?.privacyCoverActive ?? false
+                                desiredStagePrivacyCover = cover
+                                stagePrivacyCover = cover
+                            }
                         }
                     } else if let wid = snapshot.stage?.activeWindowId {
                         lastStageTargetWindowId = wid
                     }
                 } else if activeSessionId == nil && desiredStageMode == .desktop {
                     stageState = snapshot.stage
-                    desiredStagePrivacyCover = false
-                    stagePrivacyCover = false
+                    if !privacyCoverLockedByPending {
+                        desiredStagePrivacyCover = false
+                        stagePrivacyCover = false
+                    }
                 }
             }
             if let nextStage = snapshot.stage, nextStage.activePid != prevPid {
@@ -9572,8 +9596,6 @@ final class RemoteDesktopController: ObservableObject {
             clearStageLayoutSettling()
             stageTextFocus = StageTextFocusState(focused: false, caretNormRect: nil)
             stageTapFocusSettlement = nil
-            desiredStagePrivacyCover = false
-            stagePrivacyCover = false
             lastStageTargetWindowId = nil
         } else {
             beginStageLayoutSettling(prevShownArea: stageState?.shownArea, timeoutMs: 1_100)
@@ -9613,7 +9635,8 @@ final class RemoteDesktopController: ObservableObject {
             sessionId: sessionId,
             requestKeyframe: true,
             stageMode: mode,
-            viewportPoints: viewport
+            viewportPoints: viewport,
+            privacyCover: desiredStagePrivacyCover ? true : nil
         ))
         if mode == .stage {
             requestStageLauncherList(includeThumbnails: true)
@@ -10062,6 +10085,8 @@ final class RemoteDesktopController: ObservableObject {
         stagePrivacyCover = enabled
         guard let sessionId = activeSessionId else { return }
         let reqId = "host-desktop:cfg:privacy:" + UUID().uuidString
+        pendingPrivacyCoverRequestId = reqId
+        pendingPrivacyCoverDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ 2_500_000_000
         _ = send?(buildHostDesktopConfigureMessage(
             requestId: reqId,
             sessionId: sessionId,
@@ -10423,6 +10448,8 @@ final class RemoteDesktopController: ObservableObject {
                 )
             }
         case .privacyCoverChanged:
+            pendingPrivacyCoverRequestId = nil
+            pendingPrivacyCoverDeadlineNs = 0
             let active = event.privacyCoverActive ?? false
             let wasActive = stagePrivacyCover
             desiredStagePrivacyCover = active

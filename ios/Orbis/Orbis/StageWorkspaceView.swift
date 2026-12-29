@@ -2701,7 +2701,7 @@ private struct StageMoreSheet: View {
 
                     // 3. Hardware Control 2x2 Grid (Sound | Privacy, Mic | Camera + Live Flip Strip)
                     VStack(spacing: 8) {
-                        if desktop.isStageModeActive {
+                        if desktop.supportsDesktopStage {
                             HStack(spacing: 9) {
                                 hardwareTile(
                                     p: p,

@@ -4433,7 +4433,7 @@ private fun StageMoreSheet(
                         .orbisMicroStagger(2),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (ui.isStageModeActive) {
+                    if (ui.isStageSupported) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(9.dp),

@@ -226,6 +226,17 @@ export class StageController {
     return this.#helperCapabilities.has("stage_core");
   }
 
+  isStageActive(): boolean {
+    return this.#mode === "stage" && this.#owner !== undefined;
+  }
+
+  getOwnerDeviceId(): string | undefined {
+    if (this.#mode === "stage" || this.#privacyCoverActive || this.#privacyCoverRequested) {
+      return this.#owner?.deviceId;
+    }
+    return undefined;
+  }
+
   isStageActiveFor(deviceId: string, sessionId?: string): boolean {
     if (this.#mode !== "stage" || !this.#owner) return false;
     if (this.#owner.deviceId !== deviceId) return false;
@@ -233,6 +244,47 @@ export class StageController {
     return true;
   }
 
+  /**
+   * Seamlessly transfers active Stage or Desktop privacy-cover session
+   * lease ownership across same-device `sessionId` transitions so early `host.desktop.state`
+   * snapshots never emit a false state flash.
+   */
+  adoptDeviceSession(deviceId: string, sessionId: string): boolean {
+    if (!this.#owner || this.#owner.deviceId !== deviceId) {
+      return false;
+    }
+    if (this.#mode !== "stage" && !this.#privacyCoverActive && !this.#privacyCoverRequested) {
+      return false;
+    }
+    this.#owner = { deviceId, sessionId };
+    return true;
+  }
+
+  /**
+   * Enforces `mode == "desktop" <=> virtualDisplay == nil && stageActive == false`
+   * before starting a physical Desktop Mode stream.
+   */
+  async ensureDesktopModeForStart(deviceId: string): Promise<void> {
+    if (
+      this.#mode !== "stage" &&
+      this.#owner === undefined &&
+      !this.#privacyCoverActive &&
+      !this.#privacyCoverRequested &&
+      this.#ledger.list().length === 0
+    ) {
+      return;
+    }
+    if (this.#owner && this.#owner.deviceId !== deviceId) {
+      return;
+    }
+    const gen = this.#bumpGeneration();
+    if (this.#crashRecoveryPromise) {
+      await this.#crashRecoveryPromise;
+    }
+    await this.#ledger.ensureLoaded();
+    if (gen !== this.#stageGeneration) return;
+    await this.#recoverAndResetToDesktop(gen);
+  }
   getVirtualDisplayId(): string | undefined {
     return this.#mode === "stage" ? this.#virtualDisplayId : undefined;
   }
@@ -247,7 +299,15 @@ export class StageController {
 
   getStageStateForSession(deviceId: string, sessionId?: string): RemoteDesktopStageState {
     if (!this.isStageActiveFor(deviceId, sessionId)) {
-      return desktopStageState();
+      const ownsDesktopPrivacy =
+        this.#mode === "desktop" &&
+        this.#privacyCoverActive &&
+        this.#owner !== undefined &&
+        this.#owner.deviceId === deviceId &&
+        (sessionId === undefined || this.#owner.sessionId === sessionId);
+      return ownsDesktopPrivacy
+        ? { ...desktopStageState(), privacyCoverActive: true }
+        : desktopStageState();
     }
     return {
       mode: this.#mode,
@@ -340,15 +400,46 @@ export class StageController {
       return { state: this.getStageStateForSession(input.deviceId, input.sessionId), superseded: true };
     }
 
+    const isSameDeviceOwner =
+      this.#owner?.deviceId === input.deviceId &&
+      (this.#mode === "stage" || this.#privacyCoverActive || this.#privacyCoverRequested);
+    const desiredPrivacyCover =
+      input.privacyCover !== undefined
+        ? input.privacyCover
+        : (isCurrentOwner || isSameDeviceOwner)
+          ? this.#privacyCoverRequested
+          : false;
+
     if (input.viewportPoints !== undefined) {
       this.#viewportPoints = { ...input.viewportPoints };
     }
-    if (input.privacyCover !== undefined) {
-      this.#privacyCoverRequested = input.privacyCover;
-    }
+    this.#privacyCoverRequested = desiredPrivacyCover;
 
     if (desiredMode === "desktop") {
-      if (this.#mode === "stage" || this.#ledger.list().length > 0 || isCurrentOwner) {
+      if (desiredPrivacyCover) {
+        if (!this.isStageSupported()) {
+          if (this.#mode === "stage" || this.#ledger.list().length > 0 || isCurrentOwner || isSameDeviceOwner) {
+            await this.#recoverAndResetToDesktop(gen);
+          } else {
+            this.#resetInMemoryState();
+          }
+          return {
+            state: desktopStageState(),
+            error: "stage_not_supported",
+          };
+        }
+        return this.#transitionToDesktopWithPrivacyCover(
+          gen,
+          { deviceId: input.deviceId, sessionId: input.sessionId },
+        );
+      }
+      if (
+        this.#mode === "stage" ||
+        this.#ledger.list().length > 0 ||
+        isCurrentOwner ||
+        isSameDeviceOwner ||
+        this.#privacyCoverActive
+      ) {
         await this.#recoverAndResetToDesktop(gen);
       }
       return { state: desktopStageState() };
@@ -705,7 +796,29 @@ export class StageController {
     }
 
     const owner = this.#owner;
-    if (!owner || this.#mode !== "stage") {
+    if (!owner) {
+      return;
+    }
+
+    if (event.eventKind === "privacy_cover_changed") {
+      if (event.privacyCoverActive !== undefined) {
+        this.#privacyCoverActive = event.privacyCoverActive;
+        this.#privacyCoverRequested = event.privacyCoverActive;
+      }
+      if (this.#mode === "desktop" && !this.#privacyCoverActive) {
+        this.#owner = undefined;
+      }
+      this.#callbacks.sendStageEvent(owner.deviceId, {
+        type: "host.desktop.stage.event",
+        sessionId: owner.sessionId,
+        eventKind: "privacy_cover_changed",
+        privacyCoverActive: this.#privacyCoverActive,
+      });
+      this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
+      return;
+    }
+
+    if (this.#mode !== "stage") {
       return;
     }
 
@@ -719,21 +832,6 @@ export class StageController {
       this.#resetInMemoryState();
       void this.#ledger.recoverAll(async () => {}).catch(() => {});
       this.#callbacks.onStageExitedToDesktop?.(owner.deviceId, owner.sessionId, exitedVirtualDisplayId);
-      this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
-      return;
-    }
-
-    if (event.eventKind === "privacy_cover_changed") {
-      if (event.privacyCoverActive !== undefined) {
-        this.#privacyCoverActive = event.privacyCoverActive;
-        this.#privacyCoverRequested = event.privacyCoverActive;
-      }
-      this.#callbacks.sendStageEvent(owner.deviceId, {
-        type: "host.desktop.stage.event",
-        sessionId: owner.sessionId,
-        eventKind: "privacy_cover_changed",
-        privacyCoverActive: this.#privacyCoverActive,
-      });
       this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
       return;
     }
@@ -927,7 +1025,13 @@ export class StageController {
 
   async handleAllSessionsStopped(): Promise<void> {
     const gen = this.#bumpGeneration();
-    if (this.#mode === "stage" || this.#owner !== undefined || this.#ledger.list().length > 0) {
+    if (
+      this.#mode === "stage" ||
+      this.#owner !== undefined ||
+      this.#privacyCoverActive ||
+      this.#privacyCoverRequested ||
+      this.#ledger.list().length > 0
+    ) {
       await this.#recoverAndResetToDesktop(gen);
     }
   }
@@ -954,7 +1058,13 @@ export class StageController {
 
   async close(): Promise<void> {
     const gen = this.#bumpGeneration();
-    if (this.#mode === "stage" || this.#owner !== undefined || this.#ledger.list().length > 0) {
+    if (
+      this.#mode === "stage" ||
+      this.#owner !== undefined ||
+      this.#privacyCoverActive ||
+      this.#privacyCoverRequested ||
+      this.#ledger.list().length > 0
+    ) {
       await this.#recoverAndResetToDesktop(gen);
     }
   }
@@ -1878,6 +1988,52 @@ export class StageController {
     await this.#helper.stageConfigure?.({ stageMode: "desktop" }).catch(() => {});
   }
 
+  async #transitionToDesktopWithPrivacyCover(
+    gen: number,
+    owner: StageOwner,
+  ): Promise<StageConfigureOutcome> {
+    this.#resetStageWindowStateOnly();
+    if (this.#ledger.list().length > 0) {
+      await this.#ledger.recoverAll((entry) => this.#restoreLedgerEntry(entry)).catch((err) => {
+        this.#log?.(`Stage ledger recoverAll failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      if (gen !== this.#stageGeneration) {
+        return { state: this.getStageStateForSession(owner.deviceId, owner.sessionId), superseded: true };
+      }
+    }
+    try {
+      const result = await this.#helper.stageConfigure!({
+        stageMode: "desktop",
+        privacyCover: true,
+      });
+      if (gen !== this.#stageGeneration) {
+        return { state: this.getStageStateForSession(owner.deviceId, owner.sessionId), superseded: true };
+      }
+      const coverActive = Boolean(result.ok && (result.privacyCoverActive ?? true));
+      if (coverActive) {
+        this.#owner = { ...owner };
+        this.#mode = "desktop";
+        this.#backend = "desktop";
+        this.#privacyCoverRequested = true;
+        this.#privacyCoverActive = true;
+      } else {
+        this.#resetInMemoryState();
+      }
+      return {
+        state: this.getStageStateForSession(owner.deviceId, owner.sessionId),
+        ...(!result.ok && result.error !== undefined ? { error: result.error } : {}),
+      };
+    } catch (err) {
+      if (gen === this.#stageGeneration) {
+        this.#resetInMemoryState();
+      }
+      return {
+        state: desktopStageState(),
+        error: (err instanceof Error ? err.message : String(err)).slice(0, 512),
+      };
+    }
+  }
+
   async #restoreLedgerEntry(entry: StageLedgerEntry): Promise<void> {
     if (this.#helper.stageWindowAction) {
       try {
@@ -1975,8 +2131,7 @@ export class StageController {
     }
   }
 
-  #resetInMemoryState(): void {
-    this.#owner = undefined;
+  #resetStageWindowStateOnly(): void {
     this.#mode = "desktop";
     this.#backend = "desktop";
     this.#virtualDisplayId = undefined;
@@ -1993,9 +2148,14 @@ export class StageController {
     this.#refreshRate = undefined;
     this.#nativeTouch = undefined;
     this.#shownArea = undefined;
+    this.#recentWindows.length = 0;
+  }
+
+  #resetInMemoryState(): void {
+    this.#owner = undefined;
+    this.#resetStageWindowStateOnly();
     this.#privacyCoverRequested = false;
     this.#privacyCoverActive = false;
-    this.#recentWindows.length = 0;
   }
 
   #actionError(

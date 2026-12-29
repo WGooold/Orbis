@@ -132,7 +132,13 @@ class MockStageHelper implements DesktopHelperDriver {
       return this.onStageConfigure(params);
     }
     if (params.stageMode === "desktop") {
-      return { ok: true, mode: "desktop", backend: "desktop", activeWindowId: null };
+      return {
+        ok: true,
+        mode: "desktop",
+        backend: "desktop",
+        activeWindowId: null,
+        privacyCoverActive: params.privacyCover ?? false,
+      };
     }
     return {
       ok: true,
@@ -2104,5 +2110,135 @@ describe("RemoteDesktopManager Stage bridge", () => {
     });
 
     await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("supports physical display privacy cover in classic Desktop Mode, preserves it across Stage <-> Desktop switches, and tears down on Esc break-glass or session stop", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-desktop-privacy-cover-"));
+    const helper = new MockStageHelper();
+    const sent: RelayToDeviceMessage[] = [];
+    const manager = new RemoteDesktopManager({
+      stateDir: tmpDir,
+      helper,
+      platform: "darwin",
+      udpOptions: false,
+      sendMessage: (_did, msg) => sent.push(msg),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: (deviceId, feature) =>
+        deviceId === "phone-desk" && feature === HOST_FEATURE_DESKTOP_STAGE,
+    });
+
+    try {
+      const sessionId = "orbis-desktop:desk-privacy-1";
+      await manager.handleDeviceMessage("phone-desk", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-desk-start",
+        sessionId,
+        quality: "auto",
+        stageMode: "desktop",
+      });
+
+      // 1. Enable privacy cover directly in classic Desktop Mode
+      sent.length = 0;
+      await manager.handleDeviceMessage("phone-desk", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-desk-privacy-on",
+        sessionId,
+        privacyCover: true,
+      });
+      expect(helper.stageConfigureCalls.at(-1)).toMatchObject({
+        stageMode: "desktop",
+        privacyCover: true,
+      });
+      const deskOnState = sent.find(
+        (m) => m.type === "host.desktop.state" && m.requestId === "req-desk-privacy-on",
+      );
+      expect(deskOnState).toMatchObject({
+        type: "host.desktop.state",
+        stage: {
+          mode: "desktop",
+          backend: "desktop",
+          activeWindowId: null,
+          privacyCoverActive: true,
+        },
+      });
+
+      // 2. Switch Desktop -> Stage -> Desktop: privacy cover stays active continuously without flashing off
+      await manager.handleDeviceMessage("phone-desk", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-to-stage",
+        sessionId,
+        stageMode: "stage",
+        viewportPoints: { width: 393, height: 852, scale: 3 },
+      });
+      expect(helper.stageConfigureCalls.at(-1)).toMatchObject({
+        stageMode: "stage",
+        privacyCover: true,
+      });
+
+      sent.length = 0;
+      await manager.handleDeviceMessage("phone-desk", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-back-to-desk",
+        sessionId,
+        stageMode: "desktop",
+      });
+      expect(helper.stageConfigureCalls.at(-1)).toMatchObject({
+        stageMode: "desktop",
+        privacyCover: true,
+      });
+      const backToDeskState = sent.find(
+        (m) => m.type === "host.desktop.state" && m.requestId === "req-back-to-desk",
+      );
+      expect(backToDeskState).toMatchObject({
+        type: "host.desktop.state",
+        stage: {
+          mode: "desktop",
+          privacyCoverActive: true,
+        },
+      });
+
+      // 3. Local physical double-Esc break-glass in Desktop Mode pushes `privacy_cover_changed(false)`
+      sent.length = 0;
+      helper.emitStageEvent({
+        eventKind: "privacy_cover_changed",
+        privacyCoverActive: false,
+      });
+      expect(
+        sent.some(
+          (m) =>
+            m.type === "host.desktop.stage.event" &&
+            m.eventKind === "privacy_cover_changed" &&
+            m.privacyCoverActive === false,
+        ),
+      ).toBe(true);
+      const afterBreakState = [...sent].reverse().find((m) => m.type === "host.desktop.state");
+      expect(
+        afterBreakState?.type === "host.desktop.state" ? afterBreakState.stage?.privacyCoverActive : undefined,
+      ).toBeUndefined();
+
+      // 4. Re-enable in Desktop Mode, then stop session -> automatically tears down privacy curtain
+      await manager.handleDeviceMessage("phone-desk", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-desk-privacy-on-2",
+        sessionId,
+        privacyCover: true,
+      });
+      helper.stageConfigureCalls.length = 0;
+      await manager.handleDeviceMessage("phone-desk", {
+        type: "host.desktop.stop",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId,
+      });
+      expect(helper.stageConfigureCalls).toContainEqual({ stageMode: "desktop" });
+    } finally {
+      await manager.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

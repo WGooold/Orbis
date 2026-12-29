@@ -8921,6 +8921,8 @@ public:
             else writer_.sendError(id, err);
         } else if (cmd == "stream.stop") {
             inputWorker_.releaseButtonsAsync();
+            orbis_stage_win::StagePrivacyCoverManagerWin::instance().teardown();
+            orbis_stage_win::StageCoordinatorWin::instance().onLocalPrivacyCoverBroken();
             stream_.stop();
             JsonValue::Object res;
             res["stopped"] = true;

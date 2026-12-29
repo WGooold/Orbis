@@ -913,6 +913,118 @@ class StageCoreTest {
     }
 
     @Test
+    fun desktopModePrivacyCoverTogglesSurvivesModeSwitchesAndResetsOnBreakGlass() {
+        val sent = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var fakeClockMs = 5_000L
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-desk-privacy",
+            sendControl = { msg ->
+                sent.add(msg)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+            clockMs = { fakeClockMs },
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.setStageMode(RemoteDesktopStageMode.Desktop)
+            controller.onScreenStarted()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < deadline &&
+                synchronized(sent) { sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } }
+            ) {
+                Thread.sleep(20L)
+            }
+            val startMsg = synchronized(sent) { sent.last { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } }
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("requestId", startMsg["requestId"]!!.jsonPrimitive.content)
+                    put("platform", "win32")
+                    put("activeSessionId", sid)
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put("stage", buildJsonObject { put("mode", "desktop"); put("backend", "desktop") })
+                },
+            )
+            assertEquals(RemoteDesktopStageMode.Desktop, controller.uiState.value.stageMode)
+
+            // Toggle privacy cover ON in Desktop Mode; stale in-flight state must not flicker it off
+            sent.clear()
+            controller.setStagePrivacyCover(true)
+            assertEquals(true, controller.uiState.value.stagePrivacyCover)
+            val privacyCfg = synchronized(sent) { sent.last { it["type"]?.jsonPrimitive?.content == "host.desktop.configure" } }
+            assertEquals("true", privacyCfg["privacyCover"]?.jsonPrimitive?.content)
+
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("requestId", "stale-rtt-1")
+                    put("platform", "win32")
+                    put("activeSessionId", sid)
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put("stage", buildJsonObject { put("mode", "desktop"); put("backend", "desktop") })
+                },
+            )
+            assertEquals(true, controller.uiState.value.stagePrivacyCover)
+
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("requestId", privacyCfg["requestId"]!!.jsonPrimitive.content)
+                    put("platform", "win32")
+                    put("activeSessionId", sid)
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put(
+                        "stage",
+                        buildJsonObject {
+                            put("mode", "desktop")
+                            put("backend", "desktop")
+                            put("privacyCoverActive", true)
+                        },
+                    )
+                },
+            )
+            assertEquals(true, controller.uiState.value.stagePrivacyCover)
+
+            // Switching Stage <-> Desktop preserves privacy cover
+            controller.setStageMode(RemoteDesktopStageMode.Stage)
+            assertEquals(true, controller.uiState.value.stagePrivacyCover)
+            controller.setStageMode(RemoteDesktopStageMode.Desktop)
+            assertEquals(true, controller.uiState.value.stagePrivacyCover)
+            val backToDeskCfg = synchronized(sent) { sent.last { it["type"]?.jsonPrimitive?.content == "host.desktop.configure" } }
+            assertEquals("true", backToDeskCfg["privacyCover"]?.jsonPrimitive?.content)
+
+            // Break-glass event in Desktop Mode resets toggle and surfaces notice
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.stage.event")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("sessionId", sid)
+                    put("eventKind", "privacy_cover_changed")
+                    put("privacyCoverActive", false)
+                },
+            )
+            assertEquals(false, controller.uiState.value.stagePrivacyCover)
+            assertEquals(L10n.tr("隐私黑屏已在电脑端解除"), controller.uiState.value.stageNotice)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun stageDockCustomizationPinsUnpinsHidesRestoresAndSerializes() {
         val finder = StageLauncherAppUi(
             appId = "com.apple.finder",

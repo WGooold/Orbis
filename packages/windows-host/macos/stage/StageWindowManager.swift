@@ -2100,14 +2100,29 @@ final class StageWindowManager: @unchecked Sendable {
 
         let requestedMode = ((params["stageMode"] as? String) ?? "desktop").lowercased()
         if requestedMode != "stage" {
-            exitStage(stream: stream, observer: observer)
+            let wantDesktopCover = (params["privacyCover"] as? Bool) ?? false
+            runtime.lock.lock()
+            let wasStageActive = (runtime.mode == "stage" || runtime.display != nil || runtime.activeTarget != nil)
+            runtime.lock.unlock()
+            if wasStageActive || !savedPhysicalFrames.isEmpty {
+                exitStage(
+                    stream: stream,
+                    observer: observer,
+                    teardownPrivacyCover: !wantDesktopCover
+                )
+            } else if !wantDesktopCover {
+                StagePrivacyCover.shared.teardown()
+            }
+            let coverActive = wantDesktopCover
+                ? StagePrivacyCover.shared.setEnabled(true, virtualDisplayId: nil, writer: writer)
+                : false
             return .success([
                 "ok": true,
                 "stageMode": "desktop",
                 "backend": "desktop",
                 "activeWindowId": NSNull(),
                 "displayId": NSNull(),
-                "privacyCoverActive": false,
+                "privacyCoverActive": coverActive,
             ])
         }
 
@@ -2149,13 +2164,22 @@ final class StageWindowManager: @unchecked Sendable {
 
         guard let vdisplay = activeDisplay,
               let area = StageDisplayArea(vdisplay) else {
-            exitStage(stream: stream, observer: observer)
+            let fallbackCover = (params["privacyCover"] as? Bool) ?? false
+            exitStage(
+                stream: stream,
+                observer: observer,
+                teardownPrivacyCover: !fallbackCover
+            )
+            let coverActive = fallbackCover
+                ? StagePrivacyCover.shared.setEnabled(true, virtualDisplayId: nil, writer: writer)
+                : false
             return .success([
                 "ok": true,
                 "stageMode": "desktop",
                 "backend": "desktop",
                 "activeWindowId": NSNull(),
                 "displayId": NSNull(),
+                "privacyCoverActive": coverActive,
             ])
         }
 
@@ -2433,9 +2457,15 @@ final class StageWindowManager: @unchecked Sendable {
         return .success(res)
     }
 
-    func exitStage(stream: StreamController, observer: StageObserver) {
+    func exitStage(
+        stream: StreamController,
+        observer: StageObserver,
+        teardownPrivacyCover: Bool = true
+    ) {
         observer.stop()
-        StagePrivacyCover.shared.teardown()
+        if teardownPrivacyCover {
+            StagePrivacyCover.shared.teardown()
+        }
         StageCursor.shared.reset()
         StageInput.shared.setStageAsciiKeyboard(false)
         let runtime = StageRuntime.shared

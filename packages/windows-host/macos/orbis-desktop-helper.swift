@@ -1201,6 +1201,13 @@ private final class ShareableContentCache: @unchecked Sendable {
     private var cachedAtMs: UInt64 = 0
     private let ttlMs: UInt64 = 2_500
 
+    func invalidate() {
+        lock.lock()
+        cachedContent = nil
+        cachedAtMs = 0
+        lock.unlock()
+    }
+
     func fetch(forceRefresh: Bool = false) -> SCShareableContent? {
         let now = monotonicMillis()
         lock.lock()
@@ -1232,6 +1239,35 @@ private final class ShareableContentCache: @unchecked Sendable {
     }
 }
 
+@available(macOS 12.3, *)
+private func fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: Bool = false) -> SCShareableContent? {
+    let curtainIds = StagePrivacyCover.shared.curtainWindowIDs
+    guard var content = ShareableContentCache.shared.fetch(forceRefresh: forceRefresh) else {
+        return nil
+    }
+    guard !curtainIds.isEmpty else {
+        return content
+    }
+    let hasAllCurtains = { (c: SCShareableContent) -> Bool in
+        let present = Set(c.windows.map(\.windowID))
+        return curtainIds.isSubset(of: present)
+    }
+    if hasAllCurtains(content) {
+        return content
+    }
+    if !forceRefresh, let refreshed = ShareableContentCache.shared.fetch(forceRefresh: true) {
+        content = refreshed
+        if hasAllCurtains(content) {
+            return content
+        }
+    }
+    usleep(25_000)
+    if let retried = ShareableContentCache.shared.fetch(forceRefresh: true) {
+        content = retried
+    }
+    return content
+}
+
 @available(macOS 14.0, *)
 private func captureWithSCScreenshotManager(
     display: DisplayInfo,
@@ -1241,7 +1277,7 @@ private func captureWithSCScreenshotManager(
     excludeApps: [String]
 ) -> CGImage? {
     let loweredExcludes = excludeApps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
-    guard let content = ShareableContentCache.shared.fetch(forceRefresh: !loweredExcludes.isEmpty),
+    guard let content = fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: !loweredExcludes.isEmpty),
           let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
         return nil
     }
@@ -1259,9 +1295,20 @@ private func captureWithSCScreenshotManager(
     }
     let filter: SCContentFilter
     if excludedScApps.isEmpty {
-        filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+        filter = SCContentFilter(
+            display: scDisplay,
+            excludingWindows: stagePrivacyExcludedSCWindows(from: content)
+        )
     } else {
-        filter = SCContentFilter(display: scDisplay, excludingApplications: excludedScApps, exceptingWindows: [])
+        let selfPid = getpid()
+        let curtainIds = StagePrivacyCover.shared.curtainWindowIDs
+        var appsToExclude = excludedScApps
+        if !curtainIds.isEmpty,
+           !appsToExclude.contains(where: { $0.processID == selfPid }),
+           let selfApp = content.applications.first(where: { $0.processID == selfPid }) {
+            appsToExclude.append(selfApp)
+        }
+        filter = SCContentFilter(display: scDisplay, excludingApplications: appsToExclude, exceptingWindows: [])
     }
     let config = SCStreamConfiguration()
     let srcLogicalRect = localRect ?? CGRect(x: 0, y: 0, width: display.width, height: display.height)
@@ -1289,6 +1336,13 @@ private func captureWithSCScreenshotManager(
     return box.image
 }
 
+@available(macOS 12.3, *)
+private func stagePrivacyExcludedSCWindows(from content: SCShareableContent) -> [SCWindow] {
+    let curtainIds = StagePrivacyCover.shared.curtainWindowIDs
+    guard !curtainIds.isEmpty else { return [] }
+    return content.windows.filter { curtainIds.contains($0.windowID) }
+}
+
 @available(macOS 14.0, *)
 private func capturePixelBufferWithSCScreenshotManager(
     display: DisplayInfo,
@@ -1296,11 +1350,14 @@ private func capturePixelBufferWithSCScreenshotManager(
     height: Int,
     showCursor: Bool = false
 ) -> CVPixelBuffer? {
-    guard let content = ShareableContentCache.shared.fetch(forceRefresh: false),
+    guard let content = fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: false),
           let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
         return nil
     }
-    let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+    let filter = SCContentFilter(
+        display: scDisplay,
+        excludingWindows: stagePrivacyExcludedSCWindows(from: content)
+    )
     let config = SCStreamConfiguration()
     config.width = max(16, width)
     config.height = max(16, height)
@@ -1792,6 +1849,16 @@ final class StreamController: @unchecked Sendable {
 
     init(writer: PacketWriter) {
         self.writer = writer
+        StagePrivacyCover.shared.onCurtainWindowsChanged = { [weak self] completion in
+            if #available(macOS 12.3, *) {
+                ShareableContentCache.shared.invalidate()
+            }
+            guard let self else {
+                completion()
+                return
+            }
+            self.refreshPrivacyExclusion(completion: completion)
+        }
         writer.setMediaFlowCallbacks(
             onDrained: { [weak self] in
                 self?.queue.async { [weak self] in
@@ -2117,9 +2184,38 @@ final class StreamController: @unchecked Sendable {
         // filtering to a single PID, so out-of-process macOS Open/Save panels (`openAndSavePanelService`),
         // Share sheets, QuickLook, and IME candidate popups are 100% visible AND same-display window
         // hot-switches never pay a ~200ms `SCShareableContent` + `updateContentFilter` IPC penalty.
-        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+        let filter = SCContentFilter(
+            display: scDisplay,
+            excludingWindows: stagePrivacyExcludedSCWindows(from: content)
+        )
         let config = buildSCConfigOnlyLocked(display: display, width: width, height: height, fps: fps)
         return (filter, config)
+    }
+
+    func refreshPrivacyExclusion(completion: (@Sendable () -> Void)? = nil) {
+        queue.async { [weak self] in
+            defer { completion?() }
+            guard let self = self,
+                  self.active,
+                  let curDisp = self.display,
+                  !isStageVirtualCGDisplay(curDisp.cgId) else {
+                return
+            }
+            if #available(macOS 12.3, *), let stream = self.scStreamRef as? SCStream {
+                if let content = fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: true),
+                   let scDisplay = content.displays.first(where: { $0.displayID == curDisp.cgId }) {
+                    let filter = SCContentFilter(
+                        display: scDisplay,
+                        excludingWindows: stagePrivacyExcludedSCWindows(from: content)
+                    )
+                    let sem = DispatchSemaphore(value: 0)
+                    stream.updateContentFilter(filter) { _ in sem.signal() }
+                    _ = sem.wait(timeout: .now() + 0.5)
+                }
+            }
+            self.forceKeyframePending = true
+            self.deferredFreshFramePending = true
+        }
     }
 
     /// Hot-switches SCStream configuration in-place on the same virtual display without stopping capture,
@@ -2380,8 +2476,8 @@ final class StreamController: @unchecked Sendable {
 
     @available(macOS 12.3, *)
     private func startSCStreamLocked(display: DisplayInfo, width: Int, height: Int, fps: Int) -> Bool {
-        guard let content = ShareableContentCache.shared.fetch(forceRefresh: false)
-                ?? ShareableContentCache.shared.fetch(forceRefresh: true),
+        guard let content = fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: false)
+                ?? fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: true),
               content.displays.contains(where: { $0.displayID == display.cgId }) else {
             return false
         }

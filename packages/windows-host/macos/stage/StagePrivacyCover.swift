@@ -24,10 +24,12 @@ final class StagePrivacyCover: @unchecked Sendable {
     private var active: Bool = false
     private var excludedVirtualDisplayId: CGDirectDisplayID? = nil
     private var curtainWindows: [CGDirectDisplayID: NSWindow] = [:]
+    private var cachedCurtainWindowIds: Set<CGWindowID> = []
     private var screenObserver: NSObjectProtocol? = nil
     private var globalKeyMonitor: Any? = nil
     private var lastPhysicalEscapeAtMs: UInt64 = 0
     private var writer: PacketWriter? = nil
+    var onCurtainWindowsChanged: ((@escaping @Sendable () -> Void) -> Void)? = nil
 
     var isActive: Bool {
         lock.lock()
@@ -39,6 +41,12 @@ final class StagePrivacyCover: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return requested
+    }
+
+    var curtainWindowIDs: Set<CGWindowID> {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedCurtainWindowIds
     }
 
     /// Updates privacy curtain state for all physical monitors while strictly excluding the Stage virtual display.
@@ -80,10 +88,17 @@ final class StagePrivacyCover: @unchecked Sendable {
             }
             curtainWindows.removeAll()
             uninstallMonitorsMain()
+            var notifyChanged: ((@escaping @Sendable () -> Void) -> Void)? = nil
             lock.lock()
+            let hadIds = !cachedCurtainWindowIds.isEmpty
+            cachedCurtainWindowIds.removeAll()
             active = false
             lastPhysicalEscapeAtMs = 0
+            if hadIds {
+                notifyChanged = onCurtainWindowsChanged
+            }
             lock.unlock()
+            notifyChanged?({})
             return
         }
 
@@ -95,6 +110,7 @@ final class StagePrivacyCover: @unchecked Sendable {
             }
             curtainWindows.removeAll()
             lock.lock()
+            cachedCurtainWindowIds.removeAll()
             active = true
             lock.unlock()
             return
@@ -119,17 +135,55 @@ final class StagePrivacyCover: @unchecked Sendable {
         for (id, screen) in targetScreens {
             if let existing = curtainWindows[id] {
                 existing.setFrame(screen.frame, display: true)
+                existing.alphaValue = 1.0
                 existing.orderFrontRegardless()
                 continue
             }
             let window = makeCurtainWindow(frame: screen.frame)
+            // Start nearly transparent (`0.004` < 1/255) while registering in WindowServer so an active
+            // Desktop Mode `SCStream` can add this `CGWindowID` to `excludingWindows` before turning opaque black,
+            // guaranteeing zero single-frame black flash on the remote stream.
+            window.alphaValue = 0.004
             window.orderFrontRegardless()
             curtainWindows[id] = window
         }
 
+        let nextIds = Set(
+            curtainWindows.values.compactMap { win -> CGWindowID? in
+                let num = win.windowNumber
+                return num > 0 ? CGWindowID(num) : nil
+            }
+        )
+        var notifyChanged: ((@escaping @Sendable () -> Void) -> Void)? = nil
         lock.lock()
         active = !curtainWindows.isEmpty
+        if nextIds != cachedCurtainWindowIds {
+            cachedCurtainWindowIds = nextIds
+            notifyChanged = onCurtainWindowsChanged
+        }
         lock.unlock()
+        if let notifyChanged {
+            notifyChanged { [weak self] in
+                DispatchQueue.main.async {
+                    self?.revealCurtainsIfActiveMain()
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
+                self?.revealCurtainsIfActiveMain()
+            }
+        } else {
+            revealCurtainsIfActiveMain()
+        }
+    }
+
+    private func revealCurtainsIfActiveMain() {
+        lock.lock()
+        let isStillActive = active && requested
+        lock.unlock()
+        guard isStillActive else { return }
+        for (_, win) in curtainWindows where win.alphaValue < 1.0 {
+            win.alphaValue = 1.0
+        }
     }
 
     private func makeCurtainWindow(frame: CGRect) -> NSWindow {
@@ -151,7 +205,7 @@ final class StagePrivacyCover: @unchecked Sendable {
         let container = NSView(frame: CGRect(origin: .zero, size: frame.size))
         container.autoresizingMask = [.width, .height]
 
-        let hint = NSTextField(labelWithString: "Orbis Stage · 连按两次 Esc 解除隐私黑屏")
+        let hint = NSTextField(labelWithString: "Orbis · 连按两次 Esc 解除隐私黑屏")
         hint.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         hint.textColor = NSColor(white: 1.0, alpha: 0.16)
         hint.alignment = .center

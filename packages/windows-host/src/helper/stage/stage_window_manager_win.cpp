@@ -2001,7 +2001,7 @@ PendingTeardownWork detachTeardownStateLocked(CoordinatorState& st) {
     return work;
 }
 
-void executeTeardownUnlocked(const PendingTeardownWork& work) {
+void executeTeardownUnlocked(const PendingTeardownWork& work, bool teardownPrivacyCover = true) {
     ScopedInternalRestoreGuard restoreGuard;
     ScopedObserverStopSignal stopSignal;
     StageMirrorHudManagerWin::instance().teardown();
@@ -2009,7 +2009,9 @@ void executeTeardownUnlocked(const PendingTeardownWork& work) {
     StageProcessAudioWin::instance().stop();
     StageInputManagerWin::instance().releaseAllTouchContacts();
     StageInputManagerWin::instance().restoreHeldKeyboardLayout();
-    StagePrivacyCoverManagerWin::instance().teardown();
+    if (teardownPrivacyCover) {
+        StagePrivacyCoverManagerWin::instance().teardown();
+    }
 
     for (const auto& rec : work.records) {
         restoreSavedWindowRecord(rec, std::nullopt, std::nullopt, std::nullopt);
@@ -2911,16 +2913,33 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
 
     StageConfigureResponse resp{};
     if (req.stageMode == "desktop") {
+        bool hadStageToTearDown = false;
         PendingTeardownWork td;
         {
             std::lock_guard<std::mutex> lock(st.mu);
-            td = detachTeardownStateLocked(st);
+            hadStageToTearDown = st.active || !st.savedPlacements.empty() || st.display.active;
+            if (hadStageToTearDown) {
+                td = detachTeardownStateLocked(st);
+            }
         }
-        executeTeardownUnlocked(td);
+        if (hadStageToTearDown || StageDisplayManagerWin::instance().currentSnapshot().active) {
+            executeTeardownUnlocked(td, /*teardownPrivacyCover=*/!req.privacyCover);
+        } else if (!req.privacyCover) {
+            StagePrivacyCoverManagerWin::instance().teardown();
+        }
+        bool liveCoverActive = false;
+        if (req.privacyCover) {
+            StagePrivacyCoverManagerWin::instance().setEnabled(true);
+            liveCoverActive = StagePrivacyCoverManagerWin::instance().isActive();
+        }
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.privacyCoverActive = liveCoverActive;
+        }
         resp.ok = true;
         resp.mode = "desktop";
         resp.backend = "desktop";
-        resp.privacyCoverActive = false;
+        resp.privacyCoverActive = liveCoverActive;
         return resp;
     }
 

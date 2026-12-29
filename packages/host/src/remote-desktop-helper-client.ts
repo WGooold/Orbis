@@ -1731,7 +1731,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const restoredWindowIds = parseStageRestoredWindowIds(obj.restoredWindowIds);
     const ok = obj.ok !== false;
     if (configureSeq === this.#stageConfigureSeq) {
-      this.#stageActive = ok && mode === "stage";
+      this.#stageActive = ok && (mode === "stage" || obj.privacyCoverActive === true);
       if (this.#stageActive) {
         this.#clearIdleTimer();
       } else {
