@@ -2792,5 +2792,30 @@ struct RemoteDesktopTests {
         #expect(RemoteDesktopStunCodec.birthdayOpenerTtl(stage: "refresh", refreshPass: 1, useShortTtl: true) == 7)
         #expect(RemoteDesktopStunCodec.birthdayOpenerTtl(stage: "refresh", refreshPass: 2, useShortTtl: true) == 64)
         #expect(RemoteDesktopStunCodec.birthdayOpenerTtl(stage: "wave1", useShortTtl: false) == 64)
+
+        // Multi-WAN CGNAT pool rotation ([IP_A:30000, IP_B:46000, IP_A:30001]) MUST falsify to hard_sym
+        let multiWan = RemoteDesktopStunCodec.classifySamples([
+            (ip: "218.194.32.101", port: 30_000),
+            (ip: "218.194.32.102", port: 46_000),
+            (ip: "218.194.32.101", port: 30_001),
+            (ip: "218.194.32.102", port: 47_005),
+        ])
+        #expect(multiWan.natKind == "hard_sym")
+        #expect(multiWan.portDelta == nil)
+
+        // Mixed small + large jump on same IP MUST falsify to hard_sym
+        let mixedJump = RemoteDesktopStunCodec.classifySamples([
+            (ip: "218.194.32.101", port: 30_000),
+            (ip: "218.194.32.101", port: 30_002),
+            (ip: "218.194.32.101", port: 45_120),
+        ])
+        #expect(mixedJump.natKind == "hard_sym")
+        #expect(mixedJump.portDelta == nil)
+
+        // Clash/Mihomo 28.0.0.0/8 Fake-IP MUST be rejected identically to 198.18.0.0/15
+        #expect(classifyRemoteDesktopUdpIpv4("28.0.0.1") == nil)
+        #expect(classifyRemoteDesktopUdpIpv4("28.255.1.9") == nil)
+        #expect(classifyRemoteDesktopUdpIpv4("198.18.0.1") == nil)
+        #expect(classifyRemoteDesktopUdpIpv4("100.64.12.34") == 3)
     }
 }

@@ -3018,6 +3018,33 @@ class RemoteDesktopTest {
         assertEquals(7, mobileBirthdayOpenerTtlForStage("refresh", refreshPass = 1, useShortTtl = true))
         assertEquals(64, mobileBirthdayOpenerTtlForStage("refresh", refreshPass = 2, useShortTtl = true))
         assertEquals(64, mobileBirthdayOpenerTtlForStage("wave1", useShortTtl = false))
+
+        // Multi-WAN CGNAT pool rotation ([IP_A:30000, IP_B:46000, IP_A:30001]) MUST falsify to hard_sym (never easy_sym +1!)
+        val multiWanApdm = classifyMobileStunSamples(
+            samples = listOf(
+                "218.194.32.101" to 30_000,
+                "218.194.32.102" to 46_000,
+                "218.194.32.101" to 30_001,
+                "218.194.32.102" to 47_005,
+            ),
+        )
+        assertEquals("hard_sym" to null, multiWanApdm)
+
+        // Mixed small + large jump on same IP MUST falsify to hard_sym
+        val mixedJump = classifyMobileStunSamples(
+            samples = listOf(
+                "218.194.32.101" to 30_000,
+                "218.194.32.101" to 30_002,
+                "218.194.32.101" to 45_120,
+            ),
+        )
+        assertEquals("hard_sym" to null, mixedJump)
+
+        // Clash/Mihomo 28.0.0.0/8 Fake-IP MUST be rejected identically to 198.18.0.0/15
+        assertNull(classifyRemoteDesktopUdpIpv4("28.0.0.1"))
+        assertNull(classifyRemoteDesktopUdpIpv4("28.255.1.9"))
+        assertNull(classifyRemoteDesktopUdpIpv4("198.18.0.1"))
+        assertEquals(3, classifyRemoteDesktopUdpIpv4("100.64.12.34"))
     }
 
     private fun assertThrowsIllegalArg(block: () -> Unit) {

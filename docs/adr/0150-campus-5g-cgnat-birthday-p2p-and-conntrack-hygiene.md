@@ -92,6 +92,23 @@
      - 自动抑制针对共享公网 IP `218.194.32.101` 的无效 `2,496` 包自回环生日扫描；
      - 将相邻端口预测（`+1..+6, -1, -2` 或 `delta * k`）直接切换至对端**校园大内网 / 子路由私网 IPv4 候选**，并在 `100.64.0.0/10`（RFC 6598 校园网 IPoE / CGNAT 与 Tailscale 重叠段）上同时从 Tailscale Overlay 套接字与物理网卡主套接字并发 Happy-Eyeballs 发包，实现 `1~2ms` 校园大内网 L3 直连。
 
+### 2.5 四项第一性原理协议不变量（First-Principles Protocol Invariants）
+
+为彻底消除多路径切换、通道复用、内核句柄所有权与多出口 NAT 采样下的边缘耦合缺陷，协议栈在四端强制维持以下 4 条不变量：
+
+1. **Invariant 1 — `PathEpoch` 路径作用域大包可达证明与同级路径收敛（Path-Scoped Large-Datagram Proof & Equal-Rank Stability）**：
+   - Path MTU 是**特定 `(localSocket, remoteIp, remotePort)` 物理路径纪元（`PathEpoch`）**的属性，而非会话全局布尔值。每次提名或切换活跃对端路径（统一覆盖 `PING`、`PONG`、`NACK`、`Control`、`KCP`、`MIC_AUDIO`、`CAMERA_VIDEO` 全部认证入站通道）均开启全新 `PathEpoch` 并重置 MTU 证明与 `1200B` 初始分片探针；在当前路径 `1.2s` 鲜活窗口内，仅严格更高优先级的路径（`<`）可抢占，杜绝多同级网卡反复抢占震荡。
+   - **通道正交性**：仅当本纪元内**整帧发完且最大分片 `> 940B` 的 UDP 帧自身收到精确 `frame.ack`** 时，才认定当前 `PathEpoch` 已证明全尺寸 MTU；E2EE 救援关键帧、`clearMediaExpected()`、后台或救援后的小帧（`<= 940B`）累计 ACK 及 `< 940B` 尾分片 `NACK` 均无权清零或伪造大包可达证明。触发 `940B` 缩包时同步清空 `#chunkCache` 历史 `1200B` 分片缓存。
+2. **Invariant 2 — `(socket, pfd)` 同生命周期句柄与单调 `PROBING -> NOMINATED -> CLOSED` 状态机 + 有界开洞池**：
+   - 在 Android API 26–28 上 `ParcelFileDescriptor.fromDatagramSocket` 共享底层 `fd` 所有权，因此 `BirthdayAuxEntry` 的 `(socket, pfd)` 强制绑定同生共死（严禁在保留 `socket` 时提前关闭 `pfd`），并在 `birthdayLock` 互斥锁内原子迁移至 `NOMINATED` 且通过存活 `pfd` 恢复单播 `IP_TTL = 64`，从根源阻断后台 `Wave 2 / Refresh` 协程将已晋升套接字的 `IP_TTL` 回写为短跳数 `5 / 7`。
+   - 96 路生日辅助套接字池严格遵循有界生命周期：完成 5 轮保活刷新后宽限 `2.5s`（总计约 `10.5s`）若仍未命中，四端自动回收全部 96 个辅助套接字及轮询线程/事件源，并记录 `exhaustedBirthdaySignature`；常规 Relay `state.read` 遥测轮询在本地网卡候选未变化时绝不清除耗尽签名，仅在真实网卡变更、前台唤醒或新会话时重置。
+3. **Invariant 3 — 证伪优先（Falsification-First）NAT 分类层级（不做有状态上游端口计数猜测）**：
+   - STUN 样本按物理套接字真实发包顺序排序，并严格按证伪顺序判定：`任意样本公网 IP 不一致（Multi-WAN 出口池轮询） -> hard_sym` $\rightarrow$ `全样本端口恒定 -> cone` $\rightarrow$ `同主机异端口（34780/34781）端口恒定且跨主机变端口 -> easy_sym (delta = 0, ADM)` $\rightarrow$ `全部非零相邻步长同号且 |step| <= 16 -> easy_sym (portDelta)` $\rightarrow$ `hard_sym`，防止多出口 CGNAT `[IP_A:30000, IP_B:46000, IP_A:30001]` 被误判为 `easy_sym` 拆毁生日辅助池。
+   - 顺序 `easy_sym` 预测严格保持**无状态 16 端口有界窗口**（已知双方 `easy_sym` 时首轮优先发预测端口），显式放弃在终端猜测上游路由器不可见的跨阶段 NAT 端口消耗计数；极端双端线性对称 NAT 异步乱序错位直接交由 `1.5s` E2EE / KCP P2P 兜底。
+4. **Invariant 4 — 单一地址空间本体论（`28.0.0.0/8` 全栈 Fake-IP 封禁 + 接口归属的 `100.64.0.0/10` 双路并发）**：
+   - `28.0.0.0/8` 与 `198.18.0.0/15` 在四端候选分类器、网卡嗅探器与两阶段引导 `hasPublicIpv4UdpCandidate` 判定中统一定义为不可路由代理 Fake-IP，防止客户端 `28.0.0.1` 虚拟网卡伪装成公网候选提前释放 Host `srflx`。
+   - `100.64.0.0/10`（RFC 6598）按**所属网卡类型**（物理网卡 = 校园网 IPoE / 运营商 CGNAT，含次级物理网卡 STUN；虚拟隧道网卡 = Tailscale / WireGuard，含 iOS 分流 VPN `IP_BOUND_IF` + `overlaySock4`）绑定本地候选端口，并在发包选路时先于单网卡 `/24` 快路径执行物理主套接字 + Overlay 套接字双路 Happy-Eyeballs 探测。
+
 ---
 
 ## 3. 代码指针

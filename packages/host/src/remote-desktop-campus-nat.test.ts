@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { RemoteInfo, Socket as DgramSocket } from "node:dgram";
 import type { NetworkInterfaceInfo } from "node:os";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   birthdayOpenerTtlForStage,
   buildBirthdayScanPorts,
@@ -28,7 +28,12 @@ import {
   classifyUdpCandidateIpv6,
   decodeUdpHandshakePong,
   decodeUdpMediaChunk,
+  encodeUdpChunkNack,
+  encodeUdpControlPacket,
   encodeUdpHandshakePing,
+  encodeUdpKcpDatagram,
+  encodeUdpMicAudioPacket,
+  hasPublicIpv4UdpCandidate,
 } from "./remote-desktop-udp.js";
 
 type NatMappingMode = "eim" | "edm_seq" | "edm_rand" | "campus_multi_wan_rand";
@@ -2025,8 +2030,11 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
       );
       expect(easySymSentPorts).not.toContain(30_002);
       expect(easySymSentPorts).not.toContain(30_004);
-      expect(easySymSentPorts[0]).toBe(30_006);
-      expect(easySymSentPorts[1]).toBe(30_009);
+      // Predicted `k = 1..16` (`30009, 30012, ..., 30054`) fire FIRST so local step #1 aligns with remote step #1;
+      // the already-spent STUN port `30006` is deferred right behind `k = 1..16`.
+      expect(easySymSentPorts[0]).toBe(30_009);
+      expect(easySymSentPorts[1]).toBe(30_012);
+      expect(easySymSentPorts[16]).toBe(30_006);
     } finally {
       easySymHost.close();
     }
@@ -2201,6 +2209,599 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
       expect(selfWanProbes.length).toBeLessThanOrEqual(8);
     } finally {
       campusHost.close();
+    }
+  });
+
+  it("19. Enforces the 4 First-Principles P2P Invariants: PathEpoch MTU/E2EE/switch isolation, Multi-WAN falsification, zero-offset Easy-Sym x Easy-Sym APDF alignment, and 28.0.0.0/8 Fake-IP rejection", async () => {
+    // ── Invariant 4: 28.0.0.0/8 Fake-IP rejected across candidate classifier & Two-Stage public srflx gate ──
+    expect(classifyUdpCandidateIpv4("28.0.0.1").usable).toBe(false);
+    expect(classifyUdpCandidateIpv4("28.12.34.56").usable).toBe(false);
+    expect(
+      hasPublicIpv4UdpCandidate([
+        { address: "28.0.0.1", port: 51_000, family: "ipv4" },
+        { address: "198.18.0.2", port: 51_000, family: "ipv4" },
+        { address: "100.64.10.9", port: 51_000, family: "ipv4" },
+      ]),
+    ).toBe(false);
+
+    // ── Invariant 3a: Falsification-First NAT Classification Hierarchy (Multi-WAN & mixed step falsification) ──
+    expect(
+      classifyDualStunSamples([
+        { address: "218.194.32.101", port: 30_000 },
+        { address: "218.194.32.102", port: 46_000 },
+        { address: "218.194.32.101", port: 30_001 },
+        { address: "218.194.32.102", port: 47_005 },
+      ]),
+    ).toEqual({ natKind: "hard_sym" });
+    expect(
+      classifyDualStunSamples([
+        { address: "218.194.32.101", port: 30_000 },
+        { address: "218.194.32.101", port: 30_002 },
+        { address: "218.194.32.101", port: 45_120 },
+      ]),
+    ).toEqual({ natKind: "hard_sym" });
+
+    // ── Invariant 3b: Two-sided strict APDF `Easy-Sym (+2) x Easy-Sym (+3)` zero-offset diagonal collision ──
+    // Both sides advertise cross-subnet RFC1918 LAN IPs (`192.168.1.100` vs `10.88.2.50`) PLUS multiple historical
+    // STUN `srflx` ports. If either side probed the spent STUN port or cross-subnet RFC1918 first, `VirtualBox`
+    // would allocate `k=1` on a dead destination and shift the 16-port ladders off-diagonal (`0%` APDF hit).
+    const fabric = new VirtualCampusInternetFabric();
+    fabric.registerStunServer("203.0.113.10", 3478);
+    fabric.registerStunServer("203.0.113.11", 3478);
+    const hostBox = fabric.createBox({
+      name: "easy-sym-host",
+      lanIpv4: "192.168.1.100",
+      wanIpv4Pool: ["218.10.1.1"],
+      baseWanPort: 30_000,
+      portDelta: 2,
+      mapping: "edm_seq",
+      filtering: "apdf",
+      idsMaxDistinctTargets: 48,
+    });
+    const clientBox = fabric.createBox({
+      name: "easy-sym-client",
+      lanIpv4: "10.88.2.50",
+      wanIpv4Pool: ["114.20.2.2"],
+      baseWanPort: 40_000,
+      portDelta: 3,
+      mapping: "edm_seq",
+      filtering: "apdf",
+      idsMaxDistinctTargets: 48,
+    });
+
+    const hostSym = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      bindAddress6: false,
+      natPmpGateway: false,
+      interfaces: hostBox.buildFakeInterfaces(),
+      stunServers: [
+        { host: "203.0.113.10", port: 3478 },
+        { host: "203.0.113.11", port: 3478 },
+      ],
+      registerVirtualReceiver: (deliver) => {
+        hostBox.onDeliver((msg, rinfo) => deliver(msg, rinfo));
+      },
+      sendHook: (sock, pkt, dstPort, dstAddr) => {
+        hostBox.sendOutbound(sock.address().port, pkt, dstPort, dstAddr);
+      },
+    });
+
+    // Simulate mobile client's primary socket (port 52000) completing 2 STUN probes on clientBox (`40000`, `40003`)
+    const clientLocalPort = 52_000;
+    const clientStunSamples: Array<{ address: string; port: number }> = [];
+    let clientInboundPongCount = 0;
+    clientBox.onDeliver((msg, rinfo) => {
+      if (isStunPacket(msg)) {
+        const parsed = decodeStunBindingResponse(msg);
+        if (parsed) clientStunSamples.push({ address: parsed.address, port: parsed.port });
+        return;
+      }
+      const pong = decodeUdpHandshakePong(msg, hostSym.offer.sessionKey, hostSym.offer.token);
+      if (pong) {
+        clientInboundPongCount += 1;
+        if (clientInboundPongCount === 1) {
+          const reply = encodeUdpHandshakePing(hostSym.offer.sessionKey, hostSym.offer.token, 7);
+          clientBox.sendOutbound(clientLocalPort, reply, rinfo.port, rinfo.address);
+        }
+      }
+    });
+    clientBox.sendOutbound(clientLocalPort, encodeStunBindingRequest(), 3478, "203.0.113.10");
+    clientBox.sendOutbound(clientLocalPort, encodeStunBindingRequest(), 3478, "203.0.113.11");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(clientStunSamples).toEqual([
+      { address: "114.20.2.2", port: 40_000 },
+      { address: "114.20.2.2", port: 40_003 },
+    ]);
+
+    try {
+      expect(hostSym.natKind).toBe("easy_sym");
+      expect(hostSym.portDelta).toBe(2);
+
+      // Client punches Host using exact mobile `dualSequentialEasySym` order: predicted `k=1..16` FIRST, then deferred LAN + spent STUN
+      const hostPubCands = hostSym.offer.candidates.filter((c) => c.address === "218.10.1.1");
+      const hostLatestPub = hostPubCands[hostPubCands.length - 1]!;
+      const hostLanPort = hostSym.offer.candidates.find((c) => c.address === "192.168.1.100")?.port ?? 51_000;
+      const ping1 = encodeUdpHandshakePing(hostSym.offer.sessionKey, hostSym.offer.token, 1);
+      for (let k = 1; k <= REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS; k += 1) {
+        clientBox.sendOutbound(clientLocalPort, ping1, hostLatestPub.port + 2 * k, "218.10.1.1");
+      }
+      clientBox.sendOutbound(clientLocalPort, ping1, hostLanPort, "192.168.1.100");
+      clientBox.sendOutbound(clientLocalPort, ping1, hostLatestPub.port, "218.10.1.1");
+
+      // Host punches Client (carrying cross-subnet `10.88.2.50` + two historical STUN ports `40000` and `40003`)
+      hostSym.punchCandidates(
+        [
+          { address: "10.88.2.50", port: clientLocalPort, family: "ipv4" },
+          { address: "114.20.2.2", port: 40_000, family: "ipv4" },
+          { address: "114.20.2.2", port: 40_003, family: "ipv4" },
+        ],
+        { natKind: "easy_sym", portDelta: 3 },
+      );
+      await new Promise((r) => setTimeout(r, 40));
+
+      // All 16 diagonal rungs (`k = 1..16`) align with 0 phase shift and punch through strict APDF on both sides!
+      expect(clientInboundPongCount).toBeGreaterThanOrEqual(REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS);
+      expect(hostSym.isActive).toBe(true);
+      expect(hostSym.peer?.address).toBe("114.20.2.2");
+      // First post-STUN predicted step on Client (`40003 + 3 = 40006`) meets Host's first predicted step (`30002 + 2 = 30004`)!
+      expect(hostSym.peer?.port).toBe(40_006);
+    } finally {
+      hostSym.close();
+    }
+
+    // ── Invariant 1: PathEpoch isolation against tail-chunk NACKs, stale 1200B retransmit, E2EE rescue ACK, & Wi-Fi->5G switch ──
+    let fakeNow = 50_000;
+    let tunnelMtuCap = 1_050;
+    let fallbackCount = 0;
+    let mtuClampCount = 0;
+    const wireMediaSizes: number[] = [];
+    let deliverEpoch!: (msg: Buffer, rinfo: RemoteInfo, rxSocket?: DgramSocket) => void;
+    const epochTransport = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      bindAddress6: false,
+      natPmpGateway: false,
+      stunServers: [],
+      now: () => fakeNow,
+      stallTimeoutMs: 1_200,
+      onMtuClamped: () => {
+        mtuClampCount += 1;
+      },
+      onFallback: () => {
+        fallbackCount += 1;
+      },
+      registerVirtualReceiver: (deliver) => {
+        deliverEpoch = deliver;
+      },
+      sendHook: (_sock, pkt) => {
+        if (pkt[4] === 3) {
+          wireMediaSizes.push(pkt.byteLength);
+        }
+      },
+    });
+    try {
+      const peer5gA: RemoteInfo = { address: "198.51.100.88", family: "IPv4", port: 51_000, size: 60 };
+      deliverEpoch(encodeUdpHandshakePing(epochTransport.offer.sessionKey, epochTransport.offer.token, 1), peer5gA);
+      expect(epochTransport.isActive).toBe(true);
+
+      const bigPayload = Buffer.from(
+        encodeRemoteDesktopMediaFrame({
+          codec: "h264",
+          keyframe: true,
+          width: 1280,
+          height: 720,
+          scalePercent: 100,
+          seq: 1,
+          timestampMs: 0,
+          data: randomBytes(3_600),
+        }),
+      );
+      expect(epochTransport.sendMediaFrame(1, bigPayload, { keyframe: true })).toBe(true);
+      expect(wireMediaSizes.some((n) => n === REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES)).toBe(true);
+      wireMediaSizes.length = 0;
+
+      // (1a) Client receives only the 176B tail chunk and sends continuous NACKs for missing 1200B chunks 0..2,
+      //      AND Host dispatches an E2EE rescue keyframe (seq=2) that Client ACKs! Neither may falsely prove UDP MTU!
+      epochTransport.noteE2eeFallbackFrameSent(2, true);
+      epochTransport.noteFrameAck(2);
+
+      fakeNow += 300;
+      const nackFrame1 = encodeUdpChunkNack(epochTransport.offer.sessionKey, epochTransport.offer.token, [
+        { frameSeq: 1, chunkIndex: 0 },
+      ]);
+      deliverEpoch(nackFrame1, peer5gA);
+      // Before clamp, chunk 0 (1200B) is still in #chunkCache and retransmitted once
+      expect(wireMediaSizes).toEqual([REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES]);
+      wireMediaSizes.length = 0;
+
+      fakeNow += 520; // +820ms >= 52% of 1500ms blackholeTimeoutMs
+      deliverEpoch(nackFrame1, peer5gA);
+      wireMediaSizes.length = 0;
+
+      expect(epochTransport.checkLiveness()).toBe(true);
+      expect(mtuClampCount).toBe(1);
+      expect(epochTransport.mtuClamped).toBe(true);
+      expect(fallbackCount).toBe(0);
+
+      // Stale 1200B #chunkCache MUST have been purged on clamp: a late NACK for frame 1 chunk 1 sends 0 oversized packets!
+      const lateNack = encodeUdpChunkNack(epochTransport.offer.sessionKey, epochTransport.offer.token, [
+        { frameSeq: 1, chunkIndex: 1 },
+      ]);
+      deliverEpoch(lateNack, peer5gA);
+      expect(wireMediaSizes).toEqual([]);
+
+      // If even 940B chunks are blackholed while tail-chunk NACKs keep arriving, fallback MUST fire at >= 1500ms!
+      expect(epochTransport.sendMediaFrame(3, bigPayload, { keyframe: true })).toBe(true);
+      fakeNow += 1_550;
+      deliverEpoch(
+        encodeUdpChunkNack(epochTransport.offer.sessionKey, epochTransport.offer.token, [{ frameSeq: 3, chunkIndex: 0 }]),
+        peer5gA,
+      );
+      expect(epochTransport.checkLiveness()).toBe(false);
+      expect(fallbackCount).toBe(1);
+
+      // (1b) Wi-Fi peer proves full 1200B MTU, then live peer switches to a 5G peer via authenticated Control packet:
+      //      new PathEpoch MUST reset MTU proof and detect a 1050B blackhole on the new 5G path!
+      const wifiPeer: RemoteInfo = { address: "192.168.1.50", family: "IPv4", port: 53_000, size: 60 };
+      fakeNow += 100;
+      deliverEpoch(encodeUdpHandshakePing(epochTransport.offer.sessionKey, epochTransport.offer.token, 10), wifiPeer);
+      expect(epochTransport.peer?.address).toBe("192.168.1.50");
+      expect(epochTransport.mtuClamped).toBe(false);
+      expect(epochTransport.sendMediaFrame(10, bigPayload, { keyframe: true })).toBe(true);
+      epochTransport.noteFrameAck(10); // Full 1200B UDP frame ACKed on Wi-Fi!
+
+      // Simulate Wi-Fi silence (>= 1200ms) followed by authenticated Direct Control packet arriving from 5G peer
+      fakeNow += 1_300;
+      const peer5gB: RemoteInfo = { address: "39.144.137.197", family: "IPv4", port: 44_123, size: 80 };
+      const ctrlPkt = encodeUdpControlPacket(
+        epochTransport.offer.sessionKey,
+        epochTransport.offer.token,
+        1,
+        { type: "host.desktop.frame.ack", lastSeq: 10 },
+        false,
+      );
+      deliverEpoch(ctrlPkt, peer5gB);
+      expect(epochTransport.peer?.address).toBe("39.144.137.197");
+
+      // Send 1200B frame on new 5G PathEpoch where >1050B drops while 60B PINGs keep arriving -> MUST clamp to 940B!
+      expect(tunnelMtuCap).toBe(1_050);
+      expect(epochTransport.sendMediaFrame(11, bigPayload, { keyframe: true })).toBe(true);
+      fakeNow += 850;
+      deliverEpoch(encodeUdpHandshakePing(epochTransport.offer.sessionKey, epochTransport.offer.token, 11), peer5gB);
+      expect(epochTransport.checkLiveness()).toBe(true);
+      expect(mtuClampCount).toBe(2);
+      expect(epochTransport.mtuClamped).toBe(true);
+    } finally {
+      epochTransport.close();
+    }
+  });
+
+  it("20. Closes core production P2P guarantees: E2EE rescue + small P-frame ACK MTU clamp, equal-rank dual-NIC stability + PathEpoch failover, and Relay 3s poll FD hygiene", async () => {
+    const bigPayload = Buffer.from(
+      encodeRemoteDesktopMediaFrame({
+        codec: "h264",
+        keyframe: true,
+        width: 1280,
+        height: 720,
+        scalePercent: 100,
+        seq: 1,
+        timestampMs: 0,
+        data: randomBytes(3_600),
+      }),
+    );
+    const tinyPFrame = Buffer.from(
+      encodeRemoteDesktopMediaFrame({
+        codec: "h264",
+        keyframe: false,
+        width: 1280,
+        height: 720,
+        scalePercent: 100,
+        seq: 2,
+        timestampMs: 16,
+        data: randomBytes(180),
+      }),
+    );
+
+    // ── (A) [P1-02] + [P2-01] + [P1-03]: Manager clearMediaExpected(), background small-frame ACK, MIC_AUDIO & local-socket switch ──
+    let fakeNow = 100_000;
+    let clampCount = 0;
+    let deliver!: (msg: Buffer, rinfo: RemoteInfo, rxSocket?: DgramSocket) => void;
+    const primarySockRef: { sock?: DgramSocket } = {};
+    const transport = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      bindAddress6: false,
+      natPmpGateway: false,
+      stunServers: [],
+      now: () => fakeNow,
+      stallTimeoutMs: 1_200,
+      onMtuClamped: () => {
+        clampCount += 1;
+      },
+      registerVirtualReceiver: (d) => {
+        deliver = d;
+      },
+      sendHook: (sock) => {
+        if (!primarySockRef.sock) primarySockRef.sock = sock;
+      },
+    });
+    const altLocalSocket = {
+      address: () => ({ address: "127.0.0.1", family: "IPv4", port: 59_999 }),
+      send: () => {},
+      close: () => {},
+      removeAllListeners: () => {},
+    } as unknown as DgramSocket;
+
+    try {
+      const peer1: RemoteInfo = { address: "198.51.100.40", family: "IPv4", port: 50_100, size: 60 };
+      deliver(encodeUdpHandshakePing(transport.offer.sessionKey, transport.offer.token, 1), peer1);
+      expect(transport.isActive).toBe(true);
+
+      // [Core 5]: Real Manager rescue sequence calls noteMediaExpected() -> sendMediaFrame(1, 1200B) ->
+      // noteE2eeFallbackFrameSent(5, true) -> clearMediaExpected() -> noteFrameAck(5) -> clearMediaExpected(),
+      // FOLLOWED by a small 180B UDP P-frame (seq=6) decoded & ACKed (`noteFrameAck(6)`): 940B MTU clamp MUST STILL fire!
+      transport.noteMediaExpected();
+      expect(transport.sendMediaFrame(1, bigPayload, { keyframe: true })).toBe(true);
+      fakeNow += 200;
+      transport.noteE2eeFallbackFrameSent(5, true);
+      transport.clearMediaExpected();
+      fakeNow += 50;
+      transport.noteFrameAck(5);
+      transport.clearMediaExpected();
+      fakeNow += 30;
+      expect(transport.sendMediaFrame(6, tinyPFrame, { keyframe: false })).toBe(true);
+      transport.noteFrameAck(6);
+
+      fakeNow += 570; // +850ms since Frame 1 (1200B) was sent without >940B UDP MTU proof!
+      deliver(encodeUdpHandshakePing(transport.offer.sessionKey, transport.offer.token, 2), peer1);
+      expect(transport.checkLiveness()).toBe(true);
+      expect(clampCount).toBe(1);
+      expect(transport.mtuClamped).toBe(true);
+
+      // [P1-03 Entry B]: Switching remote endpoint via authenticated MIC_AUDIO packet resets PathEpoch & un-clamps MTU!
+      fakeNow += 1_300;
+      const peer2: RemoteInfo = { address: "198.51.100.41", family: "IPv4", port: 50_200, size: 80 };
+      const fakeOrba = Buffer.alloc(32, 0x41);
+      const micPkt = encodeUdpMicAudioPacket(transport.offer.sessionKey, transport.offer.token, fakeOrba);
+      deliver(micPkt, peer2);
+      expect(transport.peer?.address).toBe("198.51.100.41");
+      expect(transport.mtuClamped).toBe(false);
+
+      // [P2-01]: Background grace small-frame cumulative ACK: Frame 10 (1200B) lost -> Frame 11 (200B) ACKed -> Frame 12 (1200B) lost!
+      expect(transport.sendMediaFrame(10, bigPayload, { keyframe: true })).toBe(true);
+      fakeNow += 40;
+      expect(transport.sendMediaFrame(11, tinyPFrame, { keyframe: false })).toBe(true);
+      transport.noteFrameAck(11); // Must NOT certify Frame 10's lost 1200B MTU!
+      fakeNow += 40;
+      expect(transport.sendMediaFrame(12, bigPayload, { keyframe: true })).toBe(true);
+      fakeNow += 850;
+      deliver(encodeUdpHandshakePing(transport.offer.sessionKey, transport.offer.token, 3), peer2);
+      expect(transport.checkLiveness()).toBe(true);
+      expect(clampCount).toBe(2);
+      expect(transport.mtuClamped).toBe(true);
+
+      // Prove 940B tier, verify equal-rank alternate local socket AND equal-rank second client port do NOT preempt while fresh (< 1.2s),
+      // and verify un-nominated KCP packets on the alternate client port do NOT artificially keep a dead primary path fresh!
+      expect(transport.sendMediaFrame(13, bigPayload, { keyframe: true })).toBe(true);
+      transport.noteFrameAck(13);
+      fakeNow += 50;
+      deliver(encodeUdpHandshakePing(transport.offer.sessionKey, transport.offer.token, 4), peer2, altLocalSocket);
+      const peer2AltPort: RemoteInfo = { address: "198.51.100.41", family: "IPv4", port: 50_201, size: 80 };
+      deliver(encodeUdpHandshakePing(transport.offer.sessionKey, transport.offer.token, 44), peer2AltPort);
+      expect(transport.peer?.port).toBe(50_200);
+      expect(transport.mtuClamped).toBe(true); // Fresh primary path stayed stable (no ping-pong preemption)!
+
+      // Send a lower-rank (WAN vs LAN) un-nominated KCP packet at +300ms: MUST NOT refresh peer2's `#lastVerifiedAt`,
+      // whereas an equal-rank single-path KCP stream packet on `peer2AltPort` DOES take over in 0ms (NAT port rebinding / dead-downlink rescue)!
+      const worseOverlaySock = {
+        address: () => ({ address: "100.64.0.9", family: "IPv4", port: 58_888 }),
+        send: () => {},
+        close: () => {},
+        removeAllListeners: () => {},
+      } as unknown as DgramSocket;
+      fakeNow += 700;
+      const kcpPkt = encodeUdpKcpDatagram(Buffer.from(transport.offer.sessionKey, "base64url"), Buffer.alloc(24, 1));
+      deliver(kcpPkt, peer2AltPort, worseOverlaySock); // local rank 2 > primary rank 1 -> rejected & MUST NOT refresh `#lastVerifiedAt`!
+      expect(transport.peer?.port).toBe(50_200);
+
+      // +600ms later (total 1_350ms since peer2's last verified packet!), primary path expires and fails over cleanly!
+      fakeNow += 600;
+      deliver(encodeUdpHandshakePing(transport.offer.sessionKey, transport.offer.token, 5), peer2, altLocalSocket);
+      // Local socket failover MUST start a fresh PathEpoch (un-clamped back to 1200B and re-proving MTU)!
+      expect(transport.mtuClamped).toBe(false);
+      expect(transport.sendMediaFrame(14, bigPayload, { keyframe: true })).toBe(true);
+      fakeNow += 850;
+      deliver(encodeUdpHandshakePing(transport.offer.sessionKey, transport.offer.token, 6), peer2, altLocalSocket);
+      expect(transport.checkLiveness()).toBe(true);
+      expect(clampCount).toBe(3);
+      expect(transport.mtuClamped).toBe(true);
+    } finally {
+      transport.close();
+    }
+
+    // ── (C) [P1-01]: Repeated `refreshCandidates() + punchCandidates()` (Relay `state.read` every 3s)
+    // MUST NOT clear `#exhaustedBirthdaySignature` or re-open auxiliary sockets after 10.5s exhaustion ──
+    let openerStunIdx = 0;
+    let deliverOpener:
+      | ((msg: Buffer, rinfo: { address: string; family: "IPv4"; port: number; size: number }, sock?: DgramSocket) => void)
+      | undefined;
+    const allAuxSockets = new Set<DgramSocket>();
+    let postExhaustAuxSends = 0;
+    let exhaustedPhase = false;
+    let primaryLocalPort = 0;
+    const openerHost = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      bindAddress6: false,
+      natPmpGateway: false,
+      birthdayAuxSockets: 8,
+      birthdayOpenerDelayMs: 1,
+      stunTimeoutMs: 40,
+      stunServers: [
+        { host: "203.0.113.20", port: 3478 },
+        { host: "203.0.113.21", port: 3478 },
+      ],
+      registerVirtualReceiver: (cb) => {
+        deliverOpener = cb as typeof deliverOpener;
+      },
+      sendHook: (sock, pkt, dstPort, dstAddr) => {
+        const stunTx = decodeStunBindingRequest(pkt);
+        if (stunTx) {
+          openerStunIdx += 1;
+          void openerStunIdx;
+          const mappedPort = dstAddr === "203.0.113.20" ? 25_100 : 49_333;
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(stunTx, "39.144.88.1", mappedPort));
+          queueMicrotask(() => {
+            deliverOpener?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length }, sock);
+          });
+          return;
+        }
+        const localPort = sock.address().port;
+        if (primaryLocalPort > 0 && localPort !== primaryLocalPort) {
+          allAuxSockets.add(sock);
+          if (exhaustedPhase) {
+            postExhaustAuxSends += 1;
+          }
+        }
+      },
+    });
+    primaryLocalPort = openerHost.offer.candidates.find((c) => c.address === "127.0.0.1")?.port ?? openerHost.boundPort;
+    vi.useFakeTimers();
+    try {
+      expect(openerHost.natKind).toBe("hard_sym");
+      const coneTarget = [{ address: "218.194.32.101", port: 44_321, family: "ipv4" as const }];
+      openerHost.punchCandidates(coneTarget, { natKind: "cone" });
+      for (let step = 0; step < 15 && allAuxSockets.size < 8; step += 1) {
+        await vi.advanceTimersByTimeAsync(10);
+        await Promise.resolve();
+      }
+      expect(allAuxSockets.size).toBe(8);
+
+      // Advance past the full 10.5s opener window (`5 * 1600ms + 2500ms grace = 10500ms`): all 8 OS FDs close!
+      await vi.advanceTimersByTimeAsync(12_500);
+      for (const auxSock of allAuxSockets) {
+        expect(() => auxSock.address()).toThrow();
+      }
+
+      // Simulate mobile 3s `host.desktop.state.read` heartbeats at 15s, 18s, 21s, 24s
+      // (including permuted ADM fixed-port order on an unchanged peer endpoint set):
+      // `refreshCandidates() + punchCandidates()` must preserve `#exhaustedBirthdaySignature` and open 0 new sockets!
+      exhaustedPhase = true;
+      for (let tick = 0; tick < 4; tick += 1) {
+        await vi.advanceTimersByTimeAsync(3_000);
+        openerHost.refreshCandidates();
+        openerHost.punchCandidates(coneTarget, { natKind: "cone" });
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      expect(allAuxSockets.size).toBe(8);
+      expect(postExhaustAuxSends).toBe(0);
+
+      // Now simulate a REAL port rebind on the SAME public IP (`218.194.32.101:44321 -> 52101`):
+      // opener must immediately recognize the endpoint change and open a fresh 8-socket pool targeting `52101`!
+      const reboundPortsSeen = new Set<number>();
+      const origSendHook = (openerHost as unknown as { close: () => void });
+      void origSendHook;
+      openerHost.punchCandidates(
+        [{ address: "218.194.32.101", port: 52_101, family: "ipv4" as const }],
+        { natKind: "cone" },
+      );
+      for (let step = 0; step < 15 && allAuxSockets.size < 16; step += 1) {
+        await vi.advanceTimersByTimeAsync(10);
+        await Promise.resolve();
+      }
+      expect(allAuxSockets.size).toBe(16);
+      expect(postExhaustAuxSends).toBeGreaterThanOrEqual(8);
+      void reboundPortsSeen;
+    } finally {
+      vi.useRealTimers();
+      openerHost.close();
+    }
+  });
+
+  it("ignores ADM port-order permutations after exhaustion while retargeting active opener on same-IP port rebind", async () => {
+    let deliverOpener:
+      | ((msg: Buffer, rinfo: { address: string; family: "IPv4"; port: number; size: number }, sock?: DgramSocket) => void)
+      | undefined;
+    let primaryLocalPort = 0;
+    const auxDstPorts: number[] = [];
+
+    const openerHost = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      bindAddress6: false,
+      natPmpGateway: false,
+      birthdayAuxSockets: 6,
+      birthdayOpenerDelayMs: 1,
+      stunTimeoutMs: 40,
+      stunServers: [
+        { host: "203.0.113.22", port: 3478 },
+        { host: "203.0.113.23", port: 3478 },
+      ],
+      registerVirtualReceiver: (cb) => {
+        deliverOpener = cb as typeof deliverOpener;
+      },
+      sendHook: (sock, pkt, dstPort, dstAddr) => {
+        const stunTx = decodeStunBindingRequest(pkt);
+        if (stunTx) {
+          const mappedPort = dstAddr === "203.0.113.22" ? 26_100 : 48_333;
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(stunTx, "39.144.88.2", mappedPort));
+          queueMicrotask(() => {
+            deliverOpener?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length }, sock);
+          });
+          return;
+        }
+        const localPort = sock.address().port;
+        if (primaryLocalPort > 0 && localPort !== primaryLocalPort) {
+          auxDstPorts.push(dstPort);
+        }
+      },
+    });
+    primaryLocalPort = openerHost.offer.candidates.find((c) => c.address === "127.0.0.1")?.port ?? openerHost.boundPort;
+    vi.useFakeTimers();
+    try {
+      expect(openerHost.natKind).toBe("hard_sym");
+      // 1) Active opener at T=0 targeting `218.194.32.102:52100`, then mid-flight rebind at T=2s to `218.194.32.102:52101`:
+      openerHost.punchCandidates([{ address: "218.194.32.102", port: 52_100, family: "ipv4" }], { natKind: "cone" });
+      for (let step = 0; step < 15 && auxDstPorts.filter((p) => p === 52_100).length < 6; step += 1) {
+        await vi.advanceTimersByTimeAsync(10);
+        await Promise.resolve();
+      }
+      expect(auxDstPorts.filter((p) => p === 52_100).length).toBeGreaterThanOrEqual(6);
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      openerHost.punchCandidates([{ address: "218.194.32.102", port: 52_101, family: "ipv4" }], { natKind: "cone" });
+      for (let step = 0; step < 15 && auxDstPorts.filter((p) => p === 52_101).length < 6; step += 1) {
+        await vi.advanceTimersByTimeAsync(10);
+        await Promise.resolve();
+      }
+      expect(auxDstPorts.filter((p) => p === 52_101).length).toBeGreaterThanOrEqual(6);
+
+      // 2) Now switch peer to ADM `{40000, 46000}`, let opener exhaust, and verify permuted `[46000, 40000]` opens 0 sockets:
+      openerHost.punchCandidates(
+        [
+          { address: "218.194.32.102", port: 40_000, family: "ipv4" },
+          { address: "218.194.32.102", port: 46_000, family: "ipv4" },
+        ],
+        { natKind: "easy_sym", portDelta: 0 },
+      );
+      for (let step = 0; step < 15; step += 1) {
+        await vi.advanceTimersByTimeAsync(10);
+        await Promise.resolve();
+      }
+      await vi.advanceTimersByTimeAsync(13_000);
+      const countAfterExhaust = auxDstPorts.length;
+
+      openerHost.punchCandidates(
+        [
+          { address: "218.194.32.102", port: 46_000, family: "ipv4" },
+          { address: "218.194.32.102", port: 40_000, family: "ipv4" },
+        ],
+        { natKind: "easy_sym", portDelta: 0 },
+      );
+      for (let step = 0; step < 15; step += 1) {
+        await vi.advanceTimersByTimeAsync(10);
+        await Promise.resolve();
+      }
+      expect(auxDstPorts.length).toBe(countAfterExhaust);
+    } finally {
+      vi.useRealTimers();
+      openerHost.close();
     }
   });
 });

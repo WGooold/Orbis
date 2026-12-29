@@ -2094,12 +2094,20 @@ export class RemoteDesktopManager implements DesktopMcpController {
       (inFlight && this.#isStartCurrent(deviceId, inFlight.deviceGen, inFlight.globalGen)
         ? this.#startingSessions.get(`${deviceId}|${inFlight.sessionId}`)
         : undefined);
-    existing?.udp?.refreshCandidates();
-    if (existing && existing.transportMode !== "udp_p2p" && existing.remoteUdpCandidates?.length) {
-      existing.udp?.punchCandidates(existing.remoteUdpCandidates, {
-        natKind: existing.remoteUdpNatKind,
-        portDelta: existing.remoteUdpPortDelta,
-      });
+    if (existing?.udp) {
+      const prevCandSig = JSON.stringify(existing.udp.offer.candidates);
+      const refreshed = existing.udp.refreshCandidates();
+      const localCandsChanged = JSON.stringify(refreshed) !== prevCandSig;
+      if (
+        existing.transportMode !== "udp_p2p" &&
+        existing.remoteUdpCandidates?.length &&
+        (localCandsChanged || this.#now() - existing.startedAt >= 12_000)
+      ) {
+        existing.udp.punchCandidates(existing.remoteUdpCandidates, {
+          natKind: existing.remoteUdpNatKind,
+          portDelta: existing.remoteUdpPortDelta,
+        });
+      }
     }
     const stateError =
       probeError ??
@@ -4019,6 +4027,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
 
     session.needsKeyframe = false;
+    session.udp?.noteE2eeFallbackFrameSent(decoded.seq, decoded.keyframe);
     if (decoded.keyframe) {
       session.lastKeyframeSentSeq = decoded.seq;
       session.lastKeyframeSentAtMs = now;

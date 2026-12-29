@@ -1029,13 +1029,15 @@ function hasSameHostConstantPortSample(
 }
 
 /**
- * Classifies endpoint mapping behavior across 2+ STUN Binding Responses from the same local socket:
- * - Same public IP & all mapped ports identical -> `"cone"` (EIM: NAT1 / NAT2 / NAT3)
- * - Same public IP & bounded step `1 <= |p1 - p0| <= 16` -> `"easy_sym"` (sequential delta NAT4)
- * - Same public IP, large cross-host jump `|p1 - p0| > 16`, yet dual-port STUN on the SAME server IP
- *   (`34780` vs `34781`) maps to the exact same external port -> `"easy_sym"` with `portDelta: 0`
- *   (RFC 4787 Address-Dependent, Port-Independent Mapping `ADM`: constant port toward any single peer IP!)
- * - Multi-WAN IP pool (`ip0 !== ip1`) without same-host `ADM` proof, or per-port random jump -> `"hard_sym"`
+ * Classifies endpoint mapping behavior across 2+ STUN Binding Responses from the same local socket
+ * using a strict falsification hierarchy:
+ * 1. Multi-WAN IP pool (`|{s.address}| > 1`) -> `"hard_sym"` (cannot be single-port cone or linear easy_sym)
+ * 2. All mapped ports identical -> `"cone"` (EIM: NAT1 / NAT2 / NAT3)
+ * 3. Dual-port STUN on the SAME server host (`34780` vs `34781`) maps to the exact same external port ->
+ *    `"easy_sym"` with `portDelta: 0` (RFC 4787 Address-Dependent, Port-Independent Mapping `ADM`)
+ * 4. Every non-zero adjacent step has the same sign and `1 <= |step| <= 16` across all samples ->
+ *    `"easy_sym"` with `portDelta` (sequential delta NAT4; any large jump falsifies sequential prediction)
+ * 5. Otherwise -> `"hard_sym"` (`APDM`)
  */
 export function classifyDualStunSamples(
   samples: ReadonlyArray<{ address: string; port: number; serverKey?: string | undefined }>,
@@ -1043,24 +1045,32 @@ export function classifyDualStunSamples(
   if (samples.length < 2) {
     return { natKind: "unknown" };
   }
-  const s0 = samples[0]!;
-  const sameIp = samples.filter((s) => s.address === s0.address);
-  if (sameIp.length < 2) {
+  const ip0 = samples[0]!.address;
+  if (samples.some((s) => s.address !== ip0)) {
     return { natKind: "hard_sym" };
   }
-  if (sameIp.every((s) => s.port === s0.port)) {
+  const p0 = samples[0]!.port;
+  if (samples.every((s) => s.port === p0)) {
     return { natKind: "cone" };
   }
-  const firstDiff = sameIp.find((s) => s.port !== s0.port) ?? sameIp[1]!;
-  const delta = firstDiff.port - s0.port;
-  if (delta !== 0 && Math.abs(delta) <= 16) {
-    return { natKind: "easy_sym", portDelta: delta };
-  }
-  if (hasSameHostConstantPortSample(sameIp, s0.address)) {
+  if (hasSameHostConstantPortSample(samples, ip0)) {
     return { natKind: "easy_sym", portDelta: 0 };
   }
-  if (samples[0]!.address !== samples[1]!.address) {
-    return { natKind: "hard_sym" };
+  let firstDelta = 0;
+  for (let i = 1; i < samples.length; i += 1) {
+    const step = samples[i]!.port - samples[i - 1]!.port;
+    if (step === 0) continue;
+    if (Math.abs(step) > 16) {
+      return { natKind: "hard_sym" };
+    }
+    if (firstDelta === 0) {
+      firstDelta = step;
+    } else if (Math.sign(step) !== Math.sign(firstDelta)) {
+      return { natKind: "hard_sym" };
+    }
+  }
+  if (firstDelta !== 0) {
+    return { natKind: "easy_sym", portDelta: firstDelta };
   }
   return { natKind: "hard_sym" };
 }
@@ -1096,6 +1106,7 @@ export function birthdayOpenerTtlForStage(
 }
 export const REMOTE_DESKTOP_BIRTHDAY_OPENER_REFRESH_MS = 1_600;
 export const REMOTE_DESKTOP_BIRTHDAY_OPENER_MAX_REFRESHES = 5;
+export const REMOTE_DESKTOP_BIRTHDAY_OPENER_EXHAUST_GRACE_MS = 2_500;
 export const REMOTE_DESKTOP_BIRTHDAY_SCAN_DELAY_MS = 340;
 export const REMOTE_DESKTOP_BIRTHDAY_UNKNOWN_SCAN_DELAY_MS = 460;
 export const REMOTE_DESKTOP_BIRTHDAY_SCAN_BATCH_SIZE = 4;

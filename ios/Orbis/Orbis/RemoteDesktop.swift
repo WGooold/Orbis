@@ -2844,7 +2844,7 @@ func classifyRemoteDesktopUdpIpv4(_ address: String, allowLoopback: Bool = false
     if a == 127 { return allowLoopback ? 0 : nil }
     if a == 0 || a >= 224 { return nil }
     if a == 169 && b == 254 { return nil }
-    if a == 198 && (b == 18 || b == 19) { return nil } // Fake-IP proxy TUN (e.g., Meta 198.18.0.1)
+    if a == 28 || (a == 198 && (b == 18 || b == 19)) { return nil } // Fake-IP proxy TUN (198.18.0.0/15 & 28.0.0.0/8)
     if (a == 192 && b == 168) || a == 10 { return 1 }
     if a == 172 && (16...31).contains(b) { return 2 }
     if a == 100 && (64...127).contains(b) { return 3 } // Tailscale / WireGuard CGNAT
@@ -3005,7 +3005,7 @@ private func isDarwinFakeBenchmarkingIpv6(_ address: String) -> Bool {
 private func isDarwinProxyTunAddress(ifName: String, ip: String) -> Bool {
     if isDarwinProxyTunInterfaceNameOnly(ifName) { return true }
     let lowerIp = ip.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if lowerIp.hasPrefix("198.18.") || lowerIp.hasPrefix("198.19.") { return true }
+    if lowerIp.hasPrefix("28.") || lowerIp.hasPrefix("198.18.") || lowerIp.hasPrefix("198.19.") { return true }
     if lowerIp.hasPrefix("fdfe:dcba:") { return true }
     if isDarwinTunnelInterfaceName(ifName) {
         if lowerIp.hasPrefix("172.19.0.") { return true }
@@ -3081,8 +3081,7 @@ func discoverLocalRemoteDesktopUdpCandidates(
             ) == 0 {
                 let ip = String(cString: hostBuf)
                 if isDarwinProxyTunAddress(ifName: ifName, ip: ip) { continue }
-                let isTailscale = ip.split(separator: ".").compactMap({ Int($0) }).letCheckTailscale
-                let chosenPort = ((isTunnelIf || isTailscale) && (1...65_535).contains(overlayPort)) ? overlayPort : port
+                let chosenPort = (isTunnelIf && (1...65_535).contains(overlayPort)) ? overlayPort : port
                 if (1...65_535).contains(chosenPort) {
                     raw.append(RemoteDesktopUdpCandidate(address: ip, port: chosenPort, family: "ipv4"))
                 }
@@ -3250,15 +3249,11 @@ enum RemoteDesktopStunCodec {
         guard samples.count >= 2 else { return ("unknown", nil) }
         let ip0 = samples[0].ip
         let p0 = samples[0].port
-        let sameIpIndices = samples.indices.filter { samples[$0].ip == ip0 }
-        guard sameIpIndices.count >= 2 else { return ("hard_sym", nil) }
-        if sameIpIndices.allSatisfy({ samples[$0].port == p0 }) { return ("cone", nil) }
-        let firstDiffIdx = sameIpIndices.first(where: { samples[$0].port != p0 }) ?? sameIpIndices[1]
-        let delta = samples[firstDiffIdx].port - p0
-        if delta != 0 && abs(delta) <= 16 { return ("easy_sym", delta) }
+        if samples.contains(where: { $0.ip != ip0 }) { return ("hard_sym", nil) }
+        if samples.allSatisfy({ $0.port == p0 }) { return ("cone", nil) }
         if !serverKeys.isEmpty {
             var byHost: [String: [String: Int]] = [:]
-            for idx in sameIpIndices where idx < serverKeys.count {
+            for idx in samples.indices where idx < serverKeys.count {
                 guard let srvKey = serverKeys[idx],
                       let host = extractStunHost(fromServerKey: srvKey) else { continue }
                 let entries = byHost[host] ?? [:]
@@ -3270,7 +3265,18 @@ enum RemoteDesktopStunCodec {
                 byHost[host] = updated
             }
         }
-        return ("hard_sym", nil)
+        var firstDelta = 0
+        for i in 1..<samples.count {
+            let step = samples[i].port - samples[i - 1].port
+            if step == 0 { continue }
+            if abs(step) > 16 { return ("hard_sym", nil) }
+            if firstDelta == 0 {
+                firstDelta = step
+            } else if (firstDelta > 0) != (step > 0) {
+                return ("hard_sym", nil)
+            }
+        }
+        return firstDelta != 0 ? ("easy_sym", firstDelta) : ("hard_sym", nil)
     }
 
     static func birthdayOpenerTtl(stage: String, refreshPass: Int = 0, useShortTtl: Bool = true) -> Int32 {
@@ -3495,11 +3501,16 @@ final class RemoteDesktopUdpClient {
     private var ipv4BoundIfIndex: UInt32 = 0
     private var birthdayMode: String = "none"
     private var birthdaySignature: String = ""
+    private var exhaustedBirthdaySignature: String = ""
     private var birthdayStartItem: DispatchWorkItem?
+    private var birthdayExhaustItem: DispatchWorkItem?
     private var birthdayTimer: DispatchSourceTimer?
     private var birthdayAuxSockets: [(fd: Int32, port: Int, source: DispatchSourceRead)] = []
     private var retainedBirthdaySocket: (fd: Int32, port: Int, source: DispatchSourceRead)?
     private var candidateEndpoints: [UdpEndpoint] = []
+    private var initialPrimaryEndpoints: [UdpEndpoint] = []
+    private var deferredSpentStunEndpoints: [UdpEndpoint] = []
+    private var dualSequentialEasySymActive: Bool = false
     private var predictedEndpoints: [UdpEndpoint] = []
     private var verifiedPeer: UdpEndpoint?
     private var verifiedSockFd: Int32 = -1
@@ -3592,6 +3603,9 @@ final class RemoteDesktopUdpClient {
             self.stopped = false
             if !preserveActivePeer {
                 let wasActive = self.markedActive
+                if !sameSession || wasActive {
+                    self.exhaustedBirthdaySignature = ""
+                }
                 self.markedActive = false
                 self.pingCount = 0
                 self.verifiedPeer = nil
@@ -3642,6 +3656,7 @@ final class RemoteDesktopUdpClient {
             if self.markedActive, let peer = self.verifiedPeer {
                 self.sendPing(to: [peer])
             } else {
+                self.exhaustedBirthdaySignature = ""
                 self.pingCount = 0
                 self.probeAllCandidates(includePredicted: true)
                 self.reconcileBirthdayPunchOnQueue()
@@ -3991,7 +4006,6 @@ final class RemoteDesktopUdpClient {
 
         var hasAnyTunnelUp = false
         var hasOverlayIpv6 = false
-        var defaultRouteIsTunnel = false
         var defaultRoute6IsTunnel = false
         var physicalDefaultV4Index: UInt32 = 0
         var physicalDefaultV6Index: UInt32 = 0
@@ -4023,12 +4037,8 @@ final class RemoteDesktopUdpClient {
                 let isTunnel = proxyTunIfNames.contains(name)
                     || isDarwinTunnelInterfaceName(name)
                     || isDarwinProxyTunAddress(ifName: name, ip: ip)
-                    || isTailscaleIpv4(ip)
                 if isTunnel {
                     hasAnyTunnelUp = true
-                    if ip == defaultRouteIp {
-                        defaultRouteIsTunnel = true
-                    }
                     continue
                 }
                 guard classifyRemoteDesktopUdpIpv4(ip, allowLoopback: false) != nil else { continue }
@@ -4080,11 +4090,9 @@ final class RemoteDesktopUdpClient {
 
         let v4Bound: UInt32
         let needsOv4: Bool
-        if physicalDefaultV4Index > 0 && !defaultRouteIsTunnel {
-            v4Bound = 0
-            needsOv4 = false
-        } else if (defaultRouteIsTunnel || (defaultRouteIp == nil && hasAnyTunnelUp)) && bestPhysicalV4Index > 0 {
-            v4Bound = bestPhysicalV4Index
+        let chosenPhysicalV4 = physicalDefaultV4Index > 0 ? physicalDefaultV4Index : bestPhysicalV4Index
+        if hasAnyTunnelUp && chosenPhysicalV4 > 0 {
+            v4Bound = chosenPhysicalV4
             needsOv4 = true
         } else {
             v4Bound = 0
@@ -4261,13 +4269,13 @@ final class RemoteDesktopUdpClient {
     }
 
     private func effectiveSrflxSamplesOnQueue() -> [(serverKey: String, ip: String, port: Int, sendOrder: Int)] {
-        let tier0 = srflxSamples.filter { $0.serverKey.hasPrefix("t0|") }
+        let ordered = srflxSamples.sorted { $0.sendOrder < $1.sendOrder }
+        let tier0 = ordered.filter { $0.serverKey.hasPrefix("t0|") }
         if !tier0.isEmpty {
             let provenWanIps = Set(tier0.map(\.ip))
-            let matchingTier1 = srflxSamples.filter { !$0.serverKey.hasPrefix("t0|") && provenWanIps.contains($0.ip) }
-            return tier0 + matchingTier1
+            return ordered.filter { $0.serverKey.hasPrefix("t0|") || provenWanIps.contains($0.ip) }
         }
-        return srflxSamples
+        return ordered
     }
 
     private func currentMergedCandidatesOnQueue() -> [RemoteDesktopUdpCandidate] {
@@ -4417,8 +4425,7 @@ final class RemoteDesktopUdpClient {
         expectedPort4: Int,
         allowLoopback: Bool = false
     ) {
-        for (idx, srv) in targets.enumerated() {
-            let orderOffset = (tierTag == "t0" ? 0 : 100) + idx + 1
+        for srv in targets {
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let resolvedIp = allowLoopback && srv.host.hasPrefix("127.")
                     ? srv.host
@@ -4431,10 +4438,10 @@ final class RemoteDesktopUdpClient {
                 self?.queue.async { [weak self] in
                     guard let self, !self.stopped, self.sock4 >= 0, self.boundPort4 == expectedPort4 else { return }
                     self.nextStunSendOrder += 1
-                    let sendOrder = orderOffset * 1000 + self.nextStunSendOrder
+                    let sendOrder = self.nextStunSendOrder
                     let (pkt, txHex) = RemoteDesktopStunCodec.encodeBindingRequest()
                     self.pendingStunTx[txHex] = (serverKey: serverKey, sendOrder: sendOrder)
-                    self.sendRaw(pkt, to: ep)
+                    self.sendRaw(pkt, to: ep, preferredFd: self.sock4)
                 }
             }
         }
@@ -4443,23 +4450,51 @@ final class RemoteDesktopUdpClient {
     private func resolveOfferEndpointsOnQueue(offer: RemoteDesktopUdpOffer) {
         let sorted = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 16)
         let localIsSequentialEasySym = detectedNatKind == "easy_sym" && (detectedPortDelta ?? 0) != 0
+        let remoteIsSequentialEasySym = offer.natKind == "easy_sym"
+            && offer.portDelta != nil
+            && offer.portDelta != 0
+            && abs(offer.portDelta!) <= 64
         var latestPublicPortByIp: [String: Int] = [:]
         if localIsSequentialEasySym {
             for cand in sorted where cand.family == "ipv4" && !cand.address.hasPrefix("127.") && !Self.isPrivateOrOverlayIpv4(cand.address) {
                 latestPublicPortByIp[cand.address] = cand.port
             }
         }
-        candidateEndpoints = sorted.compactMap { cand in
-            if let latest = latestPublicPortByIp[cand.address], cand.port != latest {
-                return nil
-            }
-            return Self.makeEndpoint(ip: cand.address, port: cand.port)
-        }
-        predictedEndpoints.removeAll()
         let localPublicIps = Set(srflxSamples.map(\.ip).filter { !$0.hasPrefix("127.") && !Self.isPrivateOrOverlayIpv4($0) })
         let sameWanHairpinRisk = sorted.contains {
             $0.family == "ipv4" && !Self.isPrivateOrOverlayIpv4($0.address) && localPublicIps.contains($0.address)
         }
+        dualSequentialEasySymActive = localIsSequentialEasySym && remoteIsSequentialEasySym && !sameWanHairpinRisk
+        let localSubnet24Prefixes: Set<String> = Set(
+            discoverLocalRemoteDesktopUdpCandidates(
+                port: boundPort4,
+                ipv6Port: boundPort6,
+                overlayPort: overlayBoundPort4,
+                overlayIpv6Port: overlayBoundPort6
+            )
+            .filter { $0.family == "ipv4" && Self.isPrivateOrOverlayIpv4($0.address) }
+            .compactMap { cand in
+                let p = cand.address.split(separator: ".")
+                return p.count == 4 ? "\(p[0]).\(p[1]).\(p[2])." : nil
+            }
+        )
+        initialPrimaryEndpoints.removeAll()
+        deferredSpentStunEndpoints.removeAll()
+        candidateEndpoints = sorted.compactMap { cand in
+            if let latest = latestPublicPortByIp[cand.address], cand.port != latest {
+                return nil
+            }
+            guard let ep = Self.makeEndpoint(ip: cand.address, port: cand.port) else { return nil }
+            let sameSubnet24 = cand.address.hasPrefix("127.")
+                || localSubnet24Prefixes.contains(where: { cand.address.hasPrefix($0) })
+            if dualSequentialEasySymActive && !ep.isIPv6 && !sameSubnet24 {
+                deferredSpentStunEndpoints.append(ep)
+            } else {
+                initialPrimaryEndpoints.append(ep)
+            }
+            return ep
+        }
+        predictedEndpoints.removeAll()
         let intranetHairpinBypassCand = sameWanHairpinRisk
             ? sorted.last(where: { $0.family == "ipv4" && !$0.address.hasPrefix("127.") && Self.isPrivateOrOverlayIpv4($0.address) })
             : nil
@@ -4512,6 +4547,8 @@ final class RemoteDesktopUdpClient {
     private func teardownBirthdayStateOnQueue(keepFd: Int32 = -1) {
         birthdayStartItem?.cancel()
         birthdayStartItem = nil
+        birthdayExhaustItem?.cancel()
+        birthdayExhaustItem = nil
         birthdayTimer?.cancel()
         birthdayTimer = nil
         birthdayMode = "none"
@@ -4573,8 +4610,15 @@ final class RemoteDesktopUdpClient {
                 if birthdayMode != "none" { teardownBirthdayStateOnQueue(keepFd: -1) }
                 return
             }
-            let sig = "opener|\(coneCand.address):\(coneCand.port)"
+            let portsKey = Set(
+                ranked
+                    .filter { $0.family == "ipv4" && $0.address == coneCand.address && (1...65_535).contains($0.port) }
+                    .map(\.port)
+            ).sorted().map(String.init).joined(separator: ",")
+            let sig = "opener|\(coneCand.address)|\(portsKey)"
+            if exhaustedBirthdaySignature == sig { return }
             if birthdayMode == "opener" && birthdaySignature == sig { return }
+            exhaustedBirthdaySignature = ""
             teardownBirthdayStateOnQueue(keepFd: -1)
             birthdayMode = "opener"
             birthdaySignature = sig
@@ -4653,6 +4697,19 @@ final class RemoteDesktopUdpClient {
                         if refreshesDone >= 5 {
                             self.birthdayTimer?.cancel()
                             self.birthdayTimer = nil
+                            let reapWork = DispatchWorkItem { [weak self] in
+                                guard let self,
+                                      !self.stopped,
+                                      !self.markedActive,
+                                      self.birthdayMode == "opener",
+                                      self.birthdaySignature == sig else {
+                                    return
+                                }
+                                self.exhaustedBirthdaySignature = sig
+                                self.teardownBirthdayStateOnQueue(keepFd: -1)
+                            }
+                            self.birthdayExhaustItem = reapWork
+                            self.queue.asyncAfter(deadline: .now() + .milliseconds(2500), execute: reapWork)
                         }
                     }
                 }
@@ -4794,6 +4851,7 @@ final class RemoteDesktopUdpClient {
         verifiedPeer = nil
         verifiedSockFd = -1
         pingCount = 0
+        exhaustedBirthdaySignature = ""
         advertisedLocalSignature = nil
         bindSocketsOnQueue()
         resolveOfferEndpointsOnQueue(offer: offer)
@@ -4874,6 +4932,7 @@ final class RemoteDesktopUdpClient {
                 self.markedActive = false
                 self.verifiedPeer = nil
                 self.verifiedSockFd = -1
+                self.exhaustedBirthdaySignature = ""
                 self.teardownBirthdayStateOnQueue(keepFd: -1)
                 self.peerActivatedAtNs = 0
                 self.lastMediaInboundAtNs = 0
@@ -4920,13 +4979,16 @@ final class RemoteDesktopUdpClient {
             return sock6 >= 0 ? [sock6] : (overlaySock6 >= 0 ? [overlaySock6] : [])
         }
         if overlaySock4 >= 0 {
-            if endpoint.address.hasPrefix("127.") || Self.isTailscaleIpv4(endpoint.address) {
+            if endpoint.address.hasPrefix("127.") {
                 return [overlaySock4]
             }
-            // Happy-Eyeballs dual-path probe for RFC1918 private addresses: covers both physical Wi-Fi/Campus-L3
-            // AND routed VPN tunnels (WireGuard `10.8.x`, ZeroTier `192.168.192.x`, Corporate split-tunnel `10.x`/`172.x`)!
+            // Happy-Eyeballs dual-path probe for RFC1918 private AND ambiguous RFC 6598 (`100.64.0.0/10`) addresses:
+            // covers physical Wi-Fi / Campus IPoE (`100.64/10`) AND routed VPN tunnels (Tailscale, WireGuard, ZeroTier, Corporate VPN)!
             if isProbing && Self.isPrivateOrOverlayIpv4(endpoint.address) {
                 return sock4 >= 0 ? [sock4, overlaySock4] : [overlaySock4]
+            }
+            if !isProbing && Self.isTailscaleIpv4(endpoint.address) {
+                return [overlaySock4]
             }
         }
         return sock4 >= 0 ? [sock4] : []
@@ -4965,8 +5027,18 @@ final class RemoteDesktopUdpClient {
 
     private func probeAllCandidates(includePredicted: Bool) {
         let nowNs = DispatchTime.now().uptimeNanoseconds
-        let unpenalized = candidateEndpoints.filter { !isPeerPenalized($0.address, nowNs: nowNs) }
-        var targets = unpenalized.isEmpty ? candidateEndpoints : unpenalized
+        let filterPool: ([UdpEndpoint]) -> [UdpEndpoint] = { pool in
+            let unpenalized = pool.filter { !self.isPeerPenalized($0.address, nowNs: nowNs) }
+            return unpenalized.isEmpty ? pool : unpenalized
+        }
+        if includePredicted && !predictedEndpoints.isEmpty && dualSequentialEasySymActive {
+            var targets = filterPool(initialPrimaryEndpoints)
+            targets.append(contentsOf: predictedEndpoints)
+            targets.append(contentsOf: filterPool(deferredSpentStunEndpoints))
+            sendPing(to: targets)
+            return
+        }
+        var targets = filterPool(candidateEndpoints)
         if includePredicted && !predictedEndpoints.isEmpty {
             targets.append(contentsOf: predictedEndpoints)
         }
@@ -5033,8 +5105,12 @@ final class RemoteDesktopUdpClient {
             if let stun = RemoteDesktopStunCodec.decodeBindingResponse(data),
                let pendingMeta = pendingStunTx.removeValue(forKey: stun.txHex) {
                 let srvKey = pendingMeta.serverKey
+                let prevSample = srflxSamples.first(where: { $0.serverKey == srvKey })
+                let effectiveOrder = (prevSample?.ip == stun.address && prevSample?.port == stun.port)
+                    ? (prevSample?.sendOrder ?? pendingMeta.sendOrder)
+                    : pendingMeta.sendOrder
                 srflxSamples.removeAll { $0.serverKey == srvKey }
-                srflxSamples.append((srvKey, stun.address, stun.port, pendingMeta.sendOrder))
+                srflxSamples.append((srvKey, stun.address, stun.port, effectiveOrder))
                 srflxSamples.sort { $0.sendOrder < $1.sendOrder }
                 let samplePool = effectiveSrflxSamplesOnQueue()
                 let classified = RemoteDesktopStunCodec.classifySamples(
@@ -5077,7 +5153,6 @@ final class RemoteDesktopUdpClient {
                 key: key,
                 expectedToken: offer.token
             ), decoded.token == offer.token {
-                let wasPeerUnknown = (verifiedPeer != sender)
                 if let seq = decoded.clientSeq, seq > 0, let sentAtNs = pingSentAtNs.removeValue(forKey: seq) {
                     if nowNs >= sentAtNs {
                         let rtt = min(9_999, max(0, Int((nowNs - sentAtNs) / 1_000_000)))
@@ -5085,10 +5160,10 @@ final class RemoteDesktopUdpClient {
                         onRttMs?(rtt)
                     }
                 }
-                noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
-                // If this was a Host hole-punch PONG (seq == 0) from a Peer-Reflexive (`prflx`) Symmetric NAT port,
+                let nominatedOrChanged = noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
+                // If this PONG actually nominated/switched our active peer or was a Host hole-punch PONG (seq == 0),
                 // reply immediately to `sender` via `viaFd` so Host locks onto our active tuple in 1 RTT!
-                if wasPeerUnknown || decoded.clientSeq == 0 {
+                if nominatedOrChanged || decoded.clientSeq == 0 {
                     sendPing(to: [sender], preferredFd: viaFd)
                 }
             }
@@ -5117,7 +5192,7 @@ final class RemoteDesktopUdpClient {
         }
         if kind == RemoteDesktopUdpPacket.kcpType {
             if let kcpPayload = try? RemoteDesktopUdpPacket.decodeKcpDatagram(data, key: key) {
-                noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
+                noteActive(from: sender, viaFd: viaFd, nowNs: nowNs, fromMediaPacket: true)
                 onKcpPacket?(kcpPayload)
             }
             return
@@ -5126,9 +5201,12 @@ final class RemoteDesktopUdpClient {
               let chunk = try? RemoteDesktopUdpPacket.decodeMediaChunk(data, key: key) else {
             return
         }
-        lastMediaInboundAtNs = nowNs
-        noteActive(from: sender, viaFd: viaFd, nowNs: nowNs, fromMediaPacket: true)
         let assembled = reassembler.ingest(chunk, nowNs: nowNs)
+        let provesMtuOrFrame = assembled != nil || data.count > 940
+        if provesMtuOrFrame {
+            lastMediaInboundAtNs = nowNs
+        }
+        noteActive(from: sender, viaFd: viaFd, nowNs: nowNs, fromMediaPacket: provesMtuOrFrame)
         let missing = reassembler.drainPendingNacks(
             nowNs: nowNs,
             minRetryGapNs: currentNackRetryGapNs(),
@@ -5196,23 +5274,38 @@ final class RemoteDesktopUdpClient {
         heldFrames.removeAll()
     }
 
-    private func noteActive(from sender: UdpEndpoint, viaFd: Int32, nowNs: UInt64, fromMediaPacket: Bool = false) {
+    @discardableResult
+    private func noteActive(from sender: UdpEndpoint, viaFd: Int32, nowNs: UInt64, fromMediaPacket: Bool = false) -> Bool {
         if fromMediaPacket {
             penalizedPeersUntilNs.removeValue(forKey: sender.address.lowercased())
         } else if isPeerPenalized(sender.address, nowNs: nowNs) {
-            return
+            return false
         }
+        let freshActive = lastInboundAtNs > 0 && nowNs >= lastInboundAtNs && (nowNs - lastInboundAtNs) < 1_200_000_000
         if let current = verifiedPeer, current != sender {
-            let freshActive = lastInboundAtNs > 0 && nowNs >= lastInboundAtNs && (nowNs - lastInboundAtNs) < 1_200_000_000
-            if freshActive && remoteDesktopCandidatePriorityRank(sender.address) > remoteDesktopCandidatePriorityRank(current.address) {
-                return
+            if freshActive {
+                let newRank = remoteDesktopCandidatePriorityRank(sender.address)
+                let curRank = remoteDesktopCandidatePriorityRank(current.address)
+                if fromMediaPacket ? (newRank > curRank) : (newRank >= curRank) {
+                    return false
+                }
+            }
+        } else if verifiedPeer != nil, viaFd >= 0, verifiedSockFd >= 0, verifiedSockFd != viaFd, freshActive {
+            let curViaOverlay = (overlaySock4 >= 0 && verifiedSockFd == overlaySock4) || (overlaySock6 >= 0 && verifiedSockFd == overlaySock6)
+            let newViaOverlay = (overlaySock4 >= 0 && viaFd == overlaySock4) || (overlaySock6 >= 0 && viaFd == overlaySock6)
+            if !fromMediaPacket && !(curViaOverlay && !newViaOverlay) {
+                return false
             }
         }
-        let peerChanged = verifiedPeer != sender
+        let sockChanged = viaFd >= 0 && verifiedSockFd >= 0 && verifiedSockFd != viaFd
+        let peerChanged = verifiedPeer != sender || sockChanged
         lastInboundAtNs = nowNs
         verifiedPeer = sender
         if viaFd >= 0 {
             verifiedSockFd = viaFd
+        }
+        if peerChanged && !fromMediaPacket {
+            lastMediaInboundAtNs = 0
         }
         let becameActive = !markedActive
         if becameActive || peerChanged {
@@ -5225,18 +5318,24 @@ final class RemoteDesktopUdpClient {
             let viaOverlay = (overlaySock4 >= 0 && viaFd == overlaySock4) || (overlaySock6 >= 0 && viaFd == overlaySock6)
             onPeerLanChanged?(isPhysicalLanUdpPeer(address: sender.address, viaOverlaySocket: viaOverlay))
         }
-        guard becameActive else { return }
-        markedActive = true
-        onActiveChanged?(true)
+        if becameActive {
+            markedActive = true
+            onActiveChanged?(true)
+        }
+        return becameActive || peerChanged
     }
 
     private func teardownSocketsOnQueue() {
+        exhaustedBirthdaySignature = ""
         teardownBirthdayStateOnQueue(keepFd: -1)
         verifiedPeer = nil
         verifiedSockFd = -1
         peerActivatedAtNs = 0
         penalizedPeersUntilNs.removeAll()
         candidateEndpoints.removeAll()
+        initialPrimaryEndpoints.removeAll()
+        deferredSpentStunEndpoints.removeAll()
+        dualSequentialEasySymActive = false
         predictedEndpoints.removeAll()
         sock4 = -1
         overlaySock4 = -1
