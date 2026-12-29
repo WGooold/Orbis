@@ -589,8 +589,7 @@ export class AgyHubRuntime implements AgentBackend {
     if (this.#stopping || this.#conn !== conn) return;
     this.#stopSummaryStream();
     let receivedAny = false;
-    let currentSub: AgyHubStreamSubscription | undefined;
-    currentSub = conn.client.stream<Record<string, unknown>>(
+    const currentSub: AgyHubStreamSubscription = conn.client.stream<Record<string, unknown>>(
       "JetboxSubscribeToSummaries",
       { forceRefresh: false },
       {
@@ -1732,8 +1731,7 @@ export class AgyHubRuntime implements AgentBackend {
     }
 
     let sawUpdate = false;
-    let currentSub: AgyHubStreamSubscription | undefined;
-    currentSub = conn.client.stream<Record<string, unknown>>(
+    const currentSub: AgyHubStreamSubscription = conn.client.stream<Record<string, unknown>>(
       "StreamAgentStateUpdates",
       {
         conversationId: session.nativeId,

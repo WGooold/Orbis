@@ -201,12 +201,13 @@ describe("public demo refined controls", () => {
     expect(app.root.innerHTML).toContain(">Codex 桌面版</b>");
   });
 
-  it("exposes all 13 Host Agents on the upgraded switching dial and enforces enablement and reload confirmations", async () => {
+  it("exposes all 14 Host Agents on the upgraded switching dial and enforces enablement and reload confirmations", async () => {
     const app = demoHarness("agent");
     expect(app.root.innerHTML).toContain("<h2>Agent</h2>");
-    expect(app.root.innerHTML).toContain("9 / 13 已启用");
+    expect(app.root.innerHTML).toContain("9 / 14 已启用");
     expect(app.root.innerHTML).toContain('data-kind="openclaw"');
     expect(app.root.innerHTML).toContain('data-kind="hermes"');
+    expect(app.root.innerHTML).toContain('data-kind="geminiWeb"');
     app.action("provider-apply");
     expect(app.root.innerHTML).toContain("已有会话需要重新打开");
     expect(app.root.innerHTML).toContain("切换并重载 Agent");
@@ -218,7 +219,7 @@ describe("public demo refined controls", () => {
     expect(app.root.innerHTML).toContain("未启用");
     expect(app.root.innerHTML).toContain("启用 Hermes Agent");
     app.action("provider-apply");
-    expect(app.root.innerHTML).toContain("10 / 13 已启用");
+    expect(app.root.innerHTML).toContain("10 / 14 已启用");
     expect(app.root.innerHTML).toContain("已启用");
   });
 

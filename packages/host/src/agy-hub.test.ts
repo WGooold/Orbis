@@ -560,7 +560,7 @@ describe("ADR-0139 Antigravity Hub C/S runtime & ACP fallback", () => {
           },
         },
       );
-      const sessionId = activated.sessionId;
+      const sessionId = activated.sessionId!;
       const nativeId = sessionId.slice(4);
       expect(sessionId).toBe("agy:conv-2");
       expect(metadataUpdates.at(-1)?.modelSelection).toEqual({
@@ -986,6 +986,7 @@ describe("ADR-0139 Antigravity Hub C/S runtime & ACP fallback", () => {
       runtime.dispatchCommand(sessionId, "cmd-quit-view", {
         type: "session.close",
         sessionId,
+        confirmed: true,
         closeGeneration: closeCmd!.closeGeneration!,
       });
       await vi.waitFor(() =>
@@ -1569,7 +1570,7 @@ if (args.includes("--hub")) {
 
       // 4. Queued `followUp` cancellation + concurrent stream frames must delete the server queued step once and never resurrect it!
       const created = await runtime.activate({ type: "new", cwd: workspace });
-      const qSessionId = created.sessionId;
+      const qSessionId = created.sessionId!;
       const qNativeId = qSessionId.slice(4);
       await vi.waitFor(() => expect((server.stateSubscribers.get(qNativeId)?.size ?? 0) > 0).toBe(true));
 
@@ -2076,18 +2077,19 @@ if (args[0] === "__daemon__") {
         { type: "new", cwd: workspace },
         hasDesktopSession() ? { spawnMode: "tui" } : { spawnMode: "headless" },
       );
-      const phoneNativeId = phoneCreated.sessionId.slice(4);
+      const phoneSessionId = phoneCreated.sessionId!;
+      const phoneNativeId = phoneSessionId.slice(4);
       if (hasDesktopSession()) {
         expect(phoneCreated.spawnMode).toBe("tui");
         expect(openedWindows).toEqual([{ sessionId: phoneNativeId, cwd: workspace }]);
       }
-      runtime.dispatchCommand(phoneCreated.sessionId, "cmd-close-phone", {
+      runtime.dispatchCommand(phoneSessionId, "cmd-close-phone", {
         type: "session.close",
-        sessionId: phoneCreated.sessionId,
+        sessionId: phoneSessionId,
         confirmed: true,
       });
       await vi.waitFor(() =>
-        expect(runtime.directoryEntries().some(r => r.runtimeId === phoneCreated.sessionId)).toBe(false),
+        expect(runtime.directoryEntries().some(r => r.runtimeId === phoneSessionId)).toBe(false),
       );
       if (hasDesktopSession()) {
         expect(closedWindowIds).toContain(phoneNativeId);

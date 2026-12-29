@@ -1240,7 +1240,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
           if (!session || session.sessionId !== sessionId) return;
           this.#sendStateToDevice(deviceId, session);
         },
-        onStageLayoutUpdated: (deviceId, sessionId, _shownArea) => {
+        onStageLayoutUpdated: (deviceId, sessionId) => {
           const session = this.#sessions.get(deviceId);
           if (!session || session.sessionId !== sessionId) return;
           const virtualDisplayId = this.#stageController.getVirtualDisplayId();
