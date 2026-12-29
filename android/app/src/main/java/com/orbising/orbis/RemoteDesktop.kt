@@ -8646,8 +8646,17 @@ internal class RemoteDesktopController(
                         }
                         else -> current.stagePrivacyCover
                     }
+                    val nextHostState = if (
+                        isAuthoritativeSessionState &&
+                        parsedStage == null &&
+                        current.hostState?.stage != null
+                    ) {
+                        parsed.copy(stage = current.hostState.stage)
+                    } else {
+                        parsed
+                    }
                     current.copy(
-                        hostState = parsed,
+                        hostState = nextHostState,
                         selectedDisplayId = nextDisplay,
                         controlEnabled = nextControl,
                         userRequestedViewOnly = userRequestedViewOnly,
@@ -8666,8 +8675,8 @@ internal class RemoteDesktopController(
                         stageMode = nextStageMode,
                         stageTargetWindowId = nextStageTargetWindowId,
                         stagePrivacyCover = nextStagePrivacyCover,
-                        stageMenu = if (parsed.stage?.activePid != current.stageMenu.cachedPid) {
-                            StageMenuStateUi(cachedPid = parsed.stage?.activePid)
+                        stageMenu = if (parsedStage != null && parsedStage.activePid != current.stageMenu.cachedPid) {
+                            StageMenuStateUi(cachedPid = parsedStage.activePid)
                         } else {
                             current.stageMenu
                         },

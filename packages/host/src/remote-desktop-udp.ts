@@ -2971,6 +2971,12 @@ export class RemoteDesktopUdpTransport {
       this.#triggerFallback("liveness_timeout");
       return false;
     }
+    const hasProvenMediaMtu =
+      this.#firstUdpFrameSeq !== null && this.#lastUdpAckedSeq >= this.#firstUdpFrameSeq;
+    const blackholeTimeoutMs = Math.min(
+      this.#livenessTimeoutMs,
+      Math.max(this.#stallTimeoutMs, DEFAULT_REMOTE_DESKTOP_UDP_MEDIA_BLACKHOLE_TIMEOUT_MS),
+    );
     if (this.#unackedUdpFrames.size >= 1) {
       const oldestSentAt = this.#unackedUdpFrames.values().next().value;
       if (oldestSentAt !== undefined) {
@@ -2983,12 +2989,10 @@ export class RemoteDesktopUdpTransport {
           this.#triggerFallback("liveness_timeout");
           return false;
         }
-        const blackholeTimeoutMs = Math.min(
-          this.#livenessTimeoutMs,
-          Math.max(this.#stallTimeoutMs, DEFAULT_REMOTE_DESKTOP_UDP_MEDIA_BLACKHOLE_TIMEOUT_MS),
-        );
         if (oldestAge >= blackholeTimeoutMs && now - this.#lastMediaProgressAt >= blackholeTimeoutMs) {
-          if (this.#peer) {
+          // Only blacklist the peer IP when 0 media frames have ever been decoded on it (true initial PMTU blackhole).
+          // A peer that already decoded frames has proven MTU; transient WAN fades fail over fast without locking out P2P for 15-60s.
+          if (this.#peer && !hasProvenMediaMtu) {
             this.#penalizeBlackholedPeer(this.#peer.address, now);
           }
           this.#triggerFallback("liveness_timeout");
@@ -2997,14 +3001,10 @@ export class RemoteDesktopUdpTransport {
       }
     }
     if (this.#mediaExpectedAt !== null) {
-      const blackholeTimeoutMs = Math.min(
-        this.#livenessTimeoutMs,
-        Math.max(this.#stallTimeoutMs, DEFAULT_REMOTE_DESKTOP_UDP_MEDIA_BLACKHOLE_TIMEOUT_MS),
-      );
       if (now - this.#mediaExpectedAt >= blackholeTimeoutMs && this.#lastMediaProgressAt <= this.#mediaExpectedAt) {
-        // Penalize the peer IP only if UDP media datagrams were actually transmitted and blackholed on the wire;
-        // pure 0-frame Host encoder starvation (`#firstUdpFrameSeq === null`) must still fail over without blacklisting a healthy LAN peer!
-        if (this.#peer && this.#firstUdpFrameSeq !== null) {
+        // Penalize the peer IP only if UDP media datagrams were actually transmitted and never once decoded;
+        // pure 0-frame Host encoder starvation (`#firstUdpFrameSeq === null`) or proven-MTU peers must not be blacklisted!
+        if (this.#peer && this.#firstUdpFrameSeq !== null && !hasProvenMediaMtu) {
           this.#penalizeBlackholedPeer(this.#peer.address, now);
         }
         this.#triggerFallback("liveness_timeout");
@@ -3338,7 +3338,18 @@ export class RemoteDesktopUdpTransport {
   }
 
   async #bind(): Promise<void> {
-    const explicit = await this.#selectExplicitIpv4Targets();
+    const wantIpv6 =
+      this.#options.bindAddress6 !== false &&
+      this.#options.enableIpv6 !== false &&
+      (this.#options.bindAddress6 !== undefined ||
+        this.#options.enableIpv6 === true ||
+        this.#options.bindAddress === undefined ||
+        this.#options.bindAddress === "0.0.0.0");
+
+    const [explicit, preselected6] = await Promise.all([
+      this.#selectExplicitIpv4Targets(),
+      wantIpv6 ? this.#selectExplicitIpv6Targets() : Promise.resolve(undefined),
+    ]);
     let bindAddress = this.#options.bindAddress ?? explicit.primary ?? "0.0.0.0";
     let boundPrimary: { socket: DgramSocket; port: number };
     try {
@@ -3397,16 +3408,8 @@ export class RemoteDesktopUdpTransport {
 
     // Bind independent IPv6 socket (`ipv6Only: true`) so IPv6 candidates carry their exact bound port
     // (avoiding Tailscale #21754 dual-socket ephemeral port mismatch).
-    const wantIpv6 =
-      this.#options.bindAddress6 !== false &&
-      this.#options.enableIpv6 !== false &&
-      (this.#options.bindAddress6 !== undefined ||
-        this.#options.enableIpv6 === true ||
-        this.#options.bindAddress === undefined ||
-        this.#options.bindAddress === "0.0.0.0");
-
-    if (wantIpv6) {
-      const explicit6 = await this.#selectExplicitIpv6Targets();
+    if (wantIpv6 && preselected6) {
+      const explicit6 = preselected6;
       for (const deadAddr6 of explicit6.deadAddresses) {
         this.#deadIpv6Addresses.add(deadAddr6.toLowerCase());
       }
@@ -4000,14 +4003,22 @@ export class RemoteDesktopUdpTransport {
       }
       this.#active = true;
 
+      let matchedCachedChunk = false;
       for (const ref of missingRefs) {
         const entry = this.#chunkCache.get(ref.frameSeq * 4096 + ref.chunkIndex);
-        if (!entry || entry.retransmits >= REMOTE_DESKTOP_UDP_MAX_CHUNK_RETRANSMITS) continue;
+        if (!entry) continue;
+        if (entry.retransmits >= REMOTE_DESKTOP_UDP_MAX_CHUNK_RETRANSMITS) continue;
+        matchedCachedChunk = true;
         entry.retransmits += 1;
         this.#retransmittedChunks += 1;
         if (!this.#sendEncryptedMediaChunk(entry.frameSeq, entry.chunkIndex, entry.chunkCount, entry.slice, this.#peer)) {
           break;
         }
+      }
+      // Receiving an authenticated NACK for an active cached frame proves 1200B media chunks ARE traversing
+      // the path (not PMTU-blackholed) and the client is actively reassembling a multi-chunk frame.
+      if (matchedCachedChunk) {
+        this.#lastMediaProgressAt = nowNack;
       }
 
       if (!wasActive || peerChanged) {

@@ -6760,7 +6760,10 @@ export class HostService {
         this.#remoteDesktopManager.setDeviceNotificationsCapable(deviceId, false);
       }
       const sessionP2pChanged = !!previous?.has(HOST_FEATURE_SESSION_P2P) !== message.features.includes(HOST_FEATURE_SESSION_P2P);
-      if (previous?.has(HOST_FEATURE_SESSION_P2P) && !message.features.includes(HOST_FEATURE_SESSION_P2P)) {
+      if (
+        (previous?.has(HOST_FEATURE_SESSION_P2P) || this.#sessionP2pManager.hasSession(deviceId)) &&
+        !message.features.includes(HOST_FEATURE_SESSION_P2P)
+      ) {
         this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
       }
       const allowedRuntimesBefore = new Set(this.#runtimesSnapshot().filter(r => this.#allowsDeviceRuntime(deviceId, r.runtimeId)).map(r => r.runtimeId));
@@ -8891,8 +8894,12 @@ export class HostService {
     const timer = setTimeout(() => {
       this.#desktopLeaseTimers.delete(deviceId);
       this.#desktopLeaseFeatures.delete(deviceId);
-      if (!this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) {
+      const confirmed = this.#deviceFeatures.get(deviceId);
+      if (!confirmed?.has(HOST_FEATURE_REMOTE_DESKTOP)) {
         this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+      }
+      if (!confirmed?.has(HOST_FEATURE_SESSION_P2P) && this.#links.get(deviceId)?.active !== "p2p") {
+        this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
       }
     }, timeoutMs);
     timer.unref?.();
@@ -8952,6 +8959,9 @@ export class HostService {
       const hadDesktopStage =
         existingFeatures?.has(HOST_FEATURE_DESKTOP_STAGE) === true ||
         leaseFeatures?.has(HOST_FEATURE_DESKTOP_STAGE) === true;
+      const hadSessionP2p =
+        existingFeatures?.has(HOST_FEATURE_SESSION_P2P) === true ||
+        this.#sessionP2pManager.hasSession(deviceId);
       this.#deviceFeatures.delete(deviceId);
       if (preservedSessionP2p) {
         this.#deviceFeatures.set(deviceId, new Set([HOST_FEATURE_SESSION_P2P]));
@@ -8965,13 +8975,22 @@ export class HostService {
         this.#armDesktopLeaseConfirmation(deviceId);
         this.#remoteDesktopManager.handleDevicePathChanged(deviceId, active);
       } else {
-        this.#clearDesktopLeaseConfirmation(deviceId);
+        if (withinSessionLease && hadSessionP2p) {
+          this.#armDesktopLeaseConfirmation(deviceId);
+        } else {
+          this.#clearDesktopLeaseConfirmation(deviceId);
+        }
         this.#desktopLeaseFeatures.delete(deviceId);
         this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
       }
     }
-    if (kind !== "p2p" && !hasOtherFreshPath) {
-      this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
+    if (kind !== "p2p") {
+      // 正向取证而非盲杀：Relay 1006 闪断重连时绝不误杀在途打洞或存活的 P2P 会话；
+      // 若高优直连近期未收帧则发一帧非抢占探针，真死（如手机强杀重启）才由探针截止期调 sink.close() 回收。
+      link?.probeHigherPathsOnHandshake(kind);
+      if (!withinSessionLease) {
+        this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
+      }
     }
     if (previousUnifiedCodex || previousView !== this.#agentView(deviceId)) this.#deviceViewEpochs.set(deviceId, randomUUID());
     this.#fieldTraffic.release(deviceId);

@@ -1070,6 +1070,7 @@ final class P2PSessionTransport {
     var sendRelaySignaling: (([String: Any]) -> Void)?
 
     var isReady: Bool { channel != nil && !closed }
+    var hasRemoteOffer: Bool { currentOffer != nil && !closed }
     private(set) var allowsExternalImports = false
     private(set) var filePreviewFeatures: Set<String> = []
     private(set) var hadEstablishedSession = false

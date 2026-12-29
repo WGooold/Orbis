@@ -8313,7 +8313,9 @@ final class RemoteDesktopController: ObservableObject {
             let prevPid = stageState?.activePid
             if !stageModeLockedByPending {
                 if isAuthoritativeSession || snapshot.stage?.mode == .stage {
-                    stageState = snapshot.stage
+                    if let nextStageVal = snapshot.stage {
+                        stageState = nextStageVal
+                    }
                     if isAuthoritativeSession, let actualMode = snapshot.stage?.mode {
                         desiredStageMode = actualMode
                         if actualMode == .stage {
@@ -8336,11 +8338,11 @@ final class RemoteDesktopController: ObservableObject {
                     stagePrivacyCover = false
                 }
             }
-            if snapshot.stage?.activePid != prevPid {
+            if let nextStage = snapshot.stage, nextStage.activePid != prevPid {
                 stageMenuTopItems = []
                 stageMenuChildrenByPathKey = [:]
                 stageMenuSearchItems = []
-                cachedStageMenuPid = snapshot.stage?.activePid
+                cachedStageMenuPid = nextStage.activePid
             }
             if let nextStage = snapshot.stage, nextStage.mode == .stage {
                 let justEnteredStage = prevStageMode != .stage

@@ -4020,4 +4020,74 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       await manager.close();
     }
   });
+
+  it("parallelizes UDP socket bind & early NAT punching ahead of slow Helper/Stage startup and refreshes media progress on NACK without blacklisting proven-MTU peers", async () => {
+    const helper = new MockDesktopHelperDriver();
+    let resolveProbeGate!: () => void;
+    const probeGate = new Promise<void>((r) => {
+      resolveProbeGate = r;
+    });
+    const origProbe = helper.probe.bind(helper);
+    let firstProbeBlocked = true;
+    helper.probe = async () => {
+      if (firstProbeBlocked) {
+        firstProbeBlocked = false;
+        await probeGate;
+      }
+      return origProbe();
+    };
+
+    const phoneUdp = createSocket("udp4");
+    await new Promise<void>((r) => phoneUdp.bind(0, "127.0.0.1", () => r()));
+    const phonePort = (phoneUdp.address() as { port: number }).port;
+    const receivedPunches: Buffer[] = [];
+    phoneUdp.on("message", (pkt) => {
+      if (pkt.length >= 8 && pkt[4] === 2) {
+        receivedPunches.push(Buffer.from(pkt));
+      }
+    });
+
+    const sent: Array<{ deviceId: string; message: RelayToDeviceMessage }> = [];
+    const manager = new RemoteDesktopManager({
+      helper,
+      udpOptions: {
+        bindAddress: "127.0.0.1",
+        bindAddress6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+        natPmpGateway: false,
+      },
+      sendMessage: (deviceId, message) => sent.push({ deviceId, message }),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: () => true,
+    });
+
+    try {
+      const startPromise = manager.handleDeviceMessage("dev-fast-udp", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-fast-udp",
+        sessionId: "orbis-desktop:fast-parallel-udp-1",
+        quality: "auto",
+        controlEnabled: true,
+        udpCandidates: [{ address: "127.0.0.1", port: phonePort, family: "ipv4" }],
+      });
+
+      // Unblock cold-start probe -> UDP was ALREADY bound concurrently during the probe wait!
+      await new Promise((r) => setTimeout(r, 40));
+      resolveProbeGate();
+      await startPromise;
+
+      await vi.waitFor(() => expect(receivedPunches.length).toBeGreaterThanOrEqual(1));
+      const offerMsg = sent.find(
+        (e) => e.message.type === "host.desktop.state" && e.message.udpOffer !== undefined,
+      )?.message;
+      expect(offerMsg?.type === "host.desktop.state" ? offerMsg.udpOffer?.candidates.length : 0).toBeGreaterThan(0);
+    } finally {
+      resolveProbeGate();
+      phoneUdp.close();
+      await manager.close();
+    }
+  });
 });

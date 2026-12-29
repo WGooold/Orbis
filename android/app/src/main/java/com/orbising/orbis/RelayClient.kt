@@ -165,8 +165,8 @@ internal fun tcpNoDelaySocketFactory(delegate: SocketFactory = SocketFactory.get
     }
 
 internal const val BACKGROUND_CONNECTION_GRACE_MS = 30_000L
-internal const val FOREGROUND_SOCKET_PROBE_TIMEOUT_MS = 750L
-internal const val FOREGROUND_LAN_PROBE_TIMEOUT_MS = 350L
+internal const val FOREGROUND_SOCKET_PROBE_TIMEOUT_MS = 1_600L
+internal const val FOREGROUND_LAN_PROBE_TIMEOUT_MS = 550L
 internal const val FOREGROUND_PROBE_TAG_DEVICE: Byte = 0x44
 
 class RelayClient internal constructor(
@@ -202,6 +202,7 @@ class RelayClient internal constructor(
     @Volatile private var relayForceReconnectPending: Boolean = false
     var onForegroundPathVerified: (() -> Unit)? = null
     private var p2pRetryJob: Job? = null
+    private var p2pFailureStreak: Int = 0
     @Volatile private var lan: LanTransport? = null
     @Volatile private var lanEndpoints: List<LanEndpoint> = emptyList()
     @Volatile private var p2p: SessionP2pTransport? = null
@@ -513,6 +514,7 @@ class RelayClient internal constructor(
             onBinary = { bytes -> if (e2e === state) binarySink?.invoke(bytes) },
             onReady = {
                 synchronized(relayLock) {
+                    p2pFailureStreak = 0
                     p2pRetryJob?.cancel()
                     p2pRetryJob = null
                 }
@@ -529,7 +531,14 @@ class RelayClient internal constructor(
                         p2p = null
                         if (activePath == "p2p") activePath = null
                         notifyE2eState(hasE2eChannel())
-                        scheduleP2pRetryLocked(if (wasEstablished) 3_000L else 12_000L)
+                        val retryMs = if (wasEstablished) {
+                            p2pFailureStreak = 0
+                            3_000L
+                        } else {
+                            val streak = ++p2pFailureStreak
+                            if (streak == 1) 4_000L else 12_000L
+                        }
+                        scheduleP2pRetryLocked(retryMs)
                     }
                 }
             },
@@ -652,6 +661,7 @@ class RelayClient internal constructor(
             e2e = connection
             currentRelayUrl = device.relayUrl
             sessionP2pNegotiated = false
+            p2pFailureStreak = 0
             messageSink = onMessage
             binarySink = onBinaryMessage
             updateLanEndpoints(e2eOptions.lanEndpoints)
@@ -670,12 +680,13 @@ class RelayClient internal constructor(
                 }
                 p2pRetryJob?.cancel()
                 p2pRetryJob = null
-                if (p2p?.isReady != true) {
+                val keepInFlightOrReadyP2p = p2p?.let { it.isReady || it.hasRemoteOffer } == true
+                if (!keepInFlightOrReadyP2p) {
                     stopP2pTransportAsyncLocked(sendCloseNotice = false, reason = "relay_reset")
                 }
                 if (activePath != "lan" && activePath != "p2p") activePath = null
                 notifyE2eState(hasE2eChannel())
-                if ((lanEndpoints.isNotEmpty() || p2p?.isReady == true) && connection.options.pskRoot != null) {
+                if ((lanEndpoints.isNotEmpty() || keepInFlightOrReadyP2p) && connection.options.pskRoot != null) {
                     // Direct paths (LAN or established Session P2P) have an independent lifetime: keep them running while Relay reconnects.
                     val immediate = reason?.startsWith("foreground_") == true
                     val hasLiveDirect = lan?.isReady == true || p2p?.isReady == true
@@ -965,9 +976,14 @@ class RelayClient internal constructor(
                             stopP2pTransportAsyncLocked(sendCloseNotice = false, reason = "remote_close")
                             notifyE2eState(hasE2eChannel())
                             val retryMs = when {
-                                closeReason == "timeout" && !wasEstablished -> 15_000L
-                                wasEstablished -> 3_000L
-                                else -> 12_000L
+                                wasEstablished -> {
+                                    p2pFailureStreak = 0
+                                    3_000L
+                                }
+                                else -> {
+                                    val streak = ++p2pFailureStreak
+                                    if (streak == 1) 4_000L else if (closeReason == "timeout") 15_000L else 12_000L
+                                }
                             }
                             scheduleP2pRetryLocked(retryMs)
                         }

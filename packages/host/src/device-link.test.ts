@@ -1159,5 +1159,68 @@ describe("DeviceLink", () => {
         vi.useRealTimers();
       }
     });
+
+    it("Host 自身周期性 RTT 采样在 Relay 上的回声（host_pong）绝不反杀抖动中的 P2P，且 probeHigherPathsOnHandshake 存活保活零抖动、死链自动驱逐", () => {
+      vi.useFakeTimers();
+      let nowMs = 1_000;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+      let p2pClosedCount = 0;
+      const h = harness({
+        pskRoot: randomKey(),
+        suspectProbeDeadlineMs: 400,
+      });
+      try {
+        h.attach("p2p", undefined, undefined, undefined, () => { p2pClosedCount += 1; });
+        h.handshake("p2p");
+        h.handshake("relay");
+        expect(h.link.active).toBe("p2p");
+        h.outbox.length = 0;
+
+        // 1. Host 发起一次探测，随后经过 3.2s（超过 2.5s 旧阈值），仅 Relay 回传了 Host 探针回声（host_pong）。
+        //    由于这是 Host 自身采样而非手机主动改走 Relay，P2P 绝不能进入 suspect 或发生切路抖动！
+        h.link.probeNow();
+        const relayProbe = h.outbox.find((e) => e.kind === "relay" && e.envelope.hdr.k === "ping")!;
+        const p2pProbe1 = h.outbox.find((e) => e.kind === "p2p" && e.envelope.hdr.k === "ping")!;
+        expect(relayProbe).toBeDefined();
+        expect(p2pProbe1).toBeDefined();
+
+        nowMs = 4_200;
+        h.link.handle("relay", h.peer("relay").echoPing(relayProbe.envelope));
+        expect(h.link.isPathSuspect("p2p")).toBe(false);
+        expect(h.link.active).toBe("p2p");
+
+        // P2P 晚 150ms 回传回声，全程 0 次路径切换！
+        nowMs = 4_350;
+        h.link.handle("p2p", h.peer("p2p").echoPing(p2pProbe1.envelope));
+        expect(h.changes).toEqual([{ from: undefined, to: "p2p" }]);
+
+        // 2. Relay 1006 闪断重握手后调用 probeHigherPathsOnHandshake("relay")：
+        //    P2P 仍存活回传回声时全程保持 active === "p2p"（0 切路抖动）；若手机真强杀重启导致 P2P 无回音，截止期后自动调 sink.close() 驱逐。
+        nowMs = 6_000;
+        h.outbox.length = 0;
+        h.link.probeHigherPathsOnHandshake("relay", 1_000);
+        expect(h.link.active).toBe("p2p");
+        const verifyProbe = h.outbox.find((e) => e.kind === "p2p" && e.envelope.hdr.k === "ping")!;
+        expect(verifyProbe).toBeDefined();
+        nowMs = 6_050;
+        h.link.handle("p2p", h.peer("p2p").echoPing(verifyProbe.envelope));
+        vi.advanceTimersByTime(500);
+        expect(p2pClosedCount).toBe(0);
+        expect(h.link.active).toBe("p2p");
+
+        // 模拟手机强杀冷启动：P2P 彻底静默，probeHigherPathsOnHandshake 超时后自动 detach + sink.close()
+        nowMs = 8_000;
+        h.outbox.length = 0;
+        h.link.probeHigherPathsOnHandshake("relay", 1_000);
+        nowMs = 8_500;
+        vi.advanceTimersByTime(450);
+        expect(p2pClosedCount).toBe(1);
+        expect(h.link.active).toBe("relay");
+      } finally {
+        h.link.close();
+        nowSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
   });
 });

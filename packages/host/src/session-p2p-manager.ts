@@ -311,6 +311,11 @@ export class SessionP2pManager {
         entryRef.drainListener = listener;
       }
     };
+    sink.close = () => {
+      if (entryRef && !entryRef.closed) {
+        this.#destroyEntry(deviceId, entryRef, false, "timeout", false);
+      }
+    };
 
     const entry: ActiveSessionP2pEntry = {
       deviceId,

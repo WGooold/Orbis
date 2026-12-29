@@ -909,4 +909,230 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       manager.closeAll();
     }
   });
+
+  it("wires sink.close to destroy evicted SessionP2P entries with host.p2p.close(timeout) and survives Relay 1006 re-handshakes within lease", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "orbis-host-p2p-relay-reconnect-"));
+    const identity = await loadOrCreateHostIdentity({ dir: tempDir });
+    const psk = randomBytes(32);
+    await saveDeviceStore(tempDir, {
+      version: 1,
+      devices: [
+        {
+          deviceId: "phone-1",
+          label: "Mobile",
+          devicePub: randomBytes(32).toString("base64url"),
+          pskRoot: psk.toString("base64url"),
+          createdAt: 1,
+          revoked: false,
+        },
+      ],
+    });
+
+    relay = await createRelayServer({
+      port: 0,
+      runtimeCredentials: ["host-cred"],
+      deviceCredentials: [
+        { deviceId: "phone-1", hostId: identity.hostId, name: "Mobile", credential: "phone-1" },
+      ],
+    });
+
+    host = await HostService.create({
+      relayUrl: relay.url,
+      credential: "host-cred",
+      stateDir: tempDir,
+      openClaw: false,
+      opencodeConnection: false,
+      lan: false,
+      reconnect: false,
+      probeIntervalMs: 0,
+      sessionP2pUdpOptions: {
+        bindAddress: "127.0.0.1",
+        bindAddress6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+        natPmpGateway: false,
+      },
+    });
+    await host.start();
+
+    const connectRelayPhone = async () => {
+      const ws = new WebSocket(`${relay!.url}/v1/device`);
+      wsSockets.push(ws);
+      await once(ws, "open");
+      const auth = once(ws, "message");
+      ws.send(JSON.stringify({ type: "device.authenticate", protocolVersion: PROTOCOL_VERSION, credential: "phone-1" }));
+      await auth;
+      const hs = new DeviceHandshake(psk);
+      const inbox: Record<string, unknown>[] = [];
+      const reasm = new EnvelopeReassembler();
+      let ch: E2eChannel | undefined;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as { type?: string; envelope?: EnvelopeV2 };
+        if (msg.type !== "v2.frame" || !msg.envelope) return;
+        const full = reasm.accept(msg.envelope);
+        if (!full) return;
+        if (full.hdr.k === "hs") {
+          const hs2 = readHandshakeEnvelope(full);
+          if (hs2.type === "hs2") {
+            const hs3 = hs.accept(hs2);
+            ch = new E2eChannel({ keys: hs.keys, role: "device" });
+            ws.send(JSON.stringify({
+              type: "v2.frame",
+              protocolVersion: PROTOCOL_VERSION,
+              envelope: buildHandshakeEnvelope({ room: identity.hostId, from: "phone-1", to: identity.hostId, body: hs3 }),
+            }));
+          }
+          return;
+        }
+        if (!ch) return;
+        const opened = ch.open(full);
+        if (!opened) return;
+        if (full.hdr.k === "data") {
+          inbox.push(JSON.parse(Buffer.from(opened).toString("utf8")) as Record<string, unknown>);
+        }
+      });
+      ws.send(JSON.stringify({
+        type: "v2.frame",
+        protocolVersion: PROTOCOL_VERSION,
+        envelope: buildHandshakeEnvelope({ room: identity.hostId, from: "phone-1", to: identity.hostId, body: hs.start() }),
+      }));
+      await vi.waitFor(() => expect(ch).toBeDefined());
+      const send = (payload: Record<string, unknown>) => {
+        const env = ch!.seal(
+          { k: "data", room: identity.hostId, from: "phone-1", to: identity.hostId, ch: "ctl", n: ch!.nextSequence("ctl") },
+          Buffer.from(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, ...payload }), "utf8"),
+        );
+        ws.send(JSON.stringify({ type: "v2.frame", protocolVersion: PROTOCOL_VERSION, envelope: env }));
+      };
+      return { ws, inbox, send };
+    };
+
+    const relay1 = await connectRelayPhone();
+    relay1.send({ type: "host.lan.request" });
+    await vi.waitFor(() => expect(relay1.inbox.some((m) => m.type === "device.ready")).toBe(true));
+    relay1.send({ type: "device.features", features: [HOST_FEATURE_SESSION_P2P] });
+    await vi.waitFor(() =>
+      expect(
+        relay1.inbox.some(
+          (m) => m.type === "device.ready" && Array.isArray(m.deviceFeatures) && m.deviceFeatures.includes(HOST_FEATURE_SESSION_P2P),
+        ),
+      ).toBe(true),
+    );
+
+    const clientUdp = createSocket("udp4");
+    udpSockets.push(clientUdp);
+    await new Promise<void>((r) => clientUdp.bind(0, "127.0.0.1", () => r()));
+    const clientPort = (clientUdp.address() as { port: number }).port;
+
+    const p2pSid = "orbis-p2p:survive-relay-blip-1";
+    relay1.send({
+      type: "host.p2p.open",
+      requestId: "open-survive-1",
+      sessionId: p2pSid,
+      candidates: [{ address: "127.0.0.1", port: clientPort, family: "ipv4" }],
+    });
+    const offer = await vi.waitFor(() => {
+      const found = relay1.inbox.find((m) => m.type === "host.p2p.offer" && m.sessionId === p2pSid);
+      expect(found).toBeDefined();
+      return found as { sessionKey: string; token: string; conv: number; candidates: Array<{ address: string; port: number }> };
+    });
+
+    const hostCand = offer.candidates.find((c) => c.address === "127.0.0.1")!;
+    const p2pHs = new DeviceHandshake(psk);
+    const p2pDecoder = new LengthPrefixedFrameDecoder();
+    const p2pReasm = new EnvelopeReassembler();
+    let p2pDone = false;
+    let p2pChannel: E2eChannel | undefined;
+    let silenceP2pEchoes = false;
+    const clientKcp = new KcpSession({
+      conv: offer.conv,
+      onOutput: (pkt) => {
+        if (!silenceP2pEchoes) {
+          clientUdp.send(encodeUdpKcpDatagram(offer.sessionKey, pkt), hostCand.port, hostCand.address);
+        }
+      },
+    });
+    const sendKcpEnv = (env: EnvelopeV2) => {
+      const txt = JSON.stringify({ type: "v2.frame", protocolVersion: PROTOCOL_VERSION, envelope: env });
+      clientKcp.send(encodeLengthPrefixedFrame(txt), Date.now());
+    };
+    clientUdp.on("message", (msg) => {
+      if (silenceP2pEchoes) return;
+      if (msg.length >= 8 && msg[4] === 2) {
+        try {
+          const pong = decodeUdpHandshakePong(msg, offer.sessionKey, offer.token);
+          if (pong.clientSeq >= 1 && !p2pDone) {
+            p2pDone = true;
+            sendKcpEnv(buildHandshakeEnvelope({ room: identity.hostId, from: "phone-1", to: identity.hostId, body: p2pHs.start() }));
+          }
+        } catch { /* ignore */ }
+      } else if (msg.length >= 8 && msg[4] === 8) {
+        const kcpBytes = decodeUdpKcpDatagram(msg, offer.sessionKey);
+        const now = Date.now();
+        clientKcp.input(kcpBytes, now);
+        const ordered = clientKcp.recv();
+        clientKcp.flush(now);
+        if (!ordered) return;
+        for (const frameText of p2pDecoder.push(ordered)) {
+          const parsed = JSON.parse(frameText) as { envelope: EnvelopeV2 };
+          const full = p2pReasm.accept(parsed.envelope);
+          if (!full) continue;
+          if (full.hdr.k === "hs") {
+            const hs2 = readHandshakeEnvelope(full);
+            if (hs2.type === "hs2") {
+              const hs3 = p2pHs.accept(hs2);
+              p2pChannel = new E2eChannel({ keys: p2pHs.keys, role: "device" });
+              sendKcpEnv(buildHandshakeEnvelope({ room: identity.hostId, from: "phone-1", to: identity.hostId, body: hs3 }));
+            }
+          } else if (full.hdr.k === "ping" && p2pChannel) {
+            const opened = p2pChannel.open(full);
+            if (opened && opened[0] !== 0x44) {
+              const echo = p2pChannel.seal(
+                { k: "ping", room: identity.hostId, from: "phone-1", to: identity.hostId, ch: "ctl", n: p2pChannel.nextSequence("ctl") },
+                opened,
+              );
+              sendKcpEnv(echo);
+            }
+          }
+        }
+      }
+    });
+    const tick = setInterval(() => {
+      if (clientKcp.hasPendingWork()) clientKcp.flush(Date.now());
+    }, 10);
+    timers.push(tick);
+    clientUdp.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 1), hostCand.port, hostCand.address);
+
+    await vi.waitFor(() => expect(host!.activePathOf("phone-1")).toBe("p2p"), { timeout: 3_000 });
+
+    // 1. Wait 1.2s (> 1s freshnessWindowMs) and simulate Relay 1006 drop + re-handshake while P2P stays healthy:
+    //    Host probes P2P non-disruptively, P2P echoes in 1 RTT, and activePath stays "p2p" without teardown!
+    await new Promise((r) => setTimeout(r, 1_150));
+    relay1.ws.close();
+    const relay2 = await connectRelayPhone();
+    relay2.send({ type: "host.lan.request" });
+    await vi.waitFor(() => expect(relay2.inbox.some((m) => m.type === "device.ready")).toBe(true));
+    relay2.send({ type: "device.features", features: [HOST_FEATURE_SESSION_P2P] });
+    await new Promise((r) => setTimeout(r, 250));
+    expect(host!.activePathOf("phone-1")).toBe("p2p");
+
+    // 2. Now simulate phone force-kill & cold restart on Relay (P2P goes completely silent):
+    //    probeHigherPathsOnHandshake times out -> DeviceLink calls sink.close() -> SessionP2pManager destroys entry & sends host.p2p.close(timeout)!
+    silenceP2pEchoes = true;
+    await new Promise((r) => setTimeout(r, 1_150));
+    relay2.ws.close();
+    const relay3 = await connectRelayPhone();
+    relay3.send({ type: "host.lan.request" });
+    await vi.waitFor(() => expect(relay3.inbox.some((m) => m.type === "device.ready")).toBe(true));
+    relay3.send({ type: "device.features", features: [HOST_FEATURE_SESSION_P2P] });
+    await vi.waitFor(
+      () => {
+        expect(host!.activePathOf("phone-1")).toBe("relay");
+        expect(
+          relay3.inbox.some((m) => m.type === "host.p2p.close" && m.sessionId === p2pSid && m.reason === "timeout"),
+        ).toBe(true);
+      },
+      { timeout: 4_000 },
+    );
+  });
 });

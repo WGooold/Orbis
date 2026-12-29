@@ -287,6 +287,7 @@ final class RelayTransport: NSObject, OrbisTransport {
     private var lanEndpoints: [LANEndpoint] = []
     private var p2p: P2PSessionTransport?
     private var p2pRetryTask: Task<Void, Never>?
+    private var p2pFailureStreak = 0
     private var foregroundActive = true
     private var immediateReconnectUntilUptime: TimeInterval = 0
     private var sessionP2PNegotiated = false
@@ -377,6 +378,7 @@ final class RelayTransport: NSObject, OrbisTransport {
         lan = nil; lanEndpoints = []; activePath = nil
         oldLAN?.close()
         p2pRetryTask?.cancel(); p2pRetryTask = nil
+        p2pFailureStreak = 0
         stopP2PTransport(sendCloseNotice: false, reason: "disconnect")
         sessionP2PNegotiated = false
         reconnectTask?.cancel(); reconnectTask = nil
@@ -396,7 +398,7 @@ final class RelayTransport: NSObject, OrbisTransport {
         bootstrapReady = false; relayAllowsExternalImports = false; relayFilePreviewFeatures = []
         sessionP2PNegotiated = false
         p2pRetryTask?.cancel(); p2pRetryTask = nil
-        if p2p?.isReady != true {
+        if p2p?.isReady != true && p2p?.hasRemoteOffer != true {
             stopP2PTransport(sendCloseNotice: false, reason: "relay_reset")
         }
         socket?.setBusinessReady(false)
@@ -443,7 +445,7 @@ final class RelayTransport: NSObject, OrbisTransport {
             }
         } else if probeExistingSocket {
             immediateReconnectUntilUptime = ProcessInfo.processInfo.systemUptime + 2.5
-            socket?.probeLiveness(timeoutSeconds: 0.75)
+            socket?.probeLiveness(timeoutSeconds: 1.6)
         }
     }
 
@@ -809,7 +811,6 @@ final class RelayTransport: NSObject, OrbisTransport {
               bootstrapReady,
               channel != nil,
               lan?.isReady != true,
-              activePath != "lan",
               p2p == nil,
               let pairing,
               let root = try? Base64URL.decodeFixed(pairing.pskRoot, bytes: 32, label: "pskRoot") else {
@@ -836,6 +837,7 @@ final class RelayTransport: NSObject, OrbisTransport {
         directP2P.state = { [weak self, weak directP2P] ready in
             guard let self, let directP2P, self.p2p === directP2P else { return }
             if ready {
+                self.p2pFailureStreak = 0
                 self.p2pRetryTask?.cancel(); self.p2pRetryTask = nil
                 self.stateHandler?(.secured, nil)
                 self.onForegroundChannelVerified?()
@@ -844,7 +846,15 @@ final class RelayTransport: NSObject, OrbisTransport {
                 self.p2p = nil
                 if self.activePath == "p2p" { self.activePath = nil }
                 self.stateHandler?(self.hasDirectPath || self.channel != nil ? .secured : .offline, nil)
-                self.scheduleP2PRetry(afterSeconds: wasEstablished ? 3 : 12)
+                let retrySeconds: UInt64
+                if wasEstablished {
+                    self.p2pFailureStreak = 0
+                    retrySeconds = 3
+                } else {
+                    self.p2pFailureStreak += 1
+                    retrySeconds = self.p2pFailureStreak == 1 ? 4 : 12
+                }
+                self.scheduleP2PRetry(afterSeconds: retrySeconds)
             }
         }
         p2p = directP2P
@@ -907,7 +917,14 @@ final class RelayTransport: NSObject, OrbisTransport {
                 stopP2PTransport(sendCloseNotice: false, reason: "remote_close")
                 if hadActiveP2P {
                     stateHandler?(hasDirectPath || channel != nil ? .secured : .offline, nil)
-                    let retrySeconds: UInt64 = (closeReason == "timeout" && !wasEstablished) ? 15 : (wasEstablished ? 3 : 12)
+                    let retrySeconds: UInt64
+                    if wasEstablished {
+                        p2pFailureStreak = 0
+                        retrySeconds = 3
+                    } else {
+                        p2pFailureStreak += 1
+                        retrySeconds = p2pFailureStreak == 1 ? 4 : (closeReason == "timeout" ? 15 : 12)
+                    }
                     scheduleP2PRetry(afterSeconds: retrySeconds)
                 }
             }
@@ -1364,7 +1381,7 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
                 }
             }
             Task { @MainActor [weak self, weak probedSocket] in
-                do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: 550_000_000) } catch { return }
                 guard let self, let probedSocket, self.socket === probedSocket, !self.closed else { return }
                 if self.inboundEventSeq == seqBefore {
                     self.isProbingForeground = false

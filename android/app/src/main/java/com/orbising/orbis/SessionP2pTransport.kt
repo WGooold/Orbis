@@ -796,6 +796,9 @@ internal class SessionP2pTransport(
     var isReady: Boolean = false
         private set
 
+    val hasRemoteOffer: Boolean
+        get() = synchronized(lock) { !closed && currentOffer != null }
+
     @Volatile
     var hadEstablishedSession: Boolean = false
         private set
