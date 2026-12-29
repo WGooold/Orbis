@@ -381,7 +381,13 @@ export class OpenCodeBackend implements AgentBackend {
         for (const id of Object.keys(active)) this.#recordIfValid(id);
         for (const record of this.#records.values()) {
           try { await this.#enqueue(record, attempt, () => this.#refresh(record, attempt)); }
-          catch { /* An unavailable session does not prevent other sessions from attaching. */ }
+          catch (error) {
+            // A quiet session may never emit another event after a failed reconnect read.
+            if (!controller.signal.aborted && this.#records.get(record.nativeId) === record && !isSessionNotFoundError(error)) {
+              record.full = true;
+              this.#schedule(record, attempt, true);
+            }
+          }
         }
         controller.signal.throwIfAborted();
         this.#setReady(true);

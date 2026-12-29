@@ -300,6 +300,17 @@ describe("OpenCode catalog and Agent state", () => {
     expect(JSON.stringify(h.events)).not.toContain("PRIVATE_ERROR");
   });
 
+  it("retries a failed reconnect snapshot without waiting for another event", async () => {
+    const h = await harness({ active: true, messages: [userMessage("before")] });
+    h.native.active = false;
+    h.native.messages.push(userMessage("after"));
+    h.client.session.get.mockRejectedValueOnce(new Error("timeout"));
+    h.streams[0]!.fail();
+    await vi.waitFor(() => expect(h.onRuntimeOnline).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    expect(h.streams).toHaveLength(2);
+    expect(h.sync().cursor.leafId).toBe("after");
+  });
+
   it("publishes pending permission and supported form facts from native state, then removes them", async () => {
     const h = await harness({ active: true });
     h.native.permissions = [{ id: "p1", sessionID: "s1", action: "read", resources: ["PRIVATE_PATH"], metadata: { key: "PRIVATE_META" } }];
