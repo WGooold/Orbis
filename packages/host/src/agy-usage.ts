@@ -4,13 +4,17 @@ import { promisify } from "node:util";
 import type { SubscriptionQuota, SubscriptionQuotaPool, SubscriptionQuotaWindow } from "@orbis/protocol";
 import { agyAcpTokenPath, agyHubTokenPath, agyProfile, parseAgyOAuthTokenMetadata, tokensHaveConflictingIdentity, type AgyOAuthTokenMetadata } from "./agy-auth.js";
 import type { AgyAuthConfig } from "./agy-auth.js";
+import { resolveAgy } from "./agy-client.js";
 import { ProviderError } from "./provider-error.js";
-import { proxyFetch, responseJson } from "./provider-network.js";
+import { proxyFetch, resolveProxyUrl, responseJson } from "./provider-network.js";
 
 const GOOGLE_DAILY = "https://daily-cloudcode-pa.googleapis.com";
 const GOOGLE_PROD = "https://cloudcode-pa.googleapis.com";
 const MAX_RESPONSE_BYTES = 1_048_576;
 const MAX_BUCKETS = 32;
+const MIN_AGY_CLI_USAGE_VERSION: readonly [number, number, number] = [1, 5, 28];
+const AGY_CLI_USAGE_TIMEOUT_MS = 20_000;
+const AGY_CLI_VERSION_TIMEOUT_MS = 5_000;
 type AgyUsageFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 const execute = promisify(execFile);
 
@@ -259,6 +263,117 @@ function aggregateWindows(pools: SubscriptionQuotaPool[]): SubscriptionQuotaWind
   });
 }
 
+export function parseAgyCliVersion(stdout: string): [number, number, number] | undefined {
+  for (const raw of stdout.trim().split(/\s+/)) {
+    const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(raw);
+    if (match) {
+      return [Number(match[1]), Number(match[2]), Number(match[3])];
+    }
+  }
+  return undefined;
+}
+
+export function isAgyVersionAtLeast(
+  version: readonly [number, number, number],
+  minimum: readonly [number, number, number] = MIN_AGY_CLI_USAGE_VERSION,
+): boolean {
+  for (let i = 0; i < 3; i++) {
+    if (version[i]! !== minimum[i]!) return version[i]! > minimum[i]!;
+  }
+  return true;
+}
+
+export function parseAgyCliUsageJson(raw: string, now = Date.now()): SubscriptionQuota | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  const root = object(parsed);
+  if (root.status !== "SUCCESS") return undefined;
+  const groups = Array.isArray(object(object(root.command).data).groups)
+    ? (object(object(root.command).data).groups as unknown[]).map(object)
+    : [];
+  const normalizedGroups = groups.map(group => ({
+    displayName: boundedText(group.name, 128),
+    buckets: (Array.isArray(group.buckets) ? group.buckets : []).map(item => {
+      const bucket = object(item);
+      return {
+        bucketId: bucket.id,
+        window: bucket.window,
+        remainingFraction: bucket.remaining_fraction,
+        resetTime: bucket.reset_time,
+        disabled: bucket.disabled,
+      };
+    }),
+  }));
+  const pools = poolsFromSummary({ groups: normalizedGroups });
+  if (!pools.some(pool => pool.windows.some(window => window.remainingPercent !== null))) return undefined;
+  return { checkedAt: now, windows: aggregateWindows(pools), pools };
+}
+
+async function buildAgyUsageEnv(baseEnv: NodeJS.ProcessEnv = process.env): Promise<NodeJS.ProcessEnv> {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  // Never let ambient API key vars divert `agy usage` away from the signed-in Google account.
+  delete env.GEMINI_API_KEY;
+  delete env.GOOGLE_GEMINI_BASE_URL;
+  const hasProxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    .some(key => Boolean(env[key]?.trim()));
+  if (!hasProxy) {
+    const proxyUrl = await resolveProxyUrl(new URL(GOOGLE_DAILY), baseEnv);
+    if (proxyUrl) {
+      if (/^socks/i.test(proxyUrl)) {
+        env.ALL_PROXY = proxyUrl;
+        env.all_proxy = proxyUrl;
+      } else {
+        env.HTTPS_PROXY = proxyUrl;
+        env.https_proxy = proxyUrl;
+        env.HTTP_PROXY = proxyUrl;
+        env.http_proxy = proxyUrl;
+      }
+    }
+  }
+  return env;
+}
+
+async function queryAgyQuotaViaCli(now: number, env: NodeJS.ProcessEnv = process.env): Promise<SubscriptionQuota | undefined> {
+  let command: string;
+  let prefixArgs: string[];
+  try {
+    const resolved = await resolveAgy(env);
+    command = resolved.command;
+    prefixArgs = resolved.prefixArgs;
+  } catch {
+    return undefined;
+  }
+  const childEnv = await buildAgyUsageEnv(env);
+  try {
+    const versionOut = await execute(command, [...prefixArgs, "--version"], {
+      env: childEnv,
+      timeout: AGY_CLI_VERSION_TIMEOUT_MS,
+      maxBuffer: 64_000,
+      windowsHide: true,
+    });
+    const parsedVersion = parseAgyCliVersion(versionOut.stdout);
+    // Avoid querying agy < 1.5.28 under Unified Google Session (may report a previous account's quota).
+    if (!parsedVersion || !isAgyVersionAtLeast(parsedVersion)) return undefined;
+  } catch {
+    return undefined;
+  }
+  try {
+    const { stdout } = await execute(command, [...prefixArgs, "usage", "--json"], {
+      env: childEnv,
+      timeout: AGY_CLI_USAGE_TIMEOUT_MS,
+      maxBuffer: MAX_RESPONSE_BYTES,
+      windowsHide: true,
+    });
+    return parseAgyCliUsageJson(stdout, now);
+  } catch {
+    return undefined;
+  }
+}
+
 export async function queryAgySubscriptionQuotaFromTokenSource(input: {
   stateDir: string;
   auth: AgyAuthConfig;
@@ -279,6 +394,12 @@ export async function queryAgySubscriptionQuotaFromTokenSource(input: {
   } = input;
   if (auth.authMethod !== "oauth-personal" && auth.authMethod !== "oauth-business") {
     throw new ProviderError("API Key 和 Agent Platform 不提供 Google 账号订阅配额");
+  }
+  // Option B: active account prefers the official `agy usage --json` CLI command (>= 1.5.28)
+  // with proxy env propagation; standby multi-account probes keep the direct token-source path.
+  if (fetcher === proxyFetch && !tokenFilePath && allowKeyringFallback) {
+    const cliQuota = await queryAgyQuotaViaCli(now);
+    if (cliQuota) return cliQuota;
   }
   const accessToken = await readAccessToken(
     stateDir,

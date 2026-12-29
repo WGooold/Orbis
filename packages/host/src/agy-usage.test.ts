@@ -4,7 +4,14 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { SubscriptionQuotaSchema } from "@orbis/protocol";
 import { agyProfile, DEFAULT_AGY_AUTH, type AgyAuthConfig } from "./agy-auth.js";
-import { decodeAgyKeyringSecret, decodeMacosSecuritySecret, queryAgySubscriptionQuota } from "./agy-usage.js";
+import {
+  decodeAgyKeyringSecret,
+  decodeMacosSecuritySecret,
+  isAgyVersionAtLeast,
+  parseAgyCliUsageJson,
+  parseAgyCliVersion,
+  queryAgySubscriptionQuota,
+} from "./agy-usage.js";
 
 const personal: AgyAuthConfig = { ...DEFAULT_AGY_AUTH };
 const business: AgyAuthConfig = { ...DEFAULT_AGY_AUTH, authMethod: "oauth-business", gcpProject: "fixture", gcpLocation: "global" };
@@ -160,5 +167,71 @@ describe("AGY-23 subscription quota", () => {
     const json = '{"token":{"access_token":"abc"}}\n';
     expect(decodeMacosSecuritySecret(Buffer.from(json, "utf8").toString("hex"))).toBe(json);
     expect(decodeMacosSecuritySecret(`go-keyring-base64:${Buffer.from(json, "utf8").toString("base64")}`)).toBe(json);
+  });
+
+  it("checks minimum agy CLI version for Unified Google Session safety", () => {
+    expect(parseAgyCliVersion("1.6.4\n")).toEqual([1, 6, 4]);
+    expect(parseAgyCliVersion("agy v1.5.28")).toEqual([1, 5, 28]);
+    expect(parseAgyCliVersion("unknown")).toBeUndefined();
+    expect(isAgyVersionAtLeast([1, 5, 27])).toBe(false);
+    expect(isAgyVersionAtLeast([1, 5, 28])).toBe(true);
+    expect(isAgyVersionAtLeast([1, 6, 4])).toBe(true);
+  });
+
+  it("parses official `agy usage --json` output into normalized quota pools", () => {
+    const sample = JSON.stringify({
+      conversation_id: "",
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.9205, reset_time: "2027-01-03T05:13:32Z" },
+                { id: "gemini-5h", window: "5h", remaining_fraction: 0.9481, reset_time: "2026-12-29T17:00:45Z" },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", window: "weekly", remaining_fraction: 0.822, reset_time: "2027-01-05T04:29:03Z" },
+                { id: "3p-5h", window: "5h", remaining_fraction: 1 },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const now = Date.parse("2026-12-29T13:15:00Z");
+    const quota = parseAgyCliUsageJson(sample, now);
+    expect(quota).toBeDefined();
+    expect(SubscriptionQuotaSchema.safeParse(quota).success).toBe(true);
+    expect(quota?.pools).toEqual([
+      {
+        id: "gemini",
+        label: "Gemini",
+        windows: [
+          { name: "five_hour", remainingPercent: 94.81, resetsAt: Date.parse("2026-12-29T17:00:45Z") },
+          { name: "seven_day", remainingPercent: 92.05, resetsAt: Date.parse("2027-01-03T05:13:32Z") },
+        ],
+      },
+      {
+        id: "3p",
+        label: "Claude & GPT (shared)",
+        windows: [
+          { name: "five_hour", remainingPercent: 100, resetsAt: null },
+          { name: "seven_day", remainingPercent: 82.2, resetsAt: Date.parse("2027-01-05T04:29:03Z") },
+        ],
+      },
+    ]);
+    expect(quota?.windows).toEqual([
+      { name: "five_hour", remainingPercent: 94.81, resetsAt: Date.parse("2026-12-29T17:00:45Z") },
+      { name: "seven_day", remainingPercent: 82.2, resetsAt: Date.parse("2027-01-05T04:29:03Z") },
+    ]);
+    expect(parseAgyCliUsageJson("not json", now)).toBeUndefined();
+    expect(parseAgyCliUsageJson(JSON.stringify({ status: "ERROR" }), now)).toBeUndefined();
+    expect(parseAgyCliUsageJson(JSON.stringify({ status: "SUCCESS", command: { data: { groups: [] } } }), now)).toBeUndefined();
   });
 });

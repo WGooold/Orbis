@@ -118,7 +118,7 @@ export function parseWindowsProxy(output: string, protocol: "http:" | "https:"):
   return { exceptions };
 }
 
-async function resolveProxyUrl(target: URL, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+export async function resolveProxyUrl(target: URL, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
   if (target.protocol !== "http:" && target.protocol !== "https:") return undefined;
   const noProxy = (env.NO_PROXY ?? env.no_proxy ?? "").split(",").map(s => s.trim()).filter(Boolean);
   if (shouldBypassProxy(target.hostname, noProxy)) return undefined;
