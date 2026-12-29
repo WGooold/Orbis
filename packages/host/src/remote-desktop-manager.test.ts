@@ -129,6 +129,8 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
     screenRecording: "granted",
     accessibility: "granted",
   };
+  sessionLocked: boolean | undefined = undefined;
+  desktopBlocker: string | undefined = undefined;
   clipboardText = "initial-clipboard";
   receivedFileClipboards: DesktopHelperClipboardParams[] = [];
   startedStreams: DesktopHelperStreamStartParams[] = [];
@@ -156,6 +158,8 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
       displays: structuredClone(this.displays),
       permissions: { ...this.permissions },
       supportedCodecs: ["h264", "jpeg"],
+      ...(typeof this.sessionLocked === "boolean" ? { sessionLocked: this.sessionLocked } : {}),
+      ...(this.desktopBlocker ? { desktopBlocker: this.desktopBlocker } : {}),
       ...(this.micCapabilities.length > 0 ? { capabilities: [...this.micCapabilities] } : {}),
       ...(this.virtualMicDeviceName ? { virtualMicDeviceName: this.virtualMicDeviceName } : {}),
       ...(this.virtualCameraDeviceName ? { virtualCameraDeviceName: this.virtualCameraDeviceName } : {}),
@@ -4306,5 +4310,99 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     expect(timedOutRebind.offers[timedOutRebind.offers.length - 1]!.token).toBe(
       timedOutRebind.offers[0]!.token,
     );
+  });
+
+  it("never mislabels Windows secure-desktop / RDP-disconnect / headless states as macOS screen-recording permission_denied and streams primary display when Windows is locked under OrbisDesktopService", async () => {
+    const helper = new MockDesktopHelperDriver();
+    helper.micCapabilities = ["stage_core", "win_idd_super_stage"];
+    let stageConfigureCalls = 0;
+    (
+      helper as unknown as {
+        configureStage: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      }
+    ).configureStage = async () => {
+      stageConfigureCalls += 1;
+      return {
+        mode: "stage",
+        backend: "virtual_display",
+        displayId: "DISPLAY15",
+      };
+    };
+
+    const sent: RelayToDeviceMessage[] = [];
+    const manager = new RemoteDesktopManager({
+      platform: "win32",
+      helper,
+      udpOptions: false,
+      sendMessage: (_deviceId, msg) => {
+        sent.push(msg);
+      },
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: () => true,
+    });
+
+    try {
+      // 1. Portable / unprivileged Windows Host on Lock Screen (`secure_desktop_service_required`)
+      helper.sessionLocked = true;
+      helper.desktopBlocker = "secure_desktop_service_required";
+      await manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-win-lock-nosvc",
+        sessionId: "orbis-desktop:win-lock-nosvc",
+        quality: "auto",
+        controlEnabled: true,
+      });
+      const state1 = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.requestId === "req-win-lock-nosvc",
+      )!;
+      const ended1 = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.ended" }> =>
+          m.type === "host.desktop.ended" && m.sessionId === "orbis-desktop:win-lock-nosvc",
+      )!;
+      expect(state1.platform).toBe("win32");
+      expect(state1.permissions.screenRecording).toBe("granted");
+      expect(ended1.reason).toBe("helper_error");
+      expect(ended1.error).toBe("电脑处于锁屏或安全桌面，需以管理员安装系统服务");
+
+      // 2. Disconnected system RDP (`mstsc`) session (`rdp_session_disconnected`)
+      sent.length = 0;
+      helper.desktopBlocker = "rdp_session_disconnected";
+      await manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-win-rdp",
+        sessionId: "orbis-desktop:win-rdp-disc",
+        quality: "auto",
+        controlEnabled: true,
+      });
+      const ended2 = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.ended" }> =>
+          m.type === "host.desktop.ended" && m.sessionId === "orbis-desktop:win-rdp-disc",
+      )!;
+      expect(ended2.reason).toBe("helper_error");
+      expect(ended2.error).toBe("Windows 系统远程桌面会话已断开，请在电脑解锁恢复");
+
+      // 3. Windows Lock Screen WITH `OrbisDesktopService` (`sessionLocked: true`, no blocker) + `stageMode: "stage"`:
+      //    Must bypass blank secondary Stage virtual display and stream primary `display-1` (`LogonUI.exe`) directly!
+      sent.length = 0;
+      helper.sessionLocked = true;
+      helper.desktopBlocker = undefined;
+      await manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-win-lock-svc",
+        sessionId: "orbis-desktop:win-lock-svc",
+        quality: "auto",
+        controlEnabled: true,
+        stageMode: "stage",
+      });
+      expect(stageConfigureCalls).toBe(0);
+      expect(helper.startedStreams.at(-1)?.displayId).toBe("display-1");
+    } finally {
+      await manager.close();
+    }
   });
 });

@@ -57,6 +57,7 @@ import {
   type DesktopHelperDriver,
   type DesktopHelperEnrichedInputEvent,
   type DesktopHelperNotificationEvent,
+  type DesktopHelperProbeResult,
   type DesktopHelperScreenshotRegion,
   type DesktopHelperWindowInfo,
   type RemoteDesktopHelperClientOptions,
@@ -394,11 +395,54 @@ interface ActiveDesktopSession {
   startedAt: number;
 }
 
-function hostPlatformTag(): "darwin" | "win32" | "linux" | "other" {
-  if (process.platform === "darwin" || process.platform === "win32" || process.platform === "linux") {
-    return process.platform;
+function hostPlatformTag(raw: NodeJS.Platform = process.platform): "darwin" | "win32" | "linux" | "other" {
+  if (raw === "darwin" || raw === "win32" || raw === "linux") {
+    return raw;
   }
   return "other";
+}
+
+function formatDesktopBlockerError(
+  rawMessage: string,
+  platformTag: "darwin" | "win32" | "linux" | "other",
+): { reason: "permission_denied" | "helper_error"; stateError: string; endedError: string } {
+  const trimmed = rawMessage.trim().slice(0, 512);
+  if (trimmed === "secure_desktop_service_required") {
+    const msg = "电脑处于锁屏或安全桌面，需以管理员安装系统服务";
+    return { reason: "helper_error", stateError: msg, endedError: msg };
+  }
+  if (trimmed === "rdp_session_disconnected") {
+    const msg = "Windows 系统远程桌面会话已断开，请在电脑解锁恢复";
+    return { reason: "helper_error", stateError: msg, endedError: msg };
+  }
+  if (trimmed === "no_displays") {
+    const msg = "电脑端未检测到可用显示器";
+    return { reason: "helper_error", stateError: msg, endedError: msg };
+  }
+  if (trimmed === "idd_adapter_enable_access_denied") {
+    const msg = "虚拟显示器驱动启用受阻，请以管理员身份运行 Orbis Host";
+    return { reason: "helper_error", stateError: msg, endedError: msg };
+  }
+  if (platformTag === "win32" && /^(?:screen_recording_denied|screen_recording_permission_denied)$/i.test(trimmed)) {
+    const msg = "电脑处于锁屏或桌面未激活";
+    return { reason: "helper_error", stateError: msg, endedError: msg };
+  }
+  const isMacPerm =
+    platformTag !== "win32" &&
+    (/^(?:screen_recording_denied|screen_recording_permission_denied)$/i.test(trimmed) ||
+      /screen.?recording|not authorized/i.test(trimmed));
+  if (isMacPerm) {
+    return {
+      reason: "permission_denied",
+      stateError: "screen_recording_permission_denied",
+      endedError: "Screen recording permission is denied on this computer.",
+    };
+  }
+  return {
+    reason: "helper_error",
+    stateError: trimmed || "helper_error",
+    endedError: trimmed || "Desktop helper failed.",
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -739,6 +783,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
     screenRecording: "unknown",
     accessibility: "unknown",
   };
+  #cachedSessionLocked = false;
+  #cachedDesktopBlocker: string | undefined;
   #cachedSupportedCodecs: RemoteDesktopCodec[] = ["h264", "jpeg"];
   #cachedMicSupported = false;
   #cachedMicDeviceName: string | undefined;
@@ -2053,7 +2099,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
         portDelta: existing.remoteUdpPortDelta,
       });
     }
-    this.#sendStateToDevice(deviceId, existing, request.requestId, probeError, true);
+    const stateError =
+      probeError ??
+      (!existing && this.#policy.enabled && this.#cachedDesktopBlocker
+        ? formatDesktopBlockerError(this.#cachedDesktopBlocker, this.#platformTag()).stateError
+        : undefined);
+    this.#sendStateToDevice(deviceId, existing, request.requestId, stateError, true);
     this.#emitStatusChange();
   }
 
@@ -2360,18 +2411,19 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
     if (probeError) {
       closeEarlyUdp();
-      this.#sendStateToDevice(deviceId, undefined, request.requestId, probeError);
+      const formatted = formatDesktopBlockerError(probeError, this.#platformTag());
+      this.#sendStateToDevice(deviceId, undefined, request.requestId, formatted.stateError);
       this.#sendToDevice(deviceId, {
         type: "host.desktop.ended",
         protocolVersion: PROTOCOL_VERSION,
         sessionId: request.sessionId,
-        reason: "helper_error",
-        error: probeError,
+        reason: formatted.reason,
+        error: formatted.endedError,
       });
       return;
     }
 
-    if (this.#cachedPermissions.screenRecording === "denied") {
+    if (this.#platformTag() !== "win32" && this.#cachedPermissions.screenRecording === "denied") {
       closeEarlyUdp();
       this.#sendStateToDevice(deviceId, undefined, request.requestId, "screen_recording_permission_denied");
       this.#sendToDevice(deviceId, {
@@ -2380,6 +2432,20 @@ export class RemoteDesktopManager implements DesktopMcpController {
         sessionId: request.sessionId,
         reason: "permission_denied",
         error: "Screen recording permission is denied on this computer.",
+      });
+      return;
+    }
+
+    if (this.#cachedDesktopBlocker) {
+      closeEarlyUdp();
+      const formatted = formatDesktopBlockerError(this.#cachedDesktopBlocker, this.#platformTag());
+      this.#sendStateToDevice(deviceId, undefined, request.requestId, formatted.stateError);
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.ended",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: request.sessionId,
+        reason: formatted.reason,
+        error: formatted.endedError,
       });
       return;
     }
@@ -2508,7 +2574,20 @@ export class RemoteDesktopManager implements DesktopMcpController {
       session.udpPublicOfferReleased = true;
     }
 
-    const wantsStageSetup = Boolean(this.#deviceSupportsStage(deviceId) && session.stageMode === "stage");
+    // Windows Lock Screen (`WinSta0\Winlogon`) renders `LogonUI.exe` strictly on the primary display while
+    // leaving secondary/IddCx virtual monitors black; bypass Stage virtual-display capture while locked so
+    // `OrbisDesktopService` immediately streams the primary Lock Screen for remote PIN/password entry.
+    const winLockRequiresPrimaryMirror =
+      this.#platformTag() === "win32" && this.#cachedSessionLocked && !this.#cachedDesktopBlocker;
+    if (winLockRequiresPrimaryMirror && session.stageMode === "stage") {
+      session.stageMode = "desktop";
+    }
+
+    const wantsStageSetup = Boolean(
+      !winLockRequiresPrimaryMirror &&
+        this.#deviceSupportsStage(deviceId) &&
+        session.stageMode === "stage",
+    );
     stageSetupInFlight = wantsStageSetup;
     const udpAttachPromise = udpCreatePromise.then((createdUdp) => {
       if (!createdUdp) return;
@@ -2673,15 +2752,15 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
         return;
       }
-      const message = (err instanceof Error ? err.message : String(err)).slice(0, 512);
-      const isPerm = /permission|denied|not authorized/i.test(message);
-      this.#sendStateToDevice(deviceId, undefined, request.requestId, message);
+      const rawMessage = (err instanceof Error ? err.message : String(err)).slice(0, 512);
+      const formatted = formatDesktopBlockerError(rawMessage, this.#platformTag());
+      this.#sendStateToDevice(deviceId, undefined, request.requestId, formatted.stateError);
       this.#sendToDevice(deviceId, {
         type: "host.desktop.ended",
         protocolVersion: PROTOCOL_VERSION,
         sessionId: request.sessionId,
-        reason: isPerm ? "permission_denied" : "helper_error",
-        error: message,
+        reason: formatted.reason,
+        error: formatted.endedError,
       });
       return;
     } finally {
@@ -4050,17 +4129,38 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#emitStatusChange();
   }
 
+  #platformTag(): "darwin" | "win32" | "linux" | "other" {
+    return hostPlatformTag(this.#options.platform ?? process.platform);
+  }
+
+  #applyProbeSnapshot(probed: DesktopHelperProbeResult): void {
+    const plat = this.#platformTag();
+    this.#cachedDisplays = probed.displays;
+    this.#cachedSessionLocked = Boolean(probed.sessionLocked);
+    let blocker = probed.desktopBlocker;
+    let perms = probed.permissions;
+    if (plat === "win32" && perms.screenRecording === "denied") {
+      perms = { screenRecording: "granted", accessibility: "granted" };
+      if (!blocker) {
+        blocker = probed.displays.length === 0 && !probed.sessionLocked
+          ? "no_displays"
+          : "secure_desktop_service_required";
+      }
+    }
+    this.#cachedPermissions = perms;
+    this.#cachedDesktopBlocker = blocker;
+    this.#cachedSupportedCodecs = probed.supportedCodecs.length > 0 ? probed.supportedCodecs : ["h264", "jpeg"];
+    this.#cachedMicSupported = Boolean(probed.capabilities?.includes("virtual_mic"));
+    this.#cachedMicDeviceName = probed.virtualMicDeviceName;
+    this.#cachedCameraSupported = Boolean(probed.capabilities?.includes("virtual_camera"));
+    this.#cachedCameraDeviceName = probed.virtualCameraDeviceName;
+    this.#stageController.setHelperCapabilities(probed.capabilities);
+  }
+
   async #probeHelperSafe(): Promise<string | undefined> {
     try {
       const probed = await this.#helper.probe();
-      this.#cachedDisplays = probed.displays;
-      this.#cachedPermissions = probed.permissions;
-      this.#cachedSupportedCodecs = probed.supportedCodecs.length > 0 ? probed.supportedCodecs : ["h264", "jpeg"];
-      this.#cachedMicSupported = Boolean(probed.capabilities?.includes("virtual_mic"));
-      this.#cachedMicDeviceName = probed.virtualMicDeviceName;
-      this.#cachedCameraSupported = Boolean(probed.capabilities?.includes("virtual_camera"));
-      this.#cachedCameraDeviceName = probed.virtualCameraDeviceName;
-      this.#stageController.setHelperCapabilities(probed.capabilities);
+      this.#applyProbeSnapshot(probed);
       return undefined;
     } catch (err) {
       return (err instanceof Error ? err.message : String(err)).slice(0, 512);
@@ -4087,7 +4187,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       type: "host.desktop.state",
       protocolVersion: PROTOCOL_VERSION,
       ...(requestId ? { requestId } : {}),
-      platform: hostPlatformTag(),
+      platform: this.#platformTag(),
       policy: {
         enabled: this.#policy.enabled,
         allowInput: this.#policy.allowInput,
@@ -4188,6 +4288,16 @@ export class RemoteDesktopManager implements DesktopMcpController {
             "uipi_permission_denied: Target Windows window runs at higher integrity (Administrator/SYSTEM) than Orbis Host (UIPI blocked input). Run Orbis Host elevated or target a standard-privilege window.",
           );
         }
+        if (msg === "secure_desktop_service_required") {
+          throw new Error(
+            "secure_desktop_service_required: Windows is on the Lock Screen or UAC secure desktop and OrbisDesktopService is not installed. Run `orbis-desktop-helper.exe --install-service` once as Administrator.",
+          );
+        }
+        if (msg === "rdp_session_disconnected") {
+          throw new Error(
+            "rdp_session_disconnected: The Windows interactive session was left disconnected after a system RDP (`mstsc`) client closed. Unlock on the physical computer or install OrbisDesktopService for automatic console reattach.",
+          );
+        }
         if (msg === "secure_field_refused") {
           throw new Error(
             "secure_field_refused: Refused to inject plaintext into a focused password/secure text field (set allow_secure_field=true only when explicitly authorized by the user).",
@@ -4212,9 +4322,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   async #requireDisplayForMcp(displayId: string | undefined): Promise<RemoteDesktopDisplay> {
     const probed = await this.#helper.probe();
-    this.#cachedDisplays = probed.displays;
-    this.#cachedPermissions = probed.permissions;
-    this.#cachedSupportedCodecs = probed.supportedCodecs;
+    this.#applyProbeSnapshot(probed);
+    if (this.#cachedDesktopBlocker) {
+      throw new Error(this.#cachedDesktopBlocker);
+    }
 
     if (probed.displays.length === 0) {
       throw new Error("No active displays reported by orbis-desktop-helper");
@@ -4235,15 +4346,14 @@ export class RemoteDesktopManager implements DesktopMcpController {
       signal?.throwIfAborted();
       this.#assertMcpViewAllowed();
       const probed = await this.#helper.probe();
-      this.#cachedDisplays = probed.displays;
-      this.#cachedPermissions = probed.permissions;
-      this.#cachedSupportedCodecs = probed.supportedCodecs;
+      this.#applyProbeSnapshot(probed);
       return {
-        platform: hostPlatformTag(),
+        platform: this.#platformTag(),
         mcp_mode: this.#policy.mcpMode,
-        permissions: probed.permissions,
+        permissions: this.#cachedPermissions,
         displays: probed.displays,
         ...(typeof probed.sessionLocked === "boolean" ? { session_locked: probed.sessionLocked } : {}),
+        ...(this.#cachedDesktopBlocker ? { desktop_blocker: this.#cachedDesktopBlocker } : {}),
         ...(typeof probed.lastPhysicalInputAgeMs === "number"
           ? { last_physical_input_age_ms: probed.lastPhysicalInputAgeMs }
           : {}),

@@ -872,6 +872,62 @@ std::wstring queryDesktopName(HDESK desk) {
     return std::wstring(buf.data());
 }
 
+struct WinProcPrivilege {
+    DWORD integrityRid = 0x2000; // Medium default
+    bool uiAccess = false;
+    bool valid = false;
+};
+
+WinProcPrivilege queryProcessTokenPrivilege(HANDLE hProcess) {
+    WinProcPrivilege out{};
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(hProcess, TOKEN_QUERY, &hToken) || !hToken) {
+        return out;
+    }
+    alignas(TOKEN_MANDATORY_LABEL) BYTE buf[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
+    DWORD retLen = 0;
+    if (GetTokenInformation(hToken, TokenIntegrityLevel, buf, sizeof(buf), &retLen)) {
+        const auto* tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf);
+        if (tml->Label.Sid && IsValidSid(tml->Label.Sid)) {
+            const UCHAR count = *GetSidSubAuthorityCount(tml->Label.Sid);
+            if (count > 0) {
+                out.integrityRid = *GetSidSubAuthority(tml->Label.Sid, count - 1);
+                out.valid = true;
+            }
+        }
+    }
+    DWORD uiAcc = 0;
+    DWORD uiLen = 0;
+    if (GetTokenInformation(hToken, TokenUIAccess, &uiAcc, sizeof(uiAcc), &uiLen)) {
+        out.uiAccess = (uiAcc != 0);
+    }
+    CloseHandle(hToken);
+    return out;
+}
+
+const WinProcPrivilege& getSelfPrivilege() {
+    static const WinProcPrivilege kSelf = queryProcessTokenPrivilege(GetCurrentProcess());
+    return kSelf;
+}
+
+std::wstring queryTokenUserSidString(HANDLE hToken) {
+    DWORD needed = 0;
+    GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) return {};
+    std::vector<BYTE> buf(needed, 0);
+    if (!GetTokenInformation(hToken, TokenUser, buf.data(), needed, &needed)) return {};
+    const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf.data());
+    if (!tu->User.Sid || !IsValidSid(tu->User.Sid)) return {};
+    LPWSTR sidStr = nullptr;
+    if (!ConvertSidToStringSidW(tu->User.Sid, &sidStr) || !sidStr) return {};
+    std::wstring out(sidStr);
+    LocalFree(sidStr);
+    return out;
+}
+
+std::mutex gSessionClientSidMu;
+std::wstring gAllowedSessionClientSid;
+
 /// Switches the calling thread onto the active input desktop (e.g., WinSta0\Default or
 /// WinSta0\Winlogon during UAC / Lock Screen when running under LocalSystem).
 /// Throttled to once per 200ms per thread unless `force` is true to avoid per-mouse-packet kernel lock churn.
@@ -920,6 +976,141 @@ bool syncThreadInputDesktop(bool force = false) {
     CloseDesktop(inputDesk);
     sLastOk = !currentName.empty();
     return sLastOk;
+}
+
+bool queryCurrentSessionConnectState(WTS_CONNECTSTATE_CLASS& outState) {
+    WTS_CONNECTSTATE_CLASS* statePtr = nullptr;
+    DWORD bytes = 0;
+    if (!WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSConnectState,
+            reinterpret_cast<LPWSTR*>(&statePtr),
+            &bytes) ||
+        !statePtr) {
+        return false;
+    }
+    outState = *statePtr;
+    WTSFreeMemory(statePtr);
+    return true;
+}
+
+std::wstring queryCurrentSessionUserSid() {
+    {
+        std::lock_guard<std::mutex> lock(gSessionClientSidMu);
+        if (!gAllowedSessionClientSid.empty()) {
+            return gAllowedSessionClientSid;
+        }
+    }
+    DWORD selfSess = 0;
+    if (ProcessIdToSessionId(GetCurrentProcessId(), &selfSess) && selfSess != 0) {
+        HANDLE hUserTok = nullptr;
+        if (WTSQueryUserToken(selfSess, &hUserTok) && hUserTok) {
+            std::wstring sid = queryTokenUserSidString(hUserTok);
+            CloseHandle(hUserTok);
+            if (!sid.empty()) return sid;
+        }
+    }
+    HANDLE hProcTok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hProcTok) && hProcTok) {
+        std::wstring sid = queryTokenUserSidString(hProcTok);
+        CloseHandle(hProcTok);
+        if (_wcsicmp(sid.c_str(), L"S-1-5-18") != 0) {
+            return sid;
+        }
+    }
+    return {};
+}
+
+/// Reattaches a session left in `WTSDisconnected` (after closing Windows `mstsc` RDP) back onto the
+/// local physical console when running as `LocalSystem` and no other interactive user owns the console.
+bool tryReattachDisconnectedSessionToConsole() {
+    if (getSelfPrivilege().integrityRid < SECURITY_MANDATORY_SYSTEM_RID) {
+        return false;
+    }
+    static std::atomic<uint64_t> sLastAttemptMs{0};
+    const uint64_t nowMs = monotonicMillis();
+    const uint64_t prevMs = sLastAttemptMs.load(std::memory_order_relaxed);
+    if (prevMs != 0 && nowMs - prevMs < 2500) {
+        return false;
+    }
+    sLastAttemptMs.store(nowMs, std::memory_order_relaxed);
+
+    DWORD selfSess = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &selfSess) || selfSess == 0) {
+        return false;
+    }
+    const DWORD consoleSess = WTSGetActiveConsoleSessionId();
+    if (consoleSess == 0xFFFFFFFFu || consoleSess == 0 || consoleSess == selfSess) {
+        return false;
+    }
+
+    const std::wstring selfUserSid = queryCurrentSessionUserSid();
+    if (selfUserSid.empty()) {
+        return false;
+    }
+
+    HANDLE hConsoleTok = nullptr;
+    if (WTSQueryUserToken(consoleSess, &hConsoleTok) && hConsoleTok) {
+        const std::wstring consoleSid = queryTokenUserSidString(hConsoleTok);
+        CloseHandle(hConsoleTok);
+        if (consoleSid.empty() || _wcsicmp(consoleSid.c_str(), selfUserSid.c_str()) != 0) {
+            return false;
+        }
+    } else if (GetLastError() != ERROR_NO_TOKEN) {
+        return false;
+    }
+
+    static HMODULE sWinsta = LoadLibraryW(L"winsta.dll");
+    using WinStationConnectWFn = BOOLEAN(WINAPI*)(HANDLE, ULONG, ULONG, PWSTR, BOOLEAN);
+    static auto sConnectFn = sWinsta
+        ? reinterpret_cast<WinStationConnectWFn>(
+              reinterpret_cast<void*>(GetProcAddress(sWinsta, "WinStationConnectW")))
+        : nullptr;
+    if (!sConnectFn) {
+        return false;
+    }
+    wchar_t emptyPwd[] = L"";
+    return sConnectFn(nullptr, selfSess, consoleSess, emptyPwd, TRUE) != FALSE;
+}
+
+struct WinInputDesktopState {
+    bool deskOk = false;
+    bool sessionLocked = false;
+    std::string blocker;
+};
+
+WinInputDesktopState inspectWindowsInputDesktopState(bool forceSync = true) {
+    WinInputDesktopState out{};
+    WTS_CONNECTSTATE_CLASS connState = WTSActive;
+    bool hasConnState = queryCurrentSessionConnectState(connState);
+    if (hasConnState && connState == WTSDisconnected) {
+        if (tryReattachDisconnectedSessionToConsole()) {
+            Sleep(80);
+            hasConnState = queryCurrentSessionConnectState(connState);
+        }
+    }
+
+    out.deskOk = syncThreadInputDesktop(forceSync);
+    if (out.deskOk) {
+        std::wstring deskName;
+        if (HDESK probeDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS)) {
+            deskName = queryDesktopName(probeDesk);
+            CloseDesktop(probeDesk);
+        } else {
+            deskName = queryDesktopName(GetThreadDesktop(GetCurrentThreadId()));
+        }
+        out.sessionLocked = !deskName.empty() && _wcsicmp(deskName.c_str(), L"Default") != 0;
+        return out;
+    }
+
+    out.sessionLocked = true;
+    if (hasConnState && connState == WTSDisconnected) {
+        out.blocker = "rdp_session_disconnected";
+    } else {
+        out.blocker = "secure_desktop_service_required";
+    }
+    return out;
 }
 
 // ── Display Enumeration ──
@@ -4159,8 +4350,9 @@ public:
     ~StreamController() { stop(); }
 
     bool start(const JsonValue& params, JsonValue& outResult, std::string& outError) {
-        if (!syncThreadInputDesktop()) {
-            outError = "screen_recording_denied";
+        const auto deskState = inspectWindowsInputDesktopState(true);
+        if (!deskState.deskOk) {
+            outError = deskState.blocker.empty() ? "secure_desktop_service_required" : deskState.blocker;
             return false;
         }
         const auto displays = enumerateDisplays();
@@ -5280,44 +5472,6 @@ int getPhysicalInputIdleMs() {
 
 // ── Windows UIPI Silent-Drop Probe (nnDesk win_sendinput_uipi.rs + CrossDesk pattern) ──
 
-struct WinProcPrivilege {
-    DWORD integrityRid = 0x2000; // Medium default
-    bool uiAccess = false;
-    bool valid = false;
-};
-
-WinProcPrivilege queryProcessTokenPrivilege(HANDLE hProcess) {
-    WinProcPrivilege out{};
-    HANDLE hToken = nullptr;
-    if (!OpenProcessToken(hProcess, TOKEN_QUERY, &hToken) || !hToken) {
-        return out;
-    }
-    alignas(TOKEN_MANDATORY_LABEL) BYTE buf[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
-    DWORD retLen = 0;
-    if (GetTokenInformation(hToken, TokenIntegrityLevel, buf, sizeof(buf), &retLen)) {
-        const auto* tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf);
-        if (tml->Label.Sid && IsValidSid(tml->Label.Sid)) {
-            const UCHAR count = *GetSidSubAuthorityCount(tml->Label.Sid);
-            if (count > 0) {
-                out.integrityRid = *GetSidSubAuthority(tml->Label.Sid, count - 1);
-                out.valid = true;
-            }
-        }
-    }
-    DWORD uiAcc = 0;
-    DWORD uiLen = 0;
-    if (GetTokenInformation(hToken, TokenUIAccess, &uiAcc, sizeof(uiAcc), &uiLen)) {
-        out.uiAccess = (uiAcc != 0);
-    }
-    CloseHandle(hToken);
-    return out;
-}
-
-const WinProcPrivilege& getSelfPrivilege() {
-    static const WinProcPrivilege kSelf = queryProcessTokenPrivilege(GetCurrentProcess());
-    return kSelf;
-}
-
 bool isHwndBlockedByUipi(HWND hwnd) {
     if (!hwnd) return false;
     const auto& self = getSelfPrivilege();
@@ -5849,9 +6003,12 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
         outError = "invalid_events";
         return false;
     }
-    if (!syncThreadInputDesktop(false) && !syncThreadInputDesktop(true)) {
-        outError = "accessibility_denied";
-        return false;
+    if (!syncThreadInputDesktop(false)) {
+        const auto deskState = inspectWindowsInputDesktopState(true);
+        if (!deskState.deskOk) {
+            outError = deskState.blocker.empty() ? "secure_desktop_service_required" : deskState.blocker;
+            return false;
+        }
     }
 
     auto displays = enumerateDisplaysCached(false);
@@ -7783,7 +7940,7 @@ bool handleWinInspectCommand(const JsonValue& params, JsonValue& outResult, std:
 
     ComPtr<IAccessible> rootAcc;
     if (FAILED(api.fromWindow(target->hwnd, static_cast<DWORD>(OBJID_WINDOW), IID_IAccessible, reinterpret_cast<void**>(rootAcc.put()))) || !rootAcc) {
-        outError = "accessibility_denied";
+        outError = isHwndBlockedByUipi(target->hwnd) ? "uipi_permission_denied" : "inspect_unavailable";
         return false;
     }
 
@@ -9157,7 +9314,8 @@ private:
     }
 
     void handleProbe(const std::string& id) {
-        const bool deskOk = syncThreadInputDesktop(true);
+        const auto deskState = inspectWindowsInputDesktopState(true);
+        const bool deskOk = deskState.deskOk;
         const auto displays = enumerateDisplaysCached(true);
 
         JsonValue::Array dispArr;
@@ -9171,9 +9329,11 @@ private:
         }
         codecs.emplace_back("jpeg");
 
+        // Windows has no macOS-style TCC Screen Recording / Accessibility system permission switches;
+        // surface secure-desktop / RDP-disconnect / headless states via `desktopBlocker` instead of `"denied"`.
         JsonValue::Object perms;
-        perms["screenRecording"] = (deskOk && !displays.empty()) ? "granted" : "denied";
-        perms["accessibility"] = deskOk ? "granted" : "denied";
+        perms["screenRecording"] = "granted";
+        perms["accessibility"] = "granted";
 
         JsonValue::Array caps;
         caps.emplace_back("ocr");
@@ -9210,7 +9370,10 @@ private:
         res["permissions"] = JsonValue(std::move(perms));
         res["supportedCodecs"] = JsonValue(std::move(codecs));
         res["displays"] = JsonValue(std::move(dispArr));
-        res["sessionLocked"] = !deskOk;
+        res["sessionLocked"] = deskState.sessionLocked;
+        if (!deskState.blocker.empty()) {
+            res["desktopBlocker"] = deskState.blocker;
+        }
         res["lastPhysicalInputAgeMs"] = getPhysicalInputIdleMs();
         res["capabilities"] = JsonValue(std::move(caps));
         if (micPair.has_value() && !micPair->friendlyName.empty()) {
@@ -9237,8 +9400,11 @@ private:
     }
 
     void handleScreenshot(const std::string& id, const JsonValue& params) {
-        if (!syncThreadInputDesktop()) {
-            writer_.sendError(id, "screen_recording_denied");
+        const auto deskState = inspectWindowsInputDesktopState(true);
+        if (!deskState.deskOk) {
+            writer_.sendError(
+                id,
+                deskState.blocker.empty() ? "secure_desktop_service_required" : deskState.blocker);
             return;
         }
         const auto displays = enumerateDisplays();
@@ -9373,7 +9539,7 @@ private:
             }
         }
         if (!captured || bgra.empty()) {
-            writer_.sendError(id, "screen_recording_denied");
+            writer_.sendError(id, "capture_failed");
             return;
         }
 
@@ -9534,7 +9700,7 @@ private:
                 int applied = 0;
                 std::string err;
                 if (!inputWorker_.executeSync(JsonValue(std::move(evArr)), applied, err)) {
-                    writer_.sendError(id, err.empty() ? "accessibility_denied" : err);
+                    writer_.sendError(id, err.empty() ? "input_injection_failed" : err);
                     return;
                 }
                 didPaste = true;
@@ -9771,21 +9937,6 @@ std::wstring extractExecutableFromServiceCommand(const std::wstring& cmdLine) {
     }
     const size_t sp = cmdLine.find_first_of(L" \t", i);
     return sp == std::wstring::npos ? cmdLine.substr(i) : cmdLine.substr(i, sp - i);
-}
-
-std::wstring queryTokenUserSidString(HANDLE hToken) {
-    DWORD needed = 0;
-    GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
-    if (needed == 0) return {};
-    std::vector<BYTE> buf(needed, 0);
-    if (!GetTokenInformation(hToken, TokenUser, buf.data(), needed, &needed)) return {};
-    const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf.data());
-    if (!tu->User.Sid || !IsValidSid(tu->User.Sid)) return {};
-    LPWSTR sidStr = nullptr;
-    if (!ConvertSidToStringSidW(tu->User.Sid, &sidStr) || !sidStr) return {};
-    std::wstring out(sidStr);
-    LocalFree(sidStr);
-    return out;
 }
 
 bool tokenHasEnabledBuiltinAdminGroup(HANDLE hToken) {
@@ -10521,7 +10672,7 @@ private:
                     DWORD spawnErr = 0;
                     if (hReadyEv && spawnSessionSystemWorker(clientSession, nonce, clientPid, clientSid, hWorker, workerPid, spawnErr)) {
                         HANDLE spawnWaits[3] = {stopEvent_, hReadyEv, hWorker};
-                        const DWORD swr = WaitForMultipleObjects(3, spawnWaits, FALSE, 3500);
+                        const DWORD swr = WaitForMultipleObjects(3, spawnWaits, FALSE, 10000);
                         if (swr == WAIT_OBJECT_0 + 1) {
                             activeWorkers.push_back(hWorker);
                             JsonValue::Object okObj;
@@ -10580,86 +10731,104 @@ private:
     }
 };
 
-// Ensures Optimus hybrid laptops bind compositor iGPU (`GpuPreference=1;`) inside `--session-worker` before DXGI init.
-int maybeHealOptimusForSessionWorker(const std::wstring& nonce, DWORD clientPid, const std::wstring& clientSid) {
-    wchar_t reexecGuard[16]{};
-    if (GetEnvironmentVariableW(L"ORBIS_HELPER_GPU_REEXEC", reexecGuard, 16) > 0) {
-        return -1;
-    }
+// Pre-seeds `GpuPreference=1;` (power-saving compositor iGPU) in `<1ms` via PnP Display Class hardware IDs
+// BEFORE `dxgi.dll` is ever initialized in `--session-worker`. Avoids waking a PCIe D3cold discrete GPU
+// (which previously took 2.5-5.5s inside `CreateDXGIFactory1` and tripped the 3.5s service ready timeout).
+void ensureOptimusIgpuPreferenceBeforeDxgi() {
     const std::wstring exePath = currentExecutablePathWide();
-    if (exePath.empty()) return -1;
+    if (exePath.empty()) return;
 
     static constexpr const wchar_t* kGpuPrefSubkey = L"Software\\Microsoft\\DirectX\\UserGpuPreferences";
     DWORD existingBytes = 0;
-    if (RegGetValueW(HKEY_CURRENT_USER, kGpuPrefSubkey, exePath.c_str(), RRF_RT_REG_SZ, nullptr, nullptr, &existingBytes) == ERROR_SUCCESS &&
+    if (RegGetValueW(
+            HKEY_CURRENT_USER,
+            kGpuPrefSubkey,
+            exePath.c_str(),
+            RRF_RT_REG_SZ,
+            nullptr,
+            nullptr,
+            &existingBytes) == ERROR_SUCCESS &&
         existingBytes > sizeof(wchar_t)) {
-        return -1;
+        return;
     }
 
-    ComPtr<IDXGIFactory1> factory;
-    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.put()))) || !factory) {
-        return -1;
-    }
+    static const GUID kDisplayClassGuid = {
+        0x4d36e968, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+    HDEVINFO devs = SetupDiGetClassDevsW(&kDisplayClassGuid, L"PCI", nullptr, DIGCF_PRESENT);
+    if (devs == INVALID_HANDLE_VALUE) return;
+
     std::vector<UINT> hwVendors;
-    for (UINT ai = 0;; ++ai) {
-        ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(ai, adapter.put()) == DXGI_ERROR_NOT_FOUND) break;
-        DXGI_ADAPTER_DESC1 adesc{};
-        if (FAILED(adapter->GetDesc1(&adesc))) continue;
-        if ((adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || adesc.VendorId == 0x1414 || adesc.VendorId == 0) continue;
-        if (adesc.VendorId == 0x8086 || adesc.VendorId == 0x10DE || adesc.VendorId == 0x1002 || adesc.VendorId == 0x5143) {
-            if (std::find(hwVendors.begin(), hwVendors.end(), adesc.VendorId) == hwVendors.end()) {
-                hwVendors.push_back(adesc.VendorId);
+    for (DWORD idx = 0;; ++idx) {
+        SP_DEVINFO_DATA info{};
+        info.cbSize = sizeof(info);
+        if (!SetupDiEnumDeviceInfo(devs, idx, &info)) break;
+
+        wchar_t buf[512]{};
+        DWORD reqBytes = 0;
+        if (!SetupDiGetDeviceRegistryPropertyW(
+                devs,
+                &info,
+                SPDRP_HARDWAREID,
+                nullptr,
+                reinterpret_cast<PBYTE>(buf),
+                sizeof(buf) - sizeof(wchar_t),
+                &reqBytes)) {
+            continue;
+        }
+        for (const wchar_t* p = buf; *p != L'\0'; p += std::wcslen(p) + 1) {
+            UINT vendor = 0;
+            if (_wcsnicmp(p, L"PCI\\VEN_8086", 12) == 0) vendor = 0x8086;
+            else if (_wcsnicmp(p, L"PCI\\VEN_10DE", 12) == 0) vendor = 0x10DE;
+            else if (_wcsnicmp(p, L"PCI\\VEN_1002", 12) == 0) vendor = 0x1002;
+            else if (_wcsnicmp(p, L"PCI\\VEN_5143", 12) == 0) vendor = 0x5143;
+            if (vendor != 0 && std::find(hwVendors.begin(), hwVendors.end(), vendor) == hwVendors.end()) {
+                hwVendors.push_back(vendor);
             }
         }
     }
-    if (hwVendors.size() < 2 || !syncThreadInputDesktop(true)) return -1;
-    const auto displays = enumerateDisplays();
-    const DisplayInfo* primary = resolveDisplay("primary", displays);
-    if (!primary || !primary->hMonitor) return -1;
+    SetupDiDestroyDeviceInfoList(devs);
 
-    DxgiDuplicator probeDxgi;
-    if (probeDxgi.init(primary->hMonitor)) {
-        probeDxgi.shutdown();
-        return -1;
+    const bool hasDiscrete =
+        std::find(hwVendors.begin(), hwVendors.end(), 0x10DEu) != hwVendors.end();
+    if (hwVendors.size() < 2 || !hasDiscrete) {
+        return;
     }
-    if (probeDxgi.lastDuplicateHr() != DXGI_ERROR_UNSUPPORTED) return -1;
 
     HKEY hKey = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kGpuPrefSubkey, 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS || !hKey) {
-        return -1;
+    if (RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            kGpuPrefSubkey,
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &hKey,
+            nullptr) != ERROR_SUCCESS ||
+        !hKey) {
+        return;
     }
     static constexpr const wchar_t kIgpuValue[] = L"GpuPreference=1;";
-    const LSTATUS setSt = RegSetValueExW(hKey, exePath.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE*>(kIgpuValue), static_cast<DWORD>(sizeof(kIgpuValue)));
+    RegSetValueExW(
+        hKey,
+        exePath.c_str(),
+        0,
+        REG_SZ,
+        reinterpret_cast<const BYTE*>(kIgpuValue),
+        static_cast<DWORD>(sizeof(kIgpuValue)));
     RegCloseKey(hKey);
-    if (setSt != ERROR_SUCCESS) return -1;
-
-    SetEnvironmentVariableW(L"ORBIS_HELPER_GPU_REEXEC", L"1");
-    std::wstring cmdLine = L"\"" + exePath + L"\" --session-worker " + nonce + L" " +
-                           std::to_wstring(clientPid) + L" " + clientSid;
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(exePath.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        return -1;
-    }
-    CloseHandle(pi.hThread);
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD exitCode = 0;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-    CloseHandle(pi.hProcess);
-    return static_cast<int>(exitCode);
 }
 
 int runSessionWorkerMain(const std::wstring& nonce, DWORD expectedClientPid, const std::wstring& allowedClientSid) {
     if (nonce.empty() || expectedClientPid == 0 || !isValidSidText(allowedClientSid)) {
         return 1;
     }
-
-    const int reexecRc = maybeHealOptimusForSessionWorker(nonce, expectedClientPid, allowedClientSid);
-    if (reexecRc >= 0) {
-        return reexecRc;
+    {
+        std::lock_guard<std::mutex> lock(gSessionClientSidMu);
+        gAllowedSessionClientSid = allowedClientSid;
     }
+
+    ensureOptimusIgpuPreferenceBeforeDxgi();
 
     const std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GRGW;;;" + allowedClientSid + L")";
     PSECURITY_DESCRIPTOR sd = nullptr;

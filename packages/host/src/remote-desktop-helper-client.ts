@@ -102,6 +102,7 @@ export interface DesktopHelperProbeResult {
   permissions: RemoteDesktopPermissions;
   supportedCodecs: RemoteDesktopCodec[];
   sessionLocked?: boolean;
+  desktopBlocker?: string;
   lastPhysicalInputAgeMs?: number;
   frontmostWindow?: DesktopHelperWindowInfo;
   capabilities?: string[];
@@ -1196,11 +1197,16 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       typeof obj.virtualCameraDeviceName === "string" && obj.virtualCameraDeviceName.trim().length > 0
         ? obj.virtualCameraDeviceName.trim().slice(0, 256)
         : undefined;
+    const desktopBlocker =
+      typeof obj.desktopBlocker === "string" && obj.desktopBlocker.trim().length > 0
+        ? obj.desktopBlocker.trim().slice(0, 128)
+        : undefined;
     return {
       displays,
       permissions,
       supportedCodecs: supportedCodecs.length > 0 ? supportedCodecs : ["h264", "jpeg"],
       ...(typeof obj.sessionLocked === "boolean" ? { sessionLocked: obj.sessionLocked } : {}),
+      ...(desktopBlocker ? { desktopBlocker } : {}),
       ...(typeof obj.lastPhysicalInputAgeMs === "number" && Number.isFinite(obj.lastPhysicalInputAgeMs)
         ? { lastPhysicalInputAgeMs: Math.max(0, Math.round(obj.lastPhysicalInputAgeMs)) }
         : {}),

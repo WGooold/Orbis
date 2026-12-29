@@ -2702,4 +2702,36 @@ struct RemoteDesktopTests {
         releaseWedgedRetirement?.resume()
         relayTransport.disconnect()
     }
+
+    @Test @MainActor
+    func windowsHostNeverShowsMacScreenRecordingPermissionPromptAcrossNewAndLegacyHosts() {
+        let desktop = RemoteDesktopController()
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "platform": "win32",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "denied", "accessibility": "denied"],
+            "displays": [],
+            "supportedCodecs": ["h264", "jpeg"],
+        ])
+        #expect(desktop.statusError == L10n.tr("电脑处于锁屏或桌面未激活"))
+
+        desktop.consumeEnded([
+            "type": "host.desktop.ended",
+            "sessionId": "orbis-desktop:legacy-win32-perm",
+            "reason": "permission_denied",
+            "error": "Screen recording permission is denied on this computer.",
+        ])
+        #expect(desktop.statusError == L10n.tr("电脑处于锁屏或桌面未激活"))
+
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "denied", "accessibility": "granted"],
+            "displays": [],
+            "supportedCodecs": ["h264", "jpeg"],
+        ])
+        #expect(desktop.statusError == L10n.tr("电脑端缺少屏幕录制权限"))
+    }
 }

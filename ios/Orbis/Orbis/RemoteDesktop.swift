@@ -8921,15 +8921,22 @@ final class RemoteDesktopController: ObservableObject {
         } else if stageState != nil {
             stageState = nil
         }
+        let isWinHost = snapshot.platform == "win32"
         if let err = snapshot.error, !err.isEmpty {
-            statusError = err
+            if err == "screen_recording_permission_denied" || err == "screen_recording_denied" {
+                statusError = L10n.tr(isWinHost ? "电脑处于锁屏或桌面未激活" : "电脑端缺少屏幕录制权限")
+            } else if err == "remote_desktop_disabled" {
+                statusError = L10n.tr("电脑端未开启远程桌面")
+            } else {
+                statusError = L10n.tr(err)
+            }
         } else if !snapshot.policy.enabled {
             statusError = L10n.tr("电脑端未开启远程桌面")
             if activeSessionId != nil {
                 stopSession(sendStop: false)
             }
         } else if snapshot.permissions.screenRecording == "denied" {
-            statusError = L10n.tr("电脑端缺少屏幕录制权限")
+            statusError = L10n.tr(isWinHost ? "电脑处于锁屏或桌面未激活" : "电脑端缺少屏幕录制权限")
         } else {
             featureRetryCount = 0
             statusError = nil
@@ -9073,14 +9080,15 @@ final class RemoteDesktopController: ObservableObject {
         dragLocked = false
         stickyModifiers.clear()
         endedReason = ended.reason
-        if let err = ended.error, !err.isEmpty {
-            statusError = err
+        let isWinHost = stateSnapshot?.platform == "win32"
+        if ended.reason == "permission_denied" {
+            statusError = L10n.tr(isWinHost ? "电脑处于锁屏或桌面未激活" : "电脑端缺少屏幕录制权限")
+        } else if let err = ended.error, !err.isEmpty {
+            statusError = L10n.tr(err)
         } else {
             switch ended.reason {
             case "disabled":
                 statusError = L10n.tr("电脑端未开启远程桌面")
-            case "permission_denied":
-                statusError = L10n.tr("电脑端缺少屏幕录制权限")
             case "replaced":
                 statusError = L10n.tr("远程桌面已在其他设备打开")
             case "helper_error":

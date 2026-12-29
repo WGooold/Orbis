@@ -3030,6 +3030,13 @@ private struct RemoteDesktopSessionContent: View {
                                     .foregroundStyle(darkHud.secondary)
                             }
                         } else if desktop.activeSessionId == nil {
+                            if isImmersive, let err = desktop.statusError, !err.isEmpty {
+                                Text(err)
+                                    .font(.orbisCaption())
+                                    .foregroundStyle(darkHud.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: 280)
+                            }
                             OrbisTextButton(title: L10n.tr("重新连接"), symbol: "arrow.clockwise") {
                                 _ = desktop.startSession()
                             }

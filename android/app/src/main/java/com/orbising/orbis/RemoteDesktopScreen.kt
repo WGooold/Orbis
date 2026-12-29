@@ -4483,6 +4483,7 @@ internal fun resolveRemoteDesktopBlocker(
         )
     }
     val hostState = ui.hostState
+    val isWinHost = hostState?.platform == "win32"
     if (hostState?.policy?.enabled == false || ui.endedReason == "disabled") {
         return RemoteDesktopBlocker(
             title = L10n.tr("电脑端未开启远程桌面"),
@@ -4492,21 +4493,31 @@ internal fun resolveRemoteDesktopBlocker(
     }
     if (hostState?.permissions?.screenRecording == "denied" || ui.endedReason == "permission_denied") {
         return RemoteDesktopBlocker(
-            title = L10n.tr("需要在电脑系统设置中授予屏幕录制权限"),
-            icon = OrbisSymbols.Shield,
+            title = L10n.tr(if (isWinHost) "电脑处于锁屏或桌面未激活" else "需要在电脑系统设置中授予屏幕录制权限"),
+            icon = if (isWinHost) OrbisSymbols.Lock else OrbisSymbols.Shield,
             canRetry = true,
         )
     }
     if (!ui.streaming && !ui.connecting && (ui.endedReason != null || ui.error != null)) {
-        val reasonTitle = when (ui.endedReason) {
-            "replaced" -> L10n.tr("远程桌面已在其他设备打开")
-            "helper_error" -> L10n.tr("桌面画面采集异常")
-            "disconnected" -> L10n.tr("远程桌面已断开")
-            else -> ui.error ?: L10n.tr("远程桌面已停止")
+        val rawErr = ui.error?.trim()?.takeIf { it.isNotEmpty() }
+        val translatedErr = rawErr?.let { L10n.tr(it) }
+        val promoteErrorToTitle = rawErr in setOf(
+            "电脑处于锁屏或安全桌面，需以管理员安装系统服务",
+            "Windows 系统远程桌面会话已断开，请在电脑解锁恢复",
+            "电脑端未检测到可用显示器",
+            "虚拟显示器驱动启用受阻，请以管理员身份运行 Orbis Host",
+            "电脑处于锁屏或桌面未激活",
+        )
+        val reasonTitle = when {
+            ui.endedReason == "replaced" -> L10n.tr("远程桌面已在其他设备打开")
+            ui.endedReason == "helper_error" && promoteErrorToTitle && translatedErr != null -> translatedErr
+            ui.endedReason == "helper_error" -> L10n.tr("桌面画面采集异常")
+            ui.endedReason == "disconnected" -> L10n.tr("远程桌面已断开")
+            else -> translatedErr ?: L10n.tr("远程桌面已停止")
         }
         return RemoteDesktopBlocker(
             title = reasonTitle,
-            detail = ui.error?.takeIf { it != reasonTitle },
+            detail = translatedErr?.takeIf { it != reasonTitle },
             icon = if (ui.endedReason == "helper_error") OrbisSymbols.Warning else OrbisSymbols.Computer,
             canRetry = true,
         )

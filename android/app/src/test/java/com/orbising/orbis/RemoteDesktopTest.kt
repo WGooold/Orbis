@@ -2906,6 +2906,55 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun `Windows remote desktop blockers show accurate Windows guidance instead of macOS Screen Recording prompt`() {
+        val legacyWinDeniedState = parseHostDesktopStateMessage(
+            buildJsonObject {
+                put("type", "host.desktop.state")
+                put("platform", "win32")
+                put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                put("permissions", buildJsonObject { put("screenRecording", "denied"); put("accessibility", "denied") })
+                put("displays", kotlinx.serialization.json.JsonArray(emptyList()))
+                put("supportedCodecs", kotlinx.serialization.json.JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive("h264"))))
+            },
+        )
+        val winLegacyBlocker = resolveRemoteDesktopBlocker(
+            connected = true,
+            supported = true,
+            negotiating = false,
+            ui = RemoteDesktopUiState(hostState = legacyWinDeniedState, endedReason = "permission_denied"),
+        )
+        assertNotNull(winLegacyBlocker)
+        assertEquals(L10n.tr("电脑处于锁屏或桌面未激活"), winLegacyBlocker!!.title)
+
+        val winServiceRequiredState = legacyWinDeniedState!!.copy(
+            permissions = RemoteDesktopPermissionsUi(screenRecording = "granted", accessibility = "granted"),
+        )
+        val winServiceBlocker = resolveRemoteDesktopBlocker(
+            connected = true,
+            supported = true,
+            negotiating = false,
+            ui = RemoteDesktopUiState(
+                hostState = winServiceRequiredState,
+                endedReason = "helper_error",
+                error = "电脑处于锁屏或安全桌面，需以管理员安装系统服务",
+            ),
+        )
+        assertNotNull(winServiceBlocker)
+        assertEquals(L10n.tr("电脑处于锁屏或安全桌面，需以管理员安装系统服务"), winServiceBlocker!!.title)
+        assertNull(winServiceBlocker.detail)
+
+        val macDeniedState = legacyWinDeniedState.copy(platform = "darwin")
+        val macBlocker = resolveRemoteDesktopBlocker(
+            connected = true,
+            supported = true,
+            negotiating = false,
+            ui = RemoteDesktopUiState(hostState = macDeniedState, endedReason = "permission_denied"),
+        )
+        assertNotNull(macBlocker)
+        assertEquals(L10n.tr("需要在电脑系统设置中授予屏幕录制权限"), macBlocker!!.title)
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {
