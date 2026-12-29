@@ -2955,6 +2955,47 @@ class RemoteDesktopTest {
         assertEquals(L10n.tr("需要在电脑系统设置中授予屏幕录制权限"), macBlocker!!.title)
     }
 
+    @Test
+    fun `same-host dual-port STUN classifies ADM as easy_sym delta 0 while preserving 5G APDM and stepped Short-TTL`() {
+        val admResult = classifyMobileStunSamples(
+            samples = listOf(
+                "218.194.32.101" to 21_000,
+                "218.194.32.101" to 34_800,
+                "218.194.32.101" to 41_200,
+                "218.194.32.101" to 41_200,
+            ),
+            serverKeys = listOf(
+                "t0|stun.miwifi.com:3478",
+                "t0|stun.chat.bilibili.com:3478",
+                "t1|mcp.orbising.com:34780",
+                "t1|mcp.orbising.com:34781",
+            ),
+        )
+        assertEquals("easy_sym" to 0, admResult)
+
+        val cm5gApdmResult = classifyMobileStunSamples(
+            samples = listOf(
+                "39.144.137.197" to 29_885,
+                "39.144.137.197" to 15_051,
+                "39.144.137.197" to 27_005,
+                "39.144.137.197" to 27_006,
+            ),
+            serverKeys = listOf(
+                "t0|stun.miwifi.com:3478",
+                "t0|stun.chat.bilibili.com:3478",
+                "t1|mcp.orbising.com:34780",
+                "t1|mcp.orbising.com:34781",
+            ),
+        )
+        assertEquals("hard_sym" to null, cm5gApdmResult)
+
+        assertEquals(3, mobileBirthdayOpenerTtlForStage("wave1", useShortTtl = true))
+        assertEquals(5, mobileBirthdayOpenerTtlForStage("wave2", useShortTtl = true))
+        assertEquals(7, mobileBirthdayOpenerTtlForStage("refresh", refreshPass = 1, useShortTtl = true))
+        assertEquals(64, mobileBirthdayOpenerTtlForStage("refresh", refreshPass = 2, useShortTtl = true))
+        assertEquals(64, mobileBirthdayOpenerTtlForStage("wave1", useShortTtl = false))
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

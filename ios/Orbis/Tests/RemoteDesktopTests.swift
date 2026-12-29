@@ -2734,4 +2734,47 @@ struct RemoteDesktopTests {
         ])
         #expect(desktop.statusError == L10n.tr("电脑端缺少屏幕录制权限"))
     }
+
+    @Test
+    func sameHostDualPortStunDistinguishesAdmFrom5gApdmAndStepsShortTtl() {
+        let adm = RemoteDesktopStunCodec.classifySamples(
+            [
+                (ip: "218.194.32.101", port: 21_000),
+                (ip: "218.194.32.101", port: 34_800),
+                (ip: "218.194.32.101", port: 41_200),
+                (ip: "218.194.32.101", port: 41_200),
+            ],
+            serverKeys: [
+                "t0|stun.miwifi.com:3478",
+                "t0|stun.chat.bilibili.com:3478",
+                "t1|mcp.orbising.com:34780",
+                "t1|mcp.orbising.com:34781",
+            ]
+        )
+        #expect(adm.natKind == "easy_sym")
+        #expect(adm.portDelta == 0)
+
+        let cm5g = RemoteDesktopStunCodec.classifySamples(
+            [
+                (ip: "39.144.137.197", port: 29_885),
+                (ip: "39.144.137.197", port: 15_051),
+                (ip: "39.144.137.197", port: 27_005),
+                (ip: "39.144.137.197", port: 27_006),
+            ],
+            serverKeys: [
+                "t0|stun.miwifi.com:3478",
+                "t0|stun.chat.bilibili.com:3478",
+                "t1|mcp.orbising.com:34780",
+                "t1|mcp.orbising.com:34781",
+            ]
+        )
+        #expect(cm5g.natKind == "hard_sym")
+        #expect(cm5g.portDelta == nil)
+
+        #expect(RemoteDesktopStunCodec.birthdayOpenerTtl(stage: "wave1", useShortTtl: true) == 3)
+        #expect(RemoteDesktopStunCodec.birthdayOpenerTtl(stage: "wave2", useShortTtl: true) == 5)
+        #expect(RemoteDesktopStunCodec.birthdayOpenerTtl(stage: "refresh", refreshPass: 1, useShortTtl: true) == 7)
+        #expect(RemoteDesktopStunCodec.birthdayOpenerTtl(stage: "refresh", refreshPass: 2, useShortTtl: true) == 64)
+        #expect(RemoteDesktopStunCodec.birthdayOpenerTtl(stage: "wave1", useShortTtl: false) == 64)
+    }
 }

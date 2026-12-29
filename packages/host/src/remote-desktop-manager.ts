@@ -224,7 +224,9 @@ export interface RemoteDesktopManagerOptions extends Partial<RemoteDesktopHostTr
   /** Options forwarded to default `RemoteDesktopHelperClient` when `helper` is omitted. */
   helperOptions?: RemoteDesktopHelperClientOptions;
   /** Options forwarded when creating per-session `RemoteDesktopUdpTransport` instances (or `false` to disable UDP bind). */
-  udpOptions?: Omit<RemoteDesktopUdpTransportOptions, "onActivated" | "onFallback" | "onCandidatesUpdated"> | false;
+  udpOptions?:
+    | Omit<RemoteDesktopUdpTransportOptions, "onActivated" | "onFallback" | "onCandidatesUpdated" | "onMtuClamped">
+    | false;
   /** Injectable clock for deterministic tests. */
   now?: () => number;
   /** Invoked whenever policy, permissions, active sessions, or MCP activity status change. */
@@ -2346,6 +2348,17 @@ export class RemoteDesktopManager implements DesktopMcpController {
                   const session = earlySessionRef;
                   if (!session || this.#sessions.get(deviceId) !== session) return;
                   this.#forwardClientCameraPacket(session, rawOrbc);
+                },
+                onMtuClamped: (maxDatagramBytes) => {
+                  const session = earlySessionRef;
+                  if (!session || this.#sessions.get(deviceId) !== session) return;
+                  this.#options.log?.(
+                    `RemoteDesktop UDP MTU auto-clamped to ${maxDatagramBytes}B for ${session.sessionId}; emitting fresh keyframe`,
+                  );
+                  session.inFlightFrames.length = 0;
+                  session.lastKeyframeSentAtMs = undefined;
+                  session.needsKeyframe = true;
+                  void this.#reconfigureHelperForActiveSessions(true);
                 },
                 onFallback: (reason) => {
                   const session = earlySessionRef;

@@ -2175,15 +2175,50 @@ internal fun decodeStunBindingResponseDatagram(
     return fallback
 }
 
-internal fun classifyMobileStunSamples(samples: List<Pair<String, Int>>): Pair<String, Int?> {
+internal fun extractMobileStunHostFromServerKey(serverKey: String?): String? {
+    if (serverKey.isNullOrBlank()) return null
+    val lastSeg = serverKey.substringAfterLast('|').trim()
+    if (lastSeg.isEmpty()) return null
+    val colonIdx = lastSeg.lastIndexOf(':')
+    val host = (if (colonIdx > 0) lastSeg.substring(0, colonIdx) else lastSeg).trim().lowercase()
+    return host.ifEmpty { null }
+}
+
+internal fun classifyMobileStunSamples(
+    samples: List<Pair<String, Int>>,
+    serverKeys: List<String?> = emptyList(),
+): Pair<String, Int?> {
     if (samples.size < 2) return "unknown" to null
     val (ip0, p0) = samples[0]
-    val (ip1, p1) = samples[1]
-    if (ip0 != ip1) return "hard_sym" to null
-    val delta = p1 - p0
-    if (delta == 0) return "cone" to null
-    if (kotlin.math.abs(delta) <= 16) return "easy_sym" to delta
+    val sameIpIndices = samples.indices.filter { samples[it].first == ip0 }
+    if (sameIpIndices.size < 2) return "hard_sym" to null
+    if (sameIpIndices.all { samples[it].second == p0 }) return "cone" to null
+    val firstDiffIdx = sameIpIndices.firstOrNull { samples[it].second != p0 } ?: sameIpIndices[1]
+    val delta = samples[firstDiffIdx].second - p0
+    if (delta != 0 && kotlin.math.abs(delta) <= 16) return "easy_sym" to delta
+    if (serverKeys.isNotEmpty()) {
+        val byHost = HashMap<String, HashMap<String, Int>>()
+        for (idx in sameIpIndices) {
+            val srvKey = serverKeys.getOrNull(idx) ?: continue
+            val host = extractMobileStunHostFromServerKey(srvKey) ?: continue
+            val entries = byHost.getOrPut(host) { HashMap() }
+            if (entries.any { (otherKey, otherPort) -> otherKey != srvKey && otherPort == samples[idx].second }) {
+                return "easy_sym" to 0
+            }
+            entries[srvKey] = samples[idx].second
+        }
+    }
     return "hard_sym" to null
+}
+
+internal fun mobileBirthdayOpenerTtlForStage(stage: String, refreshPass: Int = 0, useShortTtl: Boolean = true): Int {
+    if (!useShortTtl) return 64
+    return when (stage) {
+        "wave1" -> 3
+        "wave2" -> 5
+        "refresh" -> if (refreshPass <= 1) 7 else 64
+        else -> 64
+    }
 }
 
 internal fun buildMobileBirthdayScanPorts(
@@ -3099,15 +3134,23 @@ internal class RemoteDesktopUdpClient(
         val remoteKind = offer.natKind ?: "unknown"
         val ranked = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback = true, maxCount = 16)
         val now = monoMs()
+        val localPublicIps = srflxSamples
+            .map { it.ip }
+            .filter { !it.startsWith("127.") && !isPrivateOrOverlayTarget(it) }
+            .toHashSet()
+        val remoteHasPrivateIpv4 = ranked.any { it.family == "ipv4" && isPrivateOrOverlayTarget(it.address) }
 
         val localHasEligiblePublicSrflx = srflxSamples.any { isEligibleBirthdayTargetIpv4(it.ip) }
         val localEligibleForOpener =
             localKind == "hard_sym" || (localKind == "unknown" && localHasEligiblePublicSrflx)
-        if (localEligibleForOpener && remoteKind == "cone") {
+        val remoteHasFixedPortPerIp =
+            remoteKind == "cone" || (remoteKind == "easy_sym" && (offer.portDelta ?: 0) == 0)
+        if (localEligibleForOpener && remoteHasFixedPortPerIp) {
             val coneCand = ranked.lastOrNull {
                 it.family == "ipv4" &&
                     it.port in 1..65_535 &&
                     isEligibleBirthdayTargetIpv4(it.address) &&
+                    !(remoteHasPrivateIpv4 && it.address in localPublicIps) &&
                     !isPeerPenalized(it.address, now)
             }
             val coneAddr = coneCand?.let {
@@ -3131,7 +3174,8 @@ internal class RemoteDesktopUdpClient(
             teardownBirthdayState(keepSocket = null)
             if (closed.get() || signaledActive.get()) return
             val useShortTtl = !allowPrivateBirthdayTargetsForTesting && !coneCand.address.startsWith("127.")
-            val initialHoleTtl = if (useShortTtl) 5 else 64
+            val wave1HoleTtl = mobileBirthdayOpenerTtlForStage("wave1", useShortTtl = useShortTtl)
+            val wave2HoleTtl = mobileBirthdayOpenerTtlForStage("wave2", useShortTtl = useShortTtl)
             synchronized(birthdayLock) {
                 if (closed.get() || signaledActive.get()) return
                 birthdayMode = "opener"
@@ -3180,7 +3224,7 @@ internal class RemoteDesktopUdpClient(
                                 pollMuxCount += 1
                             }
                             val entry = BirthdayAuxEntry(auxSock, if (hasPollFd) pfd else null)
-                            setBirthdaySocketTtl(auxSock, entry.pfd, initialHoleTtl)
+                            setBirthdaySocketTtl(auxSock, entry.pfd, wave1HoleTtl)
                             val accepted = synchronized(birthdayLock) {
                                 if (
                                     closed.get() ||
@@ -3213,7 +3257,7 @@ internal class RemoteDesktopUdpClient(
                         if (opened < totalAux) delay(5L)
                     }
                     trace(
-                        "p2p.bday.opener target=${coneCand.address}:${coneCand.port} opened=$actualBoundCount phys=$physBoundCount poll=$pollMuxCount ttl=$initialHoleTtl",
+                        "p2p.bday.opener target=${coneCand.address}:${coneCand.port} opened=$actualBoundCount phys=$physBoundCount poll=$pollMuxCount ttl=$wave1HoleTtl->$wave2HoleTtl",
                     )
                     // Wave 2 (+180ms): heal any 5G NR HARQ air-interface packet loss right before Host scanner starts!
                     delay(180L)
@@ -3234,7 +3278,7 @@ internal class RemoteDesktopUdpClient(
                     for ((idx, entry) in wave2Snapshot.withIndex()) {
                         if (!isActive || closed.get() || signaledActive.get()) return@launch
                         val probeBytes = encodeProbeDatagram(monoMs()) ?: return@launch
-                        setBirthdaySocketTtl(entry.socket, entry.pfd, initialHoleTtl)
+                        setBirthdaySocketTtl(entry.socket, entry.pfd, wave2HoleTtl)
                         runCatching {
                             entry.socket.send(DatagramPacket(probeBytes, probeBytes.size, coneAddr))
                         }
@@ -3256,7 +3300,7 @@ internal class RemoteDesktopUdpClient(
                             }
                         }
                         if (snapshot.isEmpty()) return@launch
-                        val passTtl = if (useShortTtl && passIdx <= 2) 5 else 64
+                        val passTtl = mobileBirthdayOpenerTtlForStage("refresh", refreshPass = passIdx, useShortTtl = useShortTtl)
                         for ((idx, entry) in snapshot.withIndex()) {
                             if (!isActive || closed.get() || signaledActive.get()) return@launch
                             val probeBytes = encodeProbeDatagram(monoMs()) ?: return@launch
@@ -3272,14 +3316,17 @@ internal class RemoteDesktopUdpClient(
             return
         }
 
+        val localCanScanFixedPort =
+            localKind == "cone" || (localKind == "easy_sym" && (detectedPortDelta ?: 0) == 0)
         val remoteEligibleForScan = remoteKind == "hard_sym" || remoteKind == "unknown"
-        if (localKind == "cone" && remoteEligibleForScan) {
+        if (localCanScanFixedPort && remoteEligibleForScan) {
             val targets = ArrayList<Pair<InetAddress, ArrayList<Int>>>(2)
             val targetIpStrings = ArrayList<String>(2)
             val targetByIp = HashMap<String, ArrayList<Int>>()
             for (cand in ranked.asReversed()) {
                 if (cand.family != "ipv4" || cand.port !in 1..65_535) continue
                 if (!isEligibleBirthdayTargetIpv4(cand.address)) continue
+                if (remoteHasPrivateIpv4 && cand.address in localPublicIps) continue
                 if (isPeerPenalized(cand.address, now)) continue
                 var ports = targetByIp[cand.address]
                 if (ports == null) {
@@ -3756,15 +3803,41 @@ internal class RemoteDesktopUdpClient(
             }
             val filteredCandidates = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback = true, maxCount = 16)
             probeJob = scope.launch(Dispatchers.IO) {
+                val localIsSequentialEasySym =
+                    detectedNatKind == "easy_sym" && (detectedPortDelta ?: 0) != 0
+                val latestPublicPortByIp = HashMap<String, Int>()
+                if (localIsSequentialEasySym) {
+                    for (cand in filteredCandidates) {
+                        if (cand.family == "ipv4" && !cand.address.startsWith("127.") && !isPrivateOrOverlayTarget(cand.address)) {
+                            latestPublicPortByIp[cand.address] = cand.port
+                        }
+                    }
+                }
                 val resolved = filteredCandidates.mapNotNull { cand ->
+                    val latestPort = latestPublicPortByIp[cand.address]
+                    if (latestPort != null && cand.port != latestPort) return@mapNotNull null
                     runCatching {
                         InetSocketAddress(InetAddress.getByName(cand.address), cand.port)
                     }.getOrNull()
                 }
+                val localPublicIps = srflxSamples
+                    .map { it.ip }
+                    .filter { !it.startsWith("127.") && !isPrivateOrOverlayTarget(it) }
+                    .toHashSet()
+                val sameWanHairpinRisk = filteredCandidates.any {
+                    it.family == "ipv4" && !isPrivateOrOverlayTarget(it.address) && it.address in localPublicIps
+                }
+                val intranetHairpinBypass = if (sameWanHairpinRisk) {
+                    filteredCandidates.lastOrNull {
+                        it.family == "ipv4" && !it.address.startsWith("127.") && isPrivateOrOverlayTarget(it.address)
+                    }
+                } else {
+                    null
+                }
                 // Campus-safe bounded linear prediction (<= 16 ports) when Host reports sequential EasySymmetric NAT4,
-                // plus bounded 8-offset adjacent prediction on public WAN `srflx` when Host NAT kind is unknown/symmetric.
+                // plus bounded 8-offset adjacent prediction on public WAN `srflx` (or same-WAN campus intranet bypass).
                 val predictedTargets = buildList {
-                    val publicBase = filteredCandidates.lastOrNull {
+                    val publicBase = intranetHairpinBypass ?: filteredCandidates.lastOrNull {
                         it.family == "ipv4" && !isPrivateOrOverlayTarget(it.address)
                     }
                     val fallbackBase = filteredCandidates.lastOrNull { it.family == "ipv4" }
@@ -3790,8 +3863,12 @@ internal class RemoteDesktopUdpClient(
                         }
                     } else if (
                         detectedNatKind != "hard_sym" &&
-                        (offer.natKind == null || offer.natKind == "unknown" || offer.natKind == "hard_sym") &&
-                        publicBase != null
+                        publicBase != null &&
+                        (intranetHairpinBypass != null ||
+                            offer.natKind == null ||
+                            offer.natKind == "unknown" ||
+                            offer.natKind == "hard_sym" ||
+                            (offer.natKind == "easy_sym" && (delta ?: 0) == 0))
                     ) {
                         val baseAddr = runCatching { InetAddress.getByName(publicBase.address) }.getOrNull()
                         if (baseAddr != null) {
@@ -4352,7 +4429,10 @@ internal class RemoteDesktopUdpClient(
                             srflxSamples.removeAll { it.serverKey == srvKey }
                             srflxSamples.add(StunSampleEntry(srvKey, mappedIp, mappedPort, sendOrder))
                             val pool = effectiveSrflxSamples()
-                            val (natKindCls, delta) = classifyMobileStunSamples(pool.map { it.ip to it.port })
+                            val (natKindCls, delta) = classifyMobileStunSamples(
+                                pool.map { it.ip to it.port },
+                                pool.map { it.serverKey },
+                            )
                             detectedNatKind = natKindCls
                             detectedPortDelta = delta
                             onSrflxUpdated(mergedCandidatesWithSrflx(), natKindCls, delta)

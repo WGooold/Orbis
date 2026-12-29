@@ -995,29 +995,72 @@ export function decodeStunBindingResponse(
   return fallbackMapped;
 }
 
+export function extractStunHostFromServerKey(serverKey: string | undefined): string | undefined {
+  if (!serverKey) return undefined;
+  const lastSeg = serverKey.split("|").at(-1)?.trim();
+  if (!lastSeg) return undefined;
+  const colonIdx = lastSeg.lastIndexOf(":");
+  const host = (colonIdx > 0 ? lastSeg.slice(0, colonIdx) : lastSeg).trim().toLowerCase();
+  return host || undefined;
+}
+
+function hasSameHostConstantPortSample(
+  samples: ReadonlyArray<{ address: string; port: number; serverKey?: string | undefined }>,
+  targetIp: string,
+): boolean {
+  const byHost = new Map<string, Map<string, number>>();
+  for (const s of samples) {
+    if (s.address !== targetIp || !s.serverKey) continue;
+    const host = extractStunHostFromServerKey(s.serverKey);
+    if (!host) continue;
+    let hostEntries = byHost.get(host);
+    if (!hostEntries) {
+      hostEntries = new Map();
+      byHost.set(host, hostEntries);
+    }
+    for (const [otherKey, otherPort] of hostEntries.entries()) {
+      if (otherKey !== s.serverKey && otherPort === s.port) {
+        return true;
+      }
+    }
+    hostEntries.set(s.serverKey, s.port);
+  }
+  return false;
+}
+
 /**
  * Classifies endpoint mapping behavior across 2+ STUN Binding Responses from the same local socket:
- * - Same public IP & identical mapped port -> `"cone"` (EIM: NAT1 / NAT2 / NAT3)
+ * - Same public IP & all mapped ports identical -> `"cone"` (EIM: NAT1 / NAT2 / NAT3)
  * - Same public IP & bounded step `1 <= |p1 - p0| <= 16` -> `"easy_sym"` (sequential delta NAT4)
- * - Multi-WAN IP pool (`ip0 !== ip1`, common on Chinese university campus networks) or random jump -> `"hard_sym"`
+ * - Same public IP, large cross-host jump `|p1 - p0| > 16`, yet dual-port STUN on the SAME server IP
+ *   (`34780` vs `34781`) maps to the exact same external port -> `"easy_sym"` with `portDelta: 0`
+ *   (RFC 4787 Address-Dependent, Port-Independent Mapping `ADM`: constant port toward any single peer IP!)
+ * - Multi-WAN IP pool (`ip0 !== ip1`) without same-host `ADM` proof, or per-port random jump -> `"hard_sym"`
  */
 export function classifyDualStunSamples(
-  samples: ReadonlyArray<{ address: string; port: number }>,
+  samples: ReadonlyArray<{ address: string; port: number; serverKey?: string | undefined }>,
 ): { natKind: RemoteDesktopNatKind; portDelta?: number } {
   if (samples.length < 2) {
     return { natKind: "unknown" };
   }
   const s0 = samples[0]!;
-  const s1 = samples[1]!;
-  if (s0.address !== s1.address) {
+  const sameIp = samples.filter((s) => s.address === s0.address);
+  if (sameIp.length < 2) {
     return { natKind: "hard_sym" };
   }
-  const delta = s1.port - s0.port;
-  if (delta === 0) {
+  if (sameIp.every((s) => s.port === s0.port)) {
     return { natKind: "cone" };
   }
-  if (Math.abs(delta) <= 16) {
+  const firstDiff = sameIp.find((s) => s.port !== s0.port) ?? sameIp[1]!;
+  const delta = firstDiff.port - s0.port;
+  if (delta !== 0 && Math.abs(delta) <= 16) {
     return { natKind: "easy_sym", portDelta: delta };
+  }
+  if (hasSameHostConstantPortSample(sameIp, s0.address)) {
+    return { natKind: "easy_sym", portDelta: 0 };
+  }
+  if (samples[0]!.address !== samples[1]!.address) {
+    return { natKind: "hard_sym" };
   }
   return { natKind: "hard_sym" };
 }
@@ -1028,8 +1071,29 @@ export const REMOTE_DESKTOP_BIRTHDAY_UNKNOWN_OPENER_DELAY_MS = 220;
 export const REMOTE_DESKTOP_BIRTHDAY_OPENER_BATCH_SIZE = 4;
 export const REMOTE_DESKTOP_BIRTHDAY_OPENER_BATCH_INTERVAL_MS = 5;
 export const REMOTE_DESKTOP_BIRTHDAY_OPENER_WAVE2_DELAY_MS = 180;
+export const REMOTE_DESKTOP_BIRTHDAY_OPENER_WAVE1_TTL = 3;
 export const REMOTE_DESKTOP_BIRTHDAY_OPENER_SHORT_TTL = 5;
+export const REMOTE_DESKTOP_BIRTHDAY_OPENER_REFRESH1_TTL = 7;
 export const REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL = 64;
+
+/**
+ * Stepped Adaptive Short-TTL schedule (`TTL = 3 -> 5 -> 7 -> 64`) for `hard_sym` 96-socket CGNAT hole-opening:
+ * - `"wave1"` (`+20ms`): `TTL = 3` opens 2–3 hop 5G UPF/CGNAT pinholes while staying completely invisible to
+ *   4-hop same-city / same-ISP `nf_conntrack` firewalls (`0` `UNREPLIED` entries created).
+ * - `"wave2"` (`+180ms`): `TTL = 5` crosses 4–5 hop nested router + CGNAT before the remote scanner starts (`340ms/520ms`).
+ * - Refresh `1` (`+1.6s`): `TTL = 7` opens 6–7 hop deep enterprise/hotel/dorm CGNATs while expiring before 10–14 hop WAN peers.
+ * - Refreshes `2..5` (`+3.2s..+8.0s`): `TTL = 64` full-reach fallback (also restored immediately upon winner nomination).
+ */
+export function birthdayOpenerTtlForStage(
+  stage: "wave1" | "wave2" | number,
+  useShortTtl: boolean,
+): number {
+  if (!useShortTtl) return REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL;
+  if (stage === "wave1") return REMOTE_DESKTOP_BIRTHDAY_OPENER_WAVE1_TTL;
+  if (stage === "wave2") return REMOTE_DESKTOP_BIRTHDAY_OPENER_SHORT_TTL;
+  if (typeof stage === "number" && stage <= 1) return REMOTE_DESKTOP_BIRTHDAY_OPENER_REFRESH1_TTL;
+  return REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL;
+}
 export const REMOTE_DESKTOP_BIRTHDAY_OPENER_REFRESH_MS = 1_600;
 export const REMOTE_DESKTOP_BIRTHDAY_OPENER_MAX_REFRESHES = 5;
 export const REMOTE_DESKTOP_BIRTHDAY_SCAN_DELAY_MS = 340;

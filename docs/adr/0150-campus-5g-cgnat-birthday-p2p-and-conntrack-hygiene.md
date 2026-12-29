@@ -55,13 +55,14 @@
    - `RemoteDesktop`（`340ms`）与 `SessionP2P`（`520ms`）采用错峰启动延迟，避免并发扫描冲击家用路由器 `conntrack` 表；`SessionP2P` 握手截止期设为移动端 `9.6s` / Host `10.8s`；
    - **双 `hard_sym × hard_sym` 硬熔断**：两端均为随机对称 NAT 时严禁开启辅助套接字或端口扫描，零无效发包直接走 E2EE Relay。
 
-### 2.2 防 `nf_conntrack` 反向污染协议（Short-TTL `IP_TTL = 5` 开洞 + `RemoteDesktop` 两阶段引导与换口自愈）
+### 2.2 防 `nf_conntrack` 反向污染协议（阶梯式 Short-TTL `3 -> 5 -> 7 -> 64` + `RemoteDesktop` 两阶段引导与换口自愈）
 
-1. **Short-TTL（`IP_TTL = 5`）短跳数 CGNAT 开洞与命中即恢复 `TTL = 64`（Protocol / Host / Android / iOS 全端对齐）**：
-   - `hard_sym` 侧 96 个辅助套接字面向公网目标建洞时：
-     - **Wave 1**（`20ms` 延迟后按 `4 个 / 5ms` 平滑开启，避免蜂窝空口突发丢包）、**Wave 2**（`+180ms` 空口 HARQ 丢包双敲补发）以及 **Refresh #1、#2**（`1.6s` 周期刷新）统一设置单播 **`IP_TTL = 5`**；
-     - 数据包穿过手机 5G UPF（第 1 跳）及运营商 5G CGNAT（第 2–3 跳）将 96 个 `APDF` 映射与回包针孔全部建立后，在第 5 跳运营商骨干网内自然耗尽 TTL 消亡，**绝不提前抵达第 10–12 跳的校园网/家用防火墙产生 `UNREPLIED` 污染**；
-     - 当 `cone` 侧扫描包保住原始公网端口顺利穿入任一辅助针孔的**同一微秒**，胜出套接字在发回确认包与 KCP `HS1` 前同步恢复 **`IP_TTL = 64`** 并扩容至 `4 MiB / 1 MiB` 收发缓冲（同时关闭其余 95 个辅助套接字）；第 3–5 轮兜底刷新亦自动切回 `IP_TTL = 64` 以兼容 `<= 4` 跳同城近邻或纯 Full-Cone 路由器。
+1. **阶梯式自适应 Short-TTL（`IP_TTL = 3 -> 5 -> 7 -> 64`）CGNAT 开洞与命中即恢复 `TTL = 64`（Protocol / Host / Android / iOS 全端对齐）**：
+   - 针对静态 `TTL = 5` 在 `<= 4` 跳同城同运营商近邻下可能穿达对端防火墙、以及在 `>= 6` 跳深层酒店/宿舍嵌套路由下前 `4.8s` 无法触达最外层 CGNAT 的双向盲区，`hard_sym` 侧 96 个辅助套接字采用**阶梯递增跳数（`birthdayOpenerTtlForStage`）**：
+     - **Wave 1**（`+20ms` 后按 `4 个 / 5ms` 平滑开启）：单播 **`IP_TTL = 3`**，穿过手机 5G UPF（第 1 跳）及 2–3 跳运营商 CGNAT 建立 96 个回包针孔后即刻消亡，**对 4 跳同城近邻的 `nf_conntrack` 防火墙亦完全隐身（`0` `UNREPLIED` 污染）**；
+     - **Wave 2**（`+180ms` 空口 HARQ 丢包双敲补发）：单播 **`IP_TTL = 5`**，在远端扫描器（`340ms / 520ms`）发包前打通 4–5 跳双层路由 + CGNAT；
+     - **Refresh #1**（`+1.6s`）：单播 **`IP_TTL = 7`**，覆盖 6–7 跳深层政企/酒店/校园嵌套 CGNAT，同时仍在抵达 10–14 跳跨网防火墙前自然消亡；
+     - **Refresh #2..#5**（`+3.2s..+8.0s`）及**命中提名瞬间**：一旦任一辅助针孔收到对端扫描包，胜出套接字在发回确认包与 KCP `HS1` 前同步恢复 **`IP_TTL = 64`** 并扩容至 `4 MiB / 1 MiB` 收发缓冲（同时关闭其余 95 个辅助套接字）；后续兜底刷新亦自动切回 `IP_TTL = 64`。
 2. **`RemoteDesktop` 两阶段公网 `srflx` 暴露（`1.2s` 兜底）与超时污染换口自愈（兼容旧版空候选启动客户端）**：
    - **Two-Stage Bootstrap Offer（`remote-desktop-manager.ts`，`REMOTE_DESKTOP_UDP_BOOTSTRAP_RELEASE_MS = 1_200`）**：当 `host.desktop.start` 尚未携带客户端公网 IPv4 `udpCandidates`（如线上旧版 TestFlight iPad）且 Host 拥有局域网/Tailscale/IPv6 候选时，`Offer #1` 仅下发私网/Overlay/IPv6 候选（保持局域网与 IPv6 `< 25ms` 秒通，同时唤醒客户端绑定本地 UDP 套接字并发起 STUN，防止未完成 STUN 的客户端提前盲打污染 Host 公网端口）；待 `host.desktop.configure` 上报客户端公网 `srflx`（或 `1.2s` 兜底到期，含异步 UPnP / 迟到 STUN 动态补挂定时器保护）后，Host **先按 `0ms + 12ms` 双包连发出站打洞包抢占本机 `218.194.32.1` `nf_conntrack` 出站所有权**，再立即推送携带完整公网 `srflx`（保持同一 `sessionKey` 与 `token`，确保客户端复用原绑定端口不重绑）的 `Offer #2`。
    - **Fresh-Port Rebind Recovery（`remote-desktop-udp.ts` `rebindPrimaryIpv4Port`）**：若极端弱网下客户端 STUN 耗时超过 `1.2s` 才回传 `configure`（导致 `1.2s` 兜底先触发使原端口 `P1` 被对端抢先入站污染为 `UNREPLIED`），Host 在收到延迟公网 `configure` 时自动绑定全新本地/公网端口 `P2`（先绑 `P2` 再关 `P1` 防端口复用）、抑制中间态通知刷新 STUN 后先行从 `P2` 出站双包开墙，再下发保持同一 `sessionKey` 与 `token` 的 `Offer #3` 完成自愈。
@@ -76,6 +77,20 @@
    - 96 路 POSIX `AF_INET` 辅助套接字直接继承物理蜂窝接口 `IP_BOUND_IF` 索引穿透 `utun` 代理，配合 `setsockopt(fd, IPPROTO_IP, IP_TTL, ...)` 执行相同的 `TTL = 5 -> 64` 生命周期与 `startSession` 预热。
 3. **全端 Fake-IP（`198.18.0.0/15` + `28.0.0.0/8`）拦截与并发 JSON DoH**：
    - Host、Android、iOS 统一将 `28.0.0.0/8` 纳入代理 Fake-IP 拒绝集；当系统 DNS 返回 Fake-IP 时并发竞速国内（`223.5.5.5`、`223.6.6.6`）与海外（`1.1.1.1`）HTTPS JSON DoH 并缓存 `10min`。
+
+### 2.4 全拓扑边界收口：`ADM` 同主机双端口识别、双 `Easy-Sym` 对角线对齐、`940B` PMTU 黑洞缩包自愈与同出口校园网防 Hairpin 直连
+
+1. **同主机双端口 STUN（`34780 / 34781`）区分 RFC 4787 `ADM` 与真 `APDM` + 双端 `Easy-Sym × Easy-Sym` 对角线对齐**：
+   - 政企防火墙（FortiGate、华为 USG）常实现 **Address-Dependent Mapping（`ADM`：换目标 IP 才换端口，对同一目标 IP 的不同端口保持恒定源端口）**。传统异 IP 双 STUN 会因 `|p1 - p0| > 16` 将其误判为 `hard_sym`，与 5G 对端相遇时误触发 `hard_sym × hard_sym` 熔断。
+   - 四端统一在 Tier-0 初判为 `hard_sym` 时并发探测同一 Relay 主机上的双端口 Tier-1 STUN（`34780` 与 `34781`，严格按 `ip in provenWanIps` 过滤剔除代理出口）：若同一主机不同端口返回**相同公网映射端口**，则精确归类为 `natKind = "easy_sym", portDelta = 0`（证明对单一对端 IP 具备恒定端口，解除 `ADM × ADM` 与 `ADM × hard_sym` 误熔断，允许其作为恒定源端口扫描端或开洞目标）；反之如中国移动 5G CGNAT（实测 `34780 -> 27005`、`34781 -> 27006` 端口不同）则保持 `hard_sym`。
+   - 当本端为顺序步进 `easy_sym`（`portDelta != 0`）时，`baseTargets` 自动剔除同一公网 IP 下较早的旧 STUN 历史端口、仅保留最新公网端口，防止旧 STUN 端口白白消耗本机顺序 NAT 步长，从而使 `Easy-Sym × Easy-Sym` 双端 `k = 1..16` 线性预测严格落在 $(P_A + k\cdot\Delta_A) \leftrightarrow (P_B + k\cdot\Delta_B)$ 对角线上同步碰撞。
+2. **隧道 Path MTU 黑洞动态缩包自愈（`1200B -> 940B`，`REMOTE_DESKTOP_UDP_SAFE_MTU_DATAGRAM_BYTES`）**：
+   - 在校园 IPSec/GRE、PPPoE 叠加 WireGuard/VPN 或政企 5G 切片网络中，真实 Path MTU 可能低至 `1050~1180B`，导致 `60B` `ORBU` 握手激活 P2P 后 `1200B` 视频分片全部被静默丢弃。
+   - `RemoteDesktopUdpTransport.checkLiveness()` 在首次未证明媒体 MTU（`!hasProvenMediaMtu`）且 `60B` 控制包仍存活（非断网）的情况下，到达 `52%` 黑洞阈值（`~780ms`）时**不再直接放弃 P2P 退回 `2.5 Mbps` 中继**，而是自动将最大 UDP 媒体报文从 `1200B` 下调至 **`940B`（`900B` 载荷分片）**，清空未确认旧大包并回调 `onMtuClamped` 立即触发编码器重发 `<= 940B` 分片的 IDR 关键帧，保住 `30+ Mbps` 满血 UDP P2P 直连；若缩包至 `940B` 后仍被丢弃（真全大包封锁），再正常回退 E2EE Relay。
+3. **同公网出口校园网/园区网“无 Hairpin 回环”跨子网穿透与 `100.64.0.0/10` 双路并发**：
+   - 当检测到本端与对端拥有**相同的公网 IPv4 `srflx`**（如寝室子路由后的电脑与图书馆校园 Wi‑Fi 上的手机/iPad 共享校园总出口 `218.194.32.101`，而校园边界网关丢弃 NAT Hairpin 回环包）且对端携带私网/园区网候选（`10.x`、`172.16..31.x`、`192.168.x`、`100.64..127.x`）时：
+     - 自动抑制针对共享公网 IP `218.194.32.101` 的无效 `2,496` 包自回环生日扫描；
+     - 将相邻端口预测（`+1..+6, -1, -2` 或 `delta * k`）直接切换至对端**校园大内网 / 子路由私网 IPv4 候选**，并在 `100.64.0.0/10`（RFC 6598 校园网 IPoE / CGNAT 与 Tailscale 重叠段）上同时从 Tailscale Overlay 套接字与物理网卡主套接字并发 Happy-Eyeballs 发包，实现 `1~2ms` 校园大内网 L3 直连。
 
 ---
 
@@ -94,9 +109,38 @@
 ## 4. 验证记录
 
 1. **跨平台自动化测试套件**：
-   - `packages/protocol/src/remote-desktop.test.ts`、`packages/host/src/remote-desktop-campus-nat.test.ts`（17 项校园网/运营商 NAT 矩阵）、`packages/host/src/remote-desktop-manager.test.ts`（含 `UNREPLIED` `nf_conntrack` 污染仿真与两阶段引导恢复）、`packages/host/src/session-p2p-manager.test.ts` 全部通过。
-   - Android `RemoteDesktopTest.kt`（含 64 端口 PBA 最大间隙 `<= 34` 抽屉覆盖断言、200 轮随机 CGNAT 蒙特卡洛碰撞率断言、`MulticastSocket` `sock.channel == null` 物理网卡直绑防回退断言及端到端媒体/KCP 晋升测试）全部通过。
+   - `packages/protocol/src/remote-desktop.test.ts`、`packages/host/src/remote-desktop-campus-nat.test.ts`（18 项校园网/运营商 NAT 全矩阵，含同主机双端口 `ADM` vs 5G `APDM`、`Easy-Sym × Easy-Sym` 对角线对齐、`TTL = 3->5->7->64`、`940B` PMTU 黑洞缩包自愈、以及同公网出口校园网 `100.64.0.0/10` 防 Hairpin 穿透）、`packages/host/src/remote-desktop-manager.test.ts`（含 `UNREPLIED` `nf_conntrack` 污染仿真、`1.2s` 两阶段引导与 `>1.2s` 超时换口自愈）、`packages/host/src/session-p2p-manager.test.ts` 全部通过。
+   - Android `RemoteDesktopTest.kt`（含 64 端口 PBA 最大间隙 `<= 34` 抽屉覆盖断言、200 轮随机 CGNAT 蒙特卡洛碰撞率断言、`MulticastSocket` `sock.channel == null` 物理网卡直绑防回退断言、同主机双端口 `ADM` 识别与阶梯 `TTL` 断言及端到端媒体/KCP 晋升测试）全部通过。
    - iOS `RemoteDesktopTests.swift` 全部通过。
-2. **校园网 × 中国移动 5G（双端开启 Clash TUN 代理）实网连续验收**：
-   - 环境：Windows Host `Orbis WIN 9RVK58I9KJU`（`192.168.1.109 -> TL-XDR3010 -> 校园网边界防火墙 218.194.32.1 -> 218.194.32.101`，开启 Clash Meta TUN）× Android 真机（中国移动 5G `10.7.154.71 -> 39.144.137.197`，开启 Clash VPN `28.0.0.0/8` Fake-IP TUN，无端到端 IPv6）。
-   - 结果：从修复前连续 `0 / 23`（`0%`）提升至修复后 **`5 / 5 = 100%` 连续一把直连命中**（`SessionP2P` 激活耗时 **`1.77s` / `2.77s`**，KCP 握手 `+3~5ms` 完成；`RemoteDesktop` P2P 视频流直连激活耗时 **`2.82s` / `2.84s` / `4.36s`**，跨 5 个不同 CGNAT 板卡端口 `7864`、`32422`、`60692`、`49511`、`23491` 稳定保活流式传输；切回 Wi‑Fi `171.213.189.185` 耗时 **`220ms`**）。
+2. **校园网 × 中国移动 5G（双端开启 Clash TUN 代理）与线上 TestFlight iPad 实网连续验收**：
+   - 环境 A（`NAT3 × 5G 多板卡 NAT4`）：Windows Host `Orbis WIN 9RVK58I9KJU`（`192.168.1.109 -> TL-XDR3010 -> 校园网边界防火墙 218.194.32.1 -> 218.194.32.101`，开启 Clash Meta TUN）× Android 真机（中国移动 5G `10.7.154.71 -> 39.144.137.197`，开启 Clash VPN `28.0.0.0/8` Fake-IP TUN，无端到端 IPv6）。从修复前连续 `0 / 23`（`0%`）提升至修复后 **`7 / 7 = 100%` 连续一把直连命中**（`SessionP2P` `1.77s ~ 3.85s` + `+3~14ms` KCP 握手；`RemoteDesktop` `2.82s ~ 4.36s`，跨 `7864`、`32422`、`60692`、`49511`、`23491`、`65152`、`35389` 等不同 CGNAT 板卡端口稳定传输）。
+   - 环境 B（未升级的线上 TestFlight 版 iPad `v0.1.3 Build 24`，空候选 `start`）：外网 `171.213.189.185:40910` 连入校园网 `218.194.32.101:57917`，经两阶段引导 + 先行出站双包开墙后，从 `UDP ready` 到 **`RemoteDesktop UDP P2P activated` 全程仅 `85ms`**（收到 iPad 公网候选后 **`+15ms`** 1-RTT 锁死），`SessionP2P` **`235ms`** 直连成功。
+
+---
+
+## 5. 全拓扑演进路线图与物理边界（Phase-2 Roadmap）
+
+除上述已落地机制外，针对移动弱网切换、严格封锁 UDP 的政企/酒店网络、晚高峰跨省 UDP QoS 限速及极端双随机 CGNAT 场景，规划以下两项演进扩展与一项物理边界准则：
+
+### 5.1 切网零中断热迁移（Make-Before-Break Path Migration）
+
+- **目标场景**：手机走出室内（`Wi‑Fi -> 5G`）、进入电梯或高铁连续跨基站重映射时，现有被动超时机制需等待 `liveness_timeout`（`360ms ~ 4s`）断流降级至 E2EE Relay 后再重打洞，产生 `1~3s` 码率切换顿挫。
+- **规划设计**：
+  1. 在移动端 `NWPathMonitor`（iOS）与 `ConnectivityManager.NetworkCallback`（Android）监听到新物理接口就绪（如 Wi‑Fi RSSI 劣化同时 5G 已激活，或默认路由切换的第 `0ms`）时，**不中断当前正在收发视频帧的旧套接字**，直接在后台创建绑定至新物理网卡的备用（Standby）UDP 传输实例并发起 STUN 与预打洞（复用当前会话 `sessionKey` 与 `token`）；
+  2. Host 侧支持同一会话下的 **Standby Candidate Pair 验证**：一旦备用路径完成双向 `ORBU` PING/PONG 验证，Host 与客户端在同一帧边界原子切换 `activePeerSocket` / `peer` 五元组（类似 QUIC Connection Migration），实现 `0` 丢帧、`0` 中继回退的无感热迁移。
+
+### 5.2 封 UDP 网络与晚高峰跨省 UDP QoS 惩罚下的传输扩展（友好 UDP 端口、公网 TLS/TCP P2P 与 USB 有线直连）
+
+- **目标场景**：
+  1. 酒店、医院、机场或政企访客 Wi‑Fi 防火墙封禁 `1024..65535` 随机高端口 UDP（仅放行 `UDP 443` QUIC / `UDP 3478` 或仅放行 `TCP 80/443`）；
+  2. 部分运营商晚高峰对跨省高码率 UDP 流量实施严苛 QoS 限速/随机丢包（而对 TCP 流不限速）；
+  3. 飞机、高铁隧道或完全隔离的内网机房无可用无线网络。
+- **规划设计**：
+  1. **友好 UDP 端口兼听（`UDP 3478 / 8443 / 443`）**：桌面 Host 在高端口主套接字之外可选尝试兼听低阻断率友好 UDP 端口（如 `3478`、`8443`，具备权限且未冲突时可选 `443`），作为受限 Wi‑Fi 下的优先直连锚点。
+  2. **公网 IPv6 / UPnP / 锥形 NAT 下的 E2EE TLS/TCP P2P 直连**：当检测到双端具备公网 IPv6、单侧 UPnP/NAT-PMP TCP 映射成功，或 UDP 因防火墙封禁/QoS 持续高丢包降级时，复用 Orbis 现成的高吞吐 `lan` E2EE TCP 二进制帧通道（支持 `SO_REUSEADDR` / `SO_REUSEPORT` TCP Simultaneous Open 双向 `SYN` 交叉打洞），在不经过云端中继的前提下跑满 `30~50 Mbps` 抗 UDP-QoS 直连流。
+  3. **USB-C / Lightning 有线零网络直连（`usbmuxd` / `adb forward` / USB NCM）**：桌面 Host 自动探测本机 USB 连接的 iOS/iPadOS 设备（通过 macOS/Windows `usbmuxd` 本地套接字）与 Android 设备（通过 USB NCM / `adb` 本地回环隧道），作为 `rank = 0` 最高优先级物理路径提供 `< 0.5ms` 延迟、`4K 120fps` 零抖动有线投屏与 Stage 操控。
+
+### 5.3 物理硬边界：双端纯随机多板卡 `APDM × APDM`（且无 IPv6）
+
+- 当两端同时处于**纯随机多板卡对称 CGNAT（真 `APDM × APDM`）**且任一侧无公网 IPv6（例如电脑连接手机 A 的纯 IPv4 5G 热点，同时手机 B 通过纯 IPv4 5G 蜂窝网连入）时，双方每次改变目标端口均在多板卡 `64K` 空间内重新分配端口，双盲生日碰撞需双端同时维持数百个套接字并突发上万探测包，极易耗尽热点/移动网关 `conntrack` 表并触发运营商风控。
+- **架构准则**：对此类真 `APDM × APDM` 组合，**坚持保持零发包硬熔断**；后续若需进一步压低该长尾场景的媒体延迟，应在境内低成本多线边缘节点部署**零密钥、零解密的无状态 `ORBU` UDP 转发器（Stateless Encrypted UDP Relay）**，仅按会话路由令牌透明转发端到端 AES-256-GCM 加密 UDP 报文，彻底消除跨洋 TCP/WebSocket 中继的队头阻塞。

@@ -3232,13 +3232,55 @@ enum RemoteDesktopStunCodec {
         return fallback
     }
 
-    static func classifySamples(_ samples: [(ip: String, port: Int)]) -> (natKind: String, portDelta: Int?) {
+    static func extractStunHost(fromServerKey serverKey: String?) -> String? {
+        guard let serverKey, !serverKey.isEmpty else { return nil }
+        guard let lastSeg = serverKey.split(separator: "|").last?.trimmingCharacters(in: .whitespaces),
+              !lastSeg.isEmpty else { return nil }
+        if let colonIdx = lastSeg.lastIndex(of: ":"), colonIdx > lastSeg.startIndex {
+            let host = String(lastSeg[..<colonIdx]).trimmingCharacters(in: .whitespaces).lowercased()
+            return host.isEmpty ? nil : host
+        }
+        return lastSeg.lowercased()
+    }
+
+    static func classifySamples(
+        _ samples: [(ip: String, port: Int)],
+        serverKeys: [String?] = []
+    ) -> (natKind: String, portDelta: Int?) {
         guard samples.count >= 2 else { return ("unknown", nil) }
-        if samples[0].ip != samples[1].ip { return ("hard_sym", nil) }
-        let delta = samples[1].port - samples[0].port
-        if delta == 0 { return ("cone", nil) }
-        if abs(delta) <= 16 { return ("easy_sym", delta) }
+        let ip0 = samples[0].ip
+        let p0 = samples[0].port
+        let sameIpIndices = samples.indices.filter { samples[$0].ip == ip0 }
+        guard sameIpIndices.count >= 2 else { return ("hard_sym", nil) }
+        if sameIpIndices.allSatisfy({ samples[$0].port == p0 }) { return ("cone", nil) }
+        let firstDiffIdx = sameIpIndices.first(where: { samples[$0].port != p0 }) ?? sameIpIndices[1]
+        let delta = samples[firstDiffIdx].port - p0
+        if delta != 0 && abs(delta) <= 16 { return ("easy_sym", delta) }
+        if !serverKeys.isEmpty {
+            var byHost: [String: [String: Int]] = [:]
+            for idx in sameIpIndices where idx < serverKeys.count {
+                guard let srvKey = serverKeys[idx],
+                      let host = extractStunHost(fromServerKey: srvKey) else { continue }
+                let entries = byHost[host] ?? [:]
+                if entries.contains(where: { $0.key != srvKey && $0.value == samples[idx].port }) {
+                    return ("easy_sym", 0)
+                }
+                var updated = entries
+                updated[srvKey] = samples[idx].port
+                byHost[host] = updated
+            }
+        }
         return ("hard_sym", nil)
+    }
+
+    static func birthdayOpenerTtl(stage: String, refreshPass: Int = 0, useShortTtl: Bool = true) -> Int32 {
+        guard useShortTtl else { return 64 }
+        switch stage {
+        case "wave1": return 3
+        case "wave2": return 5
+        case "refresh": return refreshPass <= 1 ? 7 : 64
+        default: return 64
+        }
     }
 
     static func buildBirthdayScanPorts(
@@ -4220,9 +4262,9 @@ final class RemoteDesktopUdpClient {
 
     private func effectiveSrflxSamplesOnQueue() -> [(serverKey: String, ip: String, port: Int, sendOrder: Int)] {
         let tier0 = srflxSamples.filter { $0.serverKey.hasPrefix("t0|") }
-        if tier0.count >= 2 { return tier0 }
-        if let provenWanIp = tier0.first?.ip {
-            let matchingTier1 = srflxSamples.filter { !$0.serverKey.hasPrefix("t0|") && $0.ip == provenWanIp }
+        if !tier0.isEmpty {
+            let provenWanIps = Set(tier0.map(\.ip))
+            let matchingTier1 = srflxSamples.filter { !$0.serverKey.hasPrefix("t0|") && provenWanIps.contains($0.ip) }
             return tier0 + matchingTier1
         }
         return srflxSamples
@@ -4278,7 +4320,7 @@ final class RemoteDesktopUdpClient {
         guard !tier1Targets.isEmpty else { return }
         queue.asyncAfter(deadline: .now() + .milliseconds(160)) { [weak self] in
             guard let self, !self.stopped, self.sock4 >= 0, self.boundPort4 == expectedPort4 else { return }
-            if self.srflxSamples.filter({ $0.serverKey.hasPrefix("t0|") }).count < 2 {
+            if self.srflxSamples.filter({ $0.serverKey.hasPrefix("t0|") }).count < 2 || self.detectedNatKind == "hard_sym" {
                 self.sendStunTierAsync(targets: tier1Targets, tierTag: "t1", expectedPort4: expectedPort4)
             }
         }
@@ -4400,9 +4442,29 @@ final class RemoteDesktopUdpClient {
 
     private func resolveOfferEndpointsOnQueue(offer: RemoteDesktopUdpOffer) {
         let sorted = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 16)
-        candidateEndpoints = sorted.compactMap { Self.makeEndpoint(ip: $0.address, port: $0.port) }
+        let localIsSequentialEasySym = detectedNatKind == "easy_sym" && (detectedPortDelta ?? 0) != 0
+        var latestPublicPortByIp: [String: Int] = [:]
+        if localIsSequentialEasySym {
+            for cand in sorted where cand.family == "ipv4" && !cand.address.hasPrefix("127.") && !Self.isPrivateOrOverlayIpv4(cand.address) {
+                latestPublicPortByIp[cand.address] = cand.port
+            }
+        }
+        candidateEndpoints = sorted.compactMap { cand in
+            if let latest = latestPublicPortByIp[cand.address], cand.port != latest {
+                return nil
+            }
+            return Self.makeEndpoint(ip: cand.address, port: cand.port)
+        }
         predictedEndpoints.removeAll()
-        let publicBaseCand = sorted.last(where: { $0.family == "ipv4" && !Self.isPrivateOrOverlayIpv4($0.address) })
+        let localPublicIps = Set(srflxSamples.map(\.ip).filter { !$0.hasPrefix("127.") && !Self.isPrivateOrOverlayIpv4($0) })
+        let sameWanHairpinRisk = sorted.contains {
+            $0.family == "ipv4" && !Self.isPrivateOrOverlayIpv4($0.address) && localPublicIps.contains($0.address)
+        }
+        let intranetHairpinBypassCand = sameWanHairpinRisk
+            ? sorted.last(where: { $0.family == "ipv4" && !$0.address.hasPrefix("127.") && Self.isPrivateOrOverlayIpv4($0.address) })
+            : nil
+        let publicBaseCand = intranetHairpinBypassCand
+            ?? sorted.last(where: { $0.family == "ipv4" && !Self.isPrivateOrOverlayIpv4($0.address) })
         let fallbackBaseCand = sorted.last(where: { $0.family == "ipv4" })
         if offer.natKind == "easy_sym",
            let delta = offer.portDelta,
@@ -4419,8 +4481,12 @@ final class RemoteDesktopUdpClient {
                 }
             }
         } else if detectedNatKind != "hard_sym",
-                  (offer.natKind == nil || offer.natKind == "unknown" || offer.natKind == "hard_sym"),
-                  let baseCand = publicBaseCand {
+                  let baseCand = publicBaseCand,
+                  (intranetHairpinBypassCand != nil
+                    || offer.natKind == nil
+                    || offer.natKind == "unknown"
+                    || offer.natKind == "hard_sym"
+                    || (offer.natKind == "easy_sym" && (offer.portDelta ?? 0) == 0)) {
             var seenPorts = Set(candidateEndpoints.filter { !$0.isIPv6 && $0.address == baseCand.address }.map { Int($0.port) })
                 for off in [1, 2, 3, 4, 5, 6, -1, -2] {
                 let p = baseCand.port + off
@@ -4487,15 +4553,20 @@ final class RemoteDesktopUdpClient {
         let remoteKind = offer.natKind ?? "unknown"
         let ranked = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 16)
         let nowNs = DispatchTime.now().uptimeNanoseconds
+        let localPublicIps = Set(srflxSamples.map(\.ip).filter { !$0.hasPrefix("127.") && !Self.isPrivateOrOverlayIpv4($0) })
+        let remoteHasPrivateIpv4 = ranked.contains { $0.family == "ipv4" && Self.isPrivateOrOverlayIpv4($0.address) }
 
         let localHasEligiblePublicSrflx = srflxSamples.contains { isEligibleBirthdayTargetIpv4($0.ip) }
         let localEligibleForOpener = localKind == "hard_sym"
             || (localKind == "unknown" && localHasEligiblePublicSrflx)
-        if localEligibleForOpener && remoteKind == "cone" {
+        let remoteHasFixedPortPerIp = remoteKind == "cone"
+            || (remoteKind == "easy_sym" && (offer.portDelta ?? 0) == 0)
+        if localEligibleForOpener && remoteHasFixedPortPerIp {
             guard let coneCand = ranked.last(where: {
                 $0.family == "ipv4"
                     && (1...65_535).contains($0.port)
                     && isEligibleBirthdayTargetIpv4($0.address)
+                    && !(remoteHasPrivateIpv4 && localPublicIps.contains($0.address))
                     && !isPeerPenalized($0.address, nowNs: nowNs)
             }),
             let coneEndpoint = Self.makeEndpoint(ip: coneCand.address, port: coneCand.port) else {
@@ -4512,7 +4583,8 @@ final class RemoteDesktopUdpClient {
             guard totalAux > 0 else { return }
 
             let useShortTtl = !allowPrivateBirthdayTargetsForTesting && !coneCand.address.hasPrefix("127.")
-            let initialHoleTtl: Int32 = useShortTtl ? 5 : 64
+            let wave1HoleTtl = RemoteDesktopStunCodec.birthdayOpenerTtl(stage: "wave1", useShortTtl: useShortTtl)
+            let wave2HoleTtl = RemoteDesktopStunCodec.birthdayOpenerTtl(stage: "wave2", useShortTtl: useShortTtl)
 
             let startWork = DispatchWorkItem { [weak self] in
                 guard let self,
@@ -4550,7 +4622,7 @@ final class RemoteDesktopUdpClient {
                                 ? self.bindOneSocket(isIPv6: false, boundIfIndex: 0, lightweightBuffers: true)
                                 : nil)
                             guard let aux = bound else { continue }
-                            Self.setIpv4UnicastTtl(aux.fd, ttl: initialHoleTtl)
+                            Self.setIpv4UnicastTtl(aux.fd, ttl: wave1HoleTtl)
                             self.birthdayAuxSockets.append(aux)
                             self.sendPing(to: [coneEndpoint], preferredFd: aux.fd)
                         }
@@ -4561,7 +4633,7 @@ final class RemoteDesktopUdpClient {
                         wave2Sent = true
                         refreshTick = 0
                         for aux in self.birthdayAuxSockets {
-                            Self.setIpv4UnicastTtl(aux.fd, ttl: initialHoleTtl)
+                            Self.setIpv4UnicastTtl(aux.fd, ttl: wave2HoleTtl)
                             self.sendPing(to: [coneEndpoint], preferredFd: aux.fd)
                         }
                         return
@@ -4569,7 +4641,11 @@ final class RemoteDesktopUdpClient {
                     if refreshTick >= 320 {
                         refreshTick = 0
                         refreshesDone += 1
-                        let passTtl: Int32 = (useShortTtl && refreshesDone <= 2) ? 5 : 64
+                        let passTtl = RemoteDesktopStunCodec.birthdayOpenerTtl(
+                            stage: "refresh",
+                            refreshPass: refreshesDone,
+                            useShortTtl: useShortTtl
+                        )
                         for aux in self.birthdayAuxSockets {
                             Self.setIpv4UnicastTtl(aux.fd, ttl: passTtl)
                             self.sendPing(to: [coneEndpoint], preferredFd: aux.fd)
@@ -4593,12 +4669,15 @@ final class RemoteDesktopUdpClient {
             return
         }
 
+        let localCanScanFixedPort = localKind == "cone"
+            || (localKind == "easy_sym" && (detectedPortDelta ?? 0) == 0)
         let remoteEligibleForScan = remoteKind == "hard_sym" || remoteKind == "unknown"
-        if localKind == "cone" && remoteEligibleForScan {
+        if localCanScanFixedPort && remoteEligibleForScan {
             var targets: [(address: String, basePorts: [Int])] = []
             var targetIndexByIp: [String: Int] = [:]
             for cand in ranked.reversed() where cand.family == "ipv4" && (1...65_535).contains(cand.port) {
                 if !isEligibleBirthdayTargetIpv4(cand.address) { continue }
+                if remoteHasPrivateIpv4 && localPublicIps.contains(cand.address) { continue }
                 if isPeerPenalized(cand.address, nowNs: nowNs) { continue }
                 if let idx = targetIndexByIp[cand.address] {
                     if !targets[idx].basePorts.contains(cand.port) && targets[idx].basePorts.count < 6 {
@@ -4959,7 +5038,8 @@ final class RemoteDesktopUdpClient {
                 srflxSamples.sort { $0.sendOrder < $1.sendOrder }
                 let samplePool = effectiveSrflxSamplesOnQueue()
                 let classified = RemoteDesktopStunCodec.classifySamples(
-                    samplePool.map { (ip: $0.ip, port: $0.port) }
+                    samplePool.map { (ip: $0.ip, port: $0.port) },
+                    serverKeys: samplePool.map { Optional($0.serverKey) }
                 )
                 detectedNatKind = classified.natKind
                 detectedPortDelta = classified.portDelta

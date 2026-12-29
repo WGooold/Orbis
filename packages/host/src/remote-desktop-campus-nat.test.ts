@@ -3,6 +3,7 @@ import type { RemoteInfo, Socket as DgramSocket } from "node:dgram";
 import type { NetworkInterfaceInfo } from "node:os";
 import { describe, expect, it } from "vitest";
 import {
+  birthdayOpenerTtlForStage,
   buildBirthdayScanPorts,
   classifyDualStunSamples,
   decodeRemoteDesktopMediaFrame,
@@ -18,6 +19,9 @@ import {
 } from "@orbis/protocol";
 import {
   REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS,
+  REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES,
+  REMOTE_DESKTOP_UDP_SAFE_MTU_DATAGRAM_BYTES,
+  REMOTE_DESKTOP_UDP_SAFE_MTU_SLICE_BYTES,
   RemoteDesktopUdpTransport,
   UdpMediaFrameReassembler,
   classifyUdpCandidateIpv4,
@@ -1948,6 +1952,255 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
       expect(pba96.size).toBe(96);
       const hits = Array.from(multiBaseSchedule).filter((p) => pba96.has(p));
       expect(hits.length).toBeGreaterThanOrEqual(2);
+    }
+  });
+
+  it("18. Covers ADM same-host dual-port STUN (34780/34781), Easy-Sym x Easy-Sym diagonal alignment, stepped TTL=3->5->7->64, 940B PMTU blackhole auto-clamp, and Same-WAN Hairpin-broken campus intranet bypass", async () => {
+    // (1) Same-Host Dual-Port `34780/34781` ADM vs China Mobile 5G APDM (`27005 != 27006`):
+    expect(
+      classifyDualStunSamples([
+        { address: "218.194.32.101", port: 21_000, serverKey: "t0|p0|stun.miwifi.com:3478" },
+        { address: "218.194.32.101", port: 34_800, serverKey: "t0|p0|stun.chat.bilibili.com:3478" },
+        { address: "218.194.32.101", port: 41_200, serverKey: "t1|p0|mcp.orbising.com:34780" },
+        { address: "218.194.32.101", port: 41_200, serverKey: "t1|p0|mcp.orbising.com:34781" },
+      ]),
+    ).toEqual({ natKind: "easy_sym", portDelta: 0 });
+    expect(
+      classifyDualStunSamples([
+        { address: "39.144.137.197", port: 29_885, serverKey: "t0|p0|stun.miwifi.com:3478" },
+        { address: "39.144.137.197", port: 15_051, serverKey: "t0|p0|stun.chat.bilibili.com:3478" },
+        { address: "39.144.137.197", port: 27_005, serverKey: "t1|p0|mcp.orbising.com:34780" },
+        { address: "39.144.137.197", port: 27_006, serverKey: "t1|p0|mcp.orbising.com:34781" },
+      ]),
+    ).toEqual({ natKind: "hard_sym" });
+
+    // (2) Stepped Adaptive Short-TTL schedule (`3 -> 5 -> 7 -> 64`):
+    expect(birthdayOpenerTtlForStage("wave1", true)).toBe(3);
+    expect(birthdayOpenerTtlForStage("wave2", true)).toBe(5);
+    expect(birthdayOpenerTtlForStage(1, true)).toBe(7);
+    expect(birthdayOpenerTtlForStage(2, true)).toBe(64);
+    expect(birthdayOpenerTtlForStage("wave1", false)).toBe(64);
+
+    // (3) Easy-Sym x Easy-Sym multi-STUN diagonal alignment (`delta = +2` x `delta = +3`):
+    // Even when Peer B reports 3 older STUN ports `[30002, 30004, 30006]`, Peer A (`easy_sym`, `delta = +2`)
+    // skips older STUN ports `30002` & `30004` in `baseTargets` so its `k = 1..16` diagonal starts cleanly!
+    const easySymSentPorts: number[] = [];
+    let deliverEasySym: ((msg: Buffer, rinfo: RemoteInfo, rxSocket?: DgramSocket) => void) | undefined;
+    const easySymHost = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      bindAddress6: false,
+      natPmpGateway: false,
+      stunServers: [
+        { host: "203.0.113.1", port: 3478 },
+        { host: "203.0.113.2", port: 3478 },
+      ],
+      registerVirtualReceiver: (deliver) => {
+        deliverEasySym = deliver;
+      },
+      sendHook: (sock, pkt, dstPort, dstAddr) => {
+        const stunTx = decodeStunBindingRequest(pkt);
+        if (stunTx) {
+          const mappedPort = dstAddr === "203.0.113.1" ? 40_000 : 40_002;
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(stunTx, "198.51.100.10", mappedPort));
+          queueMicrotask(() => {
+            deliverEasySym?.(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length }, sock);
+          });
+          return;
+        }
+        if (dstAddr === "198.51.100.20") {
+          easySymSentPorts.push(dstPort);
+        }
+      },
+    });
+    try {
+      expect(easySymHost.natKind).toBe("easy_sym");
+      expect(easySymHost.portDelta).toBe(2);
+      easySymHost.punchCandidates(
+        [
+          { address: "198.51.100.20", port: 30_002, family: "ipv4" },
+          { address: "198.51.100.20", port: 30_004, family: "ipv4" },
+          { address: "198.51.100.20", port: 30_006, family: "ipv4" },
+        ],
+        { natKind: "easy_sym", portDelta: 3 },
+      );
+      expect(easySymSentPorts).not.toContain(30_002);
+      expect(easySymSentPorts).not.toContain(30_004);
+      expect(easySymSentPorts[0]).toBe(30_006);
+      expect(easySymSentPorts[1]).toBe(30_009);
+    } finally {
+      easySymHost.close();
+    }
+
+    // (4) PMTU Blackhole Auto-Clamp (`1100B` tunnel drops `1200B` video chunks while `60B` PINGs pass ->
+    //     clamps down to `940B` datagrams, fires `onMtuClamped`, re-slices keyframe at `<= 940B`, and keeps P2P alive!):
+    let fakeNow = 10_000;
+    let clampedBytes = 0;
+    let fallbackFired = false;
+    const deliveredMediaPackets: Buffer[] = [];
+    let deliverMtu!: (msg: Buffer, rinfo: RemoteInfo, rxSocket?: DgramSocket) => void;
+    const mtuTransport = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      bindAddress6: false,
+      natPmpGateway: false,
+      stunServers: false,
+      now: () => fakeNow,
+      livenessTimeoutMs: 4_000,
+      stallTimeoutMs: 1_200,
+      onMtuClamped: (bytes) => {
+        clampedBytes = bytes;
+      },
+      onFallback: () => {
+        fallbackFired = true;
+      },
+      registerVirtualReceiver: (deliver) => {
+        deliverMtu = deliver;
+      },
+      sendHook: (_sock, pkt) => {
+        // Tunnel Path MTU = 1,050B: silently drops 1,200B datagrams, passes <= 940B datagrams & 60B PONGs!
+        if (pkt.byteLength <= 1_050 && pkt[4] === 3) {
+          deliveredMediaPackets.push(Buffer.from(pkt));
+        }
+      },
+    });
+    try {
+      const ping1 = encodeUdpHandshakePing(mtuTransport.offer.sessionKey, mtuTransport.offer.token, 1);
+      deliverMtu(ping1, { address: "198.51.100.77", family: "IPv4", port: 51_234, size: ping1.length });
+      expect(mtuTransport.isActive).toBe(true);
+
+      const payload3600 = randomBytes(3_600);
+      const bigKeyframe1 = Buffer.from(
+        encodeRemoteDesktopMediaFrame({
+          codec: "h264",
+          keyframe: true,
+          width: 1280,
+          height: 720,
+          scalePercent: 100,
+          seq: 1,
+          timestampMs: 10,
+          data: payload3600,
+        }),
+      );
+      const bigKeyframe2 = Buffer.from(
+        encodeRemoteDesktopMediaFrame({
+          codec: "h264",
+          keyframe: true,
+          width: 1280,
+          height: 720,
+          scalePercent: 100,
+          seq: 2,
+          timestampMs: 30,
+          data: payload3600,
+        }),
+      );
+      expect(mtuTransport.sendMediaFrame(1, bigKeyframe1, { keyframe: true })).toBe(true);
+      // Only the 176B tail chunk passes the 1050B tunnel; all three 1200B full chunks are blackholed, so Frame 1 cannot reassemble!
+      expect(deliveredMediaPackets.length).toBe(1);
+      const preClampReassembler = new UdpMediaFrameReassembler();
+      expect(preClampReassembler.push(decodeUdpMediaChunk(deliveredMediaPackets[0]!, mtuTransport.offer.sessionKey))).toBeUndefined();
+      deliveredMediaPackets.length = 0;
+
+      // 60B client PINGs keep arriving at +450ms & +850ms (proving control path is alive, only large packets drop)
+      fakeNow += 450;
+      const ping2 = encodeUdpHandshakePing(mtuTransport.offer.sessionKey, mtuTransport.offer.token, 2);
+      deliverMtu(ping2, { address: "198.51.100.77", family: "IPv4", port: 51_234, size: ping2.length });
+      fakeNow += 400; // +850ms >= 52% of 1500ms blackholeTimeoutMs
+      const ping3 = encodeUdpHandshakePing(mtuTransport.offer.sessionKey, mtuTransport.offer.token, 3);
+      deliverMtu(ping3, { address: "198.51.100.77", family: "IPv4", port: 51_234, size: ping3.length });
+
+      expect(mtuTransport.checkLiveness()).toBe(true);
+      expect(fallbackFired).toBe(false);
+      expect(mtuTransport.mtuClamped).toBe(true);
+      expect(mtuTransport.maxSliceBytes).toBe(REMOTE_DESKTOP_UDP_SAFE_MTU_SLICE_BYTES);
+      expect(clampedBytes).toBe(REMOTE_DESKTOP_UDP_SAFE_MTU_DATAGRAM_BYTES);
+
+      // Re-send IDR keyframe after `onMtuClamped` -> all datagrams <= 940B (< REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES) and decode 100%!
+      expect(mtuTransport.sendMediaFrame(2, bigKeyframe2, { keyframe: true })).toBe(true);
+      expect(deliveredMediaPackets.length).toBeGreaterThanOrEqual(4);
+      for (const pkt of deliveredMediaPackets) {
+        expect(pkt.byteLength).toBeLessThanOrEqual(REMOTE_DESKTOP_UDP_SAFE_MTU_DATAGRAM_BYTES);
+        expect(pkt.byteLength).toBeLessThan(REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES);
+      }
+      const reassembler = new UdpMediaFrameReassembler();
+      let reassembled: Uint8Array | undefined;
+      for (const pkt of deliveredMediaPackets) {
+        reassembled = reassembler.push(decodeUdpMediaChunk(pkt, mtuTransport.offer.sessionKey)) ?? reassembled;
+      }
+      expect(reassembled).toBeDefined();
+      expect(decodeRemoteDesktopMediaFrame(reassembled!)?.seq).toBe(2);
+    } finally {
+      mtuTransport.close();
+    }
+
+    // (5) Same-WAN-IP (`218.194.32.101`) Hairpin-Broken Campus Network with sub-router / wireless-AC port translation
+    //     on `100.64.12.55` (RFC 6598 Campus IPoE) even while Host ALSO has a Tailscale overlay interface (`100.86.157.85`):
+    const campusPunchedTargets: Array<{ dst: string; port: number }> = [];
+    let deliverCampus!: (msg: Buffer, rinfo: RemoteInfo, rxSocket?: DgramSocket) => void;
+    const campusHost = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      bindAddress6: false,
+      natPmpGateway: false,
+      interfaces: {
+        en0: [
+          {
+            address: "192.168.1.109",
+            netmask: "255.255.255.0",
+            family: "IPv4",
+            mac: "aa:bb:cc:00:00:01",
+            internal: false,
+            cidr: "192.168.1.109/24",
+          },
+        ],
+        utun4: [
+          {
+            address: "100.86.157.85",
+            netmask: "255.192.0.0",
+            family: "IPv4",
+            mac: "00:00:00:00:00:00",
+            internal: false,
+            cidr: "100.86.157.85/10",
+          },
+        ],
+      },
+      stunServers: [
+        { host: "203.0.113.10", port: 3478 },
+        { host: "203.0.113.11", port: 3478 },
+      ],
+      registerVirtualReceiver: (deliver) => {
+        deliverCampus = deliver;
+      },
+      sendHook: (sock, pkt, dstPort, dstAddr) => {
+        const stunTx = decodeStunBindingRequest(pkt);
+        if (stunTx) {
+          const resp = Buffer.from(encodeStunBindingSuccessResponse(stunTx, "218.194.32.101", 57_917));
+          queueMicrotask(() => {
+            deliverCampus(resp, { address: dstAddr, family: "IPv4", port: dstPort, size: resp.length }, sock);
+          });
+          return;
+        }
+        campusPunchedTargets.push({ dst: dstAddr, port: dstPort });
+      },
+    });
+    try {
+      expect(campusHost.natKind).toBe("cone");
+      // Campus peer shares `218.194.32.101` (broken Hairpin!) and sits behind a Campus IPoE wireless AC `100.64.12.55:41000` (+1 port translation)
+      campusHost.punchCandidates(
+        [
+          { address: "100.64.12.55", port: 41_000, family: "ipv4" },
+          { address: "218.194.32.101", port: 61_200, family: "ipv4" },
+        ],
+        { natKind: "hard_sym" },
+      );
+      // Must predict adjacent ports (`41001`, `41002`, ...) directly on intranet `100.64.12.55` instead of spraying self-hairpin `218.194.32.101`!
+      expect(campusPunchedTargets.some((t) => t.dst === "100.64.12.55" && t.port === 41_000)).toBe(true);
+      expect(campusPunchedTargets.some((t) => t.dst === "100.64.12.55" && t.port === 41_001)).toBe(true);
+      await new Promise((r) => setTimeout(r, 380));
+      // Birthday scanner MUST NOT spray 2,496 probes against its own shared Campus WAN IP `218.194.32.101`
+      // (only the single explicit candidate `218.194.32.101:61200` is tried in case Hairpin NAT works)!
+      const selfWanProbes = campusPunchedTargets.filter((t) => t.dst === "218.194.32.101");
+      expect(new Set(selfWanProbes.map((t) => t.port))).toEqual(new Set([61_200]));
+      expect(selfWanProbes.length).toBeLessThanOrEqual(8);
+    } finally {
+      campusHost.close();
     }
   });
 });

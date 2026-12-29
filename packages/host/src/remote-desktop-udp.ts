@@ -12,8 +12,10 @@ import {
   REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL,
   REMOTE_DESKTOP_BIRTHDAY_OPENER_DELAY_MS,
   REMOTE_DESKTOP_BIRTHDAY_OPENER_MAX_REFRESHES,
+  REMOTE_DESKTOP_BIRTHDAY_OPENER_REFRESH1_TTL,
   REMOTE_DESKTOP_BIRTHDAY_OPENER_REFRESH_MS,
   REMOTE_DESKTOP_BIRTHDAY_OPENER_SHORT_TTL,
+  REMOTE_DESKTOP_BIRTHDAY_OPENER_WAVE1_TTL,
   REMOTE_DESKTOP_BIRTHDAY_OPENER_WAVE2_DELAY_MS,
   REMOTE_DESKTOP_BIRTHDAY_SCAN_BATCH_SIZE,
   REMOTE_DESKTOP_BIRTHDAY_SCAN_DELAY_MS,
@@ -21,6 +23,7 @@ import {
   REMOTE_DESKTOP_BIRTHDAY_SCAN_MAX_PROBES,
   REMOTE_DESKTOP_BIRTHDAY_UNKNOWN_OPENER_DELAY_MS,
   REMOTE_DESKTOP_BIRTHDAY_UNKNOWN_SCAN_DELAY_MS,
+  birthdayOpenerTtlForStage,
   buildBirthdayScanPorts,
   classifyDualStunSamples,
   decodeNatPmpExternalAddressResponse,
@@ -57,11 +60,17 @@ export const REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES = 12;
 export const REMOTE_DESKTOP_UDP_NONCE_BYTES = 12;
 export const REMOTE_DESKTOP_UDP_TAG_BYTES = 16;
 export const REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES = 1160;
+export const REMOTE_DESKTOP_UDP_SAFE_MTU_SLICE_BYTES = 900;
 export const REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES =
   REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES +
   REMOTE_DESKTOP_UDP_NONCE_BYTES +
   REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES +
   REMOTE_DESKTOP_UDP_TAG_BYTES; // 1200 bytes MTU-safe
+export const REMOTE_DESKTOP_UDP_SAFE_MTU_DATAGRAM_BYTES =
+  REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES +
+  REMOTE_DESKTOP_UDP_NONCE_BYTES +
+  REMOTE_DESKTOP_UDP_SAFE_MTU_SLICE_BYTES +
+  REMOTE_DESKTOP_UDP_TAG_BYTES; // 940 bytes tunnel/IPSec/PPPoE-VPN PMTU-safe
 export const REMOTE_DESKTOP_UDP_MAX_CHUNKS = 4095;
 export const REMOTE_DESKTOP_UDP_RETRANSMIT_CACHE_CHUNKS = 2048;
 export const REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS = 48;
@@ -1861,6 +1870,8 @@ export interface RemoteDesktopUdpTransportOptions {
   onCameraPacket?: (rawOrbcPacket: Buffer) => void;
   /** Invoked when UDP liveness expires (4s with no valid ping or UDP frame ACK) or socket errors. */
   onFallback?: (reason: "liveness_timeout" | "socket_error") => void;
+  /** Invoked when PMTU blackhole auto-clamp downshifts max UDP media datagrams from 1200B to 940B so caller can emit an IDR keyframe. */
+  onMtuClamped?: (maxDatagramBytes: number) => void;
   /** Optional low-level outbound datagram router hook used by the packet-level Campus/ISP NAT Matrix Lab. */
   sendHook?: (socket: DgramSocket, packet: Uint8Array, port: number, address: string) => void;
   /** Optional inbound virtual receiver registration invoked immediately upon socket bind (before initial STUN probe). */
@@ -2101,6 +2112,9 @@ export class RemoteDesktopUdpTransport {
   #mediaExpectedAt: number | null = null;
   #firstUdpFrameSeq: number | null = null;
   #lastUdpAckedSeq = -1;
+  #maxSliceBytes = REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES;
+  #mtuClamped = false;
+  #maxSentMediaDatagramBytes = 0;
   readonly #penalizedPeers = new Map<string, { untilMs: number; strikes: number }>();
   readonly #cameraAssemblies = new Map<
     number,
@@ -2175,6 +2189,14 @@ export class RemoteDesktopUdpTransport {
 
   get retransmittedChunks(): number {
     return this.#retransmittedChunks;
+  }
+
+  get maxSliceBytes(): number {
+    return this.#maxSliceBytes;
+  }
+
+  get mtuClamped(): boolean {
+    return this.#mtuClamped;
   }
 
   #allIpv6SocketEntries(): Array<{ address: string; isOverlay: boolean; socket: DgramSocket }> {
@@ -2302,7 +2324,10 @@ export class RemoteDesktopUdpTransport {
       const a = Number(parts[0]);
       const b = Number(parts[1]);
       if (a === 100 && b >= 64 && b <= 127) {
+        // Happy-Eyeballs across both Tailscale overlay and primary physical NIC so Campus RFC 6598 (`100.64.0.0/10`)
+        // IPoE/PPPoE intranet peers still punch directly over physical LAN even when Tailscale is installed.
         const overlays = this.#extraSockets4.filter((e) => e.isOverlay || e.rank === 3).map((e) => e.socket);
+        if (this.#socket && !overlays.includes(this.#socket)) overlays.push(this.#socket);
         if (overlays.length > 0) return overlays;
       }
     }
@@ -2905,13 +2930,27 @@ export class RemoteDesktopUdpTransport {
     }
 
     const peer = this.#peer!;
-    const chunkCount = Math.ceil(rawOrbdPayload.byteLength / REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES);
+    const sliceLimit = this.#maxSliceBytes;
+    const datagramBytes =
+      REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES +
+      REMOTE_DESKTOP_UDP_NONCE_BYTES +
+      sliceLimit +
+      REMOTE_DESKTOP_UDP_TAG_BYTES;
+    const chunkCount = Math.ceil(rawOrbdPayload.byteLength / sliceLimit);
     if (chunkCount < 1 || chunkCount > REMOTE_DESKTOP_UDP_MAX_CHUNKS) {
       return false;
     }
 
     if (this.#firstUdpFrameSeq === null) {
       this.#firstUdpFrameSeq = frameSeq;
+    }
+    const maxFrameDatagramBytes =
+      REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES +
+      REMOTE_DESKTOP_UDP_NONCE_BYTES +
+      Math.min(rawOrbdPayload.byteLength, sliceLimit) +
+      REMOTE_DESKTOP_UDP_TAG_BYTES;
+    if (maxFrameDatagramBytes > this.#maxSentMediaDatagramBytes) {
+      this.#maxSentMediaDatagramBytes = maxFrameDatagramBytes;
     }
 
     const fastLan = this.#isFastLanPeer(peer.address);
@@ -2926,7 +2965,7 @@ export class RemoteDesktopUdpTransport {
       // so a 200-chunk IDR drains smoothly in ~20-30ms without overflowing 32-64 KB ISP / Wi-Fi upload buffers.
       const targetKbps = Math.max(4_000, Math.min(100_000, options?.targetBitrateKbps ?? 28_000));
       const pacingMbps = Math.max(20, Math.min(180, (targetKbps * 1.65) / 1_000));
-      const chunksPer2Ms = Math.round(((pacingMbps * 1_000_000) / 8) * 0.002 / REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES);
+      const chunksPer2Ms = Math.round(((pacingMbps * 1_000_000) / 8) * 0.002 / datagramBytes);
       this.#paceBatchChunks = Math.max(6, Math.min(36, chunksPer2Ms));
       this.#paceIntervalMs = 2;
     }
@@ -2935,8 +2974,8 @@ export class RemoteDesktopUdpTransport {
     const immediateLimit = useMicroPacer ? thresholdChunks : chunkCount;
 
     for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
-      const sliceStart = chunkIndex * REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES;
-      const sliceEnd = Math.min(rawOrbdPayload.byteLength, sliceStart + REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES);
+      const sliceStart = chunkIndex * sliceLimit;
+      const sliceEnd = Math.min(rawOrbdPayload.byteLength, sliceStart + sliceLimit);
       const ownedSlice = this.#cacheMediaSlice(
         frameSeq,
         chunkIndex,
@@ -3189,16 +3228,27 @@ export class RemoteDesktopUdpTransport {
     const localKind = this.#natKind;
     const remoteKind = this.#lastRemoteNatKind;
     const now = this.#now();
+    const localPublicIps = new Set(
+      this.#srflxSamples
+        .map((s) => s.address)
+        .filter((ip) => !ip.includes(":") && !isPrivateOrOverlayIpv4(ip) && !ip.startsWith("127.")),
+    );
+    const remoteHasPrivateIpv4 = this.#lastRemoteCandidates.some(
+      (c) => c.family === "ipv4" && isPrivateOrOverlayIpv4(c.address),
+    );
 
+    const localCanScanFixedPort =
+      localKind === "cone" || (localKind === "easy_sym" && this.#portDelta === 0);
     const remoteEligibleForScan =
       remoteKind === "hard_sym" || remoteKind === "unknown" || remoteKind === undefined;
-    if (localKind === "cone" && remoteEligibleForScan) {
+    if (localCanScanFixedPort && remoteEligibleForScan) {
       const targets: Array<{ address: string; basePorts: number[] }> = [];
       const targetByIp = new Map<string, { address: string; basePorts: number[] }>();
       for (let i = this.#lastRemoteCandidates.length - 1; i >= 0; i -= 1) {
         const cand = this.#lastRemoteCandidates[i]!;
         if (cand.family !== "ipv4" || cand.port < 1 || cand.port > 65_535) continue;
         if (!this.#isEligibleBirthdayTargetIpv4(cand.address)) continue;
+        if (remoteHasPrivateIpv4 && localPublicIps.has(cand.address)) continue;
         if (this.#isPeerPenalized(cand.address, now)) continue;
         let entry = targetByIp.get(cand.address);
         if (!entry) {
@@ -3324,12 +3374,15 @@ export class RemoteDesktopUdpTransport {
     );
     const localEligibleForOpener =
       localKind === "hard_sym" || (localKind === "unknown" && localHasEligiblePublicSrflx);
-    if (localEligibleForOpener && remoteKind === "cone") {
+    const remoteHasFixedPortPerIp =
+      remoteKind === "cone" || (remoteKind === "easy_sym" && (this.#lastRemotePortDelta ?? 0) === 0);
+    if (localEligibleForOpener && remoteHasFixedPortPerIp) {
       let coneTarget: { address: string; port: number } | undefined;
       for (let i = this.#lastRemoteCandidates.length - 1; i >= 0; i -= 1) {
         const cand = this.#lastRemoteCandidates[i]!;
         if (cand.family !== "ipv4" || cand.port < 1 || cand.port > 65_535) continue;
         if (!this.#isEligibleBirthdayTargetIpv4(cand.address)) continue;
+        if (remoteHasPrivateIpv4 && localPublicIps.has(cand.address)) continue;
         if (this.#isPeerPenalized(cand.address, now)) continue;
         coneTarget = { address: cand.address, port: cand.port };
         break;
@@ -3357,9 +3410,8 @@ export class RemoteDesktopUdpTransport {
       let refreshesLeft = REMOTE_DESKTOP_BIRTHDAY_OPENER_MAX_REFRESHES;
       const useShortTtl =
         !this.#options.allowPrivateBirthdayTargets && !coneTarget.address.startsWith("127.");
-      const initialHoleTtl = useShortTtl
-        ? REMOTE_DESKTOP_BIRTHDAY_OPENER_SHORT_TTL
-        : REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL;
+      const wave1HoleTtl = birthdayOpenerTtlForStage("wave1", useShortTtl);
+      const wave2HoleTtl = birthdayOpenerTtlForStage("wave2", useShortTtl);
 
       const scheduleRefreshPass = () => {
         if (
@@ -3374,10 +3426,7 @@ export class RemoteDesktopUdpTransport {
         }
         const passNumber = REMOTE_DESKTOP_BIRTHDAY_OPENER_MAX_REFRESHES - refreshesLeft + 1;
         refreshesLeft -= 1;
-        const passTtl =
-          useShortTtl && passNumber <= 2
-            ? REMOTE_DESKTOP_BIRTHDAY_OPENER_SHORT_TTL
-            : REMOTE_DESKTOP_BIRTHDAY_OPENER_DEFAULT_TTL;
+        const passTtl = birthdayOpenerTtlForStage(passNumber, useShortTtl);
         const refreshTimer = setTimeout(() => {
           let refreshIdx = 0;
           const stepRefresh = () => {
@@ -3435,7 +3484,7 @@ export class RemoteDesktopUdpTransport {
               const auxSock = this.#birthdayAuxSockets[i];
               if (!auxSock) continue;
               try {
-                auxSock.setTTL(initialHoleTtl);
+                auxSock.setTTL(wave2HoleTtl);
               } catch {
                 // ignore
               }
@@ -3489,7 +3538,7 @@ export class RemoteDesktopUdpTransport {
               return;
             }
             try {
-              auxSock.setTTL(initialHoleTtl);
+              auxSock.setTTL(wave1HoleTtl);
             } catch {
               // ignore
             }
@@ -3577,6 +3626,22 @@ export class RemoteDesktopUdpTransport {
     const baseTargets: Array<{ address: string; port: number }> = [];
     const predictedTargets: Array<{ address: string; port: number }> = [];
 
+    const localIsSequentialEasySym =
+      this.#natKind === "easy_sym" && this.#portDelta !== undefined && this.#portDelta !== 0;
+    const latestPublicPortByIp = new Map<string, number>();
+    if (localIsSequentialEasySym) {
+      for (const cand of candidates.slice(0, 16)) {
+        if (
+          cand.family === "ipv4" &&
+          !cand.address.includes(":") &&
+          !cand.address.startsWith("127.") &&
+          !isPrivateOrOverlayIpv4(cand.address)
+        ) {
+          latestPublicPortByIp.set(cand.address, cand.port);
+        }
+      }
+    }
+
     for (const cand of candidates.slice(0, 16)) {
       if (cand.port < 1 || cand.port > 65_535) continue;
       if (cand.family === "ipv6" || cand.address.includes(":")) {
@@ -3589,6 +3654,10 @@ export class RemoteDesktopUdpTransport {
       } else {
         const v4 = classifyUdpCandidateIpv4(cand.address);
         if (!v4.usable || (!allowLoopback && cand.address.startsWith("127.")) || !this.#socket) continue;
+        // On `easy_sym x easy_sym`, skip older STUN sample ports on the same public IP so we don't burn
+        // local sequential NAT port steps before the synchronized `k = 1..16` diagonal prediction window!
+        const latestPort = latestPublicPortByIp.get(cand.address);
+        if (latestPort !== undefined && cand.port !== latestPort) continue;
         const key = `ipv4|${cand.address}|${cand.port}`;
         if (punched.has(key)) continue;
         punched.add(key);
@@ -3596,9 +3665,38 @@ export class RemoteDesktopUdpTransport {
       }
     }
 
-    // Campus-safe bounded linear port prediction for Cone <-> EasySymmetric / Clustered 5G CGNAT (max 16 ports total!)
+    // Detect Same-WAN-IP Hairpin-Broken Campus / Enterprise topology (`localPublicIps ∩ remotePublicIps != ∅`):
+    // border gateways like `218.194.32.1` drop hairpin packets to their own public IP, so we also run bounded
+    // adjacent/delta port prediction directly against cross-subnet campus L3 / sub-router private IPv4 candidates!
+    const localPublicIps = new Set(
+      this.#srflxSamples
+        .map((s) => s.address)
+        .filter((ip) => !ip.includes(":") && !isPrivateOrOverlayIpv4(ip) && !ip.startsWith("127.")),
+    );
+    const sameWanHairpinRisk = candidates.some(
+      (c) =>
+        c.family === "ipv4" &&
+        !c.address.includes(":") &&
+        !isPrivateOrOverlayIpv4(c.address) &&
+        localPublicIps.has(c.address),
+    );
+    const intranetHairpinBypassCand = sameWanHairpinRisk
+      ? [...candidates]
+          .reverse()
+          .find(
+            (c) =>
+              c.family === "ipv4" &&
+              !c.address.includes(":") &&
+              !c.address.startsWith("127.") &&
+              classifyUdpCandidateIpv4(c.address).usable &&
+              isPrivateOrOverlayIpv4(c.address),
+          )
+      : undefined;
+
+    // Campus-safe bounded linear port prediction for Cone/EasySym <-> EasySymmetric / Clustered 5G CGNAT (max 16 ports total!)
     const delta = effectiveDelta;
     const publicTargetCand =
+      intranetHairpinBypassCand ??
       [...candidates]
         .reverse()
         .find(
@@ -3628,8 +3726,10 @@ export class RemoteDesktopUdpTransport {
         }
       } else if (
         this.#natKind !== "hard_sym" &&
-        (effectiveRemoteKind === "hard_sym" || effectiveRemoteKind === "unknown" || !effectiveRemoteKind) &&
-        !isPrivateOrOverlayIpv4(publicTargetCand.address)
+        (intranetHairpinBypassCand !== undefined ||
+          ((effectiveRemoteKind === "hard_sym" || effectiveRemoteKind === "unknown" || !effectiveRemoteKind ||
+            (effectiveRemoteKind === "easy_sym" && (delta ?? 0) === 0)) &&
+            !isPrivateOrOverlayIpv4(publicTargetCand.address)))
       ) {
         for (const off of [1, 2, 3, 4, 5, 6, -1, -2]) {
           const predictedPort = publicTargetCand.port + off;
@@ -3742,6 +3842,32 @@ export class RemoteDesktopUdpTransport {
       this.#livenessTimeoutMs,
       Math.max(this.#stallTimeoutMs, DEFAULT_REMOTE_DESKTOP_UDP_MEDIA_BLACKHOLE_TIMEOUT_MS),
     );
+    const mtuClampThresholdMs = Math.max(220, Math.floor(blackholeTimeoutMs * 0.52));
+    const tryClampMtuBeforeFallback = (): boolean => {
+      if (
+        this.#mtuClamped ||
+        hasProvenMediaMtu ||
+        this.#firstUdpFrameSeq === null ||
+        this.#maxSentMediaDatagramBytes <= REMOTE_DESKTOP_UDP_SAFE_MTU_DATAGRAM_BYTES ||
+        now - this.#lastVerifiedAt >= this.#stallTimeoutMs
+      ) {
+        return false;
+      }
+      this.#mtuClamped = true;
+      this.#maxSliceBytes = REMOTE_DESKTOP_UDP_SAFE_MTU_SLICE_BYTES;
+      this.#maxSentMediaDatagramBytes = 0;
+      this.#clearPendingPacer();
+      this.#unackedUdpFrames.clear();
+      this.#lastMediaProgressAt = now;
+      if (this.#mediaExpectedAt !== null) {
+        this.#mediaExpectedAt = now;
+      }
+      this.#options.log?.(
+        `RemoteDesktop UDP PMTU blackhole suspected -> clamping datagram payload to ${REMOTE_DESKTOP_UDP_SAFE_MTU_DATAGRAM_BYTES}B`,
+      );
+      this.#options.onMtuClamped?.(REMOTE_DESKTOP_UDP_SAFE_MTU_DATAGRAM_BYTES);
+      return true;
+    };
     if (this.#unackedUdpFrames.size >= 1) {
       const oldestSentAt = this.#unackedUdpFrames.values().next().value;
       if (oldestSentAt !== undefined) {
@@ -3753,6 +3879,11 @@ export class RemoteDesktopUdpTransport {
         ) {
           this.#triggerFallback("liveness_timeout");
           return false;
+        }
+        if (oldestAge >= mtuClampThresholdMs && now - this.#lastMediaProgressAt >= mtuClampThresholdMs) {
+          if (tryClampMtuBeforeFallback()) {
+            return true;
+          }
         }
         if (oldestAge >= blackholeTimeoutMs && now - this.#lastMediaProgressAt >= blackholeTimeoutMs) {
           // Only blacklist the peer IP when 0 media frames have ever been decoded on it (true initial PMTU blackhole).
@@ -3766,6 +3897,13 @@ export class RemoteDesktopUdpTransport {
       }
     }
     if (this.#mediaExpectedAt !== null) {
+      if (
+        now - this.#mediaExpectedAt >= mtuClampThresholdMs &&
+        this.#lastMediaProgressAt <= this.#mediaExpectedAt &&
+        tryClampMtuBeforeFallback()
+      ) {
+        return true;
+      }
       if (now - this.#mediaExpectedAt >= blackholeTimeoutMs && this.#lastMediaProgressAt <= this.#mediaExpectedAt) {
         // Penalize the peer IP only if UDP media datagrams were actually transmitted and never once decoded;
         // pure 0-frame Host encoder starvation (`#firstUdpFrameSeq === null`) or proven-MTU peers must not be blacklisted!
@@ -4412,13 +4550,10 @@ export class RemoteDesktopUdpTransport {
   ): Array<{ serverKey: string; address: string; port: number; sendOrder: number }> {
     const sockSamples = this.#srflxSamples.filter((s) => this.#sampleSockTag(s.serverKey) === sockTag);
     const tier0Samples = sockSamples.filter((s) => s.serverKey.startsWith("t0|"));
-    if (tier0Samples.length >= 2) {
-      return tier0Samples;
-    }
-    if (tier0Samples.length === 1) {
-      const provenWanIp = tier0Samples[0]!.address;
+    if (tier0Samples.length >= 1) {
+      const provenWanIps = new Set(tier0Samples.map((s) => s.address));
       const matchingTier1 = sockSamples.filter(
-        (s) => !s.serverKey.startsWith("t0|") && s.address === provenWanIp,
+        (s) => !s.serverKey.startsWith("t0|") && provenWanIps.has(s.address),
       );
       return [...tier0Samples, ...matchingTier1];
     }
@@ -4576,6 +4711,11 @@ export class RemoteDesktopUdpTransport {
           Math.min(timeoutMs, 140),
         );
       }
+    } else if (this.#natKind === "hard_sym" && tiers.length > 1 && !this.#closed) {
+      // Background dual-port Tier-1 probe (`34780/34781` on the same Relay host): distinguishes RFC 4787
+      // Address-Dependent Mapping (`ADM`: constant port per destination IP) from true `APDM` while
+      // harvesting additional multi-blade CGNAT base ports (strictly filtered by `provenWanIps`).
+      void this.#fireStunTier(tiers[1]!, "t1");
     }
     return this.#srflxSamples.length;
   }
@@ -4976,12 +5116,18 @@ export class RemoteDesktopUdpTransport {
       return;
     }
 
+    const prevPeerAddr = this.#peer?.address;
     const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
     this.#peer = { address: cleanAddr, port: rinfo.port, family };
     this.#lastVerifiedAt = now;
     if (!wasActive || peerChanged) {
       this.#lastMediaProgressAt = now;
       this.#mediaExpectedAt = null;
+      if (prevPeerAddr !== undefined && prevPeerAddr !== cleanAddr) {
+        this.#mtuClamped = false;
+        this.#maxSliceBytes = REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES;
+        this.#maxSentMediaDatagramBytes = 0;
+      }
     }
     this.#active = true;
     this.#onPeerSocketNominated(rxSocket);
@@ -5033,6 +5179,9 @@ export class RemoteDesktopUdpTransport {
     this.#teardownBirthdayState(undefined);
     this.#firstUdpFrameSeq = null;
     this.#lastUdpAckedSeq = -1;
+    this.#maxSentMediaDatagramBytes = 0;
+    this.#mtuClamped = false;
+    this.#maxSliceBytes = REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES;
     this.#lastMediaProgressAt = 0;
     this.#mediaExpectedAt = null;
     this.#clearPendingPacer();
