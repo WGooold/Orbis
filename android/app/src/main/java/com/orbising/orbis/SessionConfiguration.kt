@@ -117,6 +117,13 @@ internal fun requiresHeadlessActivation(agentKind: String?, sessionId: String?):
         sessionId?.startsWith("openclaw:") == true ||
         sessionId?.startsWith("gemini-web:") == true
 
+internal fun requiresConfiguredSessionCreate(agentKind: String): Boolean =
+    agentKind in setOf("openclaw", KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_KIND, AGY_DESKTOP_KIND, GEMINI_WEB_KIND)
+
+internal fun configuredCreateSessionSpawnMode(agentKind: String, explicitSpawnMode: String?): String? =
+    if (agentKind in setOf("openclaw", KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_DESKTOP_KIND, GEMINI_WEB_KIND)) "headless"
+    else explicitSpawnMode
+
 internal fun RemoteState.sessionActivationRequest(id: String, target: JsonObject, spawnMode: String? = null, codexLaunchMode: String? = null): JsonObject = buildJsonObject {
     val targetKind = (target["agentKind"] as? JsonPrimitive)?.contentOrNull
     val targetSessionId = (target["sessionId"] as? JsonPrimitive)?.contentOrNull

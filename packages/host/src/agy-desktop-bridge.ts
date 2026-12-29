@@ -37,6 +37,8 @@ export interface AgyHookInput {
   readonly hookEventName?: string | undefined;
   readonly conversationId?: string | undefined;
   readonly rootConversationId?: string | undefined;
+  readonly source?: string | undefined;
+  readonly hookCallerPid?: number | undefined;
   readonly workspacePaths?: readonly string[] | undefined;
   readonly transcriptPath?: string | undefined;
   readonly artifactDirectoryPath?: string | undefined;
@@ -61,6 +63,7 @@ export type AgyHookOutput = Record<string, unknown>;
 
 export interface AgyDesktopBridgeServerOptions {
   readonly endpointFile: string;
+  readonly antigravityDataDir?: string | undefined;
   readonly sidecarStaleMs?: number | undefined;
   readonly expectedBridgeVersion?: number | undefined;
   readonly onHook?: ((input: AgyHookInput, signal: AbortSignal) => Promise<AgyHookOutput> | AgyHookOutput) | undefined;
@@ -193,6 +196,7 @@ export class AgyDesktopBridgeServer {
       url: this.#url,
       token: this.#token,
       pid: process.pid,
+      ...(this.#options.antigravityDataDir ? { antigravityDataDir: this.#options.antigravityDataDir } : {}),
       updatedAt: new Date().toISOString(),
     });
   }
@@ -499,6 +503,10 @@ export class AgyDesktopBridgeServer {
           ...(eventName ? { hookEventName: eventName } : {}),
           ...(typeof body.conversationId === "string" ? { conversationId: body.conversationId } : {}),
           ...(typeof body.rootConversationId === "string" ? { rootConversationId: body.rootConversationId } : {}),
+          ...(typeof body.source === "string" ? { source: body.source } : {}),
+          ...(typeof body.hookCallerPid === "number" && Number.isFinite(body.hookCallerPid) && body.hookCallerPid > 0
+            ? { hookCallerPid: Math.floor(body.hookCallerPid) }
+            : {}),
           ...(Array.isArray(body.workspacePaths)
             ? { workspacePaths: body.workspacePaths.filter((p): p is string => typeof p === "string") }
             : {}),

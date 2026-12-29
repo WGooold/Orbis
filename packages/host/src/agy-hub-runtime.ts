@@ -368,6 +368,12 @@ export class AgyHubRuntime implements AgentBackend {
     return this.#active.has(id);
   }
 
+  hasConversation(nativeId: string): boolean {
+    const clean = isAgyId(nativeId) ? nativeId.slice(4) : nativeId;
+    if (!validNativeId(clean)) return false;
+    return this.#summaries.has(clean) || this.#active.has(publicId(clean)) || this.#autoAttaching.has(clean);
+  }
+
   conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
     if (!this.isReady()) return undefined;
     const session = this.#active.get(runtimeId);

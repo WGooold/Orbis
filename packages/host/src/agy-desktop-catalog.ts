@@ -694,6 +694,36 @@ function projectRowToCatalogRecord(
   };
 }
 
+export function isAgyCliConversationInDb(options: {
+  antigravityDataDir: string;
+  nativeId: string;
+}): boolean {
+  if (!isAgyConversationId(options.nativeId)) return false;
+  const dbPath = join(options.antigravityDataDir, "conversation_summaries.db");
+  if (!existsSync(dbPath)) return false;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2_000 });
+    const stmt = db.prepare(`
+      SELECT source
+      FROM conversation_summaries
+      WHERE conversation_id = ?
+      LIMIT 1
+    `);
+    const row = stmt.get(options.nativeId) as Record<string, unknown> | undefined;
+    const source = typeof row?.source === "string" ? row.source.trim() : "";
+    return source === "CORTEX_TRAJECTORY_SOURCE_CLI";
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore read-only handle close errors.
+    }
+  }
+}
+
 export function findAgyDesktopCatalogRecordFromDb(options: {
   antigravityDataDir: string;
   nativeId: string;

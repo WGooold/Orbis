@@ -10,7 +10,7 @@ const execFileAsync = promisify(execFile);
 export const AGY_DESKTOP_PLUGIN_NAME = "orbis-agy-desktop";
 export const AGY_DESKTOP_SIDECAR_ID = `${AGY_DESKTOP_PLUGIN_NAME}/bridge`;
 const MANAGED_STAMP_FILE = ".orbis-managed.json";
-export const AGY_DESKTOP_PLUGIN_SCHEMA_VERSION = 6;
+export const AGY_DESKTOP_PLUGIN_SCHEMA_VERSION = 7;
 const PLUGIN_SCHEMA_VERSION = AGY_DESKTOP_PLUGIN_SCHEMA_VERSION;
 
 export interface AgyDesktopPaths {
@@ -522,8 +522,9 @@ function buildSidecarJson(platform: NodeJS.Platform, resolvedNodePath?: string):
 
 function buildHookScriptMjs(): string {
   return `#!/usr/bin/env node
+import { existsSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -531,6 +532,52 @@ const endpointFile = process.env.ORBIS_AGY_BRIDGE_ENDPOINT || join(__dirname, ".
 
 function defaultOutput(eventName) {
   return eventName === "Stop" ? JSON.stringify({ decision: "" }) : "{}";
+}
+
+function stripTrailingSeparators(rawPath) {
+  if (typeof rawPath !== "string") return "";
+  let end = rawPath.length;
+  while (end > 1 && (rawPath[end - 1] === "/" || rawPath[end - 1] === "\\\\")) {
+    if (end === 3 && rawPath[1] === ":") break;
+    end -= 1;
+  }
+  return rawPath.slice(0, end);
+}
+
+function resolveWithExistingAncestor(targetPath) {
+  let current = stripTrailingSeparators(resolve(targetPath));
+  const tail = [];
+  while (current && !existsSync(current)) {
+    const parent = stripTrailingSeparators(dirname(current));
+    if (!parent || parent === current) break;
+    tail.unshift(basename(current));
+    current = parent;
+  }
+  let base = current;
+  if (base && existsSync(base)) {
+    try {
+      base = typeof realpathSync.native === "function" ? realpathSync.native(base) : realpathSync(base);
+    } catch {
+      // Keep lexical resolution when realpath fails.
+    }
+  }
+  return stripTrailingSeparators(tail.length > 0 ? join(base, ...tail) : base);
+}
+
+function normalizeComparable(filePath) {
+  const canonical = resolveWithExistingAncestor(filePath).split("\\\\").join("/");
+  return process.platform === "win32" || process.platform === "darwin"
+    ? canonical.toLowerCase()
+    : canonical;
+}
+
+function isPathInsideDir(candidatePath, rootDir) {
+  if (typeof candidatePath !== "string" || !candidatePath.trim()) return true;
+  if (typeof rootDir !== "string" || !rootDir.trim()) return true;
+  const candidate = normalizeComparable(candidatePath.trim());
+  const root = normalizeComparable(rootDir.trim());
+  if (!candidate || !root) return true;
+  return candidate === root || candidate.startsWith(root.endsWith("/") ? root : root + "/");
 }
 
 async function readStdin() {
@@ -552,6 +599,10 @@ async function main() {
     return;
   }
   const eventName = typeof parsed?.hookEventName === "string" ? parsed.hookEventName : "";
+  if (typeof parsed?.source === "string" && parsed.source.trim() === "CORTEX_TRAJECTORY_SOURCE_CLI") {
+    process.stdout.write(defaultOutput(eventName) + "\\n");
+    return;
+  }
   let endpoint;
   try {
     endpoint = JSON.parse(await readFile(endpointFile, "utf8"));
@@ -563,6 +614,27 @@ async function main() {
     process.stdout.write(defaultOutput(eventName) + "\\n");
     return;
   }
+  const desktopDataDir =
+    typeof endpoint.antigravityDataDir === "string" && endpoint.antigravityDataDir.trim()
+      ? endpoint.antigravityDataDir.trim()
+      : process.env.ORBIS_AGY_DESKTOP_DATA_DIR || "";
+  if (desktopDataDir) {
+    if (
+      (typeof parsed?.transcriptPath === "string" &&
+        parsed.transcriptPath.trim() &&
+        !isPathInsideDir(parsed.transcriptPath, desktopDataDir)) ||
+      (typeof parsed?.artifactDirectoryPath === "string" &&
+        parsed.artifactDirectoryPath.trim() &&
+        !isPathInsideDir(parsed.artifactDirectoryPath, desktopDataDir))
+    ) {
+      process.stdout.write(defaultOutput(eventName) + "\\n");
+      return;
+    }
+  }
+  const forwardPayload =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.hookCallerPid === undefined && Number.isInteger(process.ppid) && process.ppid > 0
+      ? { ...parsed, hookCallerPid: process.ppid }
+      : parsed;
   const timeoutMs = eventName === "PreToolUse" ? 290_000 : 12_000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -574,7 +646,7 @@ async function main() {
         "content-type": "application/json",
         authorization: "Bearer " + endpoint.token,
       },
-      body: JSON.stringify(parsed),
+      body: JSON.stringify(forwardPayload),
       signal: controller.signal,
     });
     if (!response.ok) {

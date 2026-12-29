@@ -227,6 +227,10 @@ export class AgyAcpRuntime implements AgentBackend {
     const session = this.#active.get(id);
     return session !== undefined && !session.managed;
   }
+  hasConversation(nativeId: string): boolean {
+    const pub = isAgyId(nativeId) ? nativeId : publicId(nativeId);
+    return this.#active.has(pub) || this.#lastCatalog.has(pub);
+  }
   conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
     if (!this.isReady()) return undefined;
     const session = this.#active.get(runtimeId);

@@ -122,5 +122,59 @@ class AgyIntegrationTest {
         assertFalse(oldHostState.canArchiveSessionKind(AGY_DESKTOP_KIND, agyDesktopSessionId))
         assertTrue(newHostState.canArchiveSessionKind(AGY_DESKTOP_KIND, agyDesktopSessionId))
         assertFalse(newHostState.canArchiveSessionKind(AGY_KIND, "agy:cli-1"))
+
+        // Empty-draft `createSession(AGY_KIND)` must negotiate `tui` / `auto` rather than forcing `headless`,
+        // while preserving explicit `headless` overrides and forcing `headless` for `agyDesktop`.
+        assertTrue(requiresConfiguredSessionCreate(AGY_KIND))
+        assertTrue(requiresConfiguredSessionCreate(AGY_DESKTOP_KIND))
+        assertNull(configuredCreateSessionSpawnMode(AGY_KIND, null))
+        assertEquals("headless", configuredCreateSessionSpawnMode(AGY_KIND, "headless"))
+        assertEquals("headless", configuredCreateSessionSpawnMode(AGY_DESKTOP_KIND, null))
+
+        val agyConfig = SessionConfigurationSnapshot(
+            AGY_KIND,
+            "/workspace",
+            "agy-hub-v1",
+            1,
+            SessionConfigurationValues(),
+            SessionConfigurationCatalog("agy-hub-v1"),
+        )
+        val agyDesktopConfig = agyConfig.copy(
+            agentKind = AGY_DESKTOP_KIND,
+            binding = "agy-desktop-v1",
+            catalog = SessionConfigurationCatalog("agy-desktop-v1"),
+        )
+        assertEquals(
+            "tui",
+            desktopHostState.configuredSessionLaunchRequest(
+                "launch-agy-tui",
+                agyConfig,
+                configuredCreateSessionSpawnMode(AGY_KIND, null),
+            )["spawnMode"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "auto",
+            desktopHostState.copy(prefersAutoSessionSpawn = true).configuredSessionLaunchRequest(
+                "launch-agy-auto",
+                agyConfig,
+                configuredCreateSessionSpawnMode(AGY_KIND, null),
+            )["spawnMode"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "headless",
+            desktopHostState.configuredSessionLaunchRequest(
+                "launch-agy-explicit-headless",
+                agyConfig,
+                configuredCreateSessionSpawnMode(AGY_KIND, "headless"),
+            )["spawnMode"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "headless",
+            desktopHostState.configuredSessionLaunchRequest(
+                "launch-agy-desktop",
+                agyDesktopConfig,
+                configuredCreateSessionSpawnMode(AGY_DESKTOP_KIND, null),
+            )["spawnMode"]?.jsonPrimitive?.content,
+        )
     }
 }

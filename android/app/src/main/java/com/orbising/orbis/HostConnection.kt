@@ -2622,7 +2622,9 @@ internal class HostConnection(
     fun createSession(agentKind: String, cwd: String, expectedHostId: String?, spawnMode: String? = null): Boolean {
         if (agentKind == "openclaw" && !mutableState.value.canLaunchOpenClaw() || agentKind == AGY_KIND && !mutableState.value.canLaunchAgy() || agentKind == AGY_DESKTOP_KIND && !mutableState.value.canLaunchAgyDesktop() || agentKind == GEMINI_WEB_KIND && !mutableState.value.canLaunchGeminiWeb()) return false
         if (!validateNewSessionTarget(expectedHostId)) return false
-        if (agentKind in setOf("openclaw", KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_KIND, AGY_DESKTOP_KIND, GEMINI_WEB_KIND)) return createConfiguredSession(agentKind, cwd, "headless") != null
+        if (requiresConfiguredSessionCreate(agentKind)) {
+            return createConfiguredSession(agentKind, cwd, configuredCreateSessionSpawnMode(agentKind, spawnMode)) != null
+        }
         if (mutableState.value.supportsSessionConfiguration(agentKind) && spawnMode != "headless") return createConfiguredSession(agentKind, cwd, spawnMode) != null
         return activateTarget(buildJsonObject {
             put("type", "new")

@@ -1752,6 +1752,7 @@ export class HostService {
     this.#agyDesktop = runtime;
     if (!this.#backends.includes(runtime)) this.#backends.push(runtime);
     if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
+    runtime.setExternalConversationFilter(nativeId => Boolean(this.#agy?.hasConversation(nativeId)));
     runtime.setEventSink((event, id) => { if (isCurrent() && this.#agyDesktop === runtime) this.#publishRuntimeEvent(id, event, runtime); });
     runtime.onCatalogChange = () => { if (isCurrent() && this.#agyDesktop === runtime) this.#invalidateCatalog(); };
     runtime.onArchiveChange = (sessionId, archived) => {
@@ -8234,8 +8235,23 @@ export class HostService {
       try {
         const requireCurrent = () => { if (!current()) throw new AgentLaunchRevoked(); };
         requireCurrent();
+        const legacyAndroidAgyHeadless =
+          backend.kind === AGY_KIND &&
+          catalog.binding === "agy-hub-v1" &&
+          message.spawnMode === "headless" &&
+          deviceId !== "host:bot" &&
+          (() => {
+            const devRecord = findActiveDeviceRecord(this.#store, deviceId);
+            return devRecord?.appVersionCode !== undefined && devRecord.appVersionCode <= 72;
+          })();
+        const effectiveSpawnMode =
+          backend.kind === OPENCLAW_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND
+            ? "headless"
+            : legacyAndroidAgyHeadless
+              ? "auto"
+              : message.spawnMode ?? (isKimiKind(backend.kind) || backend.kind === AGY_KIND ? "auto" : "tui");
         const activated = await backend.activate({ type: "new", cwd: message.cwd }, {
-          deviceId, launchId: message.launchId, requireCurrent, spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND ? "headless" : message.spawnMode ?? (isKimiKind(backend.kind) || backend.kind === AGY_KIND ? "auto" : "tui"), configuration: message.values,
+          deviceId, launchId: message.launchId, requireCurrent, spawnMode: effectiveSpawnMode, configuration: message.values,
           legacyCodexSpawn: message.spawnMode === undefined || !this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_EXPLICIT_TUI),
           ...(begun.record.nativeLaunchMarker === undefined ? {} : { nativeLaunchMarker: begun.record.nativeLaunchMarker }),
           ...(begun.record.expectedSessionId === undefined ? {} : { expectedSessionId: begun.record.expectedSessionId }),

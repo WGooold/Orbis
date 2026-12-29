@@ -150,6 +150,14 @@ export class AgyRuntime implements AgentBackend {
     return Boolean(this.#activeBackend?.ownsRuntime(id));
   }
 
+  hasConversation(nativeId: string): boolean {
+    return Boolean(
+      this.#hub?.hasConversation(nativeId) ||
+        this.#acp?.hasConversation(nativeId) ||
+        this.#botAcp?.hasConversation(nativeId),
+    );
+  }
+
   conversationSource(runtimeId: string, sessionId: string): SessionSourceEpoch | undefined {
     if (!this.isReady() || !this.#activeBackend) return undefined;
     return this.#activeBackend.conversationSource(runtimeId, sessionId);

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   InteractionResponseSchema,
@@ -49,6 +49,7 @@ import {
 import {
   AGY_DESKTOP_KIND,
   findAgyDesktopCatalogRecordFromDb,
+  isAgyCliConversationInDb,
   isAgyDesktopId,
   nativeAgyDesktopId,
   parseAgyConversationAnnotationText,
@@ -213,6 +214,7 @@ export interface AgyDesktopRuntimeOptions {
   readonly transcriptPollMs?: number | undefined;
   readonly taskPollMs?: number | undefined;
   readonly hasRemoteDevice?: (() => boolean) | undefined;
+  readonly isExternalConversation?: ((nativeId: string) => boolean) | undefined;
   readonly detectInstall?: ((paths: AgyDesktopPaths) => Promise<AgyDesktopInstallDetection>) | undefined;
   readonly isProcessRunning?: (() => Promise<boolean>) | undefined;
   readonly launchApp?: ((signal?: AbortSignal) => Promise<void>) | undefined;
@@ -293,6 +295,52 @@ function isLiveDaemonPid(pid: unknown): boolean {
 
 function validCwd(cwd: unknown): cwd is string {
   return typeof cwd === "string" && cwd.length > 0 && cwd.length <= 4096 && isAbsolute(cwd);
+}
+
+function stripTrailingPathSeparators(rawPath: string): string {
+  let end = rawPath.length;
+  while (end > 1 && (rawPath[end - 1] === "/" || rawPath[end - 1] === "\\")) {
+    if (end === 3 && rawPath[1] === ":") break;
+    end -= 1;
+  }
+  return rawPath.slice(0, end);
+}
+
+function resolvePathWithExistingAncestor(targetPath: string): string {
+  let current = stripTrailingPathSeparators(resolve(targetPath));
+  const tail: string[] = [];
+  while (current && !existsSync(current)) {
+    const parent = stripTrailingPathSeparators(dirname(current));
+    if (!parent || parent === current) break;
+    tail.unshift(basename(current));
+    current = parent;
+  }
+  let base = current;
+  if (base && existsSync(base)) {
+    try {
+      base = typeof realpathSync.native === "function" ? realpathSync.native(base) : realpathSync(base);
+    } catch {
+      // Keep lexical resolution if realpath fails.
+    }
+  }
+  return stripTrailingPathSeparators(tail.length > 0 ? join(base, ...tail) : base);
+}
+
+function normalizeComparableFsPath(filePath: string): string {
+  const canonical = resolvePathWithExistingAncestor(filePath).replace(/\\/gu, "/");
+  return process.platform === "win32" || process.platform === "darwin"
+    ? canonical.toLowerCase()
+    : canonical;
+}
+
+function isPathInsideDirectory(candidatePath: string, rootDir: string): boolean {
+  const trimmedCandidate = candidatePath.trim();
+  const trimmedRoot = rootDir.trim();
+  if (!trimmedCandidate || !trimmedRoot) return true;
+  const candidate = normalizeComparableFsPath(trimmedCandidate);
+  const root = normalizeComparableFsPath(trimmedRoot);
+  if (!candidate || !root) return true;
+  return candidate === root || candidate.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
 
 function agyDesktopPermissionMetadata(mode: AgyApprovalMode): Pick<RuntimeMetadata, "permissions" | "permissionManagement"> {
@@ -519,6 +567,7 @@ export class AgyDesktopRuntime implements AgentBackend {
   readonly #annotationFileCache = new Map<string, { mtimeMs: number; size: number; archived: boolean }>();
 
   #toolStore: ToolContentStore | undefined;
+  #externalConversationFilter: ((nativeId: string) => boolean) | undefined;
   #hostId = "local";
   #sink: (event: RuntimeEvent, runtimeId: string) => void = () => {};
   #started = false;
@@ -566,6 +615,7 @@ export class AgyDesktopRuntime implements AgentBackend {
 
   constructor(options: AgyDesktopRuntimeOptions) {
     this.#options = options;
+    this.#externalConversationFilter = options.isExternalConversation;
     this.#paths =
       options.paths ??
       resolveAgyDesktopPaths({
@@ -575,6 +625,7 @@ export class AgyDesktopRuntime implements AgentBackend {
     this.#aliasFile = join(options.stateDir, "agy-desktop-aliases.json");
     this.#bridge = new AgyDesktopBridgeServer({
       endpointFile: this.#paths.endpointFile,
+      antigravityDataDir: this.#paths.antigravityDataDir,
       expectedBridgeVersion: AGY_DESKTOP_PLUGIN_SCHEMA_VERSION,
       ...(options.sidecarStaleMs !== undefined ? { sidecarStaleMs: options.sidecarStaleMs } : {}),
       ...(options.log ? { log: options.log } : {}),
@@ -607,6 +658,10 @@ export class AgyDesktopRuntime implements AgentBackend {
   setToolContentStore(store: ToolContentStore, hostId: string): void {
     this.#toolStore = store;
     this.#hostId = hostId;
+  }
+
+  setExternalConversationFilter(filter: ((nativeId: string) => boolean) | undefined): void {
+    this.#externalConversationFilter = filter;
   }
 
   status(): AgyDesktopAttach {
@@ -1693,6 +1748,47 @@ export class AgyDesktopRuntime implements AgentBackend {
     );
   }
 
+  #hasSiblingCliSessionArtifacts(nativeId: string): boolean {
+    const siblingCliDir = join(dirname(this.#paths.antigravityDataDir), "antigravity-cli");
+    if (isPathInsideDirectory(siblingCliDir, this.#paths.antigravityDataDir)) return false;
+    return Boolean(
+      existsSync(join(siblingCliDir, "brain", nativeId)) ||
+      existsSync(join(siblingCliDir, "conversations", `${nativeId}.db`)) ||
+      existsSync(join(siblingCliDir, "conversations", `${nativeId}.pb`)),
+    );
+  }
+
+  #isForeignCliHook(rootConvId: string, rawConvId: string, input: AgyHookInput): boolean {
+    if (typeof input.source === "string" && input.source.trim() === "CORTEX_TRAJECTORY_SOURCE_CLI") {
+      return true;
+    }
+    if (input.transcriptPath?.trim() && !isPathInsideDirectory(input.transcriptPath, this.#paths.antigravityDataDir)) {
+      return true;
+    }
+    if (
+      input.artifactDirectoryPath?.trim() &&
+      !isPathInsideDirectory(input.artifactDirectoryPath, this.#paths.antigravityDataDir)
+    ) {
+      return true;
+    }
+    if (this.#nativeToPublic.has(rootConvId)) {
+      return false;
+    }
+    if (
+      this.#externalConversationFilter?.(rootConvId) === true ||
+      (rawConvId !== rootConvId && this.#externalConversationFilter?.(rawConvId) === true)
+    ) {
+      return true;
+    }
+    if (isAgyCliConversationInDb({ antigravityDataDir: this.#paths.antigravityDataDir, nativeId: rootConvId })) {
+      return true;
+    }
+    if (!this.#hasNativeSessionArtifacts(rootConvId) && this.#hasSiblingCliSessionArtifacts(rootConvId)) {
+      return true;
+    }
+    return false;
+  }
+
   async #runSerializedArchiveWrite<T>(task: () => Promise<T>): Promise<T> {
     this.#archiveWritesInFlight += 1;
     const run = this.#archiveWriteChain.then(task);
@@ -2242,6 +2338,11 @@ export class AgyDesktopRuntime implements AgentBackend {
 
     const rootConvId = isAgyConversationId(input.rootConversationId) ? input.rootConversationId : rawConvId;
     const isSubagent = rootConvId !== rawConvId;
+
+    // Ignore hooks fired by shared `agy server` (`cli-server`) or isolated CLI profiles sharing `~/.gemini/config`.
+    if (this.#isForeignCliHook(rootConvId, rawConvId, input)) {
+      return eventName === "Stop" ? { decision: "" } : {};
+    }
 
     // 1. Bind pending brand-new conversation if an unattached new session is waiting for its native ID!
     const session = this.#resolveOrAttachHookSession(rootConvId, input, eventName);

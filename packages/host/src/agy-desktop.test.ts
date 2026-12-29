@@ -1820,4 +1820,165 @@ process.exit(0);
       await runtime.stop();
     }
   });
+
+  it("isolates shared cli-server (antigravity-cli) hooks from creating ghost agy-desktop sessions, duplicate PreToolUse cards, or hijacking pending Desktop launches", async () => {
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const geminiRoot = join(root, ".gemini");
+    const configDir = join(geminiRoot, "config");
+    const dataDir = join(geminiRoot, "antigravity");
+    const cliDir = join(geminiRoot, "antigravity-cli");
+    const workspaceDir = join(root, "workspace");
+    await mkdir(join(dataDir, "bin"), { recursive: true });
+    await mkdir(join(cliDir, "brain"), { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const cliConvFromPath = "d415794e-8570-4d63-89ef-2dda989c0289";
+    const cliConvFromDisk = "e526805f-9681-4e74-8af0-3eeb090d139a";
+    const cliConvFromFilter = "f6379160-a792-4f85-8b01-4ffc1a1e240b";
+    const cliConvFromDb = "a7480271-b803-4096-8c12-500d2b2f351c";
+    const desktopConv = "b8591382-c914-41a7-8d23-611e3c30462d";
+
+    await mkdir(join(cliDir, "brain", cliConvFromPath, ".system_generated", "logs"), { recursive: true });
+    const cliTranscriptPath = join(cliDir, "brain", cliConvFromPath, ".system_generated", "logs", "transcript.jsonl");
+    await writeFile(cliTranscriptPath, "", "utf8");
+    await mkdir(join(cliDir, "brain", cliConvFromDisk), { recursive: true });
+
+    const dbPath = join(dataDir, "conversation_summaries.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        source TEXT,
+        project_id TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER,
+        not_fully_idle INTEGER,
+        killed INTEGER,
+        last_user_input_time TEXT
+      );
+    `);
+    const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    insert.run(
+      cliConvFromDb,
+      "CLI Session",
+      "",
+      2,
+      "2026-12-29T13:01:28Z",
+      JSON.stringify([pathToFileURL(workspaceDir).href]),
+      "CASCADE_RUN_STATUS_RUNNING",
+      "CORTEX_TRAJECTORY_SOURCE_CLI",
+      "",
+      "",
+      0,
+      1,
+      0,
+      "2026-12-29T13:01:28Z",
+    );
+    db.close();
+
+    const externalOwned = new Set<string>([cliConvFromFilter]);
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    await installOrUpdateAgyDesktopPlugin(paths);
+
+    const events: RuntimeEvent[] = [];
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      hasRemoteDevice: () => true,
+      isExternalConversation: nativeId => externalOwned.has(nativeId),
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+      launchApp: async () => {},
+    });
+    runtime.setEventSink(ev => { events.push(ev); });
+    await runtime.start();
+
+    try {
+      const hookScript = join(paths.pluginDir, "scripts", "orbis-hook.mjs");
+      const endpoint = JSON.parse(await readFile(paths.endpointFile, "utf8")) as {
+        url: string;
+        token: string;
+        antigravityDataDir?: string;
+      };
+      expect(endpoint.antigravityDataDir).toBe(dataDir);
+
+      // Create an unattached brand-new Desktop session waiting for its native ID with optimistic user prompt "你好"
+      const pendingNew = await runtime.activate({ type: "new", cwd: workspaceDir });
+      expect(pendingNew.sessionId).toBeTruthy();
+
+      // 1. Hook script fast-exits locally for `antigravity-cli` paths (prefix trap vs `antigravity`) and `CORTEX_TRAJECTORY_SOURCE_CLI`
+      const outCliPath = await runHookProcess(hookScript, {
+        hookEventName: "PreInvocation",
+        conversationId: cliConvFromPath,
+        workspacePaths: [workspaceDir],
+        transcriptPath: cliTranscriptPath,
+        lastUserInput: "你好",
+      });
+      expect(outCliPath).toEqual({});
+      const outCliStop = await runHookProcess(hookScript, {
+        hookEventName: "Stop",
+        conversationId: cliConvFromPath,
+        artifactDirectoryPath: join(cliDir, "brain", cliConvFromPath),
+      });
+      expect(outCliStop).toEqual({ decision: "" });
+      expect(runtime.ownsRuntime(`agy-desktop:${cliConvFromPath}`)).toBe(false);
+
+      // 2. Direct `/v1/hook` without `transcriptPath` (e.g. subagent PreToolUse or early event) is also blocked by Host checks
+      const postDirectHook = async (payload: Record<string, unknown>) => {
+        const res = await fetch(`${endpoint.url}/v1/hook`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${endpoint.token}`, "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as Record<string, unknown>;
+      };
+
+      for (const foreignId of [cliConvFromDisk, cliConvFromFilter, cliConvFromDb]) {
+        expect(
+          await postDirectHook({
+            hookEventName: "PreInvocation",
+            conversationId: foreignId,
+            workspacePaths: [workspaceDir],
+            lastUserInput: "你好",
+          }),
+        ).toEqual({});
+        expect(
+          await postDirectHook({
+            hookEventName: "PreToolUse",
+            conversationId: foreignId,
+            toolCall: { id: `tc-${foreignId}`, name: "run_command", args: { command: "echo hi", cwd: workspaceDir } },
+          }),
+        ).toEqual({});
+        expect(runtime.ownsRuntime(`agy-desktop:${foreignId}`)).toBe(false);
+      }
+
+      // No duplicate approval interaction was ever emitted for any CLI conversation!
+      expect(events.some(e => e.type === "interaction.requested")).toBe(false);
+
+      // 3. Genuine Desktop conversation inside `antigravity/brain/<desktopConv>` still binds and attaches normally!
+      const desktopLogsDir = join(dataDir, "brain", desktopConv, ".system_generated", "logs");
+      const desktopTranscript = join(desktopLogsDir, "transcript.jsonl");
+      await mkdir(desktopLogsDir, { recursive: true });
+      await writeFile(desktopTranscript, "", "utf8");
+      const outDesktop = await runHookProcess(hookScript, {
+        hookEventName: "SessionStart",
+        conversationId: desktopConv,
+        workspacePaths: [workspaceDir],
+        transcriptPath: desktopTranscript,
+        lastUserInput: "桌面端真实会话",
+      });
+      expect(outDesktop).toEqual({});
+      expect(runtime.ownsRuntime(`agy-desktop:${desktopConv}`)).toBe(true);
+    } finally {
+      await runtime.stop();
+    }
+  });
 });
