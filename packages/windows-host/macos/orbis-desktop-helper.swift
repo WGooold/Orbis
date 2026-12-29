@@ -1392,13 +1392,12 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
         return maxFps
     }
 
-    /// Clamps `ExpectedFrameRate` to ITU-T H.264 Level 5.2 macroblock throughput (`2,073,600` MB/s).
-    /// Apple Silicon hardware low-latency rate control (`EnableLowLatencyRateControl = true`) strictly
-    /// rejects frames with `err = -12902` (`kVTParameterErr`, `sampleBuffer == nil`) when `mbPerFrame * fps > 2,073,600`
+    /// Clamps `ExpectedFrameRate` to ITU-T H.264 Level 5.2 macroblock throughput (`2,073,600` MB/s) across
+    /// both Apple Silicon low-latency hardware encoders and Intel/software `VTCompressionSession` fallbacks.
+    /// Encoders reject frames with `err = -12902` (`kVTParameterErr`, `sampleBuffer == nil`) when `mbPerFrame * fps > 2,073,600`
     /// (e.g. `3840x2160` = `32,400` MB/frame -> max `64` fps; `2560x1440` = `14,400` MB/frame -> full `120` fps).
-    static func clampHardwareFps(width: Int, height: Int, requestedFps: Int, lowLatency: Bool) -> Int {
+    static func clampHardwareFps(width: Int, height: Int, requestedFps: Int, lowLatency _: Bool = true) -> Int {
         let base = max(1, min(120, requestedFps))
-        guard lowLatency else { return base }
         let mbW = max(1, (width + 15) / 16)
         let mbH = max(1, (height + 15) / 16)
         let mbPerFrame = mbW * mbH
