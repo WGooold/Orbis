@@ -425,13 +425,20 @@ async function enforceTotalImagePayloadBudget(
     { dim: Math.min(opts.maxDimension, 768), quality: 52 },
   ];
 
+  // Track corrupt/uncompressible images so we do not re-spawn PowerShell across all 3 tiers on Windows.
+  const uncompressible = new WeakSet<ExtractedVisualImage>();
   for (const tier of tiers) {
     if (sumBytes(working) <= MAX_DOC_TOTAL_IMAGE_BYTES) break;
     opts.signal?.throwIfAborted();
     const nextBatch: ExtractedVisualImage[] = [];
     for (const item of working) {
-      if (item.data.length > Math.floor(MAX_DOC_TOTAL_IMAGE_BYTES / Math.max(1, working.length))) {
-        nextBatch.push(await compressSingleImageBuffer(item, tier.dim, tier.quality, opts.elevated, opts.signal));
+      if (
+        !uncompressible.has(item) &&
+        item.data.length > Math.floor(MAX_DOC_TOTAL_IMAGE_BYTES / Math.max(1, working.length))
+      ) {
+        const compressed = await compressSingleImageBuffer(item, tier.dim, tier.quality, opts.elevated, opts.signal);
+        if (compressed === item) uncompressible.add(item);
+        nextBatch.push(compressed);
       } else {
         nextBatch.push(item);
       }

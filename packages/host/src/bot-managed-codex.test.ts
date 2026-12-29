@@ -542,12 +542,12 @@ describe("BotManagedCodexSession (ADR-0115 Phase 2)", () => {
         messageId: "msg-u1",
       });
       expect(dispatch).toBe("handled");
-      await vi.waitFor(() =>
+      await vi.waitFor(() => {
         expect(
           events.some((e) => e.type === "turn.finished" && e.outcome === "completed"),
-        ).toBe(true),
-      );
-      expect(backend.runtimeStatus("orbis-bot:alpha")).toBe("idle");
+        ).toBe(true);
+        expect(backend.runtimeStatus("orbis-bot:alpha")).toBe("idle");
+      });
       expect(events.find(e => e.type === "message.finished" && e.message.role === "user"))
         .toMatchObject({ message: { content: [{ type: "text", text: expected }] } });
       await vi.waitFor(async () => {
