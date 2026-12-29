@@ -927,18 +927,23 @@ StageRect resolveCanonicalPrimaryShownArea(
     if (!curVis.valid()) {
         return evenWork;
     }
-    if (std::abs(curVis.x - effWork.x) <= 4 &&
+    const bool isSubMonitorSlice = fullMon.valid() && (effWork.width < fullMon.width - 4);
+    const bool matchesEffWork =
+        std::abs(curVis.x - effWork.x) <= 4 &&
         std::abs(curVis.y - effWork.y) <= 4 &&
         std::abs(curVis.width - effWork.width) <= 4 &&
-        std::abs(curVis.height - effWork.height) <= 4) {
+        std::abs(curVis.height - effWork.height) <= 4;
+    if (matchesEffWork && !isSubMonitorSlice) {
         return evenWork;
     }
+    const StageRect clampBounds = isSubMonitorSlice ? fullMon : effWork;
+    const StageRect baseArea = matchesEffWork ? evenWork : curVis;
     const StageRect unionArea = computePrimaryShownAreaWithPopups(
         primaryHwnd,
         primaryPid,
         stageMon,
-        effWork,
-        curVis);
+        clampBounds,
+        baseArea);
     if (unionArea.width >= 120 && unionArea.height >= 120) {
         return unionArea;
     }
@@ -1442,6 +1447,17 @@ void commitLayoutSnapshotLocked(CoordinatorState& st, const LayoutSnapshot& snap
     st.physShownArea = snap.physShownArea;
 }
 
+void syncActiveStageWorkArea(StageDisplaySnapshot& disp, const StageRect& activeWork) {
+    if (!disp.hMonitor || !activeWork.valid()) {
+        return;
+    }
+    StageDisplayManagerWin::instance().syncVirtualDisplayWorkArea(disp.hMonitor, activeWork);
+    disp.workLeft = activeWork.x;
+    disp.workTop = activeWork.y;
+    disp.workWidth = activeWork.width;
+    disp.workHeight = activeWork.height;
+}
+
 // Places primary window (and optional vertical snap secondary window) onto `snap.display`
 // WITHOUT holding `coordState().mu`, returning the exact physical `shownArea` to stream.
 StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
@@ -1451,6 +1467,7 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
     const StageRect portraitWork = computePortraitSliceWorkRectPhys(fullWork, snap.viewport);
 
     if (!snap.primaryHwnd || !IsWindow(snap.primaryHwnd)) {
+        syncActiveStageWorkArea(snap.display, portraitWork);
         snap.physShownArea = StageRect{portraitWork.x, portraitWork.y, portraitWork.width & ~1, portraitWork.height & ~1};
         return snap.physShownArea;
     }
@@ -1483,6 +1500,7 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         pushOtherStagedWindowsToBottomList(snap.stagedWindows, snap.display.hMonitor, snap.primaryHwnd, snap.secondaryHwnd);
 
         const StageRect splitWork = portraitWork;
+        syncActiveStageWorkArea(snap.display, splitWork);
         const bool subMonitorSlice = splitWork.width < fullWork.width - 4;
         applyStageSquareWindowCorners(snap.secondaryHwnd, subMonitorSlice);
         applyStageSquareWindowCorners(snap.primaryHwnd, subMonitorSlice);
@@ -1531,6 +1549,7 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                 }
             }
         }
+        syncActiveStageWorkArea(snap.display, workNow);
         const HMONITOR curMon = MonitorFromWindow(snap.primaryHwnd, MONITOR_DEFAULTTONULL);
         if (curMon && curMon == snap.display.hMonitor && !IsIconic(snap.primaryHwnd)) {
             const StageRect curVis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
@@ -1593,10 +1612,12 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
             vis.width > workNow.width + 6) {
             if (vis.width > static_cast<int>(std::lround(static_cast<double>(portraitWork.width) * 1.35))) {
                 workNow = fullWork;
+                syncActiveStageWorkArea(snap.display, workNow);
                 placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
                 vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
             } else {
                 workNow.width = std::min(fullWork.width, (vis.width + 1) & ~1);
+                syncActiveStageWorkArea(snap.display, workNow);
                 placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
                 vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
             }
@@ -1625,6 +1646,7 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
                         dispErr)) {
                     const StageRect refreshedFull = snap.display.physicalMonitorRect();
                     workNow = refreshedFull;
+                    syncActiveStageWorkArea(snap.display, workNow);
                     placeWindowExactVisiblePhys(snap.primaryHwnd, workNow, allowActivateStage);
                     vis = getWindowVisibleBoundsPhys(snap.primaryHwnd);
                 }
@@ -1632,12 +1654,11 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
         }
 
         applyStageSquareWindowCorners(snap.primaryHwnd, workNow.width < fullWork.width - 4);
-        const StageRect dispWorkArea = snap.display.physicalWorkRect();
         const bool workMatchesFullMonitor =
-            std::abs(dispWorkArea.x - workNow.x) <= 4 &&
-            std::abs(dispWorkArea.y - workNow.y) <= 4 &&
-            std::abs(dispWorkArea.width - workNow.width) <= 4 &&
-            std::abs(dispWorkArea.height - workNow.height) <= 4;
+            std::abs(fullWork.x - workNow.x) <= 4 &&
+            std::abs(fullWork.y - workNow.y) <= 4 &&
+            std::abs(fullWork.width - workNow.width) <= 4 &&
+            std::abs(fullWork.height - workNow.height) <= 4;
         const POINT minTrack = queryWindowMinTrackSizePhys(snap.primaryHwnd);
         const bool minTrackFitsWork =
             minTrack.x <= workNow.width + 2 && minTrack.y <= workNow.height + 2;
@@ -1728,6 +1749,7 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
     }
 
     // 2. Fixed-size dialog / non-resizable window -> center on virtual display and crop `sourceRect` tightly!
+    syncActiveStageWorkArea(snap.display, portraitWork);
     pushOtherStagedWindowsToBottomList(snap.stagedWindows, snap.display.hMonitor, snap.primaryHwnd);
     if (IsIconic(snap.primaryHwnd)) {
         if (!primarySyncOk) {

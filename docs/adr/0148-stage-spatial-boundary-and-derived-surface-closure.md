@@ -1,7 +1,7 @@
 # ADR-0148：Stage 空间边界同一律与派生表面拓扑闭包架构（零虚拟屏底座回退方案）
 
 - 日期：2026-12-28
-- 状态：Proposed（架构设计与防回归实现规格；严守既有虚拟屏物理底座与已验收演进不回退）
+- 状态：Accepted（已于 `fix/stage-spatial-closure` 实现并通过双端原生自检；严守既有虚拟屏物理底座与已验收演进不回退）
 - 关联：[ADR-0064](0064-protocol-compatibility.md)、[ADR-0120](0120-lightweight-remote-desktop-and-mcp.md)、[ADR-0130](0130-remote-desktop-fullscreen-lifecycle-zoom-and-session-resume.md)、[ADR-0139](0139-orbis-stage-core-architecture.md)、[ADR-0141](0141-windows-super-stage-architecture.md)、[ADR-0143](0143-windows-stage-app-menu-resilient-dual-layer-adaptation.md)、[ADR-0146](0146-decoupled-session-lease-and-freshness-first-foreground-recovery.md)
 - 演进关系：在**完整保留** [ADR-0139](0139-orbis-stage-core-architecture.md) macOS 常驻 `2560×2560` `CGVirtualDisplay`（及 `42c249ae` 跨屏高度解锁与分栏自伸缩）和 [ADR-0141](0141-windows-super-stage-architecture.md) Windows 竖屏常驻 `1.82x` `IddCx` 免热插拔宽背板（`14984929`、`37175e92`、`983c21df`）的前提下，从第一性原理闭合**越界瞬态浮层（二级级联菜单 / 右键菜单 / Popover）**与**同应用派生辅助窗 / 新建窗口**的可见性与可交互性缺口。
 
@@ -43,9 +43,9 @@
 | **Windows `14984929`**<br>采集 PnP 稳态与 DXGI 复用 | 虚拟屏激活期间保持恒定物理分辨率，避免频繁增删 `SudoVDA` 显示器目标 | `SudoVDA` 改物理分辨率需执行 `kIoctlAddDisplay(nextGuid)` + `kIoctlRemoveDisplay(prevGuid)` 硬件级 PnP 热插拔，引发 `400–900ms` 全局 `WM_DISPLAYCHANGE` 拓扑闪烁与 `DXGI_ERROR_ACCESS_LOST` 重建 |
 | **Windows `37175e92`**<br>竖屏 `1.82x` 等高宽画布 | 竖屏预置 `1.82x` 物理宽 + `DWMWCP_DONOTROUND` 直角切片，窄窗用左侧 `1.0x`，多栏宽应用零热插拔直铺 `1.82x` | 若锁死 `1:1` 竖屏并靠强降 Per-Monitor DPI（如 `250% -> 125%`）硬塞资源管理器/任务管理器等多栏软件，文字与热区会急剧缩小成不可读的“蚂蚁字” |
 | **Windows `983c21df`**<br>`#32770` 模态框零抖动精修 | 已就位模态框跳过冗余 `SetWindowPos`/`InvalidateRect`，两拍补偿 `DWMWA_EXTENDED_FRAME_BOUNDS` 透明边框 | 任何破坏稳态短路或高频改分辨率重排的逻辑都会重新引出混合 DPI 文件选择器抖动与左缘裁切 |
-| **macOS `42c249ae`**<br>跨屏拉高解锁与分栏自伸缩 | `2560×2560` 常驻大屏 + 跨屏 `18ms` RunLoop 让出后重设高度 + 叶控件包络测宽 + `AXSplitGroup` 展开/收起自伸缩 + `< 640pt` 窄竖屏分栏种子门控 | AppKit `NSWindow` 会将允许设置的窗口最大宽高钳制在所属 `NSScreen.visibleFrame` 内（且应用自发扩宽时保持 `origin.x` 向 `+X` 生长）；若将虚拟屏缩为 `~540×1012` 小屏或把窗口贴死右边缘 `maxX = 2560`，会反向锁死跨屏全高拉伸与窗内侧边栏展开，造成“屏小卡死窗、窗小测不出屏宽”的死锁 |
+| **macOS `42c249ae`**<br>跨屏拉高解锁与分栏自伸缩 | `2560×2560` 常驻大屏 + 跨屏 `18ms` RunLoop 让出后重设高度 + 叶控件包络测宽 + `AXSplitGroup` 展开/收起自伸缩 + `< 640pt` 窄竖屏分栏种子门控 | AppKit `NSWindow` 会将允许设置的窗口最大宽高钳制在所属 `NSScreen.visibleFrame` 内；若将虚拟屏缩为 `~540×1012` 小屏，会反向锁死跨屏全高拉伸与窗内侧边栏展开，造成“屏小卡死窗、窗小测不出屏宽”的死锁（注：右上锚定在 `2560×2560` 大屏内须配合 `setWindowFrame` 先入屏/移位再设尺寸及 `minWidth` 右对齐修正，确保大最小宽窗口不越出右缘） |
 | **macOS `ADR-0139 SC-02`**<br>`< 300ms` 无感热切窗 | 同虚拟屏切窗零显示器重配、零 `SCShareableContent` IPC（整屏 `SCContentFilter` + `updateConfiguration`） | 切窗调用 `CGVirtualDisplay.applySettings:` 会触发 `150–350ms` `WindowServer` 全局显示器重配，向物理主屏所有应用广播 `NSApplicationDidChangeScreenParametersNotification` |
-| **macOS `be3ec4d8`**<br>旧窗视野外停靠与跨进程面板 | 切窗期旧窗暂存至 `(2512, 2512)` 防止毛玻璃侧栏透底；整屏捕获天然包含 `openAndSavePanelService` 与 `AutoFill` | 缩为 `1:1` 小屏会丢失屏内视野外停靠区，导致毛玻璃透底或旧窗闪回物理屏 |
+| **macOS `be3ec4d8`**<br>旧窗视野外停靠与跨进程面板 | 切窗期旧窗暂存至虚拟屏视野外隔离角（右上锚定后迁至左下 `(16, 2512)`）防止毛玻璃侧栏透底；整屏捕获天然包含 `openAndSavePanelService` 与 `AutoFill` | 缩为 `1:1` 小屏会丢失屏内视野外停靠区，导致毛玻璃透底或旧窗闪回物理屏 |
 
 ---
 
@@ -67,27 +67,33 @@
    - 修正 `stage_window_manager_win.cpp` 中 `resolveCanonicalPrimaryShownArea`：当 `effWork.width < fullMon.width - 4`（即当前仅截取 `1.0x` 子切片而右侧仍有 `0.82x` 物理显存）时，**不得因 `curVis ≈ effWork` 而提前跳过 `computePrimaryShownAreaWithPopups`**；若遇到极少数无视 `rcWork` 只读 `rcMonitor` 的自绘浮层越过 `portraitWork.right`，自动通过 `computePrimaryShownAreaWithPopups` 将 `physShownArea` 临时并入该可见浮层。
    - 在 `stage_observer_win.cpp` 的 STA `SetWinEventHook` 中监听 `EVENT_SYSTEM_MENUPOPUPSTART` 与 `EVENT_SYSTEM_MENUPOPUPEND`（以及既有的同进程 `EVENT_OBJECT_SHOW` / `EVENT_OBJECT_HIDE`），在菜单收起当刻（`40ms` 去抖）触发一次轻量 `shownArea` 复核，确保任何临时扩框在菜单关闭后立即无残留缩回 `portraitWork`。
 
-### 3.2 macOS：`CGWindowList` 合成树实时越界浮层并集 + 菜单/交互事件驱动收放
+### 3.2 macOS：右上真墙锚定 + `CGWindowList` 合成树实时越界浮层微并集 + 菜单/交互事件驱动收放
 
-1. **保持 `2560×2560` 与 `(0, topBar)` 落位，将 `attachedPanelRect` 升级为双源合成表面并集**：
-   - 在保留既有 `AXSheet` / `AXDrawer` 检测的基础上，`StageWindowManager.attachedPanelRect` 增加一次内核共享内存级 **`CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)`** 扫描（耗时 `~0.15ms`，无跨进程 AX IPC 阻塞）。
-   - **严格Z序与归属过滤谓词（杜绝幽灵窗与停靠窗误扩框）**：
-     1. 按 `CGWindowList` 从前向后（Top-to-Bottom Z-order）遍历，**一旦遇到 `windowNumber == identity.id`（当前主窗口本身）且非模态面板层，仅继续检查 `layer > 0` 的前景浮动层，绝不把压在主窗口下方的背景窗或历史残窗并入 `shownArea`**；
-     2. 窗口归属必须满足：`ownerPID == identity.pid`，或属于正在虚拟屏上服务当前交互的系统配套 UI 进程（`com.apple.appkit.xpc.openAndSavePanelService`、`com.apple.SafariPlatformSupport.Helper` 自动填充等）；
-     3. 可见性与有效尺寸：`alpha > 0.01`，宽高均 `>= 24pt`；
+1. **右上真墙锚定（`x = usable.maxX - width, y = usable.minY`）+ 左下停靠区迁移**：
+   - 保持 `StageDisplay` 常驻 `2560×2560` 不变，将 `stageFitFrame` 与 `stageFitPortraitWideAwareFrame` 的默认水平落位从左上 `usable.minX` 调整为**右上对齐 `usable.maxX - width`**（若附着 `AXSheet` 存在右侧探出，则按 `rightOverhang` 向左平移以完整容纳在 `usable` 内）。
+   - **第一性原理几何收益**：在 LTR 桌面界面中，左侧菜单本身向右（窗内）展开，而最易越界的右上角工具栏菜单（如浏览器 `⋮`、扩展气泡、右侧右键菜单）直接紧贴 `NSScreen.visibleFrame.maxX == 2560` 真实系统屏幕右墙，AppKit / Chromium / Electron 原生自动将其**向左翻转进窗口内部**，90% 以上菜单开闭 `shownArea` 变化为 **0 像素、0 缩放跳变**；即便在 `500pt` 极窄竖屏窗上展开宽达 `~600pt` 的二级级联菜单（如 `⋮ → 历史记录 ▸`），左侧微溢出也仅约 `80–120pt`（视口仅温和微扩 `~15%`，彻底消除左上落位时 `500 -> 815pt` 猛缩画面 `39%` 的突兀感）。
+   - **防回归细节**：
+     - `setWindowFrame` 跨屏移入时先落位至虚拟屏内安全起点完成 `18ms` `NSScreen` 高度解锁，再设置 `AXSize`，并在应用强制更大 `minWidth` 时按 `usable.maxX - actualWidth` 即时右对齐 `AXPosition`，杜绝大最小宽窗口（`>= 800pt`）因半身探出右缘导致 `stageIsWindowOnVirtualDisplay` 误判；同屏增宽时先左移 `AXPosition` 再扩 `AXSize`，避免中间态撞右墙被截断。
+     - 将切窗期 `parkedPrevWindow` 视野外停靠角从右下 `(maxX - 48, maxY - 48)` 迁移至**左下 `(minX + 16, maxY - 48)`**，避免高比例右对齐长窗口（高度 `> 2200pt`）与停靠旧窗发生任何毛玻璃重叠。
+
+2. **分离结构化 `AXSheet` 与瞬态 `CGWindowList` 越界浮层微并集**：
+   - 保留 `attachedPanelRect` 对结构化 `AXSheet` / `AXDrawer` 的窗口位置适配，并新增内核共享内存级 **`stageTransientPopupUnionRect`（`CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)`）** 扫描（耗时 `~0.12ms`，常态无跨进程 AX IPC 阻塞）。
+   - **严格 Z 序与归属过滤谓词（杜绝幽灵窗与停靠窗误扩框）**：
+     1. 按 `CGWindowList` 从前向后（Top-to-Bottom Z-order）遍历，**一旦遇到 `windowNumber == identity.id`（当前主窗口本身）即停止向下扫描 `layer <= 0` 层，绝不把压在主窗口下方的背景窗或历史残窗并入 `shownArea`**；
+     2. 窗口归属必须满足：`ownerPID == identity.pid`，或属于正在虚拟屏上服务当前交互的系统配套 UI 进程（`com.apple.appkit.xpc.openAndSavePanelService`、`com.apple.SafariPlatformSupport.Helper`、`com.apple.QuickLookUIService`）；对于 `layer == 0` 的同进程前景窗口，排除已作为独立顶层 `AXStandardWindow` / `AXDialog` 存在的窗口（交由观察器接管切窗而非拼入浮层）；
+     3. 可见性与有效尺寸：`alpha > 0.01`，宽高均 `>= 24pt`，且至少 `50%` 宽度落在虚拟屏 `bounds` 内（彻底隔离紧邻 `x = 1920` 交界线的物理屏窗口）；
      4. 排除项：
-        - 排除 macOS 为每块显示器生成的顶部菜单栏底条缓冲窗（`localY <= 4 && rect.height <= 36 && rect.width >= displayBounds.width * 0.85`）；
+        - 排除 macOS 为每块显示器生成的顶部菜单栏底条缓冲窗（`rect.minY <= displayBounds.minY + 4 && (rect.maxY <= usable.minY + 6 || rect.width >= displayBounds.width * 0.80)`）；
         - 排除 `layer < 0` 的桌面壁纸/背板层及 `1×1` 占位窗；
-        - 排除虚拟屏右下角 `parkedPrevWindow` 停靠隔离区（`rect.minX >= displayBounds.maxX - 96 && rect.minY >= displayBounds.maxY - 96`）；
-     5. 空间邻近性：窗口矩形必须与 `displayBounds` 相交，且与 `activeWindowFrame.insetBy(dx: -640, dy: -480)` 相交。
-   - **常态零抖动不变量（Zero-Jitter Invariant）**：
-     - 当一级菜单或气泡完全落在主窗口 `frame` 内部（占日常交互 95% 以上）时，`frame.union(panel) == frame`，`localShownArea` **变化为 0 像素**，不触发 `SCStream.updateConfiguration`、不重建编码器、手机画面无任何缩放跳变。
-     - 仅当二级级联菜单（如右上角展开的「历史记录 ▸」越界至 `x = 495..815`）或底部右键菜单实际溢出 `frame` 时，`reconcileLayoutDrift` 计算 `nextLocal = area.clampedLocalCrop(geom.visible)`（**注意：对于 `layer >= 20` 的瞬态菜单越界，仅扩大 `localShownArea` 采集与触控映射框，严禁反向调用 `setWindowFrame` 去拉大底层主窗口，以免改乱主窗口布局导致菜单失焦自动关闭！**）。
-     - 浮层关闭后，`geom.visible` 恢复为 `frame`，`localShownArea` 立即平滑回弹至原窗口尺寸。
+        - 排除虚拟屏左下与右下 `parkedPrevWindow` 停靠隔离区；
+     5. 空间邻近性：窗口矩形必须与 `activeWindowFrame.insetBy(dx: -640, dy: -480)` 相交。
+   - **瞬态浮层零改窗不变量（Zero-Resize & Zero-Jitter Invariant）**：
+     - 当菜单或气泡完全落在主窗口 `frame` 内部时，`frame.union(popup) == frame`，`localShownArea` **变化为 0 像素**，不触发 `SCStream.updateConfiguration`、不重建编码器。
+     - 当二级级联菜单或底部菜单实际溢出 `frame` 时，**仅扩大 `localShownArea`（`SCStreamConfiguration.sourceRect` 与归一化指针映射区），严禁在瞬态浮层打开期间调用 `setWindowFrame` 缩放/移动底层主窗口或污染 `settledSizes` 缓存**，确保打开中的菜单绝不会因主窗口尺寸变动而失焦自动关闭；菜单收起后 `localShownArea` 立即无残留回弹至 `geom.visible`。
 
-2. **`StageObserver` 增补菜单开闭通知与点击后合成层快检**：
-   - 在 `StageObserver.appNotificationNames` 中新增 `kAXMenuOpenedNotification` 与 `kAXMenuClosedNotification`，收到后以 `25ms` 短去抖触发 `scheduleLayoutReflow()`。
-   - 针对部分不发标准 `AXMenuOpened` 的自绘浮层（如 Chromium Views 二级子菜单 / Electron / Qt 自定义 Popup），在 `StageObserver.schedulePostInteractionChecks()`（远端点击、长按、悬停移动停止或快捷键触发后）增加 `+65ms` 与 `+220ms` 的轻量 `CGWindowList` 越界核对：仅当检测到越界浮层状态变化（出现/消失/尺寸变化）时才派发 `stageQueue` 更新 `localShownArea`，空闲期保持 **0 轮询**。
+3. **`StageObserver` 增补菜单开闭通知、点击与悬停停顿合成层快检**：
+   - 在 `StageObserver.appNotificationNames` 中新增 `kAXMenuOpenedNotification` 与 `kAXMenuClosedNotification`，收到后以 `25ms` 短去抖触发 `scheduleLayoutReflow(delayMs: 25)`。
+   - 针对不发标准 `AXMenuOpened` 的自绘浮层（如 Chromium Views 二级子菜单 / Electron / Qt 自定义 Popup），在 `StageObserver.schedulePostInteractionChecks()` 增加 `+65ms` 与 `+220ms` 的轻量 `CGWindowList` 越界核对，并在远端指针悬停移动停止 `+240ms` 后执行一次越界核对（覆盖鼠标悬停展开二级子菜单场景）：仅当越界浮层矩形实际变化时才派发 `stageQueue` 更新 `localShownArea`，完全空闲期保持 **0 轮询**。
 
 ### 3.3 双端统一：派生窗口拓扑闭包（辅助浮动面板入栈与新建窗口防漏检）
 
@@ -120,8 +126,8 @@
 |---|---|---|
 | **Windows 虚拟屏工作区** | `packages/windows-host/src/helper/stage/stage_display_win.cpp`<br>`packages/windows-host/src/helper/stage/stage_win_common.h` | 新增幂等 `syncVirtualDisplayWorkArea(virtualMon, activeWork)`（`SPI_SETWORKAREA`, `fWinIni = 0`），按 `portraitWork (1.0x)` 与 `fullWork (1.82x)` 动态切换 `mi.rcWork`，保持 `1.82x` 物理屏零热插拔 |
 | **Windows 窗口与观测器** | `packages/windows-host/src/helper/stage/stage_window_manager_win.cpp`<br>`packages/windows-host/src/helper/stage/stage_observer_win.cpp` | `executeLayoutUnlocked` 同步 `activeWork`；解除 `resolveCanonicalPrimaryShownArea` 在子切片模式下的 `<= 4px` 弹窗并集跳过；`SetWinEventHook` 补充 `EVENT_SYSTEM_MENUPOPUPSTART/END` 收起回弹复核 |
-| **macOS 窗口与浮层合成** | `packages/windows-host/macos/stage/StageWindowManager.swift` | `attachedPanelRect` 扩展 `CGWindowListCopyWindowInfo` 前景同进程/配套系统服务可见浮层并集（严格过滤菜单栏底条与右下停靠区）；瞬态浮层越界仅扩 `localShownArea` 不强改主窗口 `AXSize`；放开远端交互期内 `layer 0/3/8` 获焦辅助窗入 `modalParentStack` |
-| **macOS 事件观测器** | `packages/windows-host/macos/stage/StageObserver.swift` | 注册 `kAXMenuOpenedNotification` / `kAXMenuClosedNotification`；`schedulePostInteractionChecks` 增加 `+65ms/+220ms` 越界浮层快检；`kAXWindowCreated` 升级为 `45/180/480ms` 三拍确认并免疫新窗创建时的物理鼠标微颤 |
+| **macOS 虚拟屏与浮层合成** | `packages/windows-host/macos/stage/StageDisplay.swift`<br>`packages/windows-host/macos/stage/StageWindowManager.swift` | `stageFitFrame` / `stageFitPortraitWideAwareFrame` 右上真墙对齐（`x = usable.maxX - width`）与左下 `parkedPrevWindow`；新增 `stageTransientPopupUnionRect` 前景浮层微并集（仅扩 `localShownArea` 不改主窗 `AXSize`）；放开远端交互期内 `layer 0/3/8` 获焦辅助窗入 `modalParentStack` |
+| **macOS 事件观测器** | `packages/windows-host/macos/stage/StageObserver.swift`<br>`packages/windows-host/macos/orbis-desktop-helper.swift` | 注册 `kAXMenuOpenedNotification` / `kAXMenuClosedNotification`；`schedulePostInteractionChecks` 增加 `+65ms/+220ms` 与悬停停顿 `+240ms` 越界快检；`kAXWindowCreated` 升级为 `45/180/480ms` 三拍确认并免疫新窗创建时的物理鼠标微颤 |
 
 ---
 
@@ -134,6 +140,6 @@
 | `SBC-03` | 派生浮动面板 / 检查器入栈闭环 | 在远端交互中打开 `AXFloatingWindow` / 属性检查器（如 Finder `⌘I` 简介）或独立无红绿灯小弹窗时，自动搬上 Stage 接管；关闭后自动从 `modalParentStack` 弹回原主窗 |
 | `SBC-04` | 新建窗口多拍接管与防物理屏遗落 | 应用通过菜单、快捷键或链接新建顶层窗口（含慢初始化及桌面鼠标存在微颤场景）在 `<= 500ms` 内稳定接管至 Stage；物理主屏人工操作其他软件仍绝不抢走手机舞台 |
 | `SBC-05` | **防回归**：macOS `42c249ae` 跨屏拉高与分栏自伸缩 | Finder 等应用从 `1080p` 物理屏切入竖屏 Stage 仍能完整拉伸至全屏比例高度（`> 1080pt`）；窗内 `AXSplitGroup` 侧栏展开自动撑宽、收起自动缩回；折叠屏/平板（`>= 640pt`）保持 1:1 不误膨胀 |
-| `SBC-06` | **防回归**：macOS `< 300ms` 热切窗与停靠防透底 | 常规切窗全程 **0 次** `CGVirtualDisplay.applySettings:` 调用；右下角 `(2512, 2512)` 停靠旧窗绝不被 `CGWindowList` 误并入 `shownArea` |
+| `SBC-06` | **防回归**：macOS `< 300ms` 热切窗与停靠防透底 | 常规切窗全程 **0 次** `CGVirtualDisplay.applySettings:` 调用；左下角 `(16, 2512)` 停靠旧窗绝不与右对齐活跃窗重叠，亦绝不被 `CGWindowList` 误并入 `shownArea` |
 | `SBC-07` | **防回归**：Windows 零 PnP 热插拔、宽画布与 `#32770` 稳态 | 竖屏在普通窄窗（Chrome/记事本）与宽画布软件（资源管理器）间往返切换 **0 次** `SudoVDA` 显示器插拔、**0 次** `DXGI_ERROR_ACCESS_LOST`；`#32770` 文件打开对话框无抖动、无左缘裁切 |
 | `SBC-08` | 原生自检与单测全绿 | macOS `orbis-desktop-helper --self-test-stage`、Windows `orbis-desktop-helper.exe --self-test-stage`、Host `stage-controller.test.ts` 及 `v0.1.36` 协议兼容测试全部通过 |

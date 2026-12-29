@@ -1089,19 +1089,77 @@ int runSelfTestStageWin() {
                     !focusBackRes.shownArea.has_value() ||
                     dispDuringWide.gdiDeviceName != dispBeforeWide.gdiDeviceName ||
                     dispDuringWide.dpiScalePercent != dispBeforeWide.dpiScalePercent ||
+                    std::abs(dispBeforeWide.workWidth - focusBackRes.shownArea->width) > 4 ||
+                    std::abs(dispDuringWide.workWidth - focusWideRes.shownArea->width) > 4 ||
                     focusWideRes.shownArea->width <= focusBackRes.shownArea->width + 200) {
                     std::fprintf(
                         stderr,
-                        "[self-test-stage-win] FAIL #11n: wide Fit-Height canvas switch failed (wideShown=%dx%d backShown=%dx%d dpi=%d->%d)\n",
+                        "[self-test-stage-win] FAIL #11n: wide Fit-Height canvas / rcWork fencing switch failed (wideShown=%dx%d wideWork=%d backShown=%dx%d beforeWork=%d dpi=%d->%d)\n",
                         focusWideRes.shownArea ? focusWideRes.shownArea->width : -1,
                         focusWideRes.shownArea ? focusWideRes.shownArea->height : -1,
+                        dispDuringWide.workWidth,
                         focusBackRes.shownArea ? focusBackRes.shownArea->width : -1,
                         focusBackRes.shownArea ? focusBackRes.shownArea->height : -1,
+                        dispBeforeWide.workWidth,
                         dispBeforeWide.dpiScalePercent,
                         dispDuringWide.dpiScalePercent);
                     StageCoordinatorWin::instance().shutdown();
                     fx.stop();
                     return 1;
+                }
+
+                // 11o. ADR-0148 §3.1: Verify dynamic `mi.rcWork` snaps back to 1.0x portrait slice after wide-window exit
+                // AND any custom non-activating popup (`WS_EX_NOACTIVATE`) spilling past `portraitWork.right` into `1.0x..1.82x`
+                // expands `shownArea` immediately without resizing primary window, then retracts cleanly on hide!
+                const StageDisplaySnapshot dispAfterBack = StageCoordinatorWin::instance().activeDisplay();
+                const StageRect basePortraitShown = *focusBackRes.shownArea;
+                if (std::abs(dispAfterBack.workWidth - basePortraitShown.width) > 4 ||
+                    dispAfterBack.physWidth <= basePortraitShown.width + 200) {
+                    std::fprintf(
+                        stderr,
+                        "[self-test-stage-win] FAIL #11o-a: portrait mi.rcWork fence did not restore (workW=%d physW=%d shownW=%d)\n",
+                        dispAfterBack.workWidth,
+                        dispAfterBack.physWidth,
+                        basePortraitShown.width);
+                    StageCoordinatorWin::instance().shutdown();
+                    fx.stop();
+                    return 1;
+                }
+                HWND overhangPopup = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    L"OrbisStageWinSelfTestClass",
+                    L"",
+                    WS_POPUP | WS_VISIBLE,
+                    basePortraitShown.x + basePortraitShown.width - 48,
+                    basePortraitShown.y + 120,
+                    240,
+                    300,
+                    prevActiveStageWnd,
+                    nullptr,
+                    GetModuleHandleW(nullptr),
+                    &fx);
+                if (overhangPopup) {
+                    StageCoordinatorWin::instance().onObserverWindowShown(overhangPopup);
+                    const auto expandedShown = StageCoordinatorWin::instance().activePhysicalShownArea();
+                    ShowWindow(overhangPopup, SW_HIDE);
+                    StageCoordinatorWin::instance().onObserverWindowHidden(overhangPopup);
+                    const auto retractedShown = StageCoordinatorWin::instance().activePhysicalShownArea();
+                    DestroyWindow(overhangPopup);
+
+                    if (!expandedShown.has_value() ||
+                        expandedShown->width < basePortraitShown.width + 160 ||
+                        !retractedShown.has_value() ||
+                        std::abs(retractedShown->width - basePortraitShown.width) > 4) {
+                        std::fprintf(
+                            stderr,
+                            "[self-test-stage-win] FAIL #11o-b: portrait popup overhang union/retract failed (base=%d expanded=%d retracted=%d)\n",
+                            basePortraitShown.width,
+                            expandedShown ? expandedShown->width : -1,
+                            retractedShown ? retractedShown->width : -1);
+                        StageCoordinatorWin::instance().shutdown();
+                        fx.stop();
+                        return 1;
+                    }
                 }
             }
         }
@@ -1453,11 +1511,11 @@ int runSelfTestHungTrayDummyWin() {
         nullptr,
         trayWc.hInstance,
         nullptr);
-    SetTimer(hiddenTrayWnd, 1, 25000, nullptr);
+    SetTimer(hiddenTrayWnd, 1, 45000, nullptr);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_TIMER) {
+        if (msg.message == WM_TIMER && msg.hwnd == hiddenTrayWnd && msg.wParam == 1) {
             break;
         }
         TranslateMessage(&msg);

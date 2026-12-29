@@ -415,6 +415,21 @@ void CALLBACK stageWinEventProc(
         return;
     }
 
+    if (event == EVENT_SYSTEM_MENUPOPUPSTART || event == EVENT_SYSTEM_MENUPOPUPEND) {
+        if (cfg.primaryHwnd) {
+            DWORD evPid = 0;
+            GetWindowThreadProcessId(hwnd, &evPid);
+            if (evPid != 0 && (evPid == cfg.primaryPid || (cfg.secondaryPid != 0 && evPid == cfg.secondaryPid))) {
+                {
+                    std::lock_guard<std::mutex> lock(st.mu);
+                    st.pendingLocationHwnd = cfg.primaryHwnd;
+                }
+                SetTimer(msgWnd, kTimerLocation, 35, nullptr);
+            }
+        }
+        return;
+    }
+
     if (event == EVENT_SYSTEM_MOVESIZEEND && (hwnd == cfg.primaryHwnd || hwnd == cfg.secondaryHwnd)) {
         {
             std::lock_guard<std::mutex> lock(st.mu);

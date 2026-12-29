@@ -27,6 +27,7 @@ struct StageCaptureTarget: Equatable {
     var reflowCount: Int
     var lastMeasuredFrame: CGRect
     var lastVisibleFrame: CGRect = .zero
+    var lastTransientPopupUnion: CGRect? = nil
     var hadAttachedPanel: Bool = false
     var isModalDialog: Bool = false
     var isResizable: Bool = true
@@ -84,6 +85,7 @@ final class StageRuntime: @unchecked Sendable {
     var lastSyntheticWarpAtMs: UInt64 = 0
     var modalParentStack: [StageModalParentEntry] = []
     var onRemoteInteraction: (() -> Void)? = nil
+    var onRemotePointerHover: (() -> Void)? = nil
     var physicalInputIdleProvider: (() -> UInt64)? = nil
 
     func setPhysicalInputIdleProvider(_ provider: (() -> UInt64)?) {
@@ -198,6 +200,22 @@ final class StageRuntime: @unchecked Sendable {
         lock.lock()
         onRemoteInteraction = hook
         lock.unlock()
+    }
+
+    func setRemotePointerHoverHook(_ hook: (() -> Void)?) {
+        lock.lock()
+        onRemotePointerHover = hook
+        lock.unlock()
+    }
+
+    func notifyRemotePointerHover() {
+        var hook: (() -> Void)? = nil
+        lock.lock()
+        if mode == "stage" {
+            hook = onRemotePointerHover
+        }
+        lock.unlock()
+        hook?()
     }
 
     func updateActiveDocumentPath(windowId: CGWindowID, pid: pid_t, documentPath: String?) -> Bool {
@@ -485,6 +503,248 @@ func stageIsStageablePrimaryWindow(_ window: AXUIElement) -> Bool {
         return bounds.width >= 240 && bounds.height >= 180
     }
     return false
+}
+
+/// Interactive derived auxiliary/floating window classifier (ADR-0148 §3.3):
+/// Accepts focused inspectors, floating palettes (`AXFloatingWindow`), settings boxes, and standalone popups
+/// (`CGWindowLayer` in `{0, 3, 8}`, `>= 160x100`, with window close button or modal/dialog controls) spawned by
+/// the currently staged app during a remote interaction, while strictly excluding `layer >= 20` transient menus/tooltips
+/// and borderless anchored child bubbles (`kAXCloseButtonAttribute == nil && !stageIsDialogPanel`), which stay overlaid
+/// in-place on the parent window via `stageComputeTransientPopupUnionFromRows`.
+func stageIsAdoptableDerivedAuxiliaryWindow(_ window: AXUIElement, pid: pid_t) -> Bool {
+    guard stageAXRole(window) == "AXWindow" else { return false }
+    let subrole = axCopyString(window, kAXSubroleAttribute as String) ?? ""
+    if subrole == "AXSheet" { return false }
+    let isDialog = stageIsDialogPanel(window)
+    let hasCloseOrDialogControl = isDialog ||
+        stageAXElement(window, kAXCloseButtonAttribute as String) != nil ||
+        stageAXElement(window, kAXCancelButtonAttribute as String) != nil ||
+        stageAXElement(window, kAXDefaultButtonAttribute as String) != nil
+    guard hasCloseOrDialogControl else { return false }
+    guard let wid = stageAXWindowID(window),
+          wid != kCGNullWindowID else {
+        return false
+    }
+    let identity = StageWindowIdentity(id: wid, pid: pid)
+    guard let row = identity.info() else { return false }
+    let layer = (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+    let alpha = (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0.0
+    let onscreen = (row[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+    guard onscreen, alpha > 0.05, (layer == 0 || layer == 3 || layer == 8) else {
+        return false
+    }
+    guard let bounds = axCopyBounds(window) ?? stageCGFrame(row),
+          stageValidFrame(bounds),
+          bounds.width >= 160.0,
+          bounds.height >= 100.0 else {
+        return false
+    }
+    return true
+}
+
+/// Pure Z-ordered compositor popup-overhang union over `CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements])`
+/// rows (ADR-0148 §3.2). Walks front-to-back, halts `layer <= 0` scanning once `primaryWindowId` is reached, filters out
+/// macOS per-display menu-bar strips, physical-monitor neighbors, and off-crop parked-window quarantine corners, and returns
+/// non-nil ONLY when a foreground popup/menu genuinely overhangs `primaryFrame` by `> 1.5pt`.
+func stageComputeTransientPopupUnionFromRows(
+    _ rows: [[String: Any]],
+    primaryWindowId: CGWindowID,
+    primaryPid: pid_t,
+    companionPids: Set<pid_t> = [],
+    excludedSameAppWindowIds: Set<CGWindowID> = [],
+    primaryFrame: CGRect,
+    area: StageDisplayArea,
+    ownPid: pid_t = getpid()
+) -> CGRect? {
+    guard primaryWindowId != kCGNullWindowID,
+          primaryPid > 0,
+          stageValidFrame(primaryFrame) else {
+        return nil
+    }
+    let proximityEnvelope = primaryFrame.insetBy(dx: -640.0, dy: -480.0)
+    let leftParkQuarantine = CGRect(
+        x: area.bounds.minX,
+        y: area.bounds.maxY - 96.0,
+        width: 96.0,
+        height: 96.0
+    )
+    let rightParkQuarantine = CGRect(
+        x: area.bounds.maxX - 96.0,
+        y: area.bounds.maxY - 96.0,
+        width: 96.0,
+        height: 96.0
+    )
+    var seenPrimary = false
+    var unionRect: CGRect? = nil
+
+    for row in rows {
+        let winNum = CGWindowID((row[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0)
+        if winNum == primaryWindowId {
+            seenPrimary = true
+            continue
+        }
+        let layer = (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+        if layer < 0 || layer > 500 {
+            continue
+        }
+        if seenPrimary && layer <= 0 {
+            continue
+        }
+        let ownerPid = pid_t((row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+        if ownerPid <= 0 || ownerPid == ownPid {
+            continue
+        }
+        guard ownerPid == primaryPid || companionPids.contains(ownerPid) else {
+            continue
+        }
+        if layer == 0 && excludedSameAppWindowIds.contains(winNum) {
+            continue
+        }
+        let alpha = (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+        guard alpha > 0.01 else {
+            continue
+        }
+        if stageClassifySystemWindowOverlayRow(row, ownPid: ownPid) != nil {
+            continue
+        }
+        guard let rect = stageCGFrame(row),
+              rect.width >= 24.0,
+              rect.height >= 24.0 else {
+            continue
+        }
+        let isTopMenuBarBackdrop = rect.minY <= area.bounds.minY + 4.0 &&
+            (rect.maxY <= area.usable.minY + 6.0 || rect.width >= area.bounds.width * 0.80)
+        if isTopMenuBarBackdrop {
+            continue
+        }
+        if leftParkQuarantine.contains(rect.origin) || rightParkQuarantine.contains(rect.origin) {
+            continue
+        }
+        let onVirtual = rect.intersection(area.bounds)
+        guard !onVirtual.isNull,
+              onVirtual.width >= max(16.0, rect.width * 0.5),
+              onVirtual.height >= max(16.0, rect.height * 0.5) else {
+            continue
+        }
+        guard rect.intersects(proximityEnvelope) else {
+            continue
+        }
+        unionRect = unionRect?.union(onVirtual) ?? onVirtual
+    }
+
+    guard let u = unionRect else {
+        return nil
+    }
+    let overhangsPrimary = u.minX < primaryFrame.minX - 1.5 ||
+        u.minY < primaryFrame.minY - 1.5 ||
+        u.maxX > primaryFrame.maxX + 1.5 ||
+        u.maxY > primaryFrame.maxY + 1.5
+    return overhangsPrimary ? u : nil
+}
+
+private enum StageCompanionServiceCache {
+    static let lock = NSLock()
+    static var cachedAtMs: UInt64 = 0
+    static var cachedPids: Set<pid_t> = []
+    static let companionBundleIds: [String] = [
+        "com.apple.appkit.xpc.openAndSavePanelService",
+        "com.apple.SafariPlatformSupport.Helper",
+        "com.apple.QuickLookUIService",
+        "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+    ]
+
+    static func currentPids() -> Set<pid_t> {
+        let now = monotonicMillis()
+        lock.lock()
+        if cachedAtMs > 0 && now >= cachedAtMs && (now - cachedAtMs) < 350 {
+            let pids = cachedPids
+            lock.unlock()
+            return pids
+        }
+        lock.unlock()
+
+        let resolved: Set<pid_t> = runOnMainSync {
+            var out = Set<pid_t>()
+            for bid in companionBundleIds {
+                for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) where !app.isTerminated {
+                    out.insert(app.processIdentifier)
+                }
+            }
+            return out
+        }
+        lock.lock()
+        cachedAtMs = monotonicMillis()
+        cachedPids = resolved
+        lock.unlock()
+        return resolved
+    }
+}
+
+func stageLiveTransientPopupUnionRect(
+    for identity: StageWindowIdentity,
+    primaryFrame: CGRect,
+    area: StageDisplayArea
+) -> CGRect? {
+    guard identity.id != kCGNullWindowID,
+          identity.pid > 0,
+          stageValidFrame(primaryFrame),
+          let rows = CGWindowListCopyWindowInfo(
+              [.optionOnScreenOnly, .excludeDesktopElements],
+              kCGNullWindowID
+          ) as? [[String: Any]] else {
+        return nil
+    }
+    var hasForegroundSameAppLayerZeroOverhang = false
+    for row in rows {
+        let winNum = CGWindowID((row[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0)
+        if winNum == identity.id {
+            break
+        }
+        let layer = (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+        let ownerPid = pid_t((row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0)
+        guard layer == 0,
+              ownerPid == identity.pid,
+              let rect = stageCGFrame(row),
+              rect.width >= 160.0,
+              rect.height >= 100.0,
+              rect.intersects(area.bounds) else {
+            continue
+        }
+        let overhangs = rect.minX < primaryFrame.minX - 1.5 ||
+            rect.minY < primaryFrame.minY - 1.5 ||
+            rect.maxX > primaryFrame.maxX + 1.5 ||
+            rect.maxY > primaryFrame.maxY + 1.5
+        if overhangs {
+            hasForegroundSameAppLayerZeroOverhang = true
+            break
+        }
+    }
+
+    var excludedLayerZeroIds = Set<CGWindowID>()
+    if hasForegroundSameAppLayerZeroOverhang && AXIsProcessTrusted() {
+        let appAx = stageAXApplication(identity.pid)
+        for win in axCopyChildren(appAx, kAXWindowsAttribute as String).prefix(12) {
+            AXUIElementSetMessagingTimeout(win, 0.03)
+            guard let wid = stageAXWindowID(win), wid != identity.id else {
+                continue
+            }
+            if stageIsStandardWindow(win) ||
+                stageIsStageablePrimaryWindow(win) ||
+                stageIsAdoptableDerivedAuxiliaryWindow(win, pid: identity.pid) {
+                excludedLayerZeroIds.insert(wid)
+            }
+        }
+    }
+
+    return stageComputeTransientPopupUnionFromRows(
+        rows,
+        primaryWindowId: identity.id,
+        primaryPid: identity.pid,
+        companionPids: StageCompanionServiceCache.currentPids(),
+        excludedSameAppWindowIds: excludedLayerZeroIds,
+        primaryFrame: primaryFrame,
+        area: area
+    )
 }
 
 func stageIsPanel(_ element: AXUIElement) -> Bool {
@@ -1138,24 +1398,56 @@ final class StageWindowManager: @unchecked Sendable {
         axCopyBool(stageAXApplication(app.processIdentifier), kAXHiddenAttribute as String) ?? app.isHidden
     }
 
-    private func setWindowFrame(_ element: AXUIElement, to rect: CGRect, moveFirst: Bool) {
-        var point = rect.origin
+    private func setWindowFrame(
+        _ element: AXUIElement,
+        to rect: CGRect,
+        within usable: CGRect? = nil,
+        moveFirst: Bool
+    ) {
         var size = rect.size
-        guard let pVal = AXValueCreate(.cgPoint, &point),
-              let sVal = AXValueCreate(.cgSize, &size) else {
+        guard let sVal = AXValueCreate(.cgSize, &size) else {
             return
         }
+        func resolvedFinalOrigin(for finalWidth: CGFloat) -> CGPoint {
+            guard let usable, usable.width > 0 else {
+                return rect.origin
+            }
+            if finalWidth > rect.width + 1.0 {
+                let rightAlignedX = max(usable.minX, min(rect.minX, usable.maxX - finalWidth))
+                return CGPoint(x: rightAlignedX, y: rect.minY)
+            }
+            return rect.origin
+        }
         if moveFirst {
-            _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, pVal)
+            var entryOrigin = usable.map { CGPoint(x: $0.minX, y: rect.minY) } ?? rect.origin
+            if let entryVal = AXValueCreate(.cgPoint, &entryOrigin) {
+                _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, entryVal)
+            }
             // Yield one brief AppKit RunLoop turn (~18ms) after crossing onto the 2560pt virtual display
             // so `NSWindow` updates its owning `NSScreen` max-height constraint (otherwise apps like Finder
             // clamp `AXSize.height` to the previous 1080p physical monitor's ~1050pt work area).
             usleep(18_000)
             _ = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, sVal)
-            _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, pVal)
+            let actualW = axCopyBounds(element)?.width ?? rect.width
+            var finalOrigin = resolvedFinalOrigin(for: actualW)
+            if let finalVal = AXValueCreate(.cgPoint, &finalOrigin) {
+                _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, finalVal)
+            }
         } else {
+            let curBounds = axCopyBounds(element)
+            let movingLeftBeforeGrow = curBounds.map { rect.minX < $0.minX - 1.0 } ?? false
+            if movingLeftBeforeGrow {
+                var preOrigin = rect.origin
+                if let preVal = AXValueCreate(.cgPoint, &preOrigin) {
+                    _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, preVal)
+                }
+            }
             _ = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, sVal)
-            _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, pVal)
+            let actualW = axCopyBounds(element)?.width ?? rect.width
+            var finalOrigin = resolvedFinalOrigin(for: actualW)
+            if let finalVal = AXValueCreate(.cgPoint, &finalOrigin) {
+                _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, finalVal)
+            }
         }
     }
 
@@ -1340,7 +1632,7 @@ final class StageWindowManager: @unchecked Sendable {
                 let prevOrigin = axCopyBounds(prevAx)?.origin
                     ?? (stageValidFrame(prev.lastMeasuredFrame) ? prev.lastMeasuredFrame.origin : nil)
                 var parkOrigin = CGPoint(
-                    x: max(area.bounds.minX + 16, area.bounds.maxX - 48),
+                    x: area.bounds.minX + 16,
                     y: max(area.bounds.minY + 40, area.bounds.maxY - 48)
                 )
                 if let pVal = AXValueCreate(.cgPoint, &parkOrigin) {
@@ -1419,12 +1711,17 @@ final class StageWindowManager: @unchecked Sendable {
         let hasInitialExpandedSplit = (initialSplitState == .expanded)
 
         // STEP 2: Compute target geometry. Non-resizable fixed-size windows (e.g. Calculator, fixed login panels)
-        // move directly to `area.usable.origin` in a single pass with zero futile resize trials.
+        // move directly to top-right of `area.usable` in a single pass with zero futile resize trials.
         var desiredRect: CGRect
         if !isResizable, stageValidFrame(postActivateFrame) {
             let clampedW = min(area.usable.width, postActivateFrame.width)
             let clampedH = min(area.usable.height, postActivateFrame.height)
-            desiredRect = CGRect(origin: area.usable.origin, size: CGSize(width: clampedW, height: clampedH))
+            desiredRect = CGRect(
+                x: area.usable.maxX - clampedW,
+                y: area.usable.minY,
+                width: clampedW,
+                height: clampedH
+            )
         } else if hasInitialExpandedSplit,
                   stageValidFrame(postActivateFrame),
                   postActivateFrame.width > trialViewportRect.width + 16.0 {
@@ -1463,7 +1760,7 @@ final class StageWindowManager: @unchecked Sendable {
         if !wasInitiallyOnscreen {
             stageTryMoveWindowToDisplaySpace(windowId: identity.id, displayId: area.displayID)
         }
-        setWindowFrame(win, to: desiredRect, moveFirst: !alreadyOnVirtual)
+        setWindowFrame(win, to: desiredRect, within: area.usable, moveFirst: !alreadyOnVirtual)
 
         // Fast settle check (<= 75ms, 10ms poll): query live `axCopyBounds(win)` first because
         // `CGWindowListCopyWindowInfo` lags `AXSize` writes by 1-2 compositor VSync frames (~16-32ms).
@@ -1490,7 +1787,7 @@ final class StageWindowManager: @unchecked Sendable {
         // back onto a physical display right after our first `setWindowFrame`.
         if !landedOnFirstPass || !stageIsWindowOnVirtualDisplay(actualFrame, area: area) {
             StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle(in: desiredRect)
-            setWindowFrame(win, to: desiredRect, moveFirst: true)
+            setWindowFrame(win, to: desiredRect, within: area.usable, moveFirst: true)
             var retryPrev: CGRect? = nil
             _ = stageWait(until: monotonicMillis() + 85, pollMs: 10) {
                 guard let f = axCopyBounds(win) ?? identity.frame(),
@@ -1539,7 +1836,7 @@ final class StageWindowManager: @unchecked Sendable {
                     actualFrame.width > desiredRect.width + 2.0 ||
                     actualFrame.height > desiredRect.height + 2.0 ||
                     panel != nil) {
-                setWindowFrame(win, to: refit, moveFirst: !onVirtualNow)
+                setWindowFrame(win, to: refit, within: area.usable, moveFirst: !onVirtualNow)
                 var prevRefitPoll: CGRect? = nil
                 _ = stageWait(until: monotonicMillis() + 55, pollMs: 10) {
                     guard let f = axCopyBounds(win) ?? identity.frame(),
@@ -1555,7 +1852,7 @@ final class StageWindowManager: @unchecked Sendable {
                 if stageIsWindowOnVirtualDisplay(actualFrame, area: area),
                    actualFrame.height < refit.height - 16.0 {
                     usleep(22_000)
-                    setWindowFrame(win, to: refit, moveFirst: false)
+                    setWindowFrame(win, to: refit, within: area.usable, moveFirst: false)
                     _ = stageWait(until: monotonicMillis() + 45, pollMs: 10) {
                         guard let f = axCopyBounds(win) ?? identity.frame() else { return false }
                         return abs(f.height - refit.height) <= 4.0
@@ -1572,7 +1869,8 @@ final class StageWindowManager: @unchecked Sendable {
 
         // Final position-only safety net if an app rejected combined size+position but supports moving onto Stage.
         if !stageIsWindowOnVirtualDisplay(geom.frame, area: area) {
-            var fallbackOrigin = area.usable.origin
+            let fallbackX = max(area.usable.minX, area.usable.maxX - max(1.0, geom.frame.width))
+            var fallbackOrigin = CGPoint(x: fallbackX, y: area.usable.minY)
             if let pVal = AXValueCreate(.cgPoint, &fallbackOrigin) {
                 _ = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pVal)
             }
@@ -2085,6 +2383,7 @@ final class StageWindowManager: @unchecked Sendable {
         runtime.lastRemoteInteractionAtMs = 0
         runtime.modalParentStack.removeAll()
         runtime.onRemoteInteraction = nil
+        runtime.onRemotePointerHover = nil
         let oldDisplay = runtime.display
         runtime.display = nil
         runtime.lock.unlock()
@@ -3396,8 +3695,14 @@ final class StageWindowManager: @unchecked Sendable {
 
         var panel = axWin.flatMap { attachedPanelRect(for: identity, window: $0, frame: currentFrame, displayBounds: area.bounds) }
         var geom = StageWindowGeometry(frame: currentFrame, panel: panel)
+        var transientPopup = stageLiveTransientPopupUnionRect(
+            for: identity,
+            primaryFrame: geom.frame,
+            area: area
+        )
+        let hasActiveTransientPopup = (transientPopup != nil)
         var effectiveGeom = geom
-        if let win = axWin, target.isResizable, !target.isModalDialog {
+        if let win = axWin, target.isResizable, !target.isModalDialog, !hasActiveTransientPopup {
             effectiveGeom = stageEffectiveWindowGeometry(
                 window: win,
                 frame: currentFrame,
@@ -3406,7 +3711,8 @@ final class StageWindowManager: @unchecked Sendable {
                 isModal: target.isModalDialog
             )
         }
-        let contentOverflowsCurrentFrame = effectiveGeom.visible.width > geom.visible.width + 4.0
+        let contentOverflowsCurrentFrame = !hasActiveTransientPopup &&
+            (effectiveGeom.visible.width > geom.visible.width + 4.0)
         let hasPanelNow = (panel != nil)
         let panelStateChanged = (hasPanelNow != target.hadAttachedPanel)
         let nowMs = monotonicMillis()
@@ -3430,7 +3736,8 @@ final class StageWindowManager: @unchecked Sendable {
         if let win = axWin,
            isPortrait,
            target.isResizable,
-           !prefersWide {
+           !prefersWide,
+           !hasActiveTransientPopup {
             splitStateNow = stageWindowSplitColumnsState(win, windowFrame: geom.frame)
         }
         let splitConfirmedCollapsed = (splitStateNow == .collapsed)
@@ -3438,7 +3745,8 @@ final class StageWindowManager: @unchecked Sendable {
         let expandSettled = target.lastWidthExpandAtMs == 0 ||
             nowMs < target.lastWidthExpandAtMs ||
             (nowMs - target.lastWidthExpandAtMs) >= 420
-        let shouldProbePortraitShrink = isPortrait &&
+        let shouldProbePortraitShrink = !hasActiveTransientPopup &&
+            isPortrait &&
             target.isResizable &&
             !prefersWide &&
             !hasPanelNow &&
@@ -3458,7 +3766,10 @@ final class StageWindowManager: @unchecked Sendable {
 
         let escapedVirtualDisplay = !stageIsWindowOnVirtualDisplay(geom.frame, area: area)
         let shouldRecoverEscape = escapedVirtualDisplay && target.escapeRecoveryCount < 4
+        // Never resize or move the underlying primary AXWindow while a transient menu/popover (`hasActiveTransientPopup`)
+        // is open on Stage, or AppKit/Chromium will dismiss the open menu!
         let shouldReflowInDisplay = !escapedVirtualDisplay &&
+            !hasActiveTransientPopup &&
             (panelStateChanged ||
                 contentOverflowsCurrentFrame ||
                 shouldProbePortraitShrink ||
@@ -3474,7 +3785,12 @@ final class StageWindowManager: @unchecked Sendable {
             if !target.isResizable {
                 let clampedW = min(area.usable.width, geom.frame.width)
                 let clampedH = min(area.usable.height, geom.frame.height)
-                nextFit = CGRect(origin: area.usable.origin, size: CGSize(width: clampedW, height: clampedH))
+                nextFit = CGRect(
+                    x: area.usable.maxX - clampedW,
+                    y: area.usable.minY,
+                    width: clampedW,
+                    height: clampedH
+                )
             } else if shouldProbePortraitShrink {
                 if let cached = settledSizes[cacheKey], cached.width > portraitTrialFit.width + 16.0 {
                     settledSizes.removeValue(forKey: cacheKey)
@@ -3515,7 +3831,12 @@ final class StageWindowManager: @unchecked Sendable {
                     target.reflowCount += 1
                 }
                 target.lastReflowAtMs = nowMs
-                setWindowFrame(win, to: nextFit, moveFirst: shouldRecoverEscape || !area.bounds.contains(currentFrame.origin))
+                setWindowFrame(
+                    win,
+                    to: nextFit,
+                    within: area.usable,
+                    moveFirst: shouldRecoverEscape || !area.bounds.contains(currentFrame.origin)
+                )
                 _ = stageWait(until: monotonicMillis() + 75, pollMs: 12) {
                     guard let f = axCopyBounds(win) ?? identity.frame(),
                           stageIsWindowOnVirtualDisplay(f, area: area) else {
@@ -3552,7 +3873,12 @@ final class StageWindowManager: @unchecked Sendable {
                             (updatedEffectiveGeom.visible.width > updatedFrame.width + 2.0 ||
                                 updatedFrame.width > nextFit.width + 2.0 ||
                                 updatedFrame.height > nextFit.height + 2.0) {
-                            setWindowFrame(win, to: refit, moveFirst: !stageIsWindowOnVirtualDisplay(updatedFrame, area: area))
+                            setWindowFrame(
+                                win,
+                                to: refit,
+                                within: area.usable,
+                                moveFirst: !stageIsWindowOnVirtualDisplay(updatedFrame, area: area)
+                            )
                             _ = stageWait(until: monotonicMillis() + 55, pollMs: 10) {
                                 guard let f = axCopyBounds(win) ?? identity.frame() else { return false }
                                 return stageSameFrame(f, refit, tolerance: 2.0)
@@ -3563,6 +3889,11 @@ final class StageWindowManager: @unchecked Sendable {
                         }
                     }
                 }
+                transientPopup = stageLiveTransientPopupUnionRect(
+                    for: identity,
+                    primaryFrame: geom.frame,
+                    area: area
+                )
             }
         }
 
@@ -3570,50 +3901,54 @@ final class StageWindowManager: @unchecked Sendable {
         if settledOnVirtual {
             target.lastMeasuredFrame = geom.frame
             target.lastVisibleFrame = geom.visible
+            target.lastTransientPopupUnion = transientPopup
             target.hadAttachedPanel = (panel != nil)
-            if let win = axWin,
-               isPortrait,
-               target.isResizable,
-               !prefersWide,
-               geom.frame.width > portraitTrialFit.width + 16.0 {
-                splitStateNow = stageWindowSplitColumnsState(win, windowFrame: geom.frame)
-            } else {
-                splitStateNow = .collapsed
-            }
-            if splitStateNow == .expanded {
-                target.hadExpandedSplitColumns = true
-            } else if splitStateNow == .collapsed {
-                target.hadExpandedSplitColumns = false
-            }
-            let hasExpandedSplitNow = target.hadExpandedSplitColumns
-            let shrankPartially = shouldProbePortraitShrink && (geom.visible.width < currentFrame.width - 8.0)
-            if hasExpandedSplitNow || splitStateNow == .indeterminate {
-                target.clampedPortraitMinWidth = nil
-            } else if shouldProbePortraitShrink {
-                if geom.visible.width <= portraitTrialFit.width + 16.0 {
-                    target.clampedPortraitMinWidth = nil
-                } else if !shrankPartially {
-                    // Window refused to shrink any further — record true static minimum width floor.
-                    target.clampedPortraitMinWidth = geom.visible.width
+            if !hasActiveTransientPopup {
+                if let win = axWin,
+                   isPortrait,
+                   target.isResizable,
+                   !prefersWide,
+                   geom.frame.width > portraitTrialFit.width + 16.0 {
+                    splitStateNow = stageWindowSplitColumnsState(win, windowFrame: geom.frame)
                 } else {
-                    // SwiftUI spring animation is still decaying (e.g. 605 -> 451); leave unlocked so the
-                    // follow-up settle pass finishes shrinking cleanly to portraitTrialFit.
+                    splitStateNow = .collapsed
+                }
+                if splitStateNow == .expanded {
+                    target.hadExpandedSplitColumns = true
+                } else if splitStateNow == .collapsed {
+                    target.hadExpandedSplitColumns = false
+                }
+                let hasExpandedSplitNow = target.hadExpandedSplitColumns
+                let shrankPartially = shouldProbePortraitShrink && (geom.visible.width < currentFrame.width - 8.0)
+                if hasExpandedSplitNow || splitStateNow == .indeterminate {
+                    target.clampedPortraitMinWidth = nil
+                } else if shouldProbePortraitShrink {
+                    if geom.visible.width <= portraitTrialFit.width + 16.0 {
+                        target.clampedPortraitMinWidth = nil
+                    } else if !shrankPartially {
+                        // Window refused to shrink any further — record true static minimum width floor.
+                        target.clampedPortraitMinWidth = geom.visible.width
+                    } else {
+                        // SwiftUI spring animation is still decaying (e.g. 605 -> 451); leave unlocked so the
+                        // follow-up settle pass finishes shrinking cleanly to portraitTrialFit.
+                        target.clampedPortraitMinWidth = nil
+                    }
+                } else if geom.visible.width <= portraitTrialFit.width + 16.0 {
                     target.clampedPortraitMinWidth = nil
                 }
-            } else if geom.visible.width <= portraitTrialFit.width + 16.0 {
-                target.clampedPortraitMinWidth = nil
-            }
-            if target.isResizable && panel == nil && splitStateNow == .collapsed && !shrankPartially && stageValidFrame(geom.visible) {
-                let cacheKey = SettledViewportKey(
-                    windowId: wid,
-                    viewportWidth: Int(target.viewport.width.rounded()),
-                    viewportHeight: Int(target.viewport.height.rounded())
-                )
-                settledSizes[cacheKey] = geom.visible.size
+                if target.isResizable && panel == nil && splitStateNow == .collapsed && !shrankPartially && stageValidFrame(geom.visible) {
+                    let cacheKey = SettledViewportKey(
+                        windowId: wid,
+                        viewportWidth: Int(target.viewport.width.rounded()),
+                        viewportHeight: Int(target.viewport.height.rounded())
+                    )
+                    settledSizes[cacheKey] = geom.visible.size
+                }
             }
         }
+        let captureGlobalRect = transientPopup.map { geom.visible.union($0) } ?? geom.visible
         let nextLocal = settledOnVirtual
-            ? (area.localCrop(geom.visible) ?? area.clampedLocalCrop(geom.visible) ?? target.localShownArea)
+            ? (area.localCrop(captureGlobalRect) ?? area.clampedLocalCrop(captureGlobalRect) ?? target.localShownArea)
             : target.localShownArea
         let changed = !stageSameFrame(nextLocal, target.localShownArea, tolerance: 2.0)
         target.localShownArea = nextLocal
@@ -3772,7 +4107,7 @@ func runSelfTestStage() -> Int32 {
         return 1
     }
 
-    // 2. StageDisplayArea bounds, localCrop, clampedLocalCrop
+    // 2. StageDisplayArea bounds, top-right screen-wall anchor, localCrop, clampedLocalCrop
     let bounds = CGRect(x: -2560, y: -200, width: 2560, height: 2560)
     guard let area = StageDisplayArea(bounds: bounds, local: work) else {
         fputs("StageDisplayArea init failed\n", stderr)
@@ -3780,12 +4115,14 @@ func runSelfTestStage() -> Int32 {
     }
     let viewport = CGSize(width: 360, height: 800)
     let trial = stageFitFrame(viewport: viewport, in: area.usable)
-    guard trial == CGRect(x: -2560, y: -176, width: 360, height: 800),
-          area.localCrop(trial) == CGRect(x: 0, y: 24, width: 360, height: 800),
+    guard trial == CGRect(x: -360, y: -176, width: 360, height: 800),
+          area.localCrop(trial) == CGRect(x: 2200, y: 24, width: 360, height: 800),
           area.localCrop(trial.offsetBy(dx: 0, dy: -1)) == nil,
+          area.localCrop(trial.offsetBy(dx: 1, dy: 0)) == nil,
           stageIsWindowOnVirtualDisplay(trial, area: area) == true,
           stageIsWindowOnVirtualDisplay(CGRect(x: 764, y: 132, width: 392, height: 847), area: area) == false,
-          stageIsWindowOnVirtualDisplay(CGRect(x: -48, y: 2312, width: 500, height: 1082), area: area) == false else {
+          stageIsWindowOnVirtualDisplay(CGRect(x: -48, y: 2312, width: 500, height: 1082), area: area) == false,
+          stageIsWindowOnVirtualDisplay(CGRect(x: -2544, y: 2312, width: 500, height: 1082), area: area) == false else {
         fputs("trial fit / localCrop / virtualDisplay containment failed: \(trial)\n", stderr)
         return 3
     }
@@ -3824,17 +4161,25 @@ func runSelfTestStage() -> Int32 {
         return 7
     }
 
-    // 7. Sheet overhang origin shift
+    // 7. Sheet overhang origin shift (widening window absorbs centered sheet flush-right; height-capped window shifts left by effectiveRightOverhang)
     let sheet = CGRect(x: trial.minX - 180, y: trial.minY + 32, width: 720, height: 400)
     let withSheet = StageWindowGeometry(frame: trial, panel: sheet)
     let sheetFit = stageFitFrame(viewport: viewport, in: area.usable, after: withSheet)
-    guard sheetFit.size == CGSize(width: 720, height: 1600),
-          sheetFit.minX == trial.minX + 180 else {
-        fputs("sheet overhang fit failed: \(sheetFit)\n", stderr)
+    let cappedUsable = CGRect(x: -1200, y: -176, width: 1200, height: 800)
+    let cappedTrial = stageFitFrame(viewport: viewport, in: cappedUsable)
+    let cappedSheet = CGRect(x: cappedTrial.minX - 180, y: cappedTrial.minY + 32, width: 720, height: 400)
+    let cappedSheetFit = stageFitFrame(
+        viewport: viewport,
+        in: cappedUsable,
+        after: StageWindowGeometry(frame: cappedTrial, panel: cappedSheet)
+    )
+    guard sheetFit == CGRect(x: -720, y: -176, width: 720, height: 1600),
+          cappedSheetFit == CGRect(x: -540, y: -176, width: 360, height: 800) else {
+        fputs("sheet overhang fit failed: sheetFit=\(sheetFit) cappedSheetFit=\(cappedSheetFit)\n", stderr)
         return 8
     }
 
-    // 8. Normalized coordinate mapping <-> global shownArea
+    // 8. Normalized coordinate mapping <-> global shownArea (top-right anchored)
     let target = StageCaptureTarget(
         mode: "stage",
         displayID: 99,
@@ -3843,22 +4188,22 @@ func runSelfTestStage() -> Int32 {
         pid: 123,
         appName: "TestApp",
         bundleId: "com.test.app",
-        localShownArea: CGRect(x: 0, y: 24, width: 720, height: 1600),
+        localShownArea: CGRect(x: 1840, y: 24, width: 720, height: 1600),
         viewport: viewport,
         reflowCount: 0,
-        lastMeasuredFrame: CGRect(x: -2560, y: -176, width: 720, height: 1600)
+        lastMeasuredFrame: CGRect(x: -720, y: -176, width: 720, height: 1600)
     )
     let topLeft = target.mapNormalizedPoint(normX: 0, normY: 0)
     let botRight = target.mapNormalizedPoint(normX: 1000, normY: 1000)
-    guard abs(topLeft.x - (-2560.0)) < 0.01,
+    guard abs(topLeft.x - (-720.0)) < 0.01,
           abs(topLeft.y - (-176.0)) < 0.01,
-          abs(botRight.x - (-2560.0 + 719.0)) < 0.01,
+          abs(botRight.x - (-1.0)) < 0.01,
           abs(botRight.y - (-176.0 + 1599.0)) < 0.01 else {
         fputs("coordinate mapping failed: tl=\(topLeft) br=\(botRight)\n", stderr)
         return 9
     }
 
-    let caretGlobal = CGRect(x: -2560 + 360, y: -176 + 800, width: 2, height: 20)
+    let caretGlobal = CGRect(x: -720 + 360, y: -176 + 800, width: 2, height: 20)
     guard let caretNorm = target.normalizeGlobalRect(caretGlobal),
           abs((caretNorm["x"] ?? -1) - 500.0) <= 0.2,
           abs((caretNorm["y"] ?? -1) - 500.0) <= 0.2 else {
@@ -3961,8 +4306,10 @@ func runSelfTestStage() -> Int32 {
     }
 
     let hungProc = Process()
-    hungProc.executableURL = URL(fileURLWithPath: "/bin/sh")
-    hungProc.arguments = ["-c", "trap '' TERM INT HUP; sleep 30"]
+    hungProc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    hungProc.arguments = ["-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"]
+    hungProc.standardOutput = FileHandle.nullDevice
+    hungProc.standardError = FileHandle.nullDevice
     do {
         try hungProc.run()
     } catch {
@@ -4017,10 +4364,15 @@ func runSelfTestStage() -> Int32 {
         prefersWideCanvas: false
     )
     guard finderTrialFit.size == CGSize(width: 393, height: 852),
+          finderTrialFit.maxX == area.usable.maxX,
           mediumDesktop680Fit.size == CGSize(width: 680, height: 1474),
+          mediumDesktop680Fit.maxX == area.usable.maxX,
           dualColumn840Fit.size == CGSize(width: 840, height: 1821),
+          dualColumn840Fit.maxX == area.usable.maxX,
           browser500Fit.size == CGSize(width: 500, height: 1084),
-          ceiling1300Fit.size == CGSize(width: 1300, height: 2504) else {
+          browser500Fit.maxX == area.usable.maxX,
+          ceiling1300Fit.size == CGSize(width: 1300, height: 2504),
+          ceiling1300Fit.maxX == area.usable.maxX else {
         fputs(
             "pure proportional portrait placement failed: "
                 + "finder=\(finderTrialFit.size) med680=\(mediumDesktop680Fit.size) "
@@ -4057,6 +4409,94 @@ func runSelfTestStage() -> Int32 {
           stageSplitGroupHasExpandedColumns(splitBounds: splitRect, children: topBottomSplitChildren) == false else {
         fputs("split column classifier failed\n", stderr)
         return 21
+    }
+
+    // 15. ADR-0148 compositor transient popup overhang union (`SBC-01`..`SBC-06`):
+    // Virtual display on right of 1920x1080 physical monitor: bounds = [1920..4480, 0..2560], usable = [1920..4480, 30..2528].
+    guard let rightStageArea = StageDisplayArea(
+        bounds: CGRect(x: 1920, y: 0, width: 2560, height: 2560),
+        local: CGRect(x: 0, y: 30, width: 2560, height: 2498)
+    ) else {
+        fputs("rightStageArea init failed\n", stderr)
+        return 22
+    }
+    let stagedBrowserFrame = stageFitPortraitWideAwareFrame(
+        viewport: phonePort,
+        in: rightStageArea.usable,
+        after: StageWindowGeometry(frame: CGRect(x: 3980, y: 30, width: 500, height: 937))
+    )
+    guard stagedBrowserFrame == CGRect(x: 3980, y: 30, width: 500, height: 1084) else {
+        fputs("stagedBrowserFrame top-right anchor failed: \(stagedBrowserFrame)\n", stderr)
+        return 23
+    }
+    func makeCgRow(id: UInt32, pid: Int32, layer: Int, rect: CGRect, alpha: Double = 1.0) -> [String: Any] {
+        [
+            kCGWindowNumber as String: id,
+            kCGWindowOwnerPID as String: pid,
+            kCGWindowLayer as String: layer,
+            kCGWindowAlpha as String: alpha,
+            kCGWindowBounds as String: [
+                "X": rect.minX,
+                "Y": rect.minY,
+                "Width": rect.width,
+                "Height": rect.height,
+            ],
+        ]
+    }
+    let primaryRow = makeCgRow(id: 23418, pid: 47282, layer: 0, rect: stagedBrowserFrame)
+    let menuBarBackdropRow = makeCgRow(id: 9001, pid: 47282, layer: 24, rect: CGRect(x: 1920, y: 0, width: 2560, height: 30))
+    let inwardLevel1MenuRow = makeCgRow(id: 9002, pid: 47282, layer: 101, rect: CGRect(x: 4177, y: 74, width: 280, height: 460))
+    let parkedBottomLeftRow = makeCgRow(id: 9003, pid: 47282, layer: 0, rect: CGRect(x: 1936, y: 2512, width: 500, height: 1084))
+    let backgroundBelowPrimaryRow = makeCgRow(id: 9004, pid: 47282, layer: 0, rect: CGRect(x: 3600, y: 80, width: 800, height: 900))
+    let physicalMonitorNeighborRow = makeCgRow(id: 9005, pid: 47282, layer: 101, rect: CGRect(x: 1620, y: 120, width: 320, height: 420))
+
+    // SBC-02 & SBC-06: Inward-flipped Level-1 menu + menu-bar strip + parked window + background window + physical neighbor => nil (0px jitter!)
+    let noOverhangUnion = stageComputeTransientPopupUnionFromRows(
+        [
+            menuBarBackdropRow,
+            inwardLevel1MenuRow,
+            parkedBottomLeftRow,
+            physicalMonitorNeighborRow,
+            primaryRow,
+            backgroundBelowPrimaryRow,
+        ],
+        primaryWindowId: 23418,
+        primaryPid: 47282,
+        primaryFrame: stagedBrowserFrame,
+        area: rightStageArea,
+        ownPid: 99999
+    )
+    guard noOverhangUnion == nil else {
+        fputs("SBC-02 zero-jitter inward menu invariant failed: \(String(describing: noOverhangUnion))\n", stderr)
+        return 24
+    }
+
+    // SBC-01: Level-2 cascading History submenu overhanging left (`3857..4177`, 123pt left of `3980..4480`) => captured cleanly!
+    let cascadingHistorySubmenuRow = makeCgRow(
+        id: 9006,
+        pid: 47282,
+        layer: 101,
+        rect: CGRect(x: 3857, y: 136, width: 320, height: 520)
+    )
+    let cascadingUnion = stageComputeTransientPopupUnionFromRows(
+        [
+            menuBarBackdropRow,
+            cascadingHistorySubmenuRow,
+            inwardLevel1MenuRow,
+            primaryRow,
+            backgroundBelowPrimaryRow,
+        ],
+        primaryWindowId: 23418,
+        primaryPid: 47282,
+        primaryFrame: stagedBrowserFrame,
+        area: rightStageArea,
+        ownPid: 99999
+    )
+    guard let cascadingUnion,
+          let expandedLocalCrop = rightStageArea.clampedLocalCrop(stagedBrowserFrame.union(cascadingUnion)),
+          expandedLocalCrop == CGRect(x: 1937, y: 30, width: 623, height: 1084) else {
+        fputs("SBC-01 cascading submenu overhang union failed: \(String(describing: cascadingUnion))\n", stderr)
+        return 25
     }
 
     print(#"{"ok":true,"platform":"darwin","test":"stage-core","portrait":[720,1600],"wide1000":[1000,2222],"landscape":[1600,720]}"#)

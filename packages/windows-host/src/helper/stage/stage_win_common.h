@@ -290,6 +290,7 @@ public:
     bool isOurVirtualDisplay(const std::wstring& gdiName) const;
     bool isOurVirtualDisplayId(const std::string& displayId) const;
     bool isOurVirtualMonitor(HMONITOR hMon) const;
+    bool syncVirtualDisplayWorkArea(HMONITOR virtualMon, const StageRect& activeWork);
     bool hideVirtualDisplaySecondaryTaskbars(HMONITOR virtualMon);
     void restoreSecondaryTaskbars();
     void teardown();

@@ -171,8 +171,10 @@ struct StageDisplayArea: Equatable {
     }
 }
 
-/// ADR-0139 §4.1 proportional fit formula:
+/// ADR-0139 §4.1 & ADR-0148 §3.2 proportional fit formula with top-right screen-wall anchor:
 /// `kNeed = max(1, Mw/Vw, Mh/Vh)`, `kCap = min(Dw/Vw, Dh/Vh)`, `factor = min(kNeed, kCap)`.
+/// Anchors `origin.x = usable.maxX - width` against the real right wall of `NSScreen.visibleFrame`
+/// so right-side menus and popovers natively flip inward (`-X`) with zero overhang jitter.
 func stageFitFrame(viewport: CGSize, in usable: CGRect, after measured: StageWindowGeometry? = nil) -> CGRect {
     guard viewport.width > 0, viewport.height > 0, usable.width > 0, usable.height > 0 else {
         return usable
@@ -183,14 +185,17 @@ func stageFitFrame(viewport: CGSize, in usable: CGRect, after measured: StageWin
     let factor = min(kNeed, kCap)
     let width = max(1.0, (viewport.width * factor).rounded())
     let height = max(1.0, (viewport.height * factor).rounded())
-    var origin = usable.origin
+    var originX = usable.maxX - width
+    var originY = usable.minY
     if let measured {
-        let overhangX = max(0.0, measured.frame.minX - measured.visible.minX)
+        let rawRightOverhang = max(0.0, measured.visible.maxX - measured.frame.maxX)
+        let widthGain = max(0.0, width - measured.frame.width)
+        let effectiveRightOverhang = max(0.0, rawRightOverhang - widthGain * 0.5)
+        originX = max(usable.minX, min(usable.maxX - width, originX - effectiveRightOverhang))
         let overhangY = max(0.0, measured.frame.minY - measured.visible.minY)
-        origin.x += min(max(0.0, usable.width - width), overhangX)
-        origin.y += min(max(0.0, usable.height - height), overhangY)
+        originY += min(max(0.0, usable.height - height), overhangY)
     }
-    return CGRect(x: origin.x, y: origin.y, width: width, height: height)
+    return CGRect(x: originX, y: originY, width: width, height: height)
 }
 
 func stagePrefersWidePortraitCanvas(bundleId: String?, viewport: CGSize, isModal: Bool) -> Bool {
@@ -200,10 +205,11 @@ func stagePrefersWidePortraitCanvas(bundleId: String?, viewport: CGSize, isModal
     return false
 }
 
-/// Pure proportional full-screen Stage placement (ADR-0139 §4.1):
+/// Pure proportional full-screen Stage placement (ADR-0139 §4.1 & ADR-0148 §3.2):
 /// Always elongates resizable windows to match the mobile viewport's exact aspect ratio
 /// (`Mw × round(Mw * Vh / Vw)` within `usable`, covering up to ~1155pt width on the 2560pt virtual display),
-/// so every window fills 100% of the phone screen edge-to-edge with zero left/right cutoff and zero horizontal pan.
+/// right-aligned to `usable.maxX` so every window fills 100% of the phone screen edge-to-edge while right-edge
+/// cascading menus hit the real OS right screen boundary.
 /// Only clamps height to `usable.height` when a >1155pt ultra-wide window hits the virtual display height ceiling.
 func stageFitPortraitWideAwareFrame(
     viewport: CGSize,
@@ -218,7 +224,12 @@ func stageFitPortraitWideAwareFrame(
         return proportional
     }
     let unclampedW = min(usable.width, minW.rounded())
-    return CGRect(x: proportional.minX, y: proportional.minY, width: unclampedW, height: proportional.height)
+    return CGRect(
+        x: usable.maxX - unclampedW,
+        y: proportional.minY,
+        width: unclampedW,
+        height: proportional.height
+    )
 }
 
 /// Pure geometry classifier for `AXSplitGroup` multi-column state across both classic AppKit `NSSplitView`

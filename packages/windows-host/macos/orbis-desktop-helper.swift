@@ -5258,6 +5258,10 @@ private final class HelperServer: @unchecked Sendable {
             normX: nx,
             normY: ny
         )
+        let act = ((lastMouse["action"] as? String) ?? "").lowercased()
+        if act == "move" {
+            StageRuntime.shared.notifyRemotePointerHover()
+        }
     }
 
     private func handleInput(id: String, params: [String: Any]) {

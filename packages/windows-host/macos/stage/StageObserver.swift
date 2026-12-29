@@ -27,6 +27,8 @@ final class StageObserver: @unchecked Sendable {
         kAXMainWindowChangedNotification as String,
         kAXWindowCreatedNotification as String,
         kAXSheetCreatedNotification as String,
+        kAXMenuOpenedNotification as String,
+        kAXMenuClosedNotification as String,
         kAXFocusedUIElementChangedNotification as String,
         kAXSelectedTextChangedNotification as String,
         kAXValueChangedNotification as String,
@@ -52,14 +54,22 @@ final class StageObserver: @unchecked Sendable {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var emittedClosedWindowId: CGWindowID = kCGNullWindowID
     private var lastTextFocusSignature: String = ""
+    private var knownSameAppWindowIds: Set<CGWindowID> = []
+    private var recentlyCreatedWindowTimestamps: [CGWindowID: UInt64] = [:]
 
     private var layoutDebounceWork: DispatchWorkItem? = nil
     private var splitCollapseDebounceWork: DispatchWorkItem? = nil
     private var textDebounceWork: DispatchWorkItem? = nil
     private var documentDebounceWork: DispatchWorkItem? = nil
+    private var postInteractionOverhang65Work: DispatchWorkItem? = nil
+    private var postInteractionOverhang220Work: DispatchWorkItem? = nil
+    private var pointerHoverOverhangWork: DispatchWorkItem? = nil
     private var postInteractionFastWork: DispatchWorkItem? = nil
     private var postInteractionSlowWork: DispatchWorkItem? = nil
     private var postInteractionSettleWork: DispatchWorkItem? = nil
+    private var windowCreatedFastWork: DispatchWorkItem? = nil
+    private var windowCreatedMidWork: DispatchWorkItem? = nil
+    private var windowCreatedSlowWork: DispatchWorkItem? = nil
     private var postPlacementFastWork: DispatchWorkItem? = nil
     private var postPlacementSlowWork: DispatchWorkItem? = nil
 
@@ -77,6 +87,9 @@ final class StageObserver: @unchecked Sendable {
         stop()
         guard target.mode == "stage", target.displayID != nil else { return }
 
+        if let pid = target.pid, pid > 0 {
+            seedKnownSameAppWindowIds(pid: pid, activeWindowId: target.windowID)
+        }
         runOnMainSync {
             self.installWorkspaceObserversMain()
             if let pid = target.pid, pid > 0 {
@@ -85,6 +98,9 @@ final class StageObserver: @unchecked Sendable {
         }
         StageRuntime.shared.setRemoteInteractionHook { [weak self] in
             self?.schedulePostInteractionChecks()
+        }
+        StageRuntime.shared.setRemotePointerHoverHook { [weak self] in
+            self?.schedulePointerHoverOverhangCheck()
         }
         // Emit initial text focus state once after attaching so soft keyboard avoidance is immediately accurate.
         scheduleTextFocusCheck()
@@ -95,6 +111,7 @@ final class StageObserver: @unchecked Sendable {
 
     func stop() {
         StageRuntime.shared.setRemoteInteractionHook(nil)
+        StageRuntime.shared.setRemotePointerHoverHook(nil)
         observerQueue.sync {
             self.layoutDebounceWork?.cancel()
             self.layoutDebounceWork = nil
@@ -104,12 +121,24 @@ final class StageObserver: @unchecked Sendable {
             self.textDebounceWork = nil
             self.documentDebounceWork?.cancel()
             self.documentDebounceWork = nil
+            self.postInteractionOverhang65Work?.cancel()
+            self.postInteractionOverhang65Work = nil
+            self.postInteractionOverhang220Work?.cancel()
+            self.postInteractionOverhang220Work = nil
+            self.pointerHoverOverhangWork?.cancel()
+            self.pointerHoverOverhangWork = nil
             self.postInteractionFastWork?.cancel()
             self.postInteractionFastWork = nil
             self.postInteractionSlowWork?.cancel()
             self.postInteractionSlowWork = nil
             self.postInteractionSettleWork?.cancel()
             self.postInteractionSettleWork = nil
+            self.windowCreatedFastWork?.cancel()
+            self.windowCreatedFastWork = nil
+            self.windowCreatedMidWork?.cancel()
+            self.windowCreatedMidWork = nil
+            self.windowCreatedSlowWork?.cancel()
+            self.windowCreatedSlowWork = nil
             self.postPlacementFastWork?.cancel()
             self.postPlacementFastWork = nil
             self.postPlacementSlowWork?.cancel()
@@ -125,7 +154,53 @@ final class StageObserver: @unchecked Sendable {
         axFocusedTextElement = nil
         emittedClosedWindowId = kCGNullWindowID
         lastTextFocusSignature = ""
+        knownSameAppWindowIds.removeAll()
+        recentlyCreatedWindowTimestamps.removeAll()
         stateLock.unlock()
+    }
+
+    private func seedKnownSameAppWindowIds(pid: pid_t, activeWindowId: CGWindowID?) {
+        var initialIds = Set<CGWindowID>()
+        if let activeWindowId, activeWindowId != kCGNullWindowID {
+            initialIds.insert(activeWindowId)
+        }
+        if AXIsProcessTrusted() {
+            let appAx = stageAXApplication(pid)
+            for win in axCopyChildren(appAx, kAXWindowsAttribute as String).prefix(20) {
+                AXUIElementSetMessagingTimeout(win, 0.03)
+                if let wid = stageAXWindowID(win), wid != kCGNullWindowID {
+                    initialIds.insert(wid)
+                }
+            }
+        }
+        stateLock.lock()
+        knownSameAppWindowIds = initialIds
+        recentlyCreatedWindowTimestamps.removeAll()
+        stateLock.unlock()
+    }
+
+    private func recordRecentlyCreatedWindow(_ windowId: CGWindowID) {
+        guard windowId != kCGNullWindowID else { return }
+        let now = monotonicMillis()
+        stateLock.lock()
+        recentlyCreatedWindowTimestamps = recentlyCreatedWindowTimestamps.filter { entry in
+            now >= entry.value && (now - entry.value) <= 10_000
+        }
+        recentlyCreatedWindowTimestamps[windowId] = now
+        stateLock.unlock()
+    }
+
+    private func isRecentlyCreatedOrUnseenWindow(_ windowId: CGWindowID) -> Bool {
+        guard windowId != kCGNullWindowID else { return false }
+        let now = monotonicMillis()
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let createdAt = recentlyCreatedWindowTimestamps[windowId],
+           now >= createdAt,
+           (now - createdAt) <= 8_000 {
+            return true
+        }
+        return !knownSameAppWindowIds.contains(windowId)
     }
 
     // MARK: - Main RunLoop Registrations
@@ -540,14 +615,22 @@ final class StageObserver: @unchecked Sendable {
         case kAXTitleChangedNotification:
             scheduleDocumentPathCheck()
 
+        case kAXMenuOpenedNotification, kAXMenuClosedNotification:
+            scheduleLayoutReflow(delayMs: 25)
+
+        case kAXWindowCreatedNotification:
+            if let createdWid = stageAXWindowID(element), createdWid != kCGNullWindowID {
+                recordRecentlyCreatedWindow(createdWid)
+            }
+            scheduleWindowCreatedConvergenceChecks()
+
         case kAXFocusedWindowChangedNotification,
-             kAXMainWindowChangedNotification,
-             kAXWindowCreatedNotification:
-            let delayMs = notification == (kAXWindowCreatedNotification as String) ? 45 : 15
-            observerQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+             kAXMainWindowChangedNotification:
+            observerQueue.asyncAfter(deadline: .now() + .milliseconds(15)) { [weak self] in
                 guard let self else { return }
                 self.reconcileActiveAppWindowsAndModals()
                 self.scheduleTextFocusCheck()
+                self.checkTransientPopupOverhangFast()
             }
 
         case kAXFocusedUIElementChangedNotification, kAXSelectedTextChangedNotification:
@@ -606,12 +689,90 @@ final class StageObserver: @unchecked Sendable {
         }
     }
 
+    private func scheduleWindowCreatedConvergenceChecks() {
+        observerQueue.async { [weak self] in
+            guard let self else { return }
+            self.windowCreatedFastWork?.cancel()
+            self.windowCreatedMidWork?.cancel()
+            self.windowCreatedSlowWork?.cancel()
+
+            let runBeat = { [weak self] in
+                guard let self else { return }
+                self.reconcileActiveAppWindowsAndModals()
+                self.scheduleTextFocusCheck()
+                self.checkTransientPopupOverhangFast()
+            }
+            let fast = DispatchWorkItem(block: runBeat)
+            let mid = DispatchWorkItem(block: runBeat)
+            let slow = DispatchWorkItem(block: runBeat)
+            self.windowCreatedFastWork = fast
+            self.windowCreatedMidWork = mid
+            self.windowCreatedSlowWork = slow
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(45), execute: fast)
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(180), execute: mid)
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(480), execute: slow)
+        }
+    }
+
+    private func schedulePointerHoverOverhangCheck() {
+        observerQueue.async { [weak self] in
+            guard let self else { return }
+            self.pointerHoverOverhangWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.checkTransientPopupOverhangFast()
+            }
+            self.pointerHoverOverhangWork = work
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(240), execute: work)
+        }
+    }
+
+    private func checkTransientPopupOverhangFast() {
+        guard !StageRuntime.shared.hasInFlightOpenApp(),
+              !stageIsSystemWindowOverlayActive(),
+              let cur = StageRuntime.shared.currentTarget(),
+              cur.mode == "stage",
+              let wid = cur.windowID,
+              let pid = cur.pid,
+              let vdisplay = StageRuntime.shared.currentDisplay(),
+              vdisplay.isReady,
+              let area = StageDisplayArea(vdisplay) else {
+            return
+        }
+        let baseFrame = stageValidFrame(cur.lastMeasuredFrame) ? cur.lastMeasuredFrame : cur.globalShownArea
+        let nextPopup = stageLiveTransientPopupUnionRect(
+            for: StageWindowIdentity(id: wid, pid: pid),
+            primaryFrame: baseFrame,
+            area: area
+        )
+        let prevPopup = cur.lastTransientPopupUnion
+        let overhangUnchanged: Bool = {
+            if let a = nextPopup, let b = prevPopup {
+                return stageSameFrame(a, b, tolerance: 2.0)
+            }
+            return nextPopup == nil && prevPopup == nil
+        }()
+        guard !overhangUnchanged else { return }
+        let streamRef = self.stream
+        let writerRef = self.writer
+        stageQueue.async {
+            StageWindowManager.shared.reconcileLayoutDrift(stream: streamRef, writer: writerRef)
+        }
+    }
+
     private func schedulePostInteractionChecks() {
         observerQueue.async { [weak self] in
             guard let self else { return }
+            self.postInteractionOverhang65Work?.cancel()
+            self.postInteractionOverhang220Work?.cancel()
             self.postInteractionFastWork?.cancel()
             self.postInteractionSlowWork?.cancel()
             self.postInteractionSettleWork?.cancel()
+            let overhang65 = DispatchWorkItem { [weak self] in
+                self?.checkTransientPopupOverhangFast()
+            }
+            let overhang220 = DispatchWorkItem { [weak self] in
+                self?.checkTransientPopupOverhangFast()
+            }
             let fast = DispatchWorkItem { [weak self] in
                 self?.reconcileActiveAppWindowsAndModals()
                 self?.scheduleDocumentPathCheck()
@@ -620,16 +781,21 @@ final class StageObserver: @unchecked Sendable {
             let slow = DispatchWorkItem { [weak self] in
                 self?.reconcileActiveAppWindowsAndModals()
                 self?.reconcilePortraitSplitColumns()
+                self?.checkTransientPopupOverhangFast()
                 self?.scheduleDocumentPathCheck()
                 self?.scheduleTextFocusCheck()
             }
             let settle = DispatchWorkItem { [weak self] in
                 self?.reconcilePortraitSplitColumns()
             }
+            self.postInteractionOverhang65Work = overhang65
+            self.postInteractionOverhang220Work = overhang220
             self.postInteractionFastWork = fast
             self.postInteractionSlowWork = slow
             self.postInteractionSettleWork = settle
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(65), execute: overhang65)
             self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(110), execute: fast)
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(220), execute: overhang220)
             self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(560), execute: slow)
             self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(880), execute: settle)
         }
@@ -726,6 +892,33 @@ final class StageObserver: @unchecked Sendable {
         // 2. Check if the staged app focused or spawned a modal dialog / file picker / new window.
         checkFocusChangeInsideVirtualDisplay(pid: pid, appName: appMeta.name, bundleId: appMeta.bundleId)
 
+        // 2b. If the staged app spawned a background standard window without stealing foreground focus,
+        // invalidate StageLauncher running-window cache so the mobile switcher reflects it immediately.
+        let appAx = stageAXApplication(pid)
+        var discoveredBackgroundStandard = false
+        for win in axCopyChildren(appAx, kAXWindowsAttribute as String).prefix(16) {
+            AXUIElementSetMessagingTimeout(win, 0.03)
+            guard let wId = stageAXWindowID(win), wId != kCGNullWindowID, wId != target.windowID else {
+                continue
+            }
+            stateLock.lock()
+            let alreadyKnown = knownSameAppWindowIds.contains(wId)
+            stateLock.unlock()
+            if !alreadyKnown && stageIsStandardWindow(win) {
+                let isFocusedOrMain = (axCopyBool(win, kAXMainAttribute as String) == true) ||
+                    (axCopyBool(win, kAXFocusedAttribute as String) == true)
+                if !isFocusedOrMain {
+                    stateLock.lock()
+                    knownSameAppWindowIds.insert(wId)
+                    stateLock.unlock()
+                    discoveredBackgroundStandard = true
+                }
+            }
+        }
+        if discoveredBackgroundStandard {
+            StageLauncher.shared.invalidateRunningCache()
+        }
+
         // 3. Check if an attached AXSheet appeared or disappeared on the active window without firing Resized.
         if let wid = target.windowID,
            let axWin = StageWindowIdentity(id: wid, pid: pid).resolve() {
@@ -759,15 +952,26 @@ final class StageObserver: @unchecked Sendable {
         var candidateWin = stageAXElement(appAx, kAXFocusedWindowAttribute as String)
             ?? stageAXElement(appAx, kAXMainWindowAttribute as String)
 
-        // Fallback for Electron/Qt modal dialogs (`open-panel` / `save-panel` / `layer=8`) that are onscreen
-        // and blocking `target.pid` before `kAXFocusedWindowAttribute` updates.
+        // Fallback for Electron/Qt modal dialogs (`open-panel` / `save-panel` / `layer=8`) or newly focused
+        // auxiliary inspector panels that are onscreen before `kAXFocusedWindowAttribute` updates.
         if pid == target.pid,
            (candidateWin == nil || stageAXWindowID(candidateWin!) == target.windowID) {
+            let recentRemote = StageRuntime.shared.hasRecentRemoteInteraction(withinMs: 6_000)
             if let modalChild = axCopyChildren(appAx, kAXWindowsAttribute as String).prefix(12).first(where: { w in
                 AXUIElementSetMessagingTimeout(w, 0.035)
                 guard let wid = stageAXWindowID(w), wid != target.windowID else { return false }
-                guard stageIsDialogPanel(w), stageIsStageablePrimaryWindow(w) else { return false }
-                return isWindowStillLiveOnscreen(windowId: wid, pid: pid)
+                guard isWindowStillLiveOnscreen(windowId: wid, pid: pid) else { return false }
+                if stageIsDialogPanel(w) && stageIsStageablePrimaryWindow(w) {
+                    return true
+                }
+                if recentRemote &&
+                    isRecentlyCreatedOrUnseenWindow(wid) &&
+                    stageIsAdoptableDerivedAuxiliaryWindow(w, pid: pid) &&
+                    ((axCopyBool(w, kAXMainAttribute as String) == true) ||
+                     (axCopyBool(w, kAXFocusedAttribute as String) == true)) {
+                    return true
+                }
+                return false
             }) {
                 candidateWin = modalChild
             }
@@ -778,7 +982,13 @@ final class StageObserver: @unchecked Sendable {
         }
         AXUIElementSetMessagingTimeout(focusedWin, 0.05)
         let isSystemPrompt = StageWindowManager.isSystemPromptAgent(bundleId: bundleId)
-        guard (isSystemPrompt || stageIsStandardWindow(focusedWin) || stageIsStageablePrimaryWindow(focusedWin)),
+        let isDerivedAuxiliary = (pid == target.pid) &&
+            StageRuntime.shared.hasRecentRemoteInteraction(withinMs: 6_000) &&
+            stageIsAdoptableDerivedAuxiliaryWindow(focusedWin, pid: pid)
+        guard (isSystemPrompt ||
+               stageIsStandardWindow(focusedWin) ||
+               stageIsStageablePrimaryWindow(focusedWin) ||
+               isDerivedAuxiliary),
               let wid = stageAXWindowID(focusedWin),
               let bounds = StageWindowIdentity(id: wid, pid: pid).frame() ?? axCopyBounds(focusedWin),
               stageValidFrame(bounds) else {
@@ -796,15 +1006,17 @@ final class StageObserver: @unchecked Sendable {
             target.displayBounds.contains(topLeft) ||
             isModalParentReturn
         let isSameStagedApp = (pid == target.pid)
-        let isBlockingModalOfStagedApp = isSameStagedApp &&
-            (stageIsDialogPanel(focusedWin) || !stageIsStandardWindow(focusedWin))
+        let isBlockingModalOfStagedApp = isSameStagedApp && stageIsDialogPanel(focusedWin)
         let liveCursor = CGEvent(source: nil)?.location
         let cursorOnVirtual = liveCursor.map { target.displayBounds.insetBy(dx: -4.0, dy: -4.0).contains($0) } ?? false
         let physIdleMs = StageRuntime.shared.physicalInputIdleMs()
         let systemPromptTriggered = isSystemPrompt && StageRuntime.shared.hasRecentRemoteInteraction(withinMs: 6_000)
+        let isNewlyCreatedSameAppWin = isSameStagedApp && isRecentlyCreatedOrUnseenWindow(wid)
         let sameAppRemoteTriggered = isSameStagedApp &&
             StageRuntime.shared.hasRecentRemoteInteraction(withinMs: 6_000) &&
-            (cursorOnVirtual || physIdleMs >= 600)
+            (cursorOnVirtual ||
+             physIdleMs >= 600 ||
+             (isNewlyCreatedSameAppWin && StageRuntime.shared.hasRecentRemoteInteraction(withinMs: 3_000)))
         // Cross-app adoption (e.g. clicking an external URL in the staged app that opens Safari/Chrome)
         // requires the system cursor to still reside on the Stage virtual display. Local physical-display
         // focus changes (e.g. user clicking Finder on their Mac monitor) keep `cursorOnVirtual == false`
@@ -835,7 +1047,7 @@ final class StageObserver: @unchecked Sendable {
 
     // MARK: - Debounced Layout Drift & Text Focus
 
-    private func scheduleLayoutReflow() {
+    private func scheduleLayoutReflow(delayMs: Int = 80) {
         observerQueue.async { [weak self] in
             guard let self else { return }
             self.layoutDebounceWork?.cancel()
@@ -846,7 +1058,7 @@ final class StageObserver: @unchecked Sendable {
                 }
             }
             self.layoutDebounceWork = work
-            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(80), execute: work)
+            self.observerQueue.asyncAfter(deadline: .now() + .milliseconds(max(10, delayMs)), execute: work)
         }
     }
 

@@ -440,7 +440,27 @@ struct StageDisplayInternalState {
     };
     mutable std::mutex trayMu;
     std::map<HWND, HiddenSecondaryTrayRecord> hiddenSecondaryTrays;
+    mutable std::mutex workMu;
+    StageRect desiredWorkArea{};
 };
+
+RECT computeClampedVirtualWorkRect(HMONITOR virtualMon, const RECT& rcMon, const StageRect& desired) {
+    if (!desired.valid()) {
+        return rcMon;
+    }
+    const LONG left = std::clamp<LONG>(desired.x, rcMon.left, rcMon.right);
+    const LONG top = std::clamp<LONG>(desired.y, rcMon.top, rcMon.bottom);
+    const LONG right = std::clamp<LONG>(desired.x + desired.width, left, rcMon.right);
+    const LONG bottom = std::clamp<LONG>(desired.y + desired.height, top, rcMon.bottom);
+    if (right - left < 64 || bottom - top < 64) {
+        return rcMon;
+    }
+    RECT clamped{left, top, right, bottom};
+    if (virtualMon && MonitorFromRect(&clamped, MONITOR_DEFAULTTONULL) != virtualMon) {
+        return rcMon;
+    }
+    return clamped;
+}
 
 StageDisplayInternalState& dispState() {
     static auto* s = new StageDisplayInternalState();
@@ -616,6 +636,10 @@ bool StageDisplayManagerWin::ensureDisplay(
     st.hasPluggedMonitor = true;
     st.activeSlot = nextSlot;
     st.activeGuid = nextGuid;
+    {
+        std::lock_guard<std::mutex> wLock(st.workMu);
+        st.desiredWorkArea = StageRect{};
+    }
 
     LUID srcLuid{};
     uint32_t srcId = 0;
@@ -709,6 +733,43 @@ bool StageDisplayManagerWin::isOurVirtualMonitor(HMONITOR hMon) const {
     return isOurVirtualDisplay(mi.szDevice);
 }
 
+bool StageDisplayManagerWin::syncVirtualDisplayWorkArea(HMONITOR virtualMon, const StageRect& activeWork) {
+    if (!virtualMon) return false;
+    auto& st = dispState();
+    {
+        std::lock_guard<std::mutex> wLock(st.workMu);
+        st.desiredWorkArea = activeWork;
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(virtualMon, &mi)) return false;
+
+    RECT targetRc = computeClampedVirtualWorkRect(virtualMon, mi.rcMonitor, activeWork);
+    const bool needsUpdate =
+        std::abs(mi.rcWork.left - targetRc.left) > 2 ||
+        std::abs(mi.rcWork.top - targetRc.top) > 2 ||
+        std::abs(mi.rcWork.right - targetRc.right) > 2 ||
+        std::abs(mi.rcWork.bottom - targetRc.bottom) > 2;
+    if (!needsUpdate) {
+        return false;
+    }
+    // `fWinIni = 0`: updates kernel `rcWork` on `virtualMon` in < 0.5ms without broadcasting
+    // `WM_SETTINGCHANGE` (`SPIF_SENDCHANGE`) to physical-monitor applications (ADR-0148 §3.1).
+    if (!SystemParametersInfoW(SPI_SETWORKAREA, 0, &targetRc, 0)) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        if (st.hasPluggedMonitor && st.snapshot.hMonitor == virtualMon) {
+            st.snapshot.workLeft = targetRc.left;
+            st.snapshot.workTop = targetRc.top;
+            st.snapshot.workWidth = std::max<int>(1, targetRc.right - targetRc.left);
+            st.snapshot.workHeight = std::max<int>(1, targetRc.bottom - targetRc.top);
+        }
+    }
+    return true;
+}
+
 bool StageDisplayManagerWin::hideVirtualDisplaySecondaryTaskbars(HMONITOR virtualMon) {
     if (!virtualMon) return false;
     MONITORINFO mi{};
@@ -775,14 +836,20 @@ bool StageDisplayManagerWin::hideVirtualDisplaySecondaryTaskbars(HMONITOR virtua
             }
         }
     }
-    if (GetMonitorInfoW(virtualMon, &mi) &&
-        (mi.rcWork.left != mi.rcMonitor.left ||
-         mi.rcWork.top != mi.rcMonitor.top ||
-         mi.rcWork.right != mi.rcMonitor.right ||
-         mi.rcWork.bottom != mi.rcMonitor.bottom)) {
-        RECT fullMon = mi.rcMonitor;
-        SystemParametersInfoW(SPI_SETWORKAREA, 0, &fullMon, 0);
-        changed = true;
+    StageRect desiredWork{};
+    {
+        std::lock_guard<std::mutex> wLock(st.workMu);
+        desiredWork = st.desiredWorkArea;
+    }
+    if (GetMonitorInfoW(virtualMon, &mi)) {
+        RECT targetWork = computeClampedVirtualWorkRect(virtualMon, mi.rcMonitor, desiredWork);
+        if (std::abs(mi.rcWork.left - targetWork.left) > 2 ||
+            std::abs(mi.rcWork.top - targetWork.top) > 2 ||
+            std::abs(mi.rcWork.right - targetWork.right) > 2 ||
+            std::abs(mi.rcWork.bottom - targetWork.bottom) > 2) {
+            SystemParametersInfoW(SPI_SETWORKAREA, 0, &targetWork, 0);
+            changed = true;
+        }
     }
     return changed;
 }
@@ -818,6 +885,10 @@ void StageDisplayManagerWin::teardown() {
         }
         st.hasPluggedMonitor = false;
         st.snapshot = StageDisplaySnapshot{};
+        {
+            std::lock_guard<std::mutex> wLock(st.workMu);
+            st.desiredWorkArea = StageRect{};
+        }
         stopPingWatchdogAndCloseDriver(st);
         ++st.disableGeneration;
     }
