@@ -7005,14 +7005,13 @@ internal class RemoteDesktopController(
                     requestKeyframe = true,
                 ),
             )
-            requestStageLauncher(includeThumbnails = true)
         }
     }
 
     private fun flushPendingStageViewportIfNeeded() {
         val cur = mutableUi.value
         val sid = cur.sessionId ?: return
-        if (!cur.isStageModeActive || startDispatchedSessionId != sid || !isReady()) return
+        if (!cur.isStageModeActive || startDispatchedSessionId != sid || !isReady() || pendingForegroundResumeSid == sid) return
         val pending = stageViewportPoints ?: return
         if (pending.isEquivalentTo(lastSentStageViewport)) return
         stageViewportDebounceJob?.cancel()
@@ -7045,7 +7044,7 @@ internal class RemoteDesktopController(
         stageViewportPoints = next
         val cur = mutableUi.value
         val sid = cur.sessionId ?: return
-        if (!cur.isStageModeActive || startDispatchedSessionId != sid || !isReady()) return
+        if (!cur.isStageModeActive || startDispatchedSessionId != sid || !isReady() || pendingForegroundResumeSid == sid) return
         val prevSent = lastSentStageViewport
         if (next.isEquivalentTo(prevSent)) return
         stageViewportDebounceJob?.cancel()
@@ -7145,17 +7144,31 @@ internal class RemoteDesktopController(
     }
 
     @Volatile private var lastStageLauncherFullReqMs: Long = 0L
+    @Volatile private var stageLauncherOpen: Boolean = false
 
-    fun requestStageLauncher(query: String? = null, includeThumbnails: Boolean = true) {
+    fun setStageLauncherOpen(open: Boolean) {
+        if (stageLauncherOpen == open) return
+        stageLauncherOpen = open
+        if (open) {
+            requestStageLauncher(includeThumbnails = true, force = true)
+        }
+    }
+
+    fun requestStageLauncher(
+        query: String? = null,
+        includeThumbnails: Boolean = true,
+        force: Boolean = false,
+    ) {
         val cur = mutableUi.value
         val sid = cur.sessionId ?: return
         if (!cur.stageNegotiated || !isReady()) return
+        if (cur.hostState?.activeSessionId != sid) return
         val now = clockMs()
         if (query.isNullOrBlank() && includeThumbnails) {
-            if (cur.stageLauncher.loading && (now - lastStageLauncherFullReqMs) < 900L) {
+            if (!force && cur.stageLauncher.loading && (now - lastStageLauncherFullReqMs) < 900L) {
                 return
             }
-            if ((now - lastStageLauncherFullReqMs) < 360L && cur.stageLauncher.updatedAtMs > 0L) {
+            if (!force && (now - lastStageLauncherFullReqMs) < 360L && cur.stageLauncher.updatedAtMs > 0L) {
                 return
             }
             lastStageLauncherFullReqMs = now
@@ -7660,6 +7673,7 @@ internal class RemoteDesktopController(
     @Volatile private var backgroundSuspended = false
     @Volatile private var pendingForegroundResumeSid: String? = null
     @Volatile private var pendingForegroundUdpCandidates: List<RemoteDesktopUdpCandidate>? = null
+    @Volatile private var pendingResumeConfigureReqId: String? = null
 
     fun isBackgroundSuspended(): Boolean = backgroundSuspended
 
@@ -7683,15 +7697,24 @@ internal class RemoteDesktopController(
     }
 
     private fun dispatchForegroundResumeKeyframeIfVerified(expectedSid: String) {
-        if (!isReady() || !isTransportVerified()) return
+        if (backgroundSuspended || !isReady() || !isTransportVerified()) return
         synchronized(backgroundLifecycleLock) {
             if (pendingForegroundResumeSid != expectedSid) return
             pendingForegroundResumeSid = null
         }
         val refreshedCands = pendingForegroundUdpCandidates
         pendingForegroundUdpCandidates = null
-        if (mutableUi.value.sessionId != expectedSid || startDispatchedSessionId != expectedSid) return
-        val reqId = connectionRequestId()
+        val cur = mutableUi.value
+        if (cur.sessionId != expectedSid || startDispatchedSessionId != expectedSid) return
+        val pendingVp = stageViewportPoints?.takeIf { vp ->
+            cur.isStageModeActive && !vp.isEquivalentTo(lastSentStageViewport)
+        }
+        if (pendingVp != null) {
+            stageViewportDebounceJob?.cancel()
+            stageViewportDebounceJob = null
+        }
+        val reqId = "cfg:$expectedSid:${UUID.randomUUID().toString().take(8)}"
+        pendingResumeConfigureReqId = reqId
         trackedRequestIds.add(reqId)
         val sent = sendControl(
             buildHostDesktopConfigurePayload(
@@ -7699,9 +7722,15 @@ internal class RemoteDesktopController(
                 requestId = reqId,
                 requestKeyframe = true,
                 udpCandidates = refreshedCands?.takeIf { it.isNotEmpty() },
+                stageMode = if (pendingVp != null) RemoteDesktopStageMode.Stage else null,
+                viewportPoints = pendingVp,
             ),
         )
+        if (sent && pendingVp != null) {
+            lastSentStageViewport = pendingVp
+        }
         if (!sent) {
+            pendingResumeConfigureReqId = null
             trackedRequestIds.remove(reqId)
             synchronized(backgroundLifecycleLock) {
                 if (mutableUi.value.sessionId == expectedSid && pendingForegroundResumeSid == null) {
@@ -7718,7 +7747,6 @@ internal class RemoteDesktopController(
             scope.launch(ioDispatcher) {
                 dispatchForegroundResumeKeyframeIfVerified(pendingSid)
             }
-            flushPendingStageViewportIfNeeded()
             return
         }
         if (screenOpen && !backgroundSuspended && mutableUi.value.sessionId == null && isReady()) {
@@ -7841,7 +7869,9 @@ internal class RemoteDesktopController(
             backgroundGraceLimitMs = 0L
             pendingForegroundResumeSid = null
             pendingForegroundUdpCandidates = null
+            pendingResumeConfigureReqId = null
         }
+        stageLauncherOpen = false
         decoder.setBackgroundSuspended(false)
         screenOpen = false
         needsFreshSurfaceOnNextStart = true
@@ -7854,11 +7884,51 @@ internal class RemoteDesktopController(
         onScreenStopped()
     }
 
+    /**
+     * ADR-0151 §2.3: Preserves the active Remote Desktop / Stage `sessionId` across transient E2E
+     * re-handshakes (`hs_reset`) within the Host's 60-second lease, resuming with a single
+     * `host.desktop.configure(requestKeyframe = true)` request once transport is ready in foreground.
+     */
+    fun onTransportRehandshaking() {
+        notificationsFeatureNegotiated = false
+        val sid = mutableUi.value.sessionId ?: return
+        if (startDispatchedSessionId != sid) {
+            if (!backgroundSuspended) {
+                onConnectionReset()
+            } else {
+                stopSession(
+                    sendStop = false,
+                    preservePreferences = true,
+                    clearDecoderSurface = true,
+                    preserveBackgroundSuspension = true,
+                )
+            }
+            return
+        }
+        synchronized(backgroundLifecycleLock) {
+            pendingForegroundResumeSid = sid
+        }
+        resetPendingMoveInternal(resetActivity = false)
+        mutableUi.update { current ->
+            if (current.sessionId != sid) {
+                current
+            } else {
+                current.copy(
+                    dragLocked = false,
+                    stickyModifiers = emptySet(),
+                    lockedModifiers = emptySet(),
+                )
+            }
+        }
+    }
+
     fun onConnectionReady() {
+        if (backgroundSuspended) {
+            return
+        }
         val pendingSid = pendingForegroundResumeSid
         if (pendingSid != null && mutableUi.value.sessionId == pendingSid) {
             dispatchForegroundResumeKeyframeIfVerified(pendingSid)
-            flushPendingStageViewportIfNeeded()
             return
         }
         if (screenOpen && mutableUi.value.sessionId == null) {
@@ -7869,8 +7939,11 @@ internal class RemoteDesktopController(
     }
 
     fun onConnectionReset() {
-        pendingForegroundResumeSid = null
-        pendingForegroundUdpCandidates = null
+        synchronized(backgroundLifecycleLock) {
+            pendingForegroundResumeSid = null
+            pendingForegroundUdpCandidates = null
+            pendingResumeConfigureReqId = null
+        }
         notificationsFeatureNegotiated = false
         needsFreshSurfaceOnNextStart = true
         stopSession(sendStop = false, preservePreferences = true, clearDecoderSurface = true)
@@ -7901,6 +7974,7 @@ internal class RemoteDesktopController(
         val audio = current.audioEnabled
 
         startDispatchedSessionId = null
+        pendingResumeConfigureReqId = null
         startRequestId = startReqId
         if (current.isStageSupported) {
             pendingStageModeReqId = startReqId
@@ -8205,14 +8279,20 @@ internal class RemoteDesktopController(
         sendStop: Boolean = true,
         preservePreferences: Boolean = false,
         clearDecoderSurface: Boolean = false,
+        preserveBackgroundSuspension: Boolean = false,
     ) {
         val wasSuspended = synchronized(backgroundLifecycleLock) {
-            backgroundStopGeneration += 1L
-            backgroundStopJob?.cancel()
-            backgroundStopJob = null
-            val prev = backgroundSuspended
-            backgroundSuspended = false
-            prev
+            pendingResumeConfigureReqId = null
+            if (preserveBackgroundSuspension) {
+                false
+            } else {
+                backgroundStopGeneration += 1L
+                backgroundStopJob?.cancel()
+                backgroundStopJob = null
+                val prev = backgroundSuspended
+                backgroundSuspended = false
+                prev
+            }
         }
         if (wasSuspended) {
             decoder.setBackgroundSuspended(false)
@@ -9730,6 +9810,41 @@ internal class RemoteDesktopController(
                 }
                 val offer = parsed.udpOffer
                 val currentSid = mutableUi.value.sessionId
+                val reqId = parsed.requestId
+                if (currentSid != null && parsed.activeSessionId == currentSid) {
+                    pendingResumeConfigureReqId = null
+                }
+                val isResumeVerifyMiss =
+                    reqId != null &&
+                        reqId == pendingResumeConfigureReqId &&
+                        parsed.activeSessionId != currentSid
+                if (parsed.error == "unknown_desktop_session" && !isResumeVerifyMiss) {
+                    return true
+                }
+                if (
+                    isResumeVerifyMiss &&
+                    currentSid != null &&
+                    parsed.activeSessionId != currentSid &&
+                    isReady()
+                ) {
+                    val isBg = synchronized(backgroundLifecycleLock) {
+                        pendingForegroundResumeSid = null
+                        pendingForegroundUdpCandidates = null
+                        pendingResumeConfigureReqId = null
+                        backgroundSuspended
+                    }
+                    if (isBg) {
+                        stopSession(
+                            sendStop = false,
+                            preservePreferences = true,
+                            clearDecoderSurface = true,
+                            preserveBackgroundSuspension = true,
+                        )
+                    } else {
+                        startOrResumeSession()
+                    }
+                    return true
+                }
                 val matchesActiveSession = currentSid != null && (parsed.activeSessionId == null || parsed.activeSessionId == currentSid)
                 val isAuthoritativeSessionState = currentSid != null && parsed.activeSessionId == currentSid
                 val nowWallMs = clockMs()
@@ -9755,9 +9870,12 @@ internal class RemoteDesktopController(
                 var matchedSwitchInState = false
                 mutableUi.update { current ->
                     val nextControl = !userRequestedViewOnly && parsed.policy.allowInput
+                    val verifiedActiveDisplayId = parsed.activeDisplayId?.takeIf { actId ->
+                        parsed.displays.any { it.id == actId }
+                    }
                     val nextDisplay = current.selectedDisplayId
                         ?.takeIf { sel -> parsed.displays.any { it.id == sel } }
-                        ?: parsed.activeDisplayId
+                        ?: verifiedActiveDisplayId
                         ?: parsed.displays.firstOrNull { it.isPrimary }?.id
                         ?: parsed.displays.firstOrNull()?.id
                     val nextUdpMediaActive = if (
@@ -9890,6 +10008,14 @@ internal class RemoteDesktopController(
                         }
                     } else {
                         tryScheduleStageRevealOnMatchingFrame()
+                    }
+                    if (
+                        isAuthoritativeSessionState &&
+                        stageLauncherOpen &&
+                        curUi.stageLauncher.apps.isEmpty() &&
+                        !curUi.stageLauncher.loading
+                    ) {
+                        requestStageLauncher(includeThumbnails = true, force = true)
                     }
                 } else if (parsed.stage?.mode == RemoteDesktopStageMode.Desktop && pendingStageModeReqId == null) {
                     clearStageLayoutSettling()
@@ -10184,16 +10310,18 @@ internal class RemoteDesktopController(
                             current.copy(stageNotice = failureNotice)
                         }
                     }
-                    if (res.action == StageWindowActionKind.Focus ||
+                    if ((res.action == StageWindowActionKind.Focus ||
                         res.action == StageWindowActionKind.Close ||
-                        res.action == StageWindowActionKind.QuitApp
+                        res.action == StageWindowActionKind.QuitApp) && stageLauncherOpen
                     ) {
-                        requestStageLauncher(includeThumbnails = true)
+                        requestStageLauncher(includeThumbnails = true, force = true)
                     }
                 } else {
                     when (res.action) {
                         StageWindowActionKind.Close -> {
-                            requestStageLauncher(includeThumbnails = true)
+                            if (stageLauncherOpen) {
+                                requestStageLauncher(includeThumbnails = true, force = true)
+                            }
                         }
                         StageWindowActionKind.QuitApp -> {
                             val notice = if (!quitAppName.isNullOrBlank()) {
@@ -10202,11 +10330,15 @@ internal class RemoteDesktopController(
                                 L10n.tr("已结束应用与后台进程")
                             }
                             mutableUi.update { it.copy(stageNotice = notice) }
-                            requestStageLauncher(includeThumbnails = true)
+                            if (stageLauncherOpen) {
+                                requestStageLauncher(includeThumbnails = true, force = true)
+                            }
                         }
                         StageWindowActionKind.SnapSecondary -> {
                             mutableUi.update { it.copy(stageNotice = L10n.tr("已贴靠下半屏")) }
-                            requestStageLauncher(includeThumbnails = false)
+                            if (stageLauncherOpen) {
+                                requestStageLauncher(includeThumbnails = true, force = true)
+                            }
                         }
                         StageWindowActionKind.UnsnapSecondary -> {
                             mutableUi.update { current ->
@@ -10228,7 +10360,9 @@ internal class RemoteDesktopController(
                                     stageNotice = L10n.tr("已退出上下分屏"),
                                 )
                             }
-                            requestStageLauncher(includeThumbnails = false)
+                            if (stageLauncherOpen) {
+                                requestStageLauncher(includeThumbnails = true, force = true)
+                            }
                         }
                         StageWindowActionKind.Focus,
                         StageWindowActionKind.OpenApp,
@@ -10377,8 +10511,8 @@ internal class RemoteDesktopController(
                         if (clearSwitching) {
                             clearStageSwitchingJobsAndState()
                         }
-                        if (shouldOpenLauncher || mutableUi.value.stageLauncher.windows.isNotEmpty()) {
-                            requestStageLauncher(includeThumbnails = true)
+                        if (stageLauncherOpen) {
+                            requestStageLauncher(includeThumbnails = true, force = true)
                         }
                     }
                     StageEventKind.FocusChanged -> {

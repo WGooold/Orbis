@@ -138,6 +138,8 @@ struct StageInputInternal {
     std::mutex touchMu;
     ORBIS_HSYNTHETICPOINTERDEVICE touchDev = nullptr;
     ORBIS_HSYNTHETICPOINTERDEVICE penDev = nullptr;
+    bool penInContact = false;
+    POINT penLastPtPhys{0, 0};
     std::array<ActiveTouchSlot, kMaxTouchSlots> slots{};
 
     std::mutex cursorPinMu;
@@ -381,9 +383,30 @@ bool StageInputManagerWin::injectMultiTouch(
             outError = "create_synthetic_pen_failed";
             return false;
         }
+        if (!st.penInContact && (action == "move" || action == "up" || action == "cancel")) {
+            return true;
+        }
         const auto& c = contacts[0];
         const POINT pt = mapNormToPhysRect(c.normX, c.normY, physShownArea);
         if (action == "down") {
+            if (st.penInContact) {
+                OrbisPointerTypeInfo preCancel{};
+                preCancel.type = kOrbisPtPen;
+                preCancel.penInfo.pointerInfo.pointerType = kOrbisPtPen;
+                preCancel.penInfo.pointerInfo.pointerId = 0;
+                preCancel.penInfo.pointerInfo.pointerFlags = kPtrFlagCanceled | kPtrFlagUp;
+                preCancel.penInfo.pointerInfo.ptPixelLocation = st.penLastPtPhys;
+                preCancel.penInfo.pointerInfo.ptPixelLocationRaw = st.penLastPtPhys;
+                st.penInContact = false;
+                if (!api.inject(st.penDev, &preCancel, 1)) {
+                    api.destroy(st.penDev);
+                    st.penDev = api.create(kOrbisPtPen, 1, kOrbisPointerFeedbackNone);
+                    if (!st.penDev) {
+                        outError = "recreate_synthetic_pen_failed";
+                        return false;
+                    }
+                }
+            }
             StageCoordinatorWin::instance().ensureStageTargetActiveFast(pt);
         }
 
@@ -414,9 +437,14 @@ bool StageInputManagerWin::injectMultiTouch(
         info.penInfo.tiltY = std::clamp(c.tiltY, -90, 90);
 
         if (!api.inject(st.penDev, &info, 1)) {
+            if (action == "up" || action == "cancel") {
+                st.penInContact = false;
+            }
             outError = "inject_pen_failed_" + std::to_string(GetLastError());
             return false;
         }
+        st.penLastPtPhys = pt;
+        st.penInContact = (action == "down" || action == "move");
         return true;
     }
 
@@ -694,27 +722,45 @@ void StageInputManagerWin::releaseAllTouchContacts() {
     if (!api.available()) return;
     auto& st = inputState();
     std::lock_guard<std::mutex> lock(st.touchMu);
-    if (!st.touchDev) return;
 
-    std::vector<OrbisPointerTypeInfo> frame;
-    for (size_t i = 0; i < kMaxTouchSlots; ++i) {
-        if (!st.slots[i].active) continue;
-        OrbisPointerTypeInfo pti{};
-        pti.type = kOrbisPtTouch;
-        pti.touchInfo.pointerInfo.pointerType = kOrbisPtTouch;
-        pti.touchInfo.pointerInfo.pointerId = st.slots[i].pointerId;
-        pti.touchInfo.pointerInfo.pointerFlags = kPtrFlagCanceled | kPtrFlagUp;
-        pti.touchInfo.pointerInfo.ptPixelLocation = st.slots[i].ptPhys;
-        pti.touchInfo.pointerInfo.ptPixelLocationRaw = st.slots[i].ptPhys;
-        pti.touchInfo.pointerInfo.dwTime = 0;
-        pti.touchInfo.pointerInfo.PerformanceCount = 0;
-        frame.push_back(pti);
-        st.slots[i] = ActiveTouchSlot{};
+    if (st.touchDev) {
+        std::vector<OrbisPointerTypeInfo> frame;
+        for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+            if (!st.slots[i].active) continue;
+            OrbisPointerTypeInfo pti{};
+            pti.type = kOrbisPtTouch;
+            pti.touchInfo.pointerInfo.pointerType = kOrbisPtTouch;
+            pti.touchInfo.pointerInfo.pointerId = st.slots[i].pointerId;
+            pti.touchInfo.pointerInfo.pointerFlags = kPtrFlagCanceled | kPtrFlagUp;
+            pti.touchInfo.pointerInfo.ptPixelLocation = st.slots[i].ptPhys;
+            pti.touchInfo.pointerInfo.ptPixelLocationRaw = st.slots[i].ptPhys;
+            pti.touchInfo.pointerInfo.dwTime = 0;
+            pti.touchInfo.pointerInfo.PerformanceCount = 0;
+            frame.push_back(pti);
+            st.slots[i] = ActiveTouchSlot{};
+        }
+        if (!frame.empty()) {
+            if (!api.inject(st.touchDev, frame.data(), static_cast<UINT32>(frame.size()))) {
+                api.destroy(st.touchDev);
+                st.touchDev = nullptr;
+            }
+        }
     }
-    if (!frame.empty()) {
-        if (!api.inject(st.touchDev, frame.data(), static_cast<UINT32>(frame.size()))) {
-            api.destroy(st.touchDev);
-            st.touchDev = nullptr;
+
+    if (st.penDev && st.penInContact) {
+        OrbisPointerTypeInfo penCancel{};
+        penCancel.type = kOrbisPtPen;
+        penCancel.penInfo.pointerInfo.pointerType = kOrbisPtPen;
+        penCancel.penInfo.pointerInfo.pointerId = 0;
+        penCancel.penInfo.pointerInfo.pointerFlags = kPtrFlagCanceled | kPtrFlagUp;
+        penCancel.penInfo.pointerInfo.ptPixelLocation = st.penLastPtPhys;
+        penCancel.penInfo.pointerInfo.ptPixelLocationRaw = st.penLastPtPhys;
+        penCancel.penInfo.pointerInfo.dwTime = 0;
+        penCancel.penInfo.pointerInfo.PerformanceCount = 0;
+        st.penInContact = false;
+        if (!api.inject(st.penDev, &penCancel, 1)) {
+            api.destroy(st.penDev);
+            st.penDev = nullptr;
         }
     }
 }

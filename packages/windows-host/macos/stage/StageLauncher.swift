@@ -400,7 +400,7 @@ final class StageLauncher: @unchecked Sendable {
 
         let regularPids = Set(runningAppsSnapshot.filter(\.isRegular).map(\.pid))
         let byPid = Dictionary(runningAppsSnapshot.map { ($0.pid, $0) }, uniquingKeysWith: { _, last in last })
-        let displays = enumerateDisplays()
+        let displays = enumerateDisplays(includeStageVirtual: true)
         let activeStageWinId = StageRuntime.shared.currentTarget()?.windowID.map(String.init)
 
         // Bounded per-PID AX window sets to filter floating panels, closed `orderOut:` AppKit ghost buffers,

@@ -570,8 +570,19 @@ final class DisplayCache: @unchecked Sendable {
     }
 }
 
-func enumerateDisplays(allowCached: Bool = false) -> [DisplayInfo] {
-    if allowCached, let hit = DisplayCache.shared.getIfFresh() {
+func isStageVirtualCGDisplay(_ did: CGDirectDisplayID) -> Bool {
+    if CGDisplayVendorNumber(did) == StageDisplay.vendor {
+        return true
+    }
+    let runtime = StageRuntime.shared
+    runtime.lock.lock()
+    let activeStageDisplayId = runtime.display?.id
+    runtime.lock.unlock()
+    return activeStageDisplayId == did
+}
+
+func enumerateDisplays(allowCached: Bool = false, includeStageVirtual: Bool = false) -> [DisplayInfo] {
+    if allowCached, !includeStageVirtual, let hit = DisplayCache.shared.getIfFresh() {
         return hit
     }
     var count: UInt32 = 0
@@ -605,6 +616,9 @@ func enumerateDisplays(allowCached: Bool = false) -> [DisplayInfo] {
 
     for i in 0..<min(Int(count), capacity) {
         let did = ids[i]
+        if !includeStageVirtual && isStageVirtualCGDisplay(did) {
+            continue
+        }
         let bounds = CGDisplayBounds(did)
         let logicalW = max(1, min(32_768, Int(bounds.width.rounded())))
         let logicalH = max(1, min(32_768, Int(bounds.height.rounded())))
@@ -682,7 +696,9 @@ func enumerateDisplays(allowCached: Bool = false) -> [DisplayInfo] {
         if a.originX != b.originX { return a.originX < b.originX }
         return a.originY < b.originY
     }
-    DisplayCache.shared.store(result)
+    if !includeStageVirtual {
+        DisplayCache.shared.store(result)
+    }
     return result
 }
 
@@ -1879,11 +1895,15 @@ final class StreamController: @unchecked Sendable {
         guard CGPreflightScreenCaptureAccess() else {
             return .failure(HelperError(code: "screen_recording_denied"))
         }
-        let displays = enumerateDisplays()
+        let isStageMode: Bool = queue.sync {
+            self.stageCapture?.mode == "stage"
+        }
+        let displays = enumerateDisplays(includeStageVirtual: isStageMode)
         guard !displays.isEmpty else {
             return .failure(HelperError(code: "no_displays"))
         }
-        guard let targetDisplay = resolveDisplay(displayId: params["displayId"] as? String, displays: displays) else {
+        guard let targetDisplay = resolveDisplay(displayId: params["displayId"] as? String, displays: displays)
+            ?? (isStageMode ? nil : (displays.first(where: { $0.isPrimary }) ?? displays.first)) else {
             return .failure(HelperError(code: "display_not_found"))
         }
 
@@ -1979,8 +1999,10 @@ final class StreamController: @unchecked Sendable {
             var needsResizeStream = false
 
             if let newDisplayId = params["displayId"] as? String {
-                let displays = enumerateDisplays()
-                guard let resolved = resolveDisplay(displayId: newDisplayId, displays: displays) else {
+                let isStageMode = (self.stageCapture?.mode == "stage")
+                let displays = enumerateDisplays(includeStageVirtual: isStageMode)
+                guard let resolved = resolveDisplay(displayId: newDisplayId, displays: displays)
+                    ?? (isStageMode ? nil : (displays.first(where: { $0.isPrimary }) ?? displays.first)) else {
                     return .failure(HelperError(code: "display_not_found"))
                 }
                 if resolved.cgId != currentDisplay.cgId {
@@ -2226,13 +2248,14 @@ final class StreamController: @unchecked Sendable {
             self.stageCapture = next
             guard self.active else { return true }
 
-            let displays = enumerateDisplays()
+            let wantStage = (next?.mode == "stage")
+            let displays = enumerateDisplays(includeStageVirtual: wantStage)
             let targetDisplay: DisplayInfo
             if let next, next.mode == "stage", let vdid = next.displayID,
                let vDisp = displays.first(where: { $0.cgId == vdid }) {
                 targetDisplay = vDisp
             } else if let cur = self.display,
-                      displays.contains(where: { $0.cgId == cur.cgId && CGDisplayVendorNumber($0.cgId) != StageDisplay.vendor }) {
+                      displays.contains(where: { $0.cgId == cur.cgId && !isStageVirtualCGDisplay($0.cgId) }) {
                 targetDisplay = cur
             } else if let primary = displays.first(where: { $0.isPrimary }) ?? displays.first {
                 targetDisplay = primary
@@ -3113,7 +3136,8 @@ private final class InputInjector: @unchecked Sendable {
             if let existing = lazyDisplays {
                 return existing
             }
-            let fetched = enumerateDisplays(allowCached: true)
+            let includeStage = (StageRuntime.shared.currentTarget()?.mode == "stage")
+            let fetched = enumerateDisplays(allowCached: !includeStage, includeStageVirtual: includeStage)
             lazyDisplays = fetched
             return fetched
         }

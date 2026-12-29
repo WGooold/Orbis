@@ -73,6 +73,7 @@ class MockStageHelper implements DesktopHelperDriver {
 
   launcherWindows: StageLauncherWindow[] = [];
   launcherApps: StageLauncherApp[] = [];
+  displays: RemoteDesktopDisplay[] = [SAMPLE_DISPLAY];
 
   onStageConfigure?: (params: DesktopHelperStageConfigureParams) => Promise<DesktopHelperStageConfigureResult>;
   onStageWindowAction?: (params: DesktopHelperStageWindowActionParams) => Promise<DesktopHelperStageWindowActionResult>;
@@ -88,7 +89,7 @@ class MockStageHelper implements DesktopHelperDriver {
 
   async probe(): Promise<DesktopHelperProbeResult> {
     return {
-      displays: [SAMPLE_DISPLAY],
+      displays: this.displays,
       permissions: { screenRecording: "granted", accessibility: "granted" },
       supportedCodecs: ["h264", "jpeg"],
       capabilities: ["stage_core"],
@@ -627,7 +628,7 @@ describe("StageController", () => {
       ok: true,
       mode: "stage",
       backend: "cg_virtual_display",
-      displayId: "virtual-stage-1",
+      displayId: params.viewportPoints?.width === 412 ? "virtual-stage-2" : "virtual-stage-1",
       activeWindowId: params.targetWindowId ?? "win-gemini-1",
       activePid: params.targetPid ?? 5500,
       activeAppName: "Gemini",
@@ -698,6 +699,7 @@ describe("StageController", () => {
       pid: 5500,
     });
     expect(controller.getShownArea()).toEqual({ x: 1920, y: 30, width: 412, height: 892 });
+    expect(controller.getVirtualDisplayId()).toBe("virtual-stage-2");
     expect(helper.stageConfigureCalls.at(-1)).toMatchObject({
       stageMode: "stage",
       targetWindowId: "win-gemini-1",
@@ -1143,9 +1145,11 @@ describe("RemoteDesktopManager Stage bridge", () => {
     const stageStartState = messages.find(
       (m) => m.deviceId === "dev-stage" && m.msg.type === "host.desktop.state" && m.msg.requestId === "stage-start",
     );
+    // ADR-0151 Invariant 2: `host.desktop.state.activeDisplayId` strictly exposes physical displays,
+    // never leaking the internal Stage virtual display ID (`virtual-stage-1`) to mobile clients.
     expect(stageStartState?.msg).toMatchObject({
       type: "host.desktop.state",
-      activeDisplayId: "virtual-stage-1",
+      activeDisplayId: SAMPLE_DISPLAY.id,
       stage: {
         mode: "stage",
         backend: "cg_virtual_display",
@@ -1725,7 +1729,7 @@ describe("RemoteDesktopManager Stage bridge", () => {
     }
   });
 
-  it("stops stream before Stage virtual-display teardown and refreshes cached displays on new Stage virtual monitor", async () => {
+  it("stops stream before Stage virtual-display teardown and isolates Stage virtual monitor out of public displays[]", async () => {
     const tmpDir = await mkdtemp(join(tmpdir(), "orbis-stage-stop-order-"));
     const callOrder: string[] = [];
     let stageVirtualPlugged = false;
@@ -1801,8 +1805,13 @@ describe("RemoteDesktopManager Stage bridge", () => {
       });
 
       const stateMsg = [...sent].reverse().find((m) => m.type === "host.desktop.state");
-      expect(stateMsg?.type === "host.desktop.state" ? stateMsg.displays.map((d) => d.id) : []).toContain("DISPLAY2");
-      expect(stateMsg?.type === "host.desktop.state" ? stateMsg.activeDisplayId : undefined).toBe("DISPLAY2");
+      // ADR-0151 Invariant 2: Helper stream targets `DISPLAY2`, while public `displays[]` and
+      // `activeDisplayId` remain strictly physical (`SAMPLE_DISPLAY.id`) with zero virtual-display leak.
+      expect(callOrder).toContain("stream.start:DISPLAY2");
+      expect(stateMsg?.type === "host.desktop.state" ? stateMsg.displays.map((d) => d.id) : []).toEqual([
+        SAMPLE_DISPLAY.id,
+      ]);
+      expect(stateMsg?.type === "host.desktop.state" ? stateMsg.activeDisplayId : undefined).toBe(SAMPLE_DISPLAY.id);
 
       callOrder.length = 0;
       await manager.handleDeviceMessage("phone-win", {
@@ -2236,6 +2245,373 @@ describe("RemoteDesktopManager Stage bridge", () => {
         sessionId,
       });
       expect(helper.stageConfigureCalls).toContainEqual({ stageMode: "desktop" });
+    } finally {
+      await manager.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("atomically tears down Stage virtual display on configureStage error or Desktop Mode start", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-stage-atomic-desktop-"));
+    const helper = new MockStageHelper();
+    const sent: RelayToDeviceMessage[] = [];
+    const manager = new RemoteDesktopManager({
+      stateDir: tmpDir,
+      helper,
+      platform: "darwin",
+      udpOptions: false,
+      sendMessage: (_did, msg) => sent.push(msg),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: (_did, feature) => feature === HOST_FEATURE_DESKTOP_STAGE,
+    });
+
+    try {
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "start-stage",
+        sessionId: "orbis-desktop:s1",
+        quality: "auto",
+        stageMode: "stage",
+        viewportPoints: { width: 430, height: 932, scale: 3 },
+      });
+      expect(helper.stageConfigureCalls.at(-1)?.stageMode).toBe("stage");
+
+      // Client restarts in Desktop Mode (`stageMode` omitted): Host MUST reconcile Stage to `"desktop"` first!
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "start-desktop",
+        sessionId: "orbis-desktop:s2",
+        quality: "auto",
+      });
+      expect(helper.stageConfigureCalls.at(-1)).toEqual({ stageMode: "desktop" });
+      const desktopState = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.requestId === "start-desktop",
+      );
+      expect(desktopState?.activeDisplayId).toBe(SAMPLE_DISPLAY.id);
+      expect(desktopState?.stage?.mode).toBe("desktop");
+    } finally {
+      await manager.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes rapid Desktop -> Stage -> Desktop toggles so in-flight Helper Stage creation never leaves an orphaned virtual display", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-stage-rapid-toggle-"));
+    const helper = new MockStageHelper();
+    const ipcLog: string[] = [];
+    let releaseStageCreate!: () => void;
+
+    helper.onStageConfigure = async (params) => {
+      ipcLog.push(`configure:start:${params.stageMode}`);
+      if (params.stageMode === "stage") {
+        await new Promise<void>((res) => {
+          releaseStageCreate = res;
+        });
+        ipcLog.push("configure:finish:stage");
+        return {
+          ok: true,
+          mode: "stage",
+          backend: "cg_virtual_display",
+          activeWindowId: "win-auto-7",
+          activePid: 2200,
+          activeAppName: "Notes",
+          displayId: "virtual-stage-7",
+          originalFrame: { x: 80, y: 90, width: 900, height: 700 },
+          shownArea: { x: 0, y: 0, width: 430, height: 932 },
+        };
+      }
+      ipcLog.push("configure:finish:desktop");
+      return {
+        ok: true,
+        mode: "desktop",
+        backend: "desktop",
+        activeWindowId: null,
+      };
+    };
+    helper.onStageWindowAction = async (params) => {
+      ipcLog.push(`window:${params.action}:${params.windowId ?? ""}`);
+      return { ok: true, action: params.action };
+    };
+
+    const ctrl = new StageController({
+      helper,
+      platform: "darwin",
+      ledgerPath: join(tmpDir, "stage-ledger.json"),
+      callbacks: {
+        sendStageEvent: () => {},
+        sendDesktopState: () => {},
+      },
+    });
+
+    const pStage = ctrl.configureStage({
+      deviceId: "dev-fast",
+      sessionId: "orbis-desktop:fast-1",
+      stageMode: "stage",
+      viewportPoints: { width: 430, height: 932, scale: 3 },
+    });
+    await vi.waitFor(() => expect(releaseStageCreate).toBeTypeOf("function"));
+
+    // User immediately flips back to Desktop BEFORE Helper finishes creating the virtual display!
+    const pDesktop = ctrl.configureStage({
+      deviceId: "dev-fast",
+      sessionId: "orbis-desktop:fast-1",
+      stageMode: "desktop",
+    });
+
+    // `configure:start:desktop` MUST wait for `configure:finish:stage` rather than returning early!
+    await new Promise((r) => setTimeout(r, 15));
+    expect(ipcLog).toEqual(["configure:start:stage"]);
+
+    releaseStageCreate();
+    const [stageOut, desktopOut] = await Promise.all([pStage, pDesktop]);
+    expect(stageOut.superseded).toBe(true);
+    expect(desktopOut.state.mode).toBe("desktop");
+    expect(ipcLog).toEqual([
+      "configure:start:stage",
+      "configure:finish:stage",
+      "window:restore:win-auto-7",
+      "configure:start:desktop",
+      "configure:finish:desktop",
+    ]);
+    expect(ctrl.isStageActive()).toBe(false);
+    expect(ctrl.ledger.list()).toHaveLength(0);
+
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("exits Device A's Stage on cross-device Desktop takeover, releases held buttons on control loss, and answers unknown_desktop_session on keyframe resume", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-stage-cross-takeover-"));
+    const helper = new MockStageHelper();
+    const inputEvents: Array<{ action?: string; button?: string }> = [];
+    helper.sendInput = async (params) => {
+      for (const ev of params.events) {
+        if (ev.kind === "mouse") {
+          inputEvents.push({ action: ev.action, button: ev.button });
+        }
+      }
+      return { ok: true };
+    };
+    const sent: Array<{ deviceId: string; msg: RelayToDeviceMessage }> = [];
+    const manager = new RemoteDesktopManager({
+      stateDir: tmpDir,
+      helper,
+      platform: "darwin",
+      udpOptions: false,
+      sendMessage: (did, msg) => sent.push({ deviceId: did, msg }),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: (_did, feature) => feature === HOST_FEATURE_DESKTOP_STAGE,
+    });
+
+    try {
+      // 1. Device A enters Stage Mode and holds left mouse button (drag lock)
+      await manager.handleDeviceMessage("dev-a", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-a-stage",
+        sessionId: "orbis-desktop:sess-a",
+        quality: "auto",
+        stageMode: "stage",
+        viewportPoints: { width: 393, height: 852, scale: 3 },
+      });
+      expect(helper.stageConfigureCalls.at(-1)?.stageMode).toBe("stage");
+
+      await manager.handleDeviceMessage("dev-a", {
+        type: "host.desktop.input",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: "orbis-desktop:sess-a",
+        events: [{ kind: "mouse", action: "down", button: "left", normX: 500, normY: 500 }],
+      });
+      inputEvents.length = 0;
+
+      // Transient control-path interruption releases held mouse button while keeping session alive
+      manager.handleDeviceControlInterrupted("dev-a");
+      expect(inputEvents).toEqual([{ action: "up", button: "left" }]);
+
+      // 2. Device B starts Desktop Mode -> Host MUST exit Device A's Stage so Helper capture & input align!
+      await manager.handleDeviceMessage("dev-b", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-b-desktop",
+        sessionId: "orbis-desktop:sess-b",
+        quality: "auto",
+      });
+      expect(helper.stageConfigureCalls.at(-1)).toEqual({ stageMode: "desktop" });
+
+      // 3. Stale `orbis-desktop:...` resume configure(requestKeyframe=true) returns unknown_desktop_session (not swallowed into preStartConfigures)
+      sent.length = 0;
+      await manager.handleDeviceMessage("dev-c", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-c-resume",
+        sessionId: "orbis-desktop:stale-after-restart",
+        requestKeyframe: true,
+      });
+      expect(sent).toContainEqual({
+        deviceId: "dev-c",
+        msg: expect.objectContaining({
+          type: "host.desktop.state",
+          requestId: "req-c-resume",
+          error: "unknown_desktop_session",
+        }),
+      });
+    } finally {
+      await manager.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("evicts Device A on Stage->Stage same-virtual-display takeover, isolates same-device S1/S2 pending Stage identity, rejects headless Stage->Desktop switch, and cancels touch/pen on L1 interruption", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "orbis-stage-r2-invariants-"));
+    const helper = new MockStageHelper();
+    const cancelledInputs: Array<Record<string, unknown>> = [];
+    helper.sendInput = async (params) => {
+      for (const ev of params.events) {
+        if (ev.action === "up" || ev.action === "cancel") {
+          cancelledInputs.push(ev as unknown as Record<string, unknown>);
+        }
+      }
+      return { ok: true };
+    };
+    const sent: Array<{ deviceId: string; msg: RelayToDeviceMessage }> = [];
+    const manager = new RemoteDesktopManager({
+      stateDir: tmpDir,
+      helper,
+      platform: "win32",
+      udpOptions: false,
+      sendMessage: (did, msg) => sent.push({ deviceId: did, msg }),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: (_did, feature) => feature === HOST_FEATURE_DESKTOP_STAGE,
+    });
+
+    try {
+      // 1. P1-01 + P2-06: Device A enters Stage on virtual display ("stage-virtual") and holds multi-touch + PT_PEN
+      await manager.handleDeviceMessage("dev-a", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-a-1",
+        sessionId: "orbis-desktop:sess-a1",
+        stageMode: "stage",
+        viewportPoints: { width: 400, height: 800, scale: 2 },
+      });
+      await manager.handleDeviceMessage("dev-a", {
+        type: "host.desktop.input",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: "orbis-desktop:sess-a1",
+        events: [
+          { kind: "touch", action: "down", pointerType: "touch", points: [{ id: 1, normX: 250, normY: 300 }] },
+          { kind: "touch", action: "down", pointerType: "pen", points: [{ id: 0, normX: 600, normY: 700, pressure: 0.9 }] },
+        ],
+      });
+
+      // L1 control interruption emits a unified touch-cancel signal so Helper releases active touch slots & PT_PEN!
+      manager.handleDeviceControlInterrupted("dev-a");
+      expect(cancelledInputs).toEqual([
+        expect.objectContaining({ kind: "touch", action: "cancel", points: [] }),
+      ]);
+
+      // Device B enters Stage with identical viewport reusing the SAME virtual displayId ("stage-virtual"):
+      // Device A MUST be evicted with `host.desktop.ended(reason: "replaced")`!
+      sent.length = 0;
+      await manager.handleDeviceMessage("dev-b", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-b-1",
+        sessionId: "orbis-desktop:sess-b1",
+        stageMode: "stage",
+        viewportPoints: { width: 400, height: 800, scale: 2 },
+      });
+      expect(sent).toContainEqual({
+        deviceId: "dev-a",
+        msg: expect.objectContaining({
+          type: "host.desktop.ended",
+          sessionId: "orbis-desktop:sess-a1",
+          reason: "replaced",
+        }),
+      });
+
+      // 2. P1-03: Same-device S1 async cleanup (`handleSessionStopped(dev, S1)`) must NOT cancel S2's in-flight Stage!
+      const ctrlDir = await mkdtemp(join(tmpdir(), "orbis-stage-s1-s2-"));
+      let releaseS2Stage!: () => void;
+      const s2Gate = new Promise<void>((r) => { releaseS2Stage = r; });
+      const ctrlHelper = new MockStageHelper();
+      const origConfigure = ctrlHelper.stageConfigure.bind(ctrlHelper);
+      ctrlHelper.stageConfigure = async (params) => {
+        if (params.stageMode === "stage") await s2Gate;
+        return origConfigure(params);
+      };
+      const ctrl = new StageController({
+        helper: ctrlHelper,
+        ledgerPath: join(ctrlDir, "ledger.json"),
+        platform: "darwin",
+        callbacks: { sendDesktopState: () => {}, sendStageEvent: () => {} },
+      });
+      const pS2 = ctrl.configureStage({
+        deviceId: "dev-same",
+        sessionId: "orbis-desktop:S2",
+        stageMode: "stage",
+        viewportPoints: { width: 393, height: 852, scale: 3 },
+      });
+      // Late stop cleanup from cancelled S1 arrives while S2's configureStage is in flight:
+      await ctrl.handleSessionStopped("dev-same", "orbis-desktop:S1");
+      releaseS2Stage();
+      const s2Outcome = await pS2;
+      expect(s2Outcome.superseded).toBeUndefined();
+      expect(s2Outcome.state.mode).toBe("stage");
+      expect(ctrl.isStageActiveFor("dev-same", "orbis-desktop:S2")).toBe(true);
+      await ctrl.close();
+      await rm(ctrlDir, { recursive: true, force: true });
+
+      // 3. P2-02: Headless Windows (0 physical displays) Stage -> Desktop configure is rejected cleanly keeping Stage alive!
+      const headlessHelper = new MockStageHelper();
+      headlessHelper.displays = [];
+      const headlessSent: Array<{ deviceId: string; msg: RelayToDeviceMessage }> = [];
+      const headlessMgr = new RemoteDesktopManager({
+        stateDir: tmpDir,
+        helper: headlessHelper,
+        platform: "win32",
+        udpOptions: false,
+        sendMessage: (did, msg) => headlessSent.push({ deviceId: did, msg }),
+        publishBinary: () => true,
+        canSendBulk: () => true,
+        hasDeviceFeature: (_did, feature) => feature === HOST_FEATURE_DESKTOP_STAGE,
+      });
+      await headlessMgr.handleDeviceMessage("dev-headless", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-hl-start",
+        sessionId: "orbis-desktop:hl-1",
+        stageMode: "stage",
+        viewportPoints: { width: 393, height: 852, scale: 3 },
+      });
+      headlessSent.length = 0;
+      const configureCallsBefore = headlessHelper.stageConfigureCalls.length;
+      await headlessMgr.handleDeviceMessage("dev-headless", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-hl-to-desk",
+        sessionId: "orbis-desktop:hl-1",
+        stageMode: "desktop",
+      });
+      // Did NOT tear down the running Stage virtual display!
+      expect(headlessHelper.stageConfigureCalls.length).toBe(configureCallsBefore);
+      const hlReply = headlessSent.find(
+        (e) => e.deviceId === "dev-headless" && e.msg.type === "host.desktop.state" && e.msg.requestId === "req-hl-to-desk",
+      )?.msg;
+      expect(hlReply).toMatchObject({
+        type: "host.desktop.state",
+        activeSessionId: "orbis-desktop:hl-1",
+        activeDisplayId: null,
+        displays: [],
+        stage: expect.objectContaining({ mode: "stage" }),
+      });
+      expect((hlReply as { error?: string } | undefined)?.error).toBeTruthy();
+      await headlessMgr.close();
     } finally {
       await manager.close();
       await rm(tmpDir, { recursive: true, force: true });

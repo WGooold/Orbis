@@ -1174,13 +1174,21 @@ double queryMonitorScaleFactor(HMONITOR hMon) {
     return std::clamp(std::round((static_cast<double>(dpi) / 96.0) * 100.0) / 100.0, 0.5, 16.0);
 }
 
-std::vector<DisplayInfo> enumerateDisplays() {
+std::vector<DisplayInfo> enumerateDisplays(bool includeStageVirtual = false) {
     syncThreadInputDesktop();
-    std::vector<DisplayInfo> list;
+    struct EnumMonitorsCtx {
+        std::vector<DisplayInfo> list;
+        bool includeStageVirtual = false;
+    } ctx{{}, includeStageVirtual};
 
     auto proc = [](HMONITOR hMon, HDC, LPRECT, LPARAM lParam) -> BOOL {
-        auto* out = reinterpret_cast<std::vector<DisplayInfo>*>(lParam);
+        auto* c = reinterpret_cast<EnumMonitorsCtx*>(lParam);
+        auto* out = &c->list;
         if (out->size() >= 16) return FALSE;
+        if (!c->includeStageVirtual &&
+            orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualMonitor(hMon)) {
+            return TRUE;
+        }
 
         MONITORINFOEXW mi{};
         mi.cbSize = sizeof(mi);
@@ -1215,6 +1223,10 @@ std::vector<DisplayInfo> enumerateDisplays() {
         } else {
             info.id = "DISPLAY" + std::to_string(out->size() + 1);
         }
+        if (!c->includeStageVirtual &&
+            orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(info.id)) {
+            return TRUE;
+        }
 
         DISPLAY_DEVICEW dd{};
         dd.cb = sizeof(dd);
@@ -1234,7 +1246,8 @@ std::vector<DisplayInfo> enumerateDisplays() {
         return TRUE;
     };
 
-    EnumDisplayMonitors(nullptr, nullptr, proc, reinterpret_cast<LPARAM>(&list));
+    EnumDisplayMonitors(nullptr, nullptr, proc, reinterpret_cast<LPARAM>(&ctx));
+    auto& list = ctx.list;
     if (!list.empty()) {
         bool anyPrimary = false;
         for (const auto& d : list) {
@@ -1250,7 +1263,10 @@ std::vector<DisplayInfo> enumerateDisplays() {
     return list;
 }
 
-std::vector<DisplayInfo> enumerateDisplaysCached(bool forceRefresh = false) {
+std::vector<DisplayInfo> enumerateDisplaysCached(bool forceRefresh = false, bool includeStageVirtual = false) {
+    if (includeStageVirtual) {
+        return enumerateDisplays(true);
+    }
     static std::mutex sCacheMu;
     static std::vector<DisplayInfo> sCached;
     static uint64_t sCachedAtMs = 0;
@@ -1262,7 +1278,7 @@ std::vector<DisplayInfo> enumerateDisplaysCached(bool forceRefresh = false) {
             return sCached;
         }
     }
-    auto fresh = enumerateDisplays();
+    auto fresh = enumerateDisplays(false);
     {
         std::lock_guard<std::mutex> lock(sCacheMu);
         if (!fresh.empty() || forceRefresh) {
@@ -1316,6 +1332,56 @@ std::pair<int, int> computeScaledDimensions(int srcW, int srcH, int maxDim, bool
         outH = std::max(1, outH);
     }
     return {outW, outH};
+}
+
+// ADR-0151 Invariant 4: Single pure source-surface geometry truth shared across `StreamController::start`,
+// `configure`, `updateStageTarget`, `pollCursor`, DXGI VRAM crop, initial GDI seed, and GDI/JPEG fallback.
+struct StreamCaptureGeometry {
+    bool applyStageCrop = false;
+    std::optional<RECT> localCrop;
+    int srcPhysX = 0;
+    int srcPhysY = 0;
+    int srcPhysW = 1920;
+    int srcPhysH = 1080;
+    int outW = 1920;
+    int outH = 1080;
+};
+
+StreamCaptureGeometry resolveStreamCaptureGeometry(
+    const DisplayInfo& disp,
+    bool stageActive,
+    const std::optional<RECT>& stageCropRect,
+    int maxDimension) {
+    StreamCaptureGeometry g{};
+    const int dispW = std::max(16, disp.physicalWidth);
+    const int dispH = std::max(16, disp.physicalHeight);
+    const bool isStageVirtual =
+        orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(disp.id) ||
+        (disp.hMonitor != nullptr &&
+         orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualMonitor(disp.hMonitor));
+    if (stageActive && isStageVirtual && stageCropRect.has_value()) {
+        const int cl = std::clamp<int>(stageCropRect->left, 0, std::max(0, dispW - 16));
+        const int ct = std::clamp<int>(stageCropRect->top, 0, std::max(0, dispH - 16));
+        const int cr = std::clamp<int>(stageCropRect->right, cl + 16, dispW);
+        const int cb = std::clamp<int>(stageCropRect->bottom, ct + 16, dispH);
+        g.applyStageCrop = true;
+        g.localCrop = RECT{cl, ct, cr, cb};
+        g.srcPhysX = disp.physLeft + cl;
+        g.srcPhysY = disp.physTop + ct;
+        g.srcPhysW = cr - cl;
+        g.srcPhysH = cb - ct;
+    } else {
+        g.applyStageCrop = false;
+        g.localCrop = std::nullopt;
+        g.srcPhysX = disp.physLeft;
+        g.srcPhysY = disp.physTop;
+        g.srcPhysW = dispW;
+        g.srcPhysH = dispH;
+    }
+    auto [ow, oh] = computeScaledDimensions(g.srcPhysW, g.srcPhysH, maxDimension, true);
+    g.outW = ow;
+    g.outH = oh;
+    return g;
 }
 
 uint64_t computeBgraHash(const uint8_t* bgra, int width, int height, int stride) {
@@ -2083,7 +2149,12 @@ public:
         return ok;
     }
 
-    bool readbackScaledBgra(ID3D11Texture2D* srcGpuTex, int dstW, int dstH, std::vector<uint8_t>& outBgra) {
+    bool readbackScaledBgra(
+        ID3D11Texture2D* srcGpuTex,
+        int dstW,
+        int dstH,
+        std::vector<uint8_t>& outBgra,
+        const std::optional<RECT>& crop = std::nullopt) {
         if (!srcGpuTex || !device_ || !context_) return false;
         D3D11_TEXTURE2D_DESC desc{};
         srcGpuTex->GetDesc(&desc);
@@ -2094,11 +2165,25 @@ public:
         if (FAILED(context_->Map(staging_.get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
             return false;
         }
+        const int fullW = static_cast<int>(desc.Width);
+        const int fullH = static_cast<int>(desc.Height);
+        int x0 = 0, y0 = 0, sw = fullW, sh = fullH;
+        if (crop.has_value() && fullW >= 16 && fullH >= 16) {
+            x0 = std::clamp<int>(crop->left, 0, std::max(0, fullW - 16));
+            y0 = std::clamp<int>(crop->top, 0, std::max(0, fullH - 16));
+            const int x1 = std::clamp<int>(crop->right, x0 + 16, fullW);
+            const int y1 = std::clamp<int>(crop->bottom, y0 + 16, fullH);
+            sw = x1 - x0;
+            sh = y1 - y0;
+        }
+        const uint8_t* srcBase = static_cast<const uint8_t*>(mapped.pData) +
+            static_cast<size_t>(y0) * mapped.RowPitch +
+            static_cast<size_t>(x0) * 4;
         outBgra.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4);
         resizeBgraBilinear(
-            static_cast<const uint8_t*>(mapped.pData),
-            static_cast<int>(desc.Width),
-            static_cast<int>(desc.Height),
+            srcBase,
+            sw,
+            sh,
             static_cast<int>(mapped.RowPitch),
             outBgra.data(),
             dstW,
@@ -2153,12 +2238,13 @@ public:
         int dstW,
         int dstH,
         bool forceEmitEvenIfCursorOnly,
-        std::vector<uint8_t>& outBgra) {
+        std::vector<uint8_t>& outBgra,
+        const std::optional<RECT>& crop = std::nullopt) {
         ID3D11Texture2D* gpuTex = nullptr;
         int srcW = 0, srcH = 0;
         const auto st = captureGpuTexture(timeoutMs, forceEmitEvenIfCursorOnly, gpuTex, srcW, srcH);
         if (st != CaptureStatus::FrameReady || !gpuTex) return st;
-        if (!readbackScaledBgra(gpuTex, dstW, dstH, outBgra)) {
+        if (!readbackScaledBgra(gpuTex, dstW, dstH, outBgra, crop)) {
             return CaptureStatus::LostOrUnsupported;
         }
         return CaptureStatus::FrameReady;
@@ -2248,7 +2334,8 @@ bool captureGdiBitBlt(
     const bool useHalftone = highQualityScreenshot && (srcPhysW != dstW || srcPhysH != dstH);
     SetStretchBltMode(memDc, useHalftone ? HALFTONE : COLORONCOLOR);
     SetBrushOrgEx(memDc, 0, 0, nullptr);
-    const DWORD rop = highQualityScreenshot ? (SRCCOPY | CAPTUREBLT) : SRCCOPY;
+    // ADR-0151 Invariant 4: Always include `CAPTUREBLT` so `WS_EX_LAYERED` windows, menus, and popups render cleanly.
+    const DWORD rop = SRCCOPY | CAPTUREBLT;
     const BOOL ok = StretchBlt(
         memDc,
         0,
@@ -2547,7 +2634,7 @@ public:
         }
 
         // Seamless CPU NV12 fallback (still uses hardware MFT if active!)
-        if (!duplicator.readbackScaledBgra(srcBgraTex, width_, height_, cpuFallbackBgra_)) {
+        if (!duplicator.readbackScaledBgra(srcBgraTex, width_, height_, cpuFallbackBgra_, srcCrop)) {
             return std::nullopt;
         }
         return encodeBgra(cpuFallbackBgra_.data(), forceKeyframe);
@@ -4355,13 +4442,17 @@ public:
             outError = deskState.blocker.empty() ? "secure_desktop_service_required" : deskState.blocker;
             return false;
         }
-        const auto displays = enumerateDisplays();
+        const bool isStageActive = orbis_stage_win::StageCoordinatorWin::instance().isStageActive();
+        const auto displays = enumerateDisplays(isStageActive);
         if (displays.empty()) {
             outError = "no_displays";
             return false;
         }
         const std::string reqDisplayId = params.find("displayId") ? params.find("displayId")->asString() : "";
         const DisplayInfo* disp = resolveDisplay(reqDisplayId, displays);
+        if (!disp) {
+            disp = resolveDisplay("primary", displays);
+        }
         if (!disp) {
             outError = "display_not_found";
             return false;
@@ -4409,17 +4500,7 @@ public:
         int initialH = 0;
         {
             std::lock_guard<std::mutex> lock(cfgMu_);
-            const bool applyStageCrop =
-                stageActive_ &&
-                stageCropRect_.has_value() &&
-                orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(disp->id);
-            const int srcW = applyStageCrop
-                ? std::max<int>(16, stageCropRect_->right - stageCropRect_->left)
-                : disp->physicalWidth;
-            const int srcH = applyStageCrop
-                ? std::max<int>(16, stageCropRect_->bottom - stageCropRect_->top)
-                : disp->physicalHeight;
-            auto [outW, outH] = computeScaledDimensions(srcW, srcH, reqMaxDim, true);
+            const auto geom = resolveStreamCaptureGeometry(*disp, stageActive_, stageCropRect_, reqMaxDim);
             display_ = *disp;
             codec_ = activeCodec;
             allowJpegFallback_ = allowJpegFallback;
@@ -4427,10 +4508,10 @@ public:
             maxFps_ = reqFps;
             bitrateKbps_ = reqBitrate;
             quality_ = reqQuality;
-            targetWidth_ = outW;
-            targetHeight_ = outH;
-            initialW = outW;
-            initialH = outH;
+            targetWidth_ = geom.outW;
+            targetHeight_ = geom.outH;
+            initialW = geom.outW;
+            initialH = geom.outH;
             configGeneration_ = 1;
             appliedGeneration_ = 0;
             forceKeyframe_ = true;
@@ -4478,11 +4559,14 @@ public:
         std::lock_guard<std::mutex> lock(cfgMu_);
         bool rebuild = false;
         if (const auto* didVal = params.find("displayId"); didVal && didVal->isString()) {
-            auto displays = enumerateDisplaysCached(false);
+            auto displays = enumerateDisplaysCached(false, stageActive_);
             const DisplayInfo* resolved = resolveDisplay(didVal->asString(), displays);
             if (!resolved) {
-                displays = enumerateDisplaysCached(true);
+                displays = enumerateDisplaysCached(true, stageActive_);
                 resolved = resolveDisplay(didVal->asString(), displays);
+            }
+            if (!resolved && !stageActive_) {
+                resolved = resolveDisplay("primary", displays);
             }
             if (!resolved) {
                 outError = "display_not_found";
@@ -4521,11 +4605,9 @@ public:
             forceKeyframe_ = true;
         }
         if (rebuild) {
-            const int srcW = stageCropRect_.has_value() ? (stageCropRect_->right - stageCropRect_->left) : display_.physicalWidth;
-            const int srcH = stageCropRect_.has_value() ? (stageCropRect_->bottom - stageCropRect_->top) : display_.physicalHeight;
-            auto [outW, outH] = computeScaledDimensions(srcW, srcH, maxDimension_, true);
-            targetWidth_ = outW;
-            targetHeight_ = outH;
+            const auto geom = resolveStreamCaptureGeometry(display_, stageActive_, stageCropRect_, maxDimension_);
+            targetWidth_ = geom.outW;
+            targetHeight_ = geom.outH;
             ++configGeneration_;
             forceKeyframe_ = true;
         }
@@ -4585,10 +4667,10 @@ public:
             if (running_.load() && !displayId.empty()) {
                 bool dispChanged = (displayId != display_.id);
                 if (dispChanged) {
-                    auto displays = enumerateDisplaysCached(false);
+                    auto displays = enumerateDisplaysCached(false, true);
                     const DisplayInfo* resolved = resolveDisplay(displayId, displays);
                     if (!resolved) {
-                        displays = enumerateDisplaysCached(true);
+                        displays = enumerateDisplaysCached(true, true);
                         resolved = resolveDisplay(displayId, displays);
                     }
                     if (resolved) {
@@ -4597,12 +4679,10 @@ public:
                         dispChanged = false;
                     }
                 }
-                const int srcW = stageCropRect_.has_value() ? (stageCropRect_->right - stageCropRect_->left) : display_.physicalWidth;
-                const int srcH = stageCropRect_.has_value() ? (stageCropRect_->bottom - stageCropRect_->top) : display_.physicalHeight;
-                auto [outW, outH] = computeScaledDimensions(srcW, srcH, maxDimension_, true);
-                if (dispChanged || outW != targetWidth_ || outH != targetHeight_) {
-                    targetWidth_ = outW;
-                    targetHeight_ = outH;
+                const auto geom = resolveStreamCaptureGeometry(display_, stageActive_, stageCropRect_, maxDimension_);
+                if (dispChanged || geom.outW != targetWidth_ || geom.outH != targetHeight_) {
+                    targetWidth_ = geom.outW;
+                    targetHeight_ = geom.outH;
                     ++configGeneration_;
                 }
                 if (!wasStageActive || dispChanged || cropChanged || primaryHwndChanged) {
@@ -4615,25 +4695,17 @@ public:
                 // Exiting Stage: immediately switch capture back to primary physical monitor before virtual display unplugs!
                 bool dispChanged = false;
                 if (orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(display_.id)) {
-                    auto displays = enumerateDisplaysCached(true);
+                    auto displays = enumerateDisplaysCached(true, false);
                     const DisplayInfo* resolved = resolveDisplay("primary", displays);
-                    if (resolved && !orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(resolved->id)) {
+                    if (resolved) {
                         display_ = *resolved;
                         dispChanged = true;
-                    } else {
-                        for (const auto& d : displays) {
-                            if (!orbis_stage_win::StageDisplayManagerWin::instance().isOurVirtualDisplayId(d.id)) {
-                                display_ = d;
-                                dispChanged = true;
-                                break;
-                            }
-                        }
                     }
                 }
-                auto [outW, outH] = computeScaledDimensions(display_.physicalWidth, display_.physicalHeight, maxDimension_, true);
-                if (dispChanged || outW != targetWidth_ || outH != targetHeight_) {
-                    targetWidth_ = outW;
-                    targetHeight_ = outH;
+                const auto geom = resolveStreamCaptureGeometry(display_, false, std::nullopt, maxDimension_);
+                if (dispChanged || geom.outW != targetWidth_ || geom.outH != targetHeight_) {
+                    targetWidth_ = geom.outW;
+                    targetHeight_ = geom.outH;
                     ++configGeneration_;
                 }
                 forceKeyframe_ = true;
@@ -4727,44 +4799,65 @@ private:
         return "arrow";
     }
 
-    void pollCursor(const DisplayInfo& activeDisp, std::string& lastCursorKey) {
+    void pollCursor(
+        const DisplayInfo& activeDisp,
+        const StreamCaptureGeometry& activeGeom,
+        std::string& lastCursorKey) {
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
         if (!GetCursorInfo(&ci)) return;
 
-        const auto displays = enumerateDisplaysCached(false);
-        const DisplayInfo* containing = &activeDisp;
-        for (const auto& d : displays) {
-            if (ci.ptScreenPos.x >= d.physLeft && ci.ptScreenPos.x < d.physLeft + d.physicalWidth &&
-                ci.ptScreenPos.y >= d.physTop && ci.ptScreenPos.y < d.physTop + d.physicalHeight) {
-                containing = &d;
-                break;
+        double normX = 0.0;
+        double normY = 0.0;
+        std::string reportDisplayId = activeDisp.id;
+        if (activeGeom.applyStageCrop) {
+            normX = std::clamp(
+                ((static_cast<double>(ci.ptScreenPos.x - activeGeom.srcPhysX)) /
+                 static_cast<double>(std::max(1, activeGeom.srcPhysW))) *
+                    1000.0,
+                0.0,
+                1000.0);
+            normY = std::clamp(
+                ((static_cast<double>(ci.ptScreenPos.y - activeGeom.srcPhysY)) /
+                 static_cast<double>(std::max(1, activeGeom.srcPhysH))) *
+                    1000.0,
+                0.0,
+                1000.0);
+        } else {
+            const auto displays = enumerateDisplaysCached(false, false);
+            const DisplayInfo* containing = &activeDisp;
+            for (const auto& d : displays) {
+                if (ci.ptScreenPos.x >= d.physLeft && ci.ptScreenPos.x < d.physLeft + d.physicalWidth &&
+                    ci.ptScreenPos.y >= d.physTop && ci.ptScreenPos.y < d.physTop + d.physicalHeight) {
+                    containing = &d;
+                    break;
+                }
             }
+            reportDisplayId = containing->id;
+            normX = std::clamp(
+                ((static_cast<double>(ci.ptScreenPos.x - containing->physLeft)) /
+                 static_cast<double>(std::max(1, containing->physicalWidth))) *
+                    1000.0,
+                0.0,
+                1000.0);
+            normY = std::clamp(
+                ((static_cast<double>(ci.ptScreenPos.y - containing->physTop)) /
+                 static_cast<double>(std::max(1, containing->physicalHeight))) *
+                    1000.0,
+                0.0,
+                1000.0);
         }
-
-        const double normX = std::clamp(
-            ((static_cast<double>(ci.ptScreenPos.x - containing->physLeft)) /
-             static_cast<double>(std::max(1, containing->physicalWidth))) *
-                1000.0,
-            0.0,
-            1000.0);
-        const double normY = std::clamp(
-            ((static_cast<double>(ci.ptScreenPos.y - containing->physTop)) /
-             static_cast<double>(std::max(1, containing->physicalHeight))) *
-                1000.0,
-            0.0,
-            1000.0);
         const bool visible = (ci.flags & CURSOR_SHOWING) != 0;
         const std::string shape = detectCursorShape(ci.hCursor);
         const int qx = static_cast<int>(std::lround(normX * 10.0));
         const int qy = static_cast<int>(std::lround(normY * 10.0));
-        const std::string key = containing->id + ":" + std::to_string(qx) + ":" + std::to_string(qy) +
+        const std::string key = reportDisplayId + ":" + std::to_string(qx) + ":" + std::to_string(qy) +
             ":" + (visible ? "1" : "0") + ":" + shape;
         if (key == lastCursorKey) return;
         lastCursorKey = key;
 
         JsonValue::Object cursorObj;
-        cursorObj["displayId"] = containing->id;
+        cursorObj["displayId"] = reportDisplayId;
         cursorObj["normX"] = static_cast<double>(qx) / 10.0;
         cursorObj["normY"] = static_cast<double>(qy) / 10.0;
         cursorObj["visible"] = visible;
@@ -4852,8 +4945,9 @@ private:
 
             DisplayInfo disp;
             std::string codec;
-            int outW = 1920, outH = 1080, fps = 30, bitrate = 2400, quality = 68;
-            std::optional<RECT> stageCrop;
+            int outW = 1920, outH = 1080, maxDim = 1920, fps = 30, bitrate = 2400, quality = 68;
+            bool stageActiveSnap = false;
+            std::optional<RECT> rawStageCrop;
             bool needRebuild = false;
             bool forceKeyframe = false;
             bool pendingFreshIdr = false;
@@ -4862,12 +4956,20 @@ private:
                 std::lock_guard<std::mutex> lock(cfgMu_);
                 disp = display_;
                 codec = codec_;
-                outW = targetWidth_;
-                outH = targetHeight_;
+                maxDim = maxDimension_;
                 fps = maxFps_;
                 bitrate = bitrateKbps_;
                 quality = quality_;
-                stageCrop = stageCropRect_;
+                stageActiveSnap = stageActive_;
+                rawStageCrop = stageCropRect_;
+                const auto snapGeom = resolveStreamCaptureGeometry(disp, stageActiveSnap, rawStageCrop, maxDim);
+                if (snapGeom.outW != targetWidth_ || snapGeom.outH != targetHeight_) {
+                    targetWidth_ = snapGeom.outW;
+                    targetHeight_ = snapGeom.outH;
+                    ++configGeneration_;
+                }
+                outW = targetWidth_;
+                outH = targetHeight_;
                 if (appliedGeneration_ != configGeneration_) {
                     appliedGeneration_ = configGeneration_;
                     needRebuild = true;
@@ -4879,6 +4981,8 @@ private:
                 pendingFreshIdr = pendingFreshCaptureKeyframe_;
                 inSwitchBoost = (monotonicMillis() < postSwitchBoostUntilMs_);
             }
+            const auto geom = resolveStreamCaptureGeometry(disp, stageActiveSnap, rawStageCrop, maxDim);
+            const std::optional<RECT> stageCrop = geom.localCrop;
 
             if (needRebuild) {
                 h264.reset();
@@ -4952,7 +5056,7 @@ private:
             const uint64_t nowMs = monotonicMillis();
             if (nowMs - lastCursorMs >= 33) {
                 lastCursorMs = nowMs;
-                pollCursor(disp, lastCursorKey);
+                pollCursor(disp, geom, lastCursorKey);
             }
 
             // Auto-recover DXGI Desktop Duplication after temporary ACCESS_LOST (fullscreen/UAC/mode switch)
@@ -5032,11 +5136,7 @@ private:
                 } else if (!hasEverCaptured) {
                     // Completely motionless desktop on frame 0: grab 1 initial GDI snapshot (with CAPTUREBLT) to seed IDR,
                     // refusing transient all-black uncomposited IddCx frames while nudging DWM to present a real GPU frame!
-                    const int gx = stageCrop ? (disp.physLeft + stageCrop->left) : disp.physLeft;
-                    const int gy = stageCrop ? (disp.physTop + stageCrop->top) : disp.physTop;
-                    const int gw = stageCrop ? (stageCrop->right - stageCrop->left) : disp.physicalWidth;
-                    const int gh = stageCrop ? (stageCrop->bottom - stageCrop->top) : disp.physicalHeight;
-                    if (captureGdiBitBlt(gx, gy, gw, gh, outW, outH, cachedBgra, true)) {
+                    if (captureGdiBitBlt(geom.srcPhysX, geom.srcPhysY, geom.srcPhysW, geom.srcPhysH, outW, outH, cachedBgra, true)) {
                         if (isBgraNearlyAllBlack(cachedBgra) && (inStageBringupBlackGate || gdiBlackSeedSkips < 5)) {
                             ++gdiBlackSeedSkips;
                             cachedBgra.clear();
@@ -5168,7 +5268,7 @@ private:
             bool gotNewPixels = false;
             if (useDxgi) {
                 const DWORD waitMs = cachedBgra.empty() ? 40 : 12;
-                const auto st = dxgi.captureScaled(waitMs, outW, outH, cachedBgra.empty(), frameBgra);
+                const auto st = dxgi.captureScaled(waitMs, outW, outH, cachedBgra.empty(), frameBgra, stageCrop);
                 if (st == CaptureStatus::FrameReady) {
                     gotNewPixels = true;
                 } else if (st == CaptureStatus::LostOrUnsupported) {
@@ -5178,10 +5278,10 @@ private:
             }
             if (!useDxgi && !gotNewPixels) {
                 if (captureGdiBitBlt(
-                        disp.physLeft,
-                        disp.physTop,
-                        disp.physicalWidth,
-                        disp.physicalHeight,
+                        geom.srcPhysX,
+                        geom.srcPhysY,
+                        geom.srcPhysW,
+                        geom.srcPhysH,
                         outW,
                         outH,
                         frameBgra)) {
@@ -5190,10 +5290,10 @@ private:
             }
             if (!gotNewPixels && cachedBgra.empty()) {
                 if (captureGdiBitBlt(
-                        disp.physLeft,
-                        disp.physTop,
-                        disp.physicalWidth,
-                        disp.physicalHeight,
+                        geom.srcPhysX,
+                        geom.srcPhysY,
+                        geom.srcPhysW,
+                        geom.srcPhysH,
                         outW,
                         outH,
                         frameBgra)) {
@@ -6011,9 +6111,10 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
         }
     }
 
-    auto displays = enumerateDisplaysCached(false);
+    const bool stageInputActive = orbis_stage_win::StageCoordinatorWin::instance().isStageActive();
+    auto displays = enumerateDisplaysCached(false, stageInputActive);
     if (displays.empty()) {
-        displays = enumerateDisplaysCached(true);
+        displays = enumerateDisplaysCached(true, stageInputActive);
     }
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -6038,6 +6139,11 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             const auto* ptsVal = ev.find("touches");
             if (!ptsVal) ptsVal = ev.find("points");
             if (!ptsVal || !ptsVal->isArray() || ptsVal->asArray().empty()) {
+                if (action == "cancel") {
+                    orbis_stage_win::StageInputManagerWin::instance().releaseAllTouchContacts();
+                    ++outApplied;
+                    continue;
+                }
                 outError = "invalid_touch_points";
                 return false;
             }
@@ -6057,7 +6163,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 const std::string did = ev.find("displayId") ? ev.find("displayId")->asString() : "";
                 const DisplayInfo* disp = resolveDisplay(did, displays);
                 if (!disp && !did.empty()) {
-                    displays = enumerateDisplaysCached(true);
+                    displays = enumerateDisplaysCached(true, stageInputActive);
                     disp = resolveDisplay(did, displays);
                 }
                 if (disp) {
@@ -6125,7 +6231,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 if (!hasPositionMove) {
                     const DisplayInfo* disp = resolveDisplay(did, displays);
                     if (!disp && !did.empty()) {
-                        displays = enumerateDisplaysCached(true);
+                        displays = enumerateDisplaysCached(true, stageInputActive);
                         disp = resolveDisplay(did, displays);
                     }
                     if (disp) {
@@ -6140,7 +6246,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 const std::string did = ev.find("displayId") ? ev.find("displayId")->asString() : "";
                 const DisplayInfo* disp = resolveDisplay(did, displays);
                 if (!disp && !did.empty()) {
-                    displays = enumerateDisplaysCached(true);
+                    displays = enumerateDisplaysCached(true, stageInputActive);
                     disp = resolveDisplay(did, displays);
                 }
                 if (disp) {

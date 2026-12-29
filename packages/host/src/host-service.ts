@@ -318,8 +318,22 @@ export function channelForDeviceMessage(message: {
       .concat(message.unchanged ?? []);
     if (domains.length > 0 && domains.every(domain => domain === "execution")) return "ctl";
   }
-  if (message.type === "file.thumbnail.result") return "bulk";
-  if (message.type === "agent.state.snapshot" || message.type === "agent.state.range.page" || message.type === "session.catalog.page" || message.type === "diagnostics.page" || message.type === "transport.fields.page" || message.type === "host.shared_workspace.list.result" || message.type === "host.shared_workspace.read_file.result" || message.type === "host.shared_workspace.locate.result" || message.type === "host.shared_workspace.dependencies.result") return "msg";
+  if (message.type === "file.thumbnail.result" || message.type === "host.desktop.stage.launcher.state") return "bulk";
+  if (
+    message.type === "agent.state.snapshot" ||
+    message.type === "agent.state.range.page" ||
+    message.type === "session.catalog.page" ||
+    message.type === "diagnostics.page" ||
+    message.type === "transport.fields.page" ||
+    message.type === "host.shared_workspace.list.result" ||
+    message.type === "host.shared_workspace.read_file.result" ||
+    message.type === "host.shared_workspace.locate.result" ||
+    message.type === "host.shared_workspace.dependencies.result" ||
+    message.type === "host.desktop.stage.menu.state" ||
+    message.type === "host.desktop.clipboard.result"
+  ) {
+    return "msg";
+  }
   if (message.type !== "runtime.event") return "ctl";
   const eventType = message.event?.type ?? "";
   if (eventType === "session.tool.content.page" || eventType === "session.change.detail.page") return "bulk";
@@ -8949,17 +8963,55 @@ export class HostService {
     this.#deviceOfflineLeaseTimers.delete(deviceId);
   }
 
+  #effectiveLastDeviceSeenAt(deviceId: string): number | undefined {
+    const recorded = this.#lastDeviceSeenAt.get(deviceId);
+    const linkInbound = this.#links.get(deviceId)?.lastDeviceInboundAt();
+    if (recorded === undefined) return linkInbound;
+    if (linkInbound === undefined) return recorded;
+    return Math.max(recorded, linkInbound);
+  }
+
   #armDeviceOfflineLeaseTimer(deviceId: string, remainingMs: number): void {
     this.#clearDeviceOfflineLeaseTimer(deviceId);
     const timer = setTimeout(() => {
       this.#deviceOfflineLeaseTimers.delete(deviceId);
-      if (this.#links.get(deviceId)?.active !== undefined) return;
+      if (this.#links.get(deviceId)?.hasReachablePath) return;
       this.#clearDesktopLeaseConfirmation(deviceId);
       this.#desktopLeaseFeatures.delete(deviceId);
       this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
     }, Math.max(1, remainingMs));
     timer.unref?.();
     this.#deviceOfflineLeaseTimers.set(deviceId, timer);
+  }
+
+  #handleDeviceReachabilityChange(deviceId: string, reachable: boolean): void {
+    if (reachable) {
+      this.#lastDeviceSeenAt.set(deviceId, performance.now());
+      this.#clearDeviceOfflineLeaseTimer(deviceId);
+      if (this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP) === true) {
+        this.#desktopLeaseFeatures.delete(deviceId);
+      }
+      return;
+    }
+    const now = performance.now();
+    const prevSeenAt = this.#effectiveLastDeviceSeenAt(deviceId);
+    const elapsedMs = prevSeenAt === undefined ? Number.POSITIVE_INFINITY : Math.max(0, now - prevSeenAt);
+    const hadDesktop = this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_REMOTE_DESKTOP);
+    if (hadDesktop && elapsedMs < 60_000) {
+      const hadStage = this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_STAGE);
+      this.#desktopLeaseFeatures.set(
+        deviceId,
+        new Set<string>([HOST_FEATURE_REMOTE_DESKTOP, ...(hadStage ? [HOST_FEATURE_DESKTOP_STAGE] : [])]),
+      );
+      this.#clearDesktopLeaseConfirmation(deviceId);
+      this.#remoteDesktopManager.handleDeviceControlInterrupted(deviceId);
+      this.#armDeviceOfflineLeaseTimer(deviceId, 60_000 - elapsedMs);
+    } else {
+      this.#clearDesktopLeaseConfirmation(deviceId);
+      this.#clearDeviceOfflineLeaseTimer(deviceId);
+      this.#desktopLeaseFeatures.delete(deviceId);
+      this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+    }
   }
 
   #handleSessionReady(deviceId: string, kind: PathKind, active: PathKind, change: PathChange): void {
@@ -8972,7 +9024,7 @@ export class HostService {
     this.#clearDeviceOfflineLeaseTimer(deviceId);
     const link = this.#links.get(deviceId);
     const hasOtherFreshPath = link?.hasOtherFreshReadyPath(kind, now) ?? false;
-    const prevSeenAt = this.#lastDeviceSeenAt.get(deviceId);
+    const prevSeenAt = this.#effectiveLastDeviceSeenAt(deviceId);
     const withinSessionLease = hasOtherFreshPath || (prevSeenAt !== undefined && now - prevSeenAt <= 60_000);
     this.#lastDeviceSeenAt.set(deviceId, now);
 
@@ -9090,41 +9142,26 @@ export class HostService {
         + (change.rttMs === undefined ? "" : `（${Math.round(change.rttMs)} ms）`),
     );
     if (change.to === undefined) {
-      const now = performance.now();
-      const prevSeenAt = this.#lastDeviceSeenAt.get(deviceId);
-      const elapsedMs = prevSeenAt === undefined ? Number.POSITIVE_INFINITY : now - prevSeenAt;
-      const hadDesktop = this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_REMOTE_DESKTOP);
-      if (hadDesktop && elapsedMs < 60_000) {
-        const hadStage = this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_STAGE);
-        this.#desktopLeaseFeatures.set(
-          deviceId,
-          new Set<string>([HOST_FEATURE_REMOTE_DESKTOP, ...(hadStage ? [HOST_FEATURE_DESKTOP_STAGE] : [])]),
-        );
-        this.#clearDesktopLeaseConfirmation(deviceId);
-        this.#armDeviceOfflineLeaseTimer(deviceId, 60_000 - elapsedMs);
-      } else {
-        this.#clearDesktopLeaseConfirmation(deviceId);
-        this.#clearDeviceOfflineLeaseTimer(deviceId);
-        this.#desktopLeaseFeatures.delete(deviceId);
-        this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
-      }
       this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
       this.#sessionSync.clearDevice(deviceId);
       this.#clearProcessReadsForDevice(deviceId);
       this.#dropPendingLivePatches(deviceId);
       return;
     }
-    this.#clearDeviceOfflineLeaseTimer(deviceId);
-    this.#remoteDesktopManager.handleDevicePathChanged(deviceId, change.to);
-    this.#sendToDevice(deviceId, {
-      type: "device.path",
-      protocolVersion: PROTOCOL_VERSION,
-      path: change.to,
-      ...(change.rttMs === undefined ? {} : { rttMs: Math.round(change.rttMs) }),
-    });
-    this.#agentStateSubscriptions.flushDevice(deviceId);
-    this.#compactStateSubscriptions.flushDevice(deviceId);
-    this.#flushPendingLivePatches(deviceId);
+    const link = this.#links.get(deviceId);
+    if (link?.hasReachablePath) {
+      this.#clearDeviceOfflineLeaseTimer(deviceId);
+      this.#remoteDesktopManager.handleDevicePathChanged(deviceId, change.to);
+      this.#sendToDevice(deviceId, {
+        type: "device.path",
+        protocolVersion: PROTOCOL_VERSION,
+        path: change.to,
+        ...(change.rttMs === undefined ? {} : { rttMs: Math.round(change.rttMs) }),
+      });
+      this.#agentStateSubscriptions.flushDevice(deviceId);
+      this.#compactStateSubscriptions.flushDevice(deviceId);
+      this.#flushPendingLivePatches(deviceId);
+    }
     this.#options.onPathChange?.(deviceId, change);
   }
 
@@ -9938,9 +9975,12 @@ export class HostService {
         const sourceDetail = src === undefined
           ? ""
           : `，来源 ${src.type}${src.eventType ? `/${src.eventType}` : ""}${src.runtimeId ? ` (${src.runtimeId})` : ""}`;
+        const actionDetail = rejection.sessionReset === false
+          ? "丢弃单条未封包超限消息并保持会话在线"
+          : "摘除路径并等待重新握手";
         this.#options.log?.(
           `[queue] ${path}/${rejection.channel} 出站队列达到上限（${rejection.queuedBytes}/${rejection.queueLimitBytes} 字节，` +
-          `请求 ${rejection.requestedBytes} 字节${sourceDetail}）：摘除路径并等待重新握手`,
+          `请求 ${rejection.requestedBytes} 字节${sourceDetail}）：${actionDetail}`,
         );
       },
       ...(this.#options.probeIntervalMs === undefined ? {} : { probeIntervalMs: this.#options.probeIntervalMs }),
@@ -9970,6 +10010,9 @@ export class HostService {
       },
       onActivePathChange: (change) => {
         this.#handlePathChange(deviceId, change);
+      },
+      onReachabilityChange: (reachable) => {
+        this.#handleDeviceReachabilityChange(deviceId, reachable);
       },
       onActiveRttUpdated: (path, rttMs) => {
         this.#sendToDevice(deviceId, {

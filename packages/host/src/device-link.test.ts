@@ -137,6 +137,7 @@ function harness(input: { probeIntervalMs?: number; pskRoot: Buffer; bulkQueueLi
   /** 每一次「握手完成」通知，按路径记（同一条路上重新握手会出现两次）。 */
   const sessions: PathKind[] = [];
   const rttUpdates: { kind: PathKind; rttMs: number }[] = [];
+  const reachabilityChanges: boolean[] = [];
   const peers = new Map<PathKind, FakePeer>();
   const record = (change: { from: PathKind | undefined; to: PathKind | undefined }): void => {
     changes.push({ from: change.from, to: change.to });
@@ -155,6 +156,7 @@ function harness(input: { probeIntervalMs?: number; pskRoot: Buffer; bulkQueueLi
     // 生效路径的宣布有两个来源：握手完成（`onSessionReady`）与之后换路（`onActivePathChange`）。
     // 这个装置关心的是「宣布过哪些路径」，所以两条都记进来。
     onActivePathChange: record,
+    onReachabilityChange: (reachable) => reachabilityChanges.push(reachable),
     onActiveRttUpdated: (kind, rttMs) => rttUpdates.push({ kind, rttMs }),
     onSessionReady: (kind, _active, change) => {
       sessions.push(kind);
@@ -222,7 +224,7 @@ function harness(input: { probeIntervalMs?: number; pskRoot: Buffer; bulkQueueLi
     }
   };
 
-  return { link, outbox, payloads, changes, sessions, rttUpdates, attach, handshake, probeRoundTrip, peer, shift, messagesSent };
+  return { link, outbox, payloads, changes, sessions, rttUpdates, reachabilityChanges, attach, handshake, probeRoundTrip, peer, shift, messagesSent };
 }
 
 describe("Relay history isolation", () => {
@@ -611,6 +613,17 @@ describe("DeviceLink", () => {
       expect(linkWithReject.handle("relay", peer3.hello())).toBe(true);
       expect(linkWithReject.handle("relay", peer3.accept(outbox.shift()!))).toBe(true);
       expect(linkWithReject.active).toBe("relay");
+
+      // ADR-0151 Invariant 1: Pre-seal single-frame structural oversize (> queueLimitBytes) or
+      // ctl rejection consumes zero E2E nonces and MUST NOT self-destruct the active E2E session.
+      rejections.length = 0;
+      outbox.length = 0;
+      expect(linkWithReject.send(Buffer.alloc(3_500_000), "ctl")).toBe(false);
+      expect(rejections).toEqual([{ kind: "relay", channel: "ctl" }]);
+      expect(linkWithReject.active).toBe("relay");
+      expect(outbox).toHaveLength(0);
+      expect(linkWithReject.send(Buffer.from("still-alive-after-ctl-oversize"), "ctl")).toBe(true);
+      expect(peer3.open(outbox.shift()!).toString("utf8")).toBe("still-alive-after-ctl-oversize");
     } finally {
       h.link.close();
       linkWithReject.close();
@@ -1220,6 +1233,59 @@ describe("DeviceLink", () => {
         h.link.close();
         nowSpy.mockRestore();
         vi.useRealTimers();
+      }
+    });
+
+    it("ADR-0151：单路径中继 markPeerAbsent 与 LAN 摘除到已缺席中继时解耦会话驻留与实时可达性，且仅验签通过的入站帧恢复可达", () => {
+      const psk = randomKey();
+      const wrongPsk = randomKey();
+      const h = harness({ pskRoot: psk });
+      try {
+        h.handshake("relay");
+        expect(h.link.active).toBe("relay");
+        expect(h.link.hasReachablePath).toBe(true);
+        expect(h.reachabilityChanges).toEqual([true]);
+        expect(h.link.canSendDesktopBinary(1024)).toBe(true);
+
+        // 1. 单路径 Relay 收到 device_offline -> active 仍保留会话槽位 "relay"，但 hasReachablePath 立即变为 false
+        expect(h.link.markPeerAbsent("relay")).toBe(true);
+        expect(h.link.active).toBe("relay");
+        expect(h.link.hasReachablePath).toBe(false);
+        expect(h.reachabilityChanges).toEqual([true, false]);
+        expect(h.link.canSendDesktopBinary(1024)).toBe(false);
+
+        // 2. 未通过 AEAD 验签的伪造/损坏业务帧绝不能清除缺席标记或虚假恢复可达性
+        const forgedEnvelope: EnvelopeV2 = {
+          ...h.peer("relay").sendData("forged"),
+          ct: "AAAA_corrupted_ciphertext_AAAA",
+        };
+        try {
+          h.link.handle("relay", forgedEnvelope);
+        } catch {
+          // HostDeviceSession rejects corrupted AEAD ciphertext with mac_mismatch
+        }
+        expect(h.link.isPeerAbsent("relay")).toBe(true);
+        expect(h.link.hasReachablePath).toBe(false);
+        expect(h.reachabilityChanges).toEqual([true, false]);
+
+        // 3. 对端在同一条 Relay 会话发来通过 AEAD 验签的帧 -> 无需重新握手即可恢复 hasReachablePath === true
+        expect(h.link.handle("relay", h.peer("relay").sendData("still-alive"))).toBe(true);
+        expect(h.link.isPeerAbsent("relay")).toBe(false);
+        expect(h.link.hasReachablePath).toBe(true);
+        expect(h.link.canSendDesktopBinary(1024)).toBe(true);
+        expect(h.reachabilityChanges).toEqual([true, false, true]);
+
+        // 4. LAN 与 Relay 同时存在、Relay 先缺席（此时 LAN 仍可达），随后 LAN 断开使 active 落到已缺席的 Relay -> 可达性立刻翻转为 false
+        h.handshake("lan");
+        expect(h.link.active).toBe("lan");
+        expect(h.link.markPeerAbsent("relay")).toBe(true);
+        expect(h.link.hasReachablePath).toBe(true);
+        h.link.detach("lan");
+        expect(h.link.active).toBe("relay");
+        expect(h.link.hasReachablePath).toBe(false);
+        expect(h.reachabilityChanges).toEqual([true, false, true, false]);
+      } finally {
+        h.link.close();
       }
     });
   });

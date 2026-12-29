@@ -1191,16 +1191,20 @@ final class HostConnection: ObservableObject {
     var sharedWorkspaceListTimeout: Duration = .seconds(10)
     private var sharedWorkspaceReadReqId: String?
     private var sharedWorkspaceMutateReqId: String?
-    private func resetHostResources() {
+    private func resetHostResources(preserveRemoteDesktopLease: Bool = false) {
         supportsHostResources = false
         supportsRemoteDesktop = false
         supportsDesktopStage = false
         supportsDesktopNotifications = false
         desktopCapabilitiesConfirmed = false
         pendingDeviceFeatures = nil
-        remoteDesktop.setSupportsDesktopStage(false)
         remoteDesktop.setSupportsDesktopNotifications(false)
-        remoteDesktop.handleDisconnect()
+        if preserveRemoteDesktopLease {
+            remoteDesktop.handleTransportRehandshaking()
+        } else {
+            remoteDesktop.setSupportsDesktopStage(false)
+            remoteDesktop.handleDisconnect()
+        }
         resourceSnapshot = nil
         resourcesLoading = false
         resourceActionBusy = false
@@ -2246,7 +2250,8 @@ final class HostConnection: ObservableObject {
         notificationConnectionStartedAt = Date(); notificationDirectoryConfirmedAt = nil
         notificationDirectoryUpdates = 0; notificationOfflineRuntimes = []
         defaultSessionSpawnMode = "tui"
-        importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
+        let sameSelectedHost = (selectedHostId == pairing.hostId)
+        importReady = false; resetHostResources(preserveRemoteDesktopLease: sameSelectedHost); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
         connectionGeneration = UUID(); runtimeCloseNegotiated = false; runtimeViewCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
         admittedRuntimeSessions = [:]; admittedModelEpoch = nil; runtimeOwnership = [:]
@@ -2317,7 +2322,7 @@ final class HostConnection: ObservableObject {
             if state == .secured, self.agentExtensionsAvailable, self.agentExtensionsSnapshot == nil, self.agentExtensionsRequestId == nil { self.refreshAgentExtensions() }
             if state != .secured, self.browse?.forDownload == true, self.browse?.loading == true { self.dismissDownloadBrowser() }
             if state != .secured { self.pathRTT = nil }
-            if state != .secured { self.homeDirectoryReceived = false; self.defaultSessionSpawnMode = "tui"; self.filteredReady = nil; self.resetAgentEnablement(); self.importReady = false; self.resetHostResources(); self.finishExternalImport(.unconfirmed); self.finishExternalLaunch(.unconfirmed) }
+            if state != .secured { self.homeDirectoryReceived = false; self.defaultSessionSpawnMode = "tui"; self.filteredReady = nil; self.resetAgentEnablement(); self.importReady = false; self.resetHostResources(preserveRemoteDesktopLease: true); self.finishExternalImport(.unconfirmed); self.finishExternalLaunch(.unconfirmed) }
             self.recordConnectionEvent(L10n.tr("连接：{0}", state.rawValue))
             self.transfers.setConnection(self.selectedHost, connected: state == .secured)
             if state != .secured {

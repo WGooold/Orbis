@@ -7358,7 +7358,41 @@ final class RemoteDesktopController: ObservableObject {
         }
     }
 
+    private var pendingResumeConfigureReqId: String? = nil
+    private var stageLauncherOpen: Bool = false
+
+    private func sendResumeKeyframeConfigure(sessionId: String) {
+        let pendingVp: RemoteDesktopStageViewport? = {
+            guard supportsDesktopStage,
+                  isStageModeActive,
+                  let pending = lastStageViewport,
+                  !pending.isApproximatelyEqual(to: lastSentStageViewport) else {
+                return nil
+            }
+            return pending
+        }()
+        if pendingVp != nil {
+            stageViewportConfigureTask?.cancel()
+            stageViewportConfigureTask = nil
+        }
+        let reqId = "cfg:\(sessionId):\(UUID().uuidString.prefix(8))"
+        pendingResumeConfigureReqId = reqId
+        let ok = send?(buildHostDesktopConfigureMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            requestKeyframe: true,
+            stageMode: pendingVp != nil ? .stage : nil,
+            viewportPoints: pendingVp
+        )) ?? false
+        if ok, let pendingVp {
+            lastSentStageViewport = pendingVp
+        } else if !ok {
+            pendingResumeConfigureReqId = nil
+        }
+    }
+
     func onTransportVerified() {
+        if isBackgroundSuspended { return }
         if let sessionId = pendingForegroundResumeSid {
             guard activeSessionId == sessionId,
                   startDispatchedSessionId == sessionId,
@@ -7367,12 +7401,10 @@ final class RemoteDesktopController: ObservableObject {
                 return
             }
             pendingForegroundResumeSid = nil
-            let kfReqId = "host-desktop:cfg:wake-idr:" + UUID().uuidString
-            _ = send?(buildHostDesktopConfigureMessage(
-                requestId: kfReqId,
-                sessionId: sessionId,
-                requestKeyframe: true
-            ))
+            sendResumeKeyframeConfigure(sessionId: sessionId)
+            return
+        }
+        if activeSessionId != nil {
             flushPendingStageViewportIfNeeded()
             return
         }
@@ -7402,26 +7434,61 @@ final class RemoteDesktopController: ObservableObject {
         audioPlayer.setEnabled(audioEnabled)
         udpClient.wakeOnForeground()
         if let sessionId = activeSessionId,
-           startDispatchedSessionId == sessionId,
-           (isReady?() ?? true) {
-            if isTransportVerified?() ?? true {
+           startDispatchedSessionId == sessionId {
+            if (isReady?() ?? true), (isTransportVerified?() ?? true) {
                 pendingForegroundResumeSid = nil
-                let kfReqId = "host-desktop:cfg:wake-idr:" + UUID().uuidString
-                _ = send?(buildHostDesktopConfigureMessage(
-                    requestId: kfReqId,
-                    sessionId: sessionId,
-                    requestKeyframe: true
-                ))
-                flushPendingStageViewportIfNeeded()
+                sendResumeKeyframeConfigure(sessionId: sessionId)
             } else {
                 pendingForegroundResumeSid = sessionId
             }
+        } else if screenMounted,
+                  activeSessionId == nil,
+                  !isStarting,
+                  endedReason == nil,
+                  (isReady?() ?? true) {
+            _ = startSession()
         }
     }
 
+    /// ADR-0151 §2.3: Preserves the active `sessionId` and VideoToolbox decoder across transient
+    /// E2E re-handshakes (`hs_reset`) within the Host's 60-second lease, resuming with a single
+    /// `host.desktop.configure(requestKeyframe: true)` request once transport is ready in foreground.
+    func handleTransportRehandshaking() {
+        guard let sid = activeSessionId, startDispatchedSessionId == sid else {
+            if isBackgroundSuspended {
+                stopSession(
+                    sendStop: false,
+                    preserveViewOnlyPreference: true,
+                    preserveBackgroundSuspension: true
+                )
+            } else if activeSessionId != nil || isStarting {
+                handleDisconnect()
+            }
+            return
+        }
+        pendingForegroundResumeSid = sid
+        dragLocked = false
+        stickyModifiers.clear()
+        moveFlushTask?.cancel()
+        moveFlushTask = nil
+        pendingMoveDeltaX = 0
+        pendingMoveDeltaY = 0
+    }
+
     func handleConnectionNegotiated() {
-        if activeSessionId != nil, (isReady?() ?? true) {
-            flushPendingStageViewportIfNeeded()
+        if isBackgroundSuspended {
+            return
+        }
+        if let sessionId = activeSessionId, (isReady?() ?? true) {
+            if pendingForegroundResumeSid == sessionId, startDispatchedSessionId == sessionId {
+                if isTransportVerified?() ?? true {
+                    pendingForegroundResumeSid = nil
+                    sendResumeKeyframeConfigure(sessionId: sessionId)
+                }
+            } else {
+                flushPendingStageViewportIfNeeded()
+            }
+            return
         }
         guard (screenMounted || pendingStartAfterNegotiation),
               activeSessionId == nil,
@@ -7461,6 +7528,7 @@ final class RemoteDesktopController: ObservableObject {
         let effectiveControl = desiredControlEnabled
         activeSessionId = sessionId
         startDispatchedSessionId = nil
+        pendingResumeConfigureReqId = nil
         locallyStoppedSessionId = nil
         healedControlSessionId = nil
         selectedDisplayId = chosenDisplay
@@ -7581,7 +7649,6 @@ final class RemoteDesktopController: ObservableObject {
             startDispatchedSessionId = sessionId
             if useStage {
                 lastSentStageViewport = initialViewport
-                requestStageLauncherList(includeThumbnails: true)
             }
         } else {
             idrWatchdogTask?.cancel()
@@ -7595,14 +7662,21 @@ final class RemoteDesktopController: ObservableObject {
         return ok
     }
 
-    func stopSession(sendStop: Bool = true, preserveViewOnlyPreference: Bool = true) {
-        backgroundStopTask?.cancel()
-        backgroundStopTask = nil
-        backgroundSuspendedAtUptime = 0
+    func stopSession(
+        sendStop: Bool = true,
+        preserveViewOnlyPreference: Bool = true,
+        preserveBackgroundSuspension: Bool = false
+    ) {
+        pendingResumeConfigureReqId = nil
         pendingForegroundResumeSid = nil
-        if isBackgroundSuspended {
-            isBackgroundSuspended = false
-            decoder.setBackgroundSuspended(false)
+        if !preserveBackgroundSuspension {
+            backgroundStopTask?.cancel()
+            backgroundStopTask = nil
+            backgroundSuspendedAtUptime = 0
+            if isBackgroundSuspended {
+                isBackgroundSuspended = false
+                decoder.setBackgroundSuspended(false)
+            }
         }
         if dragLocked, controlEnabled, let sessionId = activeSessionId, sendStop {
             let upEv: RemoteDesktopInputEvent = .mouse(
@@ -7707,6 +7781,7 @@ final class RemoteDesktopController: ObservableObject {
 
     func exitScreen() {
         setScreenMounted(false)
+        stageLauncherOpen = false
         featureRetryCount = 0
         userPickedStageMode = false
         desiredStageMode = .stage
@@ -9067,6 +9142,31 @@ final class RemoteDesktopController: ObservableObject {
                 }
             }
         }
+        if let currentSid = activeSessionId, snapshot.activeSessionId == currentSid {
+            pendingResumeConfigureReqId = nil
+        }
+        let isResumeVerifyMiss =
+            snapshot.requestId != nil &&
+            snapshot.requestId == pendingResumeConfigureReqId &&
+            snapshot.activeSessionId != activeSessionId
+        if snapshot.error == "unknown_desktop_session" && !isResumeVerifyMiss {
+            return
+        }
+        if isResumeVerifyMiss,
+           let currentSid = activeSessionId,
+           snapshot.activeSessionId != currentSid,
+           (isReady?() ?? true) {
+            let wasBackgroundSuspended = isBackgroundSuspended
+            stopSession(
+                sendStop: false,
+                preserveViewOnlyPreference: true,
+                preserveBackgroundSuspension: wasBackgroundSuspended
+            )
+            if !wasBackgroundSuspended {
+                _ = startSession()
+            }
+            return
+        }
         stateSnapshot = snapshot
         desktopNotificationsEnabled = snapshot.policy.forwardNotifications
         if supportsDesktopStage {
@@ -9148,14 +9248,17 @@ final class RemoteDesktopController: ObservableObject {
                 } else {
                     tryScheduleStageRevealOnMatchingFrame()
                 }
+                if isAuthoritativeSession,
+                   stageLauncherOpen,
+                   stageLauncherApps.isEmpty,
+                   !stageLauncherLoading {
+                    _ = requestStageLauncherList(includeThumbnails: true, force: true)
+                }
             } else if snapshot.stage?.mode == .desktop {
                 clearStageSwitchingState()
                 if pendingStageModeRequestId == nil {
                     clearStageLayoutSettling()
                 }
-            }
-            if isStageModeActive, activeSessionId != nil, stageLauncherApps.isEmpty, !stageLauncherLoading {
-                requestStageLauncherList(includeThumbnails: true)
             }
         } else if stageState != nil {
             stageState = nil
@@ -9182,7 +9285,10 @@ final class RemoteDesktopController: ObservableObject {
         }
 
         if selectedDisplayId == nil || !(snapshot.displays.contains(where: { $0.id == selectedDisplayId })) {
-            selectedDisplayId = snapshot.activeDisplayId
+            let verifiedActiveId: String? = snapshot.activeDisplayId.flatMap { actId in
+                snapshot.displays.contains(where: { $0.id == actId }) ? actId : nil
+            }
+            selectedDisplayId = verifiedActiveId
                 ?? snapshot.displays.first(where: { $0.isPrimary })?.id
                 ?? snapshot.displays.first?.id
         }
@@ -9571,7 +9677,6 @@ final class RemoteDesktopController: ObservableObject {
                 stageMode: .stage,
                 viewportPoints: viewport
             ))
-            requestStageLauncherList(includeThumbnails: true)
         }
         if !supported {
             pendingStageModeRequestId = nil
@@ -9620,7 +9725,11 @@ final class RemoteDesktopController: ObservableObject {
         let viewport = RemoteDesktopStageViewport(width: width, height: height, scale: scale)
         guard !viewport.isApproximatelyEqual(to: lastStageViewport) else { return }
         lastStageViewport = viewport
-        guard supportsDesktopStage, isStageModeActive, let sessionId = activeSessionId else {
+        guard supportsDesktopStage,
+              isStageModeActive,
+              (isReady?() ?? true),
+              pendingForegroundResumeSid != activeSessionId,
+              let sessionId = activeSessionId else {
             stageViewportLogger.debug(
                 "updateStageViewport deferred vp=\(Int(viewport.width), privacy: .public)x\(Int(viewport.height), privacy: .public) sup=\(self.supportsDesktopStage, privacy: .public) active=\(self.isStageModeActive, privacy: .public) sid=\(String(describing: self.activeSessionId), privacy: .public)"
             )
@@ -9737,9 +9846,6 @@ final class RemoteDesktopController: ObservableObject {
             viewportPoints: viewport,
             privacyCover: desiredStagePrivacyCover ? true : nil
         ))
-        if mode == .stage {
-            requestStageLauncherList(includeThumbnails: true)
-        }
     }
 
     func recordStageTapNormY(_ normY: Double) {
@@ -9762,14 +9868,27 @@ final class RemoteDesktopController: ObservableObject {
         }
     }
 
+    func setStageLauncherOpen(_ open: Bool) {
+        if stageLauncherOpen == open { return }
+        stageLauncherOpen = open
+        if open {
+            _ = requestStageLauncherList(includeThumbnails: true, force: true)
+        }
+    }
+
     @discardableResult
-    func requestStageLauncherList(query: String? = nil, includeThumbnails: Bool = true) -> Bool {
+    func requestStageLauncherList(
+        query: String? = nil,
+        includeThumbnails: Bool = true,
+        force: Bool = false
+    ) -> Bool {
         guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        guard stateSnapshot?.activeSessionId == sessionId else { return false }
         let normalizedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let reqKey = "\(sessionId)|\(includeThumbnails)|\(normalizedQuery)"
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = now - lastStageLauncherRequestAt
-        if reqKey == lastStageLauncherRequestKey {
+        if !force && reqKey == lastStageLauncherRequestKey {
             if latestStageLauncherRequestId != nil && elapsed < 0.90 {
                 return true
             }
@@ -10360,17 +10479,23 @@ final class RemoteDesktopController: ObservableObject {
                 if let winId = result.windowId {
                     stageLauncherWindows.removeAll { $0.windowId == winId }
                 }
-                _ = requestStageLauncherList(includeThumbnails: true)
+                if stageLauncherOpen {
+                    _ = requestStageLauncherList(includeThumbnails: true, force: true)
+                }
             case .quitApp:
                 if let quitName, !quitName.isEmpty {
                     showStageNotice(L10n.tr("已结束 {0}", quitName))
                 } else {
                     showStageNotice(L10n.tr("已结束应用与后台进程"))
                 }
-                _ = requestStageLauncherList(includeThumbnails: true)
+                if stageLauncherOpen {
+                    _ = requestStageLauncherList(includeThumbnails: true, force: true)
+                }
             case .snapSecondary:
                 showStageNotice(L10n.tr("已贴靠下半屏"))
-                _ = requestStageLauncherList(includeThumbnails: false)
+                if stageLauncherOpen {
+                    _ = requestStageLauncherList(includeThumbnails: true, force: true)
+                }
             case .unsnapSecondary:
                 if var prev = stageState {
                     prev.secondaryWindowId = nil
@@ -10380,7 +10505,9 @@ final class RemoteDesktopController: ObservableObject {
                     stageState = prev
                 }
                 showStageNotice(L10n.tr("已退出上下分屏"))
-                _ = requestStageLauncherList(includeThumbnails: false)
+                if stageLauncherOpen {
+                    _ = requestStageLauncherList(includeThumbnails: true, force: true)
+                }
             }
         } else {
             if isLatestAction {
@@ -10396,8 +10523,8 @@ final class RemoteDesktopController: ObservableObject {
                 message = result.error ?? L10n.tr("窗口已关闭")
             }
             showStageNotice(message)
-            if result.action == .focus || result.action == .close || result.action == .quitApp {
-                _ = requestStageLauncherList(includeThumbnails: true)
+            if (result.action == .focus || result.action == .close || result.action == .quitApp) && stageLauncherOpen {
+                _ = requestStageLauncherList(includeThumbnails: true, force: true)
             }
         }
     }
@@ -10451,7 +10578,9 @@ final class RemoteDesktopController: ObservableObject {
                     stageTextResetToken &+= 1
                     showStageNotice(L10n.tr("窗口已关闭"))
                     stageRequestedLauncherOpenToken &+= 1
-                    _ = requestStageLauncherList(includeThumbnails: true)
+                    if stageLauncherOpen {
+                        _ = requestStageLauncherList(includeThumbnails: true, force: true)
+                    }
                 } else if stageState?.secondaryWindowId == closedId, var prev = stageState {
                     prev.secondaryWindowId = nil
                     prev.secondaryPid = nil

@@ -2057,5 +2057,232 @@ class StageCoreTest {
             assertEquals(12.5f, downStart, 0.001f)
         }
     }
+
+    @Test
+    fun adr0151OnDemandLauncherAndSingleRequestRehandshakeLeaseContinuity() {
+        var fakeClockMs = 10_000L
+        val sent = mutableListOf<JsonObject>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-adr0151-test",
+            sendControl = { msg ->
+                sent.add(msg)
+                true
+            },
+            isReady = { true },
+            isTransportVerified = { true },
+            clockMs = { fakeClockMs },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            val sid1 = controller.uiState.value.sessionId!!
+            val startDeadlineNs = System.nanoTime() + 1_500_000_000L
+            while (sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } && System.nanoTime() < startDeadlineNs) {
+                Thread.sleep(10L)
+            }
+            assertTrue(sent.any { it["type"]?.jsonPrimitive?.content == "host.desktop.start" })
+
+            // 1. No eager launcher thumbnail dump before drawer is opened
+            assertFalse(sent.any { it["type"]?.jsonPrimitive?.content == "host.desktop.stage.launcher.list" })
+
+            // Opening drawer before Host commits `activeSessionId == sid1` automatically loads once committed
+            sent.clear()
+            controller.setStageLauncherOpen(true)
+            assertEquals(0, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.stage.launcher.list" })
+
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.state",
+                      "platform": "win32",
+                      "activeSessionId": "$sid1",
+                      "activeDisplayId": "DISPLAY1",
+                      "policy": { "enabled": true, "allowInput": true },
+                      "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                      "displays": [
+                        { "id": "DISPLAY1", "name": "LG UltraGear (DISPLAY1)", "width": 2560, "height": 1440, "scaleFactor": 1.25, "isPrimary": true }
+                      ],
+                      "supportedCodecs": ["h264"],
+                      "stage": {
+                        "mode": "stage",
+                        "backend": "win_idd_virtual_display",
+                        "activeWindowId": "hwnd-101",
+                        "activePid": 4200,
+                        "activeAppName": "Code"
+                      }
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            assertEquals("DISPLAY1", controller.uiState.value.selectedDisplayId)
+            assertEquals(1, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.stage.launcher.list" })
+
+            // Closing drawer suppresses background launcher fetches on split-screen actions
+            controller.setStageLauncherOpen(false)
+            sent.clear()
+            controller.consumeStageMessage(
+                "host.desktop.stage.window.action.result",
+                json.parseToJsonElement(
+                    """{"type":"host.desktop.stage.window.action.result","requestId":"act-snap","sessionId":"$sid1","ok":true,"action":"snap_secondary"}""",
+                ).jsonObject,
+            )
+            assertEquals(0, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.stage.launcher.list" })
+
+            // 2. Real in-socket RelayClient `hs_reset` notifies `onE2eStateChanged(false -> true)` -> merges viewport into ONE resume configure
+            class FakeRelaySocket(val listener: RelaySocketListener) : RelaySocketConnection {
+                val wireSent = mutableListOf<String>()
+                override fun start() { listener.onOpen(this) }
+                override fun queueSize(): Long = 0L
+                override fun send(text: String): Boolean { wireSent.add(text); return true }
+                override fun close(code: Int, reason: String?): Boolean = true
+                override fun cancel() {}
+            }
+            val hostId = "host-adr0151-test"
+            val deviceId = "device-adr0151-test"
+            val pskRoot = ByteArray(32) { (it + 7).toByte() }
+            val sockets = mutableListOf<FakeRelaySocket>()
+            val relayClient = RelayClient(socketFactory = { _, l -> FakeRelaySocket(l).also(sockets::add) })
+            val e2eEvents = mutableListOf<Boolean>()
+            relayClient.onE2eStateChanged = { ready ->
+                e2eEvents.add(ready)
+                if (!ready) controller.onTransportRehandshaking() else controller.onConnectionReady()
+            }
+            relayClient.connect(
+                device = DeviceCredential("wss://relay.example", deviceId, "cred"),
+                onMessage = { _, _ -> },
+                onOpen = {},
+                onClosed = {},
+                e2eOptions = E2eConnectOptions(
+                    hostId = hostId,
+                    deviceId = deviceId,
+                    deviceKeyPair = X25519KeyPair.generate(),
+                    pskRoot = pskRoot,
+                ),
+            )
+            val sock = sockets.single()
+            fun hsFrames(): List<JsonObject> = sock.wireSent.mapNotNull { raw ->
+                val frame = runCatching { E2eJson.decode<V2Frame>(raw, "v2") }.getOrNull() ?: return@mapNotNull null
+                if (frame.envelope.hdr.k != "hs") return@mapNotNull null
+                val bodyText = Crypto.fromBase64Url(frame.envelope.ct, "hs").toString(Charsets.UTF_8)
+                E2eJson.json.parseToJsonElement(bodyText).jsonObject
+            }
+            fun pushHs(body: JsonObject) {
+                val env = EnvelopeV2(
+                    v = EnvelopeV2Contract.VERSION,
+                    hdr = RoutingHeaderV2(k = "hs", room = hostId, from = hostId, to = deviceId, n = 0L),
+                    ct = Crypto.toBase64Url(body.toString().toByteArray(Charsets.UTF_8)),
+                )
+                sock.listener.onMessage(sock, E2eJson.json.encodeToString(V2Frame.serializer(), V2Frame("v2.frame", PROTOCOL_VERSION, env)))
+            }
+            fun completeHandshake(hs1Index: Int, gen: Int): SessionKeys {
+                val hs1 = hsFrames().filter { it["type"]?.jsonPrimitive?.content == "hs1" }[hs1Index]
+                val ePubDRaw = Crypto.fromBase64UrlFixed(hs1["ePubD"]!!.jsonPrimitive.content, 32, "ePubD")
+                val hostEph = X25519KeyPair.generate()
+                val shared = Crypto.deriveSharedSecret(hostEph.privateRaw, ePubDRaw)
+                val keys = HandshakeE2e.deriveSessionKeys(shared, pskRoot, hostEph.publicRaw, ePubDRaw)
+                val macH = Crypto.toBase64Url(HandshakeE2e.handshakeMacFromHost(keys, hostEph.publicRaw, ePubDRaw))
+                pushHs(kotlinx.serialization.json.buildJsonObject {
+                    put("type", kotlinx.serialization.json.JsonPrimitive("hs2"))
+                    put("ePubH", kotlinx.serialization.json.JsonPrimitive(Crypto.toBase64Url(hostEph.publicRaw)))
+                    put("macH", kotlinx.serialization.json.JsonPrimitive(macH))
+                })
+                val hostChannel = E2eChannel(keys, E2eChannel.ROLE_HOST)
+                val readyBytes = kotlinx.serialization.json.buildJsonObject {
+                    put("type", kotlinx.serialization.json.JsonPrimitive("device.ready"))
+                    put("protocolVersion", kotlinx.serialization.json.JsonPrimitive(PROTOCOL_VERSION))
+                    put("deviceId", kotlinx.serialization.json.JsonPrimitive(deviceId))
+                    put("gen", kotlinx.serialization.json.JsonPrimitive(gen))
+                }.toString().toByteArray(Charsets.UTF_8)
+                val readyEnv = hostChannel.seal("data", hostId, hostId, deviceId, readyBytes, "ctl")
+                sock.listener.onMessage(sock, E2eJson.json.encodeToString(V2Frame.serializer(), V2Frame("v2.frame", PROTOCOL_VERSION, readyEnv)))
+                return keys
+            }
+
+            val keys1 = completeHandshake(0, 1)
+            e2eEvents.clear()
+            sent.clear()
+            fakeClockMs += 1_500L
+            // Inject real in-socket active `hs_reset` -> MUST emit `onE2eStateChanged(false)`!
+            val activeMac1 = Crypto.toBase64Url(Crypto.hmacSha256(keys1.kHostToDevice, "hs-reset-active-v1|", hostId, "|", deviceId))
+            pushHs(kotlinx.serialization.json.buildJsonObject {
+                put("type", kotlinx.serialization.json.JsonPrimitive("hs_reset"))
+                put("mode", kotlinx.serialization.json.JsonPrimitive("active"))
+                put("macH", kotlinx.serialization.json.JsonPrimitive(activeMac1))
+            })
+            assertEquals(listOf(false), e2eEvents)
+            assertEquals(sid1, controller.uiState.value.sessionId)
+
+            // Update viewport during re-handshake -> must fold into the SINGLE resume configure upon handshake completion
+            controller.updateStageViewport(412f, 892f, 2.75f)
+            sent.clear()
+            fakeClockMs += 400L
+            completeHandshake(1, 2)
+            assertEquals(listOf(false, true), e2eEvents)
+            assertEquals(sid1, controller.uiState.value.sessionId)
+            assertEquals(0, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.start" })
+            val resumeCfgs = sent.filter { it["type"]?.jsonPrimitive?.content == "host.desktop.configure" }
+            assertEquals(1, resumeCfgs.size)
+            assertEquals(412.0, resumeCfgs.first()["viewportPoints"]!!.jsonObject["width"]!!.jsonPrimitive.content.toDouble(), 0.01)
+            val resumeReqId = resumeCfgs.first()["requestId"]!!.jsonPrimitive.content
+
+            // If Host lease expired / restarted (`unknown_desktop_session`), client cold-starts once (`sid2`)
+            sent.clear()
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.state",
+                      "requestId": "$resumeReqId",
+                      "platform": "win32",
+                      "activeSessionId": null,
+                      "error": "unknown_desktop_session",
+                      "policy": { "enabled": true, "allowInput": true },
+                      "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                      "displays": [
+                        { "id": "DISPLAY1", "name": "LG UltraGear (DISPLAY1)", "width": 2560, "height": 1440, "scaleFactor": 1.25, "isPrimary": true }
+                      ],
+                      "supportedCodecs": ["h264"]
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            val sid2 = controller.uiState.value.sessionId
+            assertNotNull(sid2)
+            assertFalse(sid1 == sid2)
+
+            // Late `unknown_desktop_session` reply from ANY old non-resume configure never disrupts `sid2`
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.state",
+                      "requestId": "ordinary-stale-vp-req-from-sid1",
+                      "platform": "win32",
+                      "activeSessionId": null,
+                      "error": "unknown_desktop_session",
+                      "policy": { "enabled": true, "allowInput": true },
+                      "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                      "displays": [
+                        { "id": "DISPLAY1", "name": "LG UltraGear (DISPLAY1)", "width": 2560, "height": 1440, "scaleFactor": 1.25, "isPrimary": true }
+                      ],
+                      "supportedCodecs": ["h264"]
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            assertEquals(sid2, controller.uiState.value.sessionId)
+            assertEquals(null, controller.uiState.value.error)
+            relayClient.disconnect()
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
 }
 

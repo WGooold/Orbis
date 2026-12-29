@@ -77,6 +77,7 @@ import { createBusinessRelayServer as createRelayServer, relayBusinessHostOption
 import type { HermesGatewayRpcClient } from "./hermes-gateway-rpc.js";
 import { BotManager } from "./bot-manager.js";
 import { HostService, channelForDeviceMessage } from "./host-service.js";
+import { RemoteDesktopManager } from "./remote-desktop-manager.js";
 import { HostRelayClient } from "./relay-client.js";
 import * as pushRelayConfig from "./config.js";
 import type { ActivePathChange } from "./device-link.js";
@@ -813,6 +814,10 @@ describe("device model channel routing", () => {
     expect(channelForDeviceMessage({ type: "agent.state.snapshot", scope: "host", missing: [{ domain: "execution" }] })).toBe("msg");
     expect(channelForDeviceMessage({ type: "agent.state.range.page" })).toBe("msg");
     expect(channelForDeviceMessage({ type: "session.catalog.page" })).toBe("msg");
+    expect(channelForDeviceMessage({ type: "host.desktop.stage.launcher.state" })).toBe("bulk");
+    expect(channelForDeviceMessage({ type: "host.desktop.stage.menu.state" })).toBe("msg");
+    expect(channelForDeviceMessage({ type: "host.desktop.clipboard.result" })).toBe("msg");
+    expect(channelForDeviceMessage({ type: "host.desktop.state" })).toBe("ctl");
   });
 });
 
@@ -1308,6 +1313,145 @@ describe("host end-to-end over relay", () => {
       device.closePath("relay");
       await vi.waitFor(() => expect(offlineLogs()).toBe(2));
     } finally { sent.mockRestore(); }
+  });
+
+  it("immediately releases L1 gestures on single-path Relay device_offline and tears down Stage when the 60s lease expires", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-relay-stage-lease-"));
+    relay = await startRelay(stateDir);
+    const releasedInputs: Array<Record<string, unknown>> = [];
+    const stageModes: string[] = [];
+    const fakeHelper = {
+      isRunning: true,
+      setCallbacks: () => {},
+      probe: async () => ({
+        platform: "win32" as const,
+        permissions: { screenRecording: "granted" as const, accessibility: "granted" as const },
+        displays: [{ id: "DISPLAY1", name: "Primary", width: 1920, height: 1080, scaleFactor: 1, isPrimary: true }],
+        supportedCodecs: ["h264" as const],
+        capabilities: ["stage_core"],
+      }),
+      startStream: async (params: { displayId?: string }) => ({
+        displayId: params.displayId ?? "DISPLAY15",
+        codec: "h264" as const,
+        width: 1180,
+        height: 2556,
+      }),
+      configureStream: async () => ({}),
+      stopStream: async () => ({}),
+      sendInput: async (params: { events: Array<Record<string, unknown>> }) => {
+        for (const ev of params.events) {
+          if (ev.action === "up" || ev.action === "cancel") releasedInputs.push(ev);
+        }
+      },
+      sendInputFast: (params: { events: Array<Record<string, unknown>> }) => {
+        for (const ev of params.events) {
+          if (ev.action === "up" || ev.action === "cancel") releasedInputs.push(ev);
+        }
+        return true;
+      },
+      stageConfigure: async (params: { stageMode: "desktop" | "stage" }) => {
+        stageModes.push(params.stageMode);
+        if (params.stageMode === "desktop") {
+          return { ok: true, mode: "desktop" as const, backend: "desktop" as const };
+        }
+        return {
+          ok: true,
+          mode: "stage" as const,
+          backend: "win_idd_virtual_display" as const,
+          displayId: "DISPLAY15",
+          activeWindowId: "hwnd-1",
+          activePid: 100,
+          activeAppName: "Code",
+          shownArea: { x: 0, y: 0, width: 1180, height: 2556 },
+        };
+      },
+      stageLauncherList: async () => ({ windows: [], apps: [] }),
+      stageWindowAction: async () => ({ ok: true }),
+      stop: async () => {},
+      close: async () => {},
+    };
+    const desktopMgr = new RemoteDesktopManager({
+      stateDir,
+      helper: fakeHelper as unknown as ConstructorParameters<typeof RemoteDesktopManager>[0] extends { helper?: infer H } ? H : never,
+      platform: "win32",
+      udpOptions: false,
+    });
+    let fakePerfNow = 5_000;
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => fakePerfNow);
+    try {
+      host = await HostService.create({
+        relayUrl: relay.url,
+        ...relayBusinessHostOptions(relay.url),
+        credential: "runtime-secret",
+        adminToken: "owner-secret",
+        stateDir,
+        reconnect: false,
+        lan: false,
+        probeIntervalMs: 25,
+        remoteDesktopManager: desktopMgr,
+      });
+      await host.start();
+      const paired = await pairDevice({ relay, host });
+      device = paired.device;
+      await device.openChannel("relay", paired.pskRoot, paired.payload.hostId, paired.payload.hostId);
+      await readMatching(device, (m) => m.type === "device.ready");
+
+      const sendJson = (obj: Record<string, unknown>) => {
+        device!.sendPayload(Buffer.from(JSON.stringify(obj), "utf8"));
+      };
+
+      sendJson({
+        type: "device.features",
+        protocolVersion: PROTOCOL_VERSION,
+        features: ["host.desktop.v1", "host.desktop.stage.v1"],
+      });
+      await readMatching(device, (m) => m.type === "device.ready" && Array.isArray(m.deviceFeatures));
+
+      sendJson({
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "start-stage-1",
+        sessionId: "orbis-desktop:relay-stage-1",
+        stageMode: "stage",
+        viewportPoints: { width: 393, height: 852, scale: 3 },
+      });
+      await readMatching(device, (m) => m.type === "host.desktop.state" && m.requestId === "start-stage-1");
+      expect(stageModes).toEqual(["stage"]);
+
+      // Hold mouse drag-lock AND an Apple Pencil PT_PEN stroke, then drop ONLY the phone's Relay socket!
+      sendJson({
+        type: "host.desktop.input",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: "orbis-desktop:relay-stage-1",
+        events: [
+          { kind: "mouse", action: "down", button: "left", normX: 400, normY: 400 },
+          { kind: "touch", action: "down", pointerType: "pen", points: [{ id: 0, normX: 500, normY: 600, pressure: 0.8 }] },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Advance fake clock near the end of the 60s window so the remaining offline lease timer is ~60ms
+      fakePerfNow += 59_940;
+      device.closePath("relay");
+
+      // 1. Relay returns `device_offline` on the next probe -> L1 mouse up + pen cancel fire IMMEDIATELY!
+      await vi.waitFor(() => {
+        expect(releasedInputs).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ kind: "mouse", action: "up", button: "left" }),
+            expect.objectContaining({ kind: "touch", action: "cancel" }),
+          ]),
+        );
+      });
+
+      // 2. Remaining ~60ms offline lease elapses while `link.active === "relay"` is still absent -> Stage tears down!
+      await vi.waitFor(() => {
+        expect(stageModes).toEqual(["stage", "desktop"]);
+      });
+    } finally {
+      perfSpy.mockRestore();
+      await desktopMgr.close();
+    }
   });
 
   it("recovers independent notification state and device dismissals over encrypted relay sockets", async () => {

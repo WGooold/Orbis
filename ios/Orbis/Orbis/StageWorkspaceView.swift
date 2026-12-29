@@ -1301,6 +1301,10 @@ struct StageWorkspaceView: View {
         }
         .onAppear {
             dockCustomState = StageDockStore.load(hostId: hostIdentityKey)
+            desktop.setStageLauncherOpen(launcherState != .closed || isPullingBottomBar)
+        }
+        .onDisappear {
+            desktop.setStageLauncherOpen(false)
         }
         .onChange(of: hostIdentityKey) { _, nextHostId in
             dockCustomState = StageDockStore.load(hostId: nextHostId)
@@ -1313,6 +1317,8 @@ struct StageWorkspaceView: View {
             }
         }
         .onChange(of: launcherState) { _, next in
+            let open = next != .closed || isPullingBottomBar
+            desktop.setStageLauncherOpen(open)
             if next != .closed {
                 manualKeyboardOpen = false
                 keyboardFocused = false
@@ -1320,6 +1326,9 @@ struct StageWorkspaceView: View {
             } else {
                 openFullLauncherInDockEdit = false
             }
+        }
+        .onChange(of: isPullingBottomBar) { _, pulling in
+            desktop.setStageLauncherOpen(launcherState != .closed || pulling)
         }
         .onChange(of: desktop.stageRequestedLauncherOpenToken) { _, _ in
             guard isForegroundVisible else { return }
@@ -1774,7 +1783,6 @@ struct StageWorkspaceView: View {
                         dragDetentZone = .closed
                         manualKeyboardOpen = false
                         keyboardFocused = false
-                        _ = desktop.requestStageLauncherList(includeThumbnails: true)
                     }
                     guard isPullingBottomBar else { return }
                     pullDragOffset = min(0, value.translation.height)

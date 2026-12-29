@@ -4813,7 +4813,11 @@ internal class HostConnection(
         pendingDeviceFeatures.set(null)
         browserPreview.resetConnection()
         imageThumbnails.resetConnection()
-        remoteDesktop.onConnectionReset()
+        if (!pairingMode && shouldConnect) {
+            remoteDesktop.onTransportRehandshaking()
+        } else {
+            remoteDesktop.onConnectionReset()
+        }
         updateState { cur ->
             cur.copy(
                 supportsRemoteDesktop = false,
@@ -5240,8 +5244,7 @@ internal class HostConnection(
                             supportsHostBotSchedules = supportsBotSchedules,
                         )
                     }
-                    if (supportsDesktop && mutableState.value.e2eReady) remoteDesktop.onConnectionReady()
-                    else if (!supportsDesktop) remoteDesktop.onConnectionReset()
+                    if (!supportsDesktop) remoteDesktop.onConnectionReset()
                     if (supportsBot) refreshHostBot()
                     val management = readyAdmitsAgentEnablement(incomingMessage)
                     if (management) {
@@ -5641,6 +5644,9 @@ internal class HostConnection(
                     // Host 已上线：自动拉一次全量会话索引刷新侧栏
                     // （spec §8 L1 的前提——手机得先知道有哪些会话可继续）。重连后也会重新拉。
                     if (deviceReadyArrived && currentGeneration == generation) {
+                        if (mutableState.value.supportsRemoteDesktop && mutableState.value.e2eReady) {
+                            remoteDesktop.onConnectionReady()
+                        }
                         catalogReads.connect()
                         historyWindowSupported = false
                         processFoldSupported = false
@@ -5759,7 +5765,7 @@ internal class HostConnection(
                         expectedMessageDisplayVersion = null
                         browserPreview.resetConnection()
                         imageThumbnails.resetConnection()
-                        remoteDesktop.onConnectionReset()
+                        remoteDesktop.onTransportRehandshaking()
                         resetSharedWorkspacePending(clearActiveThumbs = true)
                         notifier.clearLiveActivity(mutableState.value.hostId ?: hostId)
                     }
@@ -5860,7 +5866,17 @@ internal class HostConnection(
                 if (currentGeneration != generation) return@closed
                 browserPreview.resetConnection()
                 imageThumbnails.resetConnection()
-                remoteDesktop.onConnectionReset()
+                val terminalDisconnect =
+                    protocolVersionMismatch.get() ||
+                    reason == "protocol_version_mismatch" ||
+                    pairingAwaitingAccept ||
+                    !shouldConnect ||
+                    stopReconnectOnClose
+                if (terminalDisconnect) {
+                    remoteDesktop.onConnectionReset()
+                } else {
+                    remoteDesktop.onTransportRehandshaking()
+                }
                 if (protocolVersionMismatch.get() || reason == "protocol_version_mismatch") {
                     pairingAwaitingAccept = false
                     shouldConnect = false

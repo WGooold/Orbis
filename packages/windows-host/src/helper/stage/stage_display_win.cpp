@@ -699,6 +699,7 @@ bool StageDisplayManagerWin::ensureDisplay(
 
     st.snapshot = snap;
     outSnapshot = snap;
+    lock.unlock();
 
     if (const auto& br = StageCoordinatorWin::instance().bridge(); br.invalidateDisplayCache) {
         br.invalidateDisplayCache();

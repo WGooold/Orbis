@@ -60,6 +60,7 @@ export type QueueAdmissionRejection = {
   requestedBytes: number;
   queuedBytes: number;
   queueLimitBytes: number;
+  sessionReset?: boolean;
   source?: OutboundQueueSource;
 };
 /** Includes AEAD/base64 and conservative escaped routing headers on every slice. */
@@ -111,6 +112,12 @@ export type DeviceLinkOptions = {
   suspectProbeDeadlineMs?: number;
   /** 生效路径变了。HostService 据此给手机发 `device.path`（§6.2 / §14 B4）。 */
   onActivePathChange?: (change: ActivePathChange) => void;
+  /**
+   * 实时控制可达性变了（是否存在至少一条 `ready` 且未标记 `isPeerAbsent` 的可用路径）。
+   * ADR-0151 Invariant 3：把「E2EE 会话仍驻留」与「对端当前实时可达」显式解耦，使单路径中继
+   * 收到 `device_offline`（`markPeerAbsent("relay")`）时同样立即释放远端手势并启动 60s 租约。
+   */
+  onReachabilityChange?: (reachable: boolean) => void;
   /** 当前生效路径的新 RTT 样本。仅更新展示，不执行换路时的业务清理。 */
   onActiveRttUpdated?: (kind: PathKind, rttMs: number) => void;
   /**
@@ -294,6 +301,7 @@ export class DeviceLink {
   #notificationProbe: { key: string; kind: PathKind; promise: Promise<boolean>; finish: (reachable: boolean) => void } | undefined;
   #probeTimer: NodeJS.Timeout | undefined;
   #probeCounter = 0;
+  #reachable = false;
   #closed = false;
   readonly #lastReactiveResetAt = new Map<PathKind, number>();
   /**
@@ -322,6 +330,17 @@ export class DeviceLink {
   /** 当前生效路径。`undefined` 表示所有路径都不可用。 */
   get active(): PathKind | undefined {
     return this.#selector.active;
+  }
+
+  /** 是否存在至少一条当前会话已就绪（`ready`）且对端未标记缺席的实时可达控制路径（ADR-0151 Invariant 3）。 */
+  get hasReachablePath(): boolean {
+    if (this.#closed) return false;
+    for (const kind of this.#selector.available) {
+      if (!this.#absentPeers.has(kind) && this.#sessions.get(kind)?.state === "ready") {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** APNS-L18: a retained session is not evidence that the phone can receive
@@ -558,9 +577,11 @@ export class DeviceLink {
     for (const [key, pending] of this.#pending) {
       if (pending.kind === kind) this.#pending.delete(key);
     }
-    this.#announce(this.#selector.markUnavailable(kind));
+    const unavailableChange = this.#selector.markUnavailable(kind);
     if (this.#selector.active === undefined) this.#reassembler.clear();
     this.#syncProbeTimer();
+    this.#syncReachability();
+    this.#announce(unavailableChange);
     if (activeReset !== undefined && relaySink !== undefined) {
       try { relaySink(activeReset); } catch { /* 提示帧尽力发送，底层掉线由连接状态机单独处理 */ }
     }
@@ -581,7 +602,6 @@ export class DeviceLink {
   handle(kind: PathKind, envelope: EnvelopeV2, lanVersion?: DeviceProtocolVersion): boolean {
     const sink = this.#sinks.get(kind);
     if (sink === undefined) return false;
-    this.#absentPeers.delete(kind);
     // 片先拼回整条信封：解密、序号检查、`ch` 校验都只认完整信封——片层自己什么都不判
     // （见 `piece.ts`），否则就会存在第二份合法性真相。
     const complete = this.#reassembler.accept(envelope);
@@ -605,6 +625,7 @@ export class DeviceLink {
         this.#announce(this.#selector.markUnavailable(kind));
         this.#syncProbeTimer();
       }
+      this.#syncReachability();
       // HS1 invalidates the previous key before HS3 arrives. Stop old sealed
       // slices now; otherwise a stalled old queue can drain after HS2.
       this.#resetMux(kind);
@@ -655,6 +676,7 @@ export class DeviceLink {
     if (this.#absentPeers.has(kind)) return false;
     this.#absentPeers.add(kind);
     if (this.#notificationProbe?.kind === kind) this.#notificationProbe.finish(false);
+    this.#syncReachability();
     return true;
   }
 
@@ -675,6 +697,7 @@ export class DeviceLink {
   #announceSessionReady(kind: PathKind): void {
     const change = this.#selector.markAvailable(kind);
     this.#syncProbeTimer();
+    this.#syncReachability();
     this.#options.onSessionReady?.(kind, this.#selector.active ?? kind, change);
   }
 
@@ -814,7 +837,7 @@ export class DeviceLink {
   canSendDesktopBinary(payloadBytes: number, maxBulkQueuedBytes = 2 * 1024 * 1024): boolean {
     if (this.#closed || !Number.isFinite(payloadBytes) || payloadBytes <= 0) return false;
     const kind = this.#selector.active;
-    if (kind === undefined) return false;
+    if (kind === undefined || this.#absentPeers.has(kind)) return false;
     const session = this.#sessions.get(kind);
     const mux = this.#muxes.get(kind);
     if (session?.state !== "ready" || mux === undefined) return false;
@@ -885,16 +908,25 @@ export class DeviceLink {
     requestedBytes: number,
     source?: OutboundQueueSource,
   ): void {
+    const queueLimitBytes = mux.queueLimitBytes(channel);
+    // ADR-0151 Invariant 1: The frame has NOT been sealed, so zero AEAD nonces or sequence numbers
+    // were consumed. Reset the E2E session ONLY when cumulative `"msg"` backpressure overflows an
+    // ordered delta stream (`requestedBytes <= queueLimitBytes`), so the client reconnects and
+    // resyncs via `device.ready`. Never self-destruct the entire E2E session when a single pre-seal
+    // frame structurally exceeds `queueLimitBytes` (which could never fit even after reset) or on
+    // non-stream `"ctl"` / `"bulk"` single-frame admission rejection.
+    const shouldResetSession = channel === "msg" && requestedBytes <= queueLimitBytes;
     this.#options.onQueueAdmissionRejected?.(kind, {
       channel,
       requestedBytes,
       queuedBytes: channel === "ctl" ? mux.ctlQueuedBytes : channel === "msg" ? mux.msgQueuedBytes : mux.bulkQueuedBytes,
-      queueLimitBytes: mux.queueLimitBytes(channel),
+      queueLimitBytes,
+      sessionReset: shouldResetSession,
       ...(source === undefined ? {} : { source }),
     });
-    // The frame has not been sealed, so no E2E nonce or sequence was consumed. Reset the
-    // path's E2E session while retaining its transport sink so incoming HS1 rehandshakes recover.
-    this.resetSession(kind);
+    if (shouldResetSession) {
+      this.resetSession(kind);
+    }
   }
 
   /**
@@ -1077,11 +1109,13 @@ export class DeviceLink {
 
   #noteVerifiedInbound(kind: PathKind, trigger: InboundFreshnessTrigger): void {
     const now = performance.now();
+    this.#absentPeers.delete(kind);
     this.#lastInboundAt.set(kind, now);
     this.#lastDeviceInboundAt = now;
     this.#missedDirectProbes.delete(kind);
     this.#clearSuspectTimer(kind);
     this.#announce(this.#selector.clearSuspect(kind));
+    this.#syncReachability();
     // Host 自身周期性 RTT 采样回声（host_pong）与刚完成的新握手（handshake）不直接触发高优直连抢占降级；
     // 新握手后的直连验活统一由 probeHigherPathsOnHandshake 非抢占式取证，避免 Relay 1006 重连引发切路抖动。
     if (trigger === "host_pong" || trigger === "handshake") return;
@@ -1142,6 +1176,15 @@ export class DeviceLink {
 
   #readyPaths(): PathKind[] {
     return this.#selector.available.filter((kind) => this.#sessions.get(kind)?.state === "ready");
+  }
+
+  #syncReachability(): void {
+    const next = this.hasReachablePath;
+    if (next === this.#reachable) return;
+    this.#reachable = next;
+    if (!this.#closed) {
+      this.#options.onReachabilityChange?.(next);
+    }
   }
 
   #announce(change: PathChange): void {

@@ -847,6 +847,7 @@ private fun StageWorkspaceContent(
     }
 
     var launcherPresentation by remember { mutableStateOf(StageLauncherPresentation.Hidden) }
+    var isPullingBottomBar by remember { mutableStateOf(false) }
     var dockCustomState by remember(state.hostId) {
         mutableStateOf(StageDockStore.load(context, state.hostId))
     }
@@ -1051,6 +1052,17 @@ private fun StageWorkspaceContent(
         }
     }
 
+    // Sync Stage Launcher drawer visibility to controller so data loads are strictly visibility-driven (ADR-0151)
+    val launcherOpen = stageActiveVisible && (launcherPresentation != StageLauncherPresentation.Hidden || isPullingBottomBar)
+    LaunchedEffect(controller, launcherOpen) {
+        controller?.setStageLauncherOpen(launcherOpen)
+    }
+    DisposableEffect(controller) {
+        onDispose {
+            controller?.setStageLauncherOpen(false)
+        }
+    }
+
     // Auto-open launcher if Host notifies active window closed with no replacement
     LaunchedEffect(ui.stageLauncherRequestedOpen) {
         if (ui.stageLauncherRequestedOpen && stageActiveVisible) {
@@ -1072,13 +1084,6 @@ private fun StageWorkspaceContent(
         }
     }
 
-    // Prefetch launcher metadata once session streams so bottom pill icon & quick-peek are instant
-    LaunchedEffect(ui.sessionId, ui.streaming, ui.stageNegotiated) {
-        if (ui.sessionId != null && ui.streaming && ui.stageNegotiated && ui.stageLauncher.updatedAtMs == 0L) {
-            controller?.requestStageLauncher(includeThumbnails = true)
-        }
-    }
-
     val openLauncher: (StageLauncherPresentation) -> Unit = { target ->
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         if (imeOpen || imeRequested) {
@@ -1086,8 +1091,8 @@ private fun StageWorkspaceContent(
             imeRequested = false
             stageImeView?.hideKeyboard(hostActivity)
         }
+        isPullingBottomBar = false
         launcherPresentation = target
-        controller?.requestStageLauncher(includeThumbnails = true)
     }
 
     val toggleKeyboard: () -> Unit = {
@@ -1772,13 +1777,11 @@ private fun StageWorkspaceContent(
                         imeRequested = false
                         stageImeView?.hideKeyboard(hostActivity)
                     }
-                    controller?.requestStageLauncher(includeThumbnails = true)
+                    isPullingBottomBar = true
                 },
                 onCommitLauncherPresentation = { target ->
+                    isPullingBottomBar = false
                     launcherPresentation = target
-                    if (target != StageLauncherPresentation.Hidden) {
-                        controller?.requestStageLauncher(includeThumbnails = true)
-                    }
                 },
                 onOpenFullLauncher = {
                     performStageHapticTick(view, strong = false)
@@ -2320,12 +2323,11 @@ private fun StageWorkspaceContent(
             dockCustomState = dockCustomState,
             bookFoldTrailingLeafOnly = isBookFold,
             onPresentationChange = { next ->
+                isPullingBottomBar = false
                 launcherPresentation = next
-                if (next != StageLauncherPresentation.Hidden) {
-                    controller?.requestStageLauncher(includeThumbnails = true)
-                }
             },
             onSelectWindow = { win ->
+                isPullingBottomBar = false
                 launcherPresentation = StageLauncherPresentation.Hidden
                 controller?.performStageWindowAction(
                     action = StageWindowActionKind.Focus,
@@ -2336,6 +2338,7 @@ private fun StageWorkspaceContent(
                 )
             },
             onSnapSecondaryWindow = { win ->
+                isPullingBottomBar = false
                 launcherPresentation = StageLauncherPresentation.Hidden
                 controller?.performStageWindowAction(
                     action = StageWindowActionKind.SnapSecondary,

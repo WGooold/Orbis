@@ -2189,6 +2189,14 @@ final class StageWindowManager: @unchecked Sendable {
         runtime.backend = "cg_virtual_display"
         runtime.lock.unlock()
 
+        let hadActiveStageBefore = (previousTarget?.mode == "stage" && existingDisplay?.isReady == true)
+        var stageCommitted = false
+        defer {
+            if !stageCommitted && !hadActiveStageBefore {
+                exitStage(stream: stream, observer: observer)
+            }
+        }
+
         let explicitTargetCleared = (params["targetWindowId"] is NSNull)
         let rawTargetWinId: String? = {
             if explicitTargetCleared { return nil }
@@ -2239,6 +2247,7 @@ final class StageWindowManager: @unchecked Sendable {
             if let name = previousTarget?.appName, !name.isEmpty { pendingRes["activeAppName"] = name }
             if let bid = previousTarget?.bundleId, !bid.isEmpty { pendingRes["activeBundleId"] = bid }
             if let doc = previousTarget?.documentPath, !doc.isEmpty { pendingRes["activeDocumentPath"] = doc }
+            stageCommitted = true
             return .success(pendingRes)
         }
 
@@ -2275,6 +2284,7 @@ final class StageWindowManager: @unchecked Sendable {
             if let name = prev.appName, !name.isEmpty { fastRes["activeAppName"] = name }
             if let bid = prev.bundleId, !bid.isEmpty { fastRes["activeBundleId"] = bid }
             if let doc = prev.documentPath, !doc.isEmpty { fastRes["activeDocumentPath"] = doc }
+            stageCommitted = true
             return .success(fastRes)
         }
 
@@ -2419,6 +2429,7 @@ final class StageWindowManager: @unchecked Sendable {
         )
         _ = stream.applyStageCapture(target)
         didObserveNewTarget = true
+        stageCommitted = true
         observer.observe(target: target)
 
         var res: [String: Any] = [

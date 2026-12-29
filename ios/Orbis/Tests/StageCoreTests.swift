@@ -1870,5 +1870,168 @@ struct StageCoreTests {
         #expect(vp["height"] as? Double == 635)
         desktop.stopSession(sendStop: false)
     }
+
+    @Test("ADR-0151 on-demand launcher loading and single-request re-handshake lease continuity")
+    @MainActor
+    func adr0151OnDemandLauncherAndRehandshakeContinuity() throws {
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.isTransportVerified = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+        let sid1 = try #require(desktop.activeSessionId)
+
+        // 1. Entering Stage never prefetches heavy launcher icons/thumbnails while drawer is closed
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.stage.launcher.list" }.isEmpty)
+
+        // Opening drawer before Host commits `activeSessionId == sid1` automatically loads once committed
+        sent.removeAll()
+        desktop.setStageLauncherOpen(true)
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.stage.launcher.list" }.isEmpty)
+
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "win32",
+            "activeSessionId": sid1,
+            "activeDisplayId": "DISPLAY1",
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "DISPLAY1", "name": "Monitor 1", "width": 2560, "height": 1440, "scaleFactor": 1.25, "isPrimary": true]],
+            "supportedCodecs": ["h264"],
+            "stage": [
+                "mode": "stage",
+                "backend": "win_idd_virtual_display",
+                "activeWindowId": "w-1",
+                "activePid": 10,
+                "activeAppName": "Code",
+            ],
+        ])
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.stage.launcher.list" }.count == 1)
+
+        // Closing drawer suppresses background launcher fetches on split-screen actions
+        desktop.setStageLauncherOpen(false)
+        sent.removeAll()
+        desktop.consumeStageWindowActionResult([
+            "type": "host.desktop.stage.window.action.result",
+            "requestId": "act-snap",
+            "sessionId": sid1,
+            "ok": true,
+            "action": "snap_secondary",
+        ])
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.stage.launcher.list" }.isEmpty)
+
+        // 2. Routine 2s Relay `device.path` RTT updates (`onTransportVerified`) NEVER spam IDR keyframe configures
+        sent.removeAll()
+        desktop.onTransportVerified()
+        desktop.onTransportVerified()
+        desktop.onTransportVerified()
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.configure" }.isEmpty)
+
+        // 3. Transient E2EE re-handshake + concurrent viewport change merges into ONE single resume configure
+        desktop.handleTransportRehandshaking()
+        desktop.updateStageViewport(width: 412, height: 892, scale: 3)
+        sent.removeAll()
+        #expect(desktop.activeSessionId == sid1)
+        #expect(desktop.stageState?.mode == .stage)
+
+        desktop.handleConnectionNegotiated()
+        let resumeCfgs = sent.filter { ($0["type"] as? String) == "host.desktop.configure" }
+        #expect(resumeCfgs.count == 1)
+        #expect((resumeCfgs.first?["viewportPoints"] as? [String: Any])?["width"] as? Double == 412)
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.start" }.isEmpty)
+        let resumeReqId = try #require(resumeCfgs.first?["requestId"] as? String)
+
+        // Subsequent `onTransportVerified` calls after resume still emit zero extra configures
+        sent.removeAll()
+        desktop.onTransportVerified()
+        desktop.onTransportVerified()
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.configure" }.isEmpty)
+
+        // If Host lease expired / restarted (`unknown_desktop_session` on `resumeReqId`), client cold-starts once (`sid2`)
+        sent.removeAll()
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": resumeReqId,
+            "platform": "win32",
+            "activeSessionId": NSNull(),
+            "error": "unknown_desktop_session",
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "DISPLAY1", "name": "Monitor 1", "width": 2560, "height": 1440, "scaleFactor": 1.25, "isPrimary": true]],
+            "supportedCodecs": ["h264"],
+        ])
+        let sid2 = try #require(desktop.activeSessionId)
+        #expect(sid2 != sid1)
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.start" }.count == 1)
+
+        // Late `unknown_desktop_session` from ANY old configure (even non-resume `host-desktop:cfg:stage-vp:...`) never disrupts `sid2`
+        sent.removeAll()
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": "host-desktop:cfg:stage-vp:late-from-sid1",
+            "platform": "win32",
+            "activeSessionId": NSNull(),
+            "error": "unknown_desktop_session",
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "DISPLAY1", "name": "Monitor 1", "width": 2560, "height": 1440, "scaleFactor": 1.25, "isPrimary": true]],
+            "supportedCodecs": ["h264"],
+        ])
+        #expect(desktop.activeSessionId == sid2)
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.start" }.isEmpty)
+
+        // 4. Delayed `unknown_desktop_session` arriving AFTER entering background grace does NOT cold-start until foreground wake
+        desktop.handleTransportRehandshaking()
+        desktop.handleConnectionNegotiated()
+        let bgResumeReqId = try #require(
+            sent.last { ($0["type"] as? String) == "host.desktop.configure" }?["requestId"] as? String
+        )
+        sent.removeAll()
+        desktop.enterBackgroundGrace(graceSeconds: 60)
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": bgResumeReqId,
+            "platform": "win32",
+            "activeSessionId": NSNull(),
+            "error": "unknown_desktop_session",
+            "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "DISPLAY1", "name": "Monitor 1", "width": 2560, "height": 1440, "scaleFactor": 1.25, "isPrimary": true]],
+            "supportedCodecs": ["h264"],
+        ])
+        #expect(desktop.activeSessionId == nil)
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.start" }.isEmpty)
+
+        desktop.resumeFromBackground()
+        #expect(desktop.activeSessionId != nil)
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.start" }.count == 1)
+
+        // 5. Re-handshake -> enter background -> wake before `isReady` feature confirmation -> feature confirmation dispatches resume configure
+        let sid3 = try #require(desktop.activeSessionId)
+        var featureReady = true
+        desktop.isReady = { featureReady }
+        desktop.handleTransportRehandshaking()
+        desktop.enterBackgroundGrace(graceSeconds: 60)
+        featureReady = false
+        desktop.resumeFromBackground()
+        sent.removeAll()
+        #expect(sent.filter { ($0["type"] as? String) == "host.desktop.configure" }.isEmpty)
+        featureReady = true
+        desktop.handleConnectionNegotiated()
+        let postFeatureCfgs = sent.filter { ($0["type"] as? String) == "host.desktop.configure" }
+        #expect(postFeatureCfgs.count == 1)
+        #expect(postFeatureCfgs.first?["sessionId"] as? String == sid3)
+        desktop.stopSession(sendStop: false)
+    }
 }
 

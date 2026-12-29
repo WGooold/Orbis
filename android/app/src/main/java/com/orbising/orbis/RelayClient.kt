@@ -1379,7 +1379,9 @@ class RelayClient internal constructor(
     private fun startHandshake(state: E2eSession, preservePending: Boolean = false, proposedVersion: Int = INITIAL_WIRE_PROTOCOL_VERSION) {
         val pskRoot = state.options.pskRoot ?: return
         val handshake = DeviceHandshake(pskRoot, supportsHistoryStreams = webSocket?.supportsHistoryStreams == true)
+        val wasBootstrapReady: Boolean
         synchronized(state.lock) {
+            wasBootstrapReady = state.bootstrapReady
             state.handshake = handshake
             state.channel = null
             state.bootstrapReady = false; state.importChannel = null; state.allowsFilePreview = false; state.allowsNativeFilePreview = false; state.allowsImageThumbnail = false
@@ -1389,6 +1391,9 @@ class RelayClient internal constructor(
         // 新会话 = 新的序号空间：上一条会话留下的半截消息永远凑不齐了。
         state.reassembler.clear()
         webSocket?.setBusinessReady(false)
+        if (wasBootstrapReady) {
+            notifyE2eState(hasE2eChannel())
+        }
         sendV2Frame(
             PlaintextEnvelope.build(
                 "hs", room = state.room, from = state.options.deviceId, to = state.options.hostId,
