@@ -21,6 +21,13 @@ private final class TestTransport: OrbisTransport {
     var sent: [[String: Any]] = []
     var drain: (() async -> Void)?
     var acceptsSends = true
+    var receivedFeatureRoute: FeatureRoute?
+    var featureControlRoute: FeatureRoute?
+    var declarations: [FeatureRoute?] = []
+    func sendDeviceFeatures(_ object: [String: Any], via route: FeatureRoute?) -> Bool {
+        declarations.append(route)
+        return send(object)
+    }
     var onSend: (([String: Any]) -> Void)?
     var receive: (([String: Any], String?) -> Void)?
     var state: ((ConnectionState, String?) -> Void)?
@@ -85,6 +92,85 @@ private final class SingleCommitGate: @unchecked Sendable {
 
 @Suite("Native app state") @MainActor
 struct StoreTests {
+    // A LAN write can succeed just before its socket disappears. Switch once,
+    // ignore repeated RTT announcements, and stop retrying only on the confirmed view.
+    @Test func pendingDeviceFeatureRouteFollowsFallbackUntilAcknowledged() async throws {
+        let (store, transport) = setup()
+        let lan = FeatureRoute.lan(UUID()), relay = FeatureRoute.relay(UUID())
+        let initial: [String: Any] = ["type": "device.ready", "runtimes": [],
+            "hostFeatures": ["device.features", hostSessionP2PFeature, hostP2PV2Feature]]
+        transport.receivedFeatureRoute = lan
+        transport.featureControlRoute = relay
+        await transport.emit(["type": "device.path", "path": "lan"])
+        await transport.emit(initial)
+        #expect(transport.declarations == [lan])
+        transport.receivedFeatureRoute = relay
+        await transport.emit(["type": "device.path", "path": "relay"])
+        await transport.emit(["type": "device.path", "path": "relay", "rttMs": 4])
+        #expect(transport.declarations == [lan, relay])
+        let declarations = transport.sent.filter { $0["type"] as? String == "device.features" }
+        let features = try #require(declarations.first?["features"] as? [String])
+        #expect(declarations.last?["features"] as? [String] == features)
+        await transport.emit(initial.merging(["deviceFeatures": features, "dshDesktop": NSNull()]) { _, new in new })
+        await transport.emit(["type": "device.path", "path": "p2p"])
+        #expect(transport.declarations == [lan, relay])
+        #expect(store.activePath == "p2p")
+    }
+
+    #if os(macOS)
+    private static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+
+    // No synthetic ready, feature declaration or candidate injection: a real Relay and
+    // HostService cut the old NIC and the phone's TCP socket while KCP is selected.
+    @Test(.enabled(if: FileManager.default.fileExists(atPath: repo.appendingPathComponent("packages/host/dist/host-service.js").path)))
+    func rehandshakeDeviceFeatureRouteRestoresOriginalKCP() async throws {
+        let process = Process(), input = Pipe(), output = Pipe()
+        process.currentDirectoryURL = Self.repo
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["node", "packages/host/src/session-p2p-rehandshake.fixture.mjs"]
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        let transport = RelayTransport()
+        let storage = MemorySecureStore()
+        var store: OrbisStore?
+        var report: [String: Any]?
+        let reader = Task { @MainActor in
+            for try await line in output.fileHandleForReading.bytes.lines {
+                let message = try E2ECrypto.jsonObject(Data(line.utf8))
+                guard let host = message["hostId"] as? String else { report = message; break }
+                let device = try #require(message["deviceId"] as? String)
+                let relay = RelayCredential(relayUrl: try #require(message["relayUrl"] as? String), deviceId: device, credential: device)
+                storage.hosts = [HostPairing(hostId: host, hostName: "Mobile", hostPub: "test-key",
+                    pskRoot: try #require(message["pskRoot"] as? String), relay: relay, lan: [])]
+                store = OrbisStore(secure: storage, transport: transport, preferences: nil)
+            }
+        }
+        defer {
+            reader.cancel()
+            transport.disconnect()
+            try? input.fileHandleForWriting.close()
+        }
+        let deadline = ContinuousClock.now + .seconds(12)
+        while report == nil && process.isRunning && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(store?.activePath == "p2p")
+        let result = try #require(report)
+        let events = try #require(result["events"] as? [String])
+        #expect(try #require(result["elapsed"] as? Int) < 3600)
+        #expect(events.last == "recovered")
+        #expect(events.contains("filtered"))
+        #expect(events.filter { ["initial-2", "confirmed-2", "candidates-2", "check", "nominate"].contains($0) }
+            == ["initial-2", "confirmed-2", "candidates-2", "check", "nominate"])
+        #expect(events.contains("kcp-up-2") && events.contains("kcp-down-2"))
+        if let trace = ProcessInfo.processInfo.environment["ORBIS_REHANDSHAKE_REPORT"] {
+            try JSONSerialization.data(withJSONObject: result).write(to: URL(fileURLWithPath: trace))
+        }
+    }
+    #endif
+
     // Published Hosts can send translated labels; display names still follow the known wire kinds.
     @Test func agentExtensionsStayDormantByDefaultWhileRetainingSanitizedReducer() async throws {
         let offer: [String: Any] = ["hostFeatures": ["device.features", "agent.extensions.v1"], "dshDesktop": NSNull()]

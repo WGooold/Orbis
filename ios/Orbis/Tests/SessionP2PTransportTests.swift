@@ -158,6 +158,89 @@ struct SessionP2PTransportTests {
         #expect(pathTitle("p2p") == "P2P")
     }
 
+    #if os(macOS)
+    @Test("Live Swift ↔ TS Host: retire NIC, then rebind NAT offline without replacing KCP",
+          .enabled(if: FileManager.default.fileExists(atPath: repo.appendingPathComponent("packages/host/dist/session-p2p-manager.js").path)))
+    @MainActor
+    func hostInterfaceAndOfflineNatRoaming() async throws {
+        let process = Process(), input = Pipe(), output = Pipe()
+        process.currentDirectoryURL = Self.repo
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["node", "packages/host/src/session-p2p-roaming.fixture.mjs"]
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        let transport = P2PSessionTransport(hostId: "roaming-host", deviceId: "roaming-phone",
+            root: Data(repeating: 7, count: 32), relayUrl: nil, hostSupportsP2PV2: true)
+        func command(_ message: [String: Any]) {
+            input.fileHandleForWriting.write(try! JSONSerialization.data(withJSONObject: message) + Data([10]))
+        }
+        var events: [String] = [], replies: [Int] = [], nominations: [Int] = []
+        let reader = Task { @MainActor in
+            for try await line in output.fileHandleForReading.bytes.lines {
+                let message = try E2ECrypto.jsonObject(Data(line.utf8))
+                let type = message["type"] as? String ?? ""
+                events.append(type)
+                switch type {
+                case "host.p2p.offer":
+                    #expect(message["candidateGeneration"] as? Int == 1)
+                    transport.handleOffer(message)
+                case "host.p2p.candidates":
+                    #expect(message["candidateGeneration"] as? Int == 2)
+                    transport.handleCandidates(message)
+                case "nominate": nominations.append(try #require(message["seq"] as? Int))
+                default: break
+                }
+            }
+        }
+        defer {
+            transport.close()
+            reader.cancel()
+            try? input.fileHandleForWriting.close()
+        }
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(4)
+            while !condition() && process.isRunning && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(condition(), "events: \(events), replies: \(replies)")
+        }
+        transport.sendRelaySignaling = { message in
+            if message["type"] as? String == "host.p2p.open" { command(message) }
+        }
+        transport.receive = { _, _, _, message in
+            if let seq = message?["seq"] as? Int { replies.append(seq) }
+        }
+        transport.start()
+        try await waitFor { transport.isReady && !nominations.isEmpty }
+        #expect(transport.send(["type": "echo", "seq": 1]))
+        try await waitFor { replies == [1] }
+
+        events.removeAll()
+        command(["type": "change-nic"])
+        try await waitFor { events.contains("check") && events.contains("punch") }
+        #expect(transport.send(["type": "echo", "seq": 2])) // queued during the same-rank freshness window
+        try await waitFor { replies == [1, 2] && events.contains("nominate") }
+        #expect(events.firstIndex(of: "check")! < events.firstIndex(of: "nominate")!)
+
+        transport.relayHostSupportsP2PV2 = nil
+        command(["type": "rebind-wan"])
+        try await waitFor { events.contains("rebound") }
+        let previous = nominations.last!
+        #expect(transport.send(["type": "echo", "seq": 3]))
+        try await waitFor { replies == [1, 2, 3] && nominations.last! > previous }
+        #expect(!events.contains("offline"))
+        #expect(!events.contains("host.p2p.offer"))
+
+        transport.relayHostSupportsP2PV2 = false // explicit v0.1.37 ready
+        events.removeAll()
+        try await waitFor { events.contains("check") }
+        #expect(!events.contains("nominate"))
+    }
+    private static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    #endif
+
     @Test(
         "Live multi-machine Swift RelayTransport <-> MCC Relay <-> WIN Windows 11 HostService P2P KCP e2e",
         .enabled(if: ProcessInfo.processInfo.environment["ORBIS_LIVE_P2P_CONFIG"] != nil)
@@ -706,26 +789,37 @@ struct SessionP2PTransportTests {
     @Test("P2PSessionTransport never emits host.p2p.candidates before host.p2p.open")
     @MainActor
     func p2pSessionTransportOrdersOpenBeforeCandidates() async throws {
-        let transport = P2PSessionTransport(
-            hostId: "host-order-check",
-            deviceId: "dev-order-check",
-            root: Data(repeating: 0x42, count: 32),
-            relayUrl: nil
-        )
-        var signalTypes: [String] = []
-        transport.sendRelaySignaling = { msg in
-            if let t = msg["type"] as? String {
-                signalTypes.append(t)
+        for v2 in [false, true] {
+            let transport = P2PSessionTransport(
+                hostId: "host-order-check",
+                deviceId: "dev-order-check",
+                root: Data(repeating: 0x42, count: 32),
+                relayUrl: nil,
+                hostSupportsP2PV2: v2
+            )
+            var signalTypes: [String] = []
+            transport.sendRelaySignaling = { msg in
+                if let t = msg["type"] as? String {
+                    if t == "host.p2p.open" || t == "host.p2p.candidates" {
+                        #expect((msg["candidateGeneration"] as? Int) == (v2 ? 1 : nil))
+                        #expect((msg["supportsExplicitNomination"] as? Bool) == (v2 ? true : nil))
+                        for ready in [nil, false] {
+                            let replay = RelayTransport.relayPayload(msg, supportsP2PV2: ready)
+                            #expect(replay["candidateGeneration"] == nil && replay["supportsExplicitNomination"] == nil)
+                        }
+                    }
+                    signalTypes.append(t)
+                }
             }
+            transport.start()
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !signalTypes.contains("host.p2p.open") && ContinuousClock.now < deadline {
+                try await Task.sleep(nanoseconds: 15_000_000)
+            }
+            transport.close()
+            let firstOpenIdx = signalTypes.firstIndex(of: "host.p2p.open")
+            #expect(firstOpenIdx == 0)
         }
-        transport.start()
-        let deadline = ContinuousClock.now + .seconds(2)
-        while !signalTypes.contains("host.p2p.open") && ContinuousClock.now < deadline {
-            try await Task.sleep(nanoseconds: 15_000_000)
-        }
-        transport.close()
-        let firstOpenIdx = signalTypes.firstIndex(of: "host.p2p.open")
-        #expect(firstOpenIdx == 0)
     }
 
     @Test("KCP scales high-BDP window across coalesced ACKs and tracks unsentBytes separately from in-flight pendingBytes")

@@ -13,6 +13,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.double
 import kotlinx.serialization.json.int
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -25,6 +26,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -33,6 +35,213 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class RemoteDesktopTest {
+
+    // Golden traces run the same reducers as socket callbacks, not a second model of the protocol.
+    @Test
+    fun crossPlatformP2pStateMachine() {
+        val file = generateSequence(File("").absoluteFile) { it.parentFile }
+            .map { File(it, "shared/p2p-state-machine-vectors.json") }.first { it.isFile }
+        val root = Json.parseToJsonElement(file.readText()).jsonObject
+        fun JsonObject.rows(key: String) = getValue(key).jsonArray.map { it.jsonObject }
+        fun JsonObject.text(key: String) = getValue(key).jsonPrimitive.content
+        fun JsonObject.number(key: String) = get(key)?.jsonPrimitive?.intOrNull
+        for (v in root.rows("ipClassification")) {
+            assertEquals(v.number("rank"), remoteDesktopCandidatePriorityRank(v.text("address")))
+        }
+        for (v in root.rows("stunClassification")) {
+            val samples = v.rows("samples")
+            val result = classifyMobileStunSamples(
+                samples.map { it.text("address") to it.number("port")!! }, samples.map { it.text("serverKey") },
+            )
+            assertEquals(v.text("name"), v.text("natKind") to v.number("portDelta"), result)
+        }
+        for (trace in root.rows("candidateGenerationAndOpener")) {
+            val ip = trace.text("ip")
+            var state: RemoteDesktopUdpOffer? = null
+            for (step in trace.rows("steps")) {
+                val incoming = RemoteDesktopUdpOffer("key", "token", step.getValue("ports").jsonArray.map {
+                    RemoteDesktopUdpCandidate(ip, it.jsonPrimitive.int, "ipv4")
+                }, natKind = trace.text("natKind"), candidateGeneration = step.number("gen"))
+                val next = reconcileUdpOffer(state, incoming)
+                assertEquals(step["drop"]?.jsonPrimitive?.boolean ?: false, next == null)
+                state = next ?: requireNotNull(state)
+                assertEquals(step.number("generation"), state.candidateGeneration ?: 0)
+                assertEquals(step.text("signature"), birthdayOpenerSignature(ip, state.candidates))
+                assertEquals(state.candidates.distinct(), state.candidates)
+            }
+        }
+        for (v in root.rows("pathNomination")) {
+            fun rank(key: String, index: Int) = v[key]?.jsonArray?.get(index)?.jsonPrimitive?.int ?: 0
+            val result = decidePathNomination(
+                PathEvent.valueOf(v.text("event").uppercase()), v.number("ageMs")?.toLong(),
+                rank("next", 0), rank("next", 1), rank("current", 0), rank("current", 1),
+                v["seq"]?.jsonPrimitive?.long ?: 0L, v["highest"]?.jsonPrimitive?.long ?: 0L,
+                v["sameTuple"]?.jsonPrimitive?.boolean ?: false,
+            )
+            assertEquals(v.getValue("accept").jsonPrimitive.boolean, result.first)
+            assertEquals(v["expectedHighest"]?.jsonPrimitive?.long ?: 0L, result.second)
+        }
+    }
+
+    // A v0.1.37 Host rejects unknown keys and nonzero reserved bytes. Exercise both real socket paths.
+    @Test
+    fun v2NominationIsOptInOnTheWire() {
+        for (v2 in listOf(false, true)) {
+            val ready = buildJsonObject {
+                put("hostFeatures", buildJsonArray {
+                    add("device.features"); add(HOST_FEATURE_SESSION_P2P)
+                    if (v2) add(HOST_FEATURE_P2P_V2)
+                })
+            }
+            val announced = HOST_FEATURE_P2P_V2 in deviceAgentFeatures(ready)
+            assertEquals(v2, announced)
+            val sid = "orbis-desktop:compatibility"
+            val generation = 1.takeIf { announced }
+            for (msg in listOf(buildHostDesktopStartPayload(sid, udpCandidateGeneration = generation),
+                buildHostDesktopConfigurePayload(sid, udpCandidateGeneration = generation))) {
+                assertEquals(v2, "udpCandidateGeneration" in msg)
+                assertEquals(v2, "udpSupportsExplicitNomination" in msg)
+                assertEquals(msg, msg.forRelayP2pVersion(true))
+                for (ready in listOf(null, false)) {
+                    val replay = msg.forRelayP2pVersion(ready)
+                    assertFalse("udpCandidateGeneration" in replay || "udpSupportsExplicitNomination" in replay)
+                }
+            }
+            val key = Crypto.randomBytes(32)
+            val token = "orbis-compatibility-udp"
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val client = RemoteDesktopUdpClient(scope = scope, onUdpActive = {}, onMediaFrame = {},
+                hostAllowsV2 = v2, steadyKeepaliveTicks = 20)
+            try {
+                DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { host ->
+                    host.soTimeout = 2_000
+                    client.applyOffer(RemoteDesktopUdpOffer(Crypto.toBase64Url(key), token,
+                        listOf(RemoteDesktopUdpCandidate("127.0.0.1", host.localPort, "ipv4")),
+                        candidateGeneration = generation, supportsExplicitNomination = announced))
+                    fun probe() = DatagramPacket(ByteArray(1500), 1500).also { host.receive(it) }
+                    val check = probe()
+                    assertEquals(0, check.data[5].toInt())
+                    val pong = encodeOrbuControlPacket(ORBU_KIND_PONG, key, token.toByteArray() + ByteArray(4), nominate = true)
+                    assertEquals(0, pong[5].toInt())
+                    host.send(DatagramPacket(pong, pong.size, check.socketAddress))
+                    val selected = probe()
+                    assertEquals(if (v2) ORBU_PROBE_FLAG_NOMINATE else 0, selected.data[5].toInt())
+                    assertEquals(check.length, selected.length)
+                    if (v2) {
+                        // A silent downlink triggers a fresh nomination before the 20-tick keepalive.
+                        host.soTimeout = 1_000
+                        assertEquals(ORBU_PROBE_FLAG_NOMINATE, probe().data[5].toInt())
+                        // A new generation probes the replacement even while the selected peer is fresh.
+                        DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { replacement ->
+                            replacement.soTimeout = 800
+                            client.applyOffer(RemoteDesktopUdpOffer(Crypto.toBase64Url(key), token,
+                                listOf(RemoteDesktopUdpCandidate("127.0.0.1", replacement.localPort, "ipv4")),
+                                candidateGeneration = 2, supportsExplicitNomination = true))
+                            val newCheck = DatagramPacket(ByteArray(1500), 1500).also { replacement.receive(it) }
+                            assertEquals(0, newCheck.data[5].toInt())
+                            assertTrue(client.isMediaActive())
+                        }
+                        client.hostAllowsV2 = false
+                        host.send(DatagramPacket(pong, pong.size, check.socketAddress))
+                        assertEquals(0, probe().data[5].toInt())
+                    }
+                    assertEquals(1, client.candidateGeneration)
+                }
+            } finally {
+                client.close()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun e2eeFallbackRoutesFrameAckAwayFromStillResponsiveUdpControl() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val acks = java.util.concurrent.LinkedBlockingQueue<JsonObject>()
+        val controller = RemoteDesktopController(
+            scope = scope, hostId = "fallback", isReady = { true }, isTransportVerified = { true },
+            ioDispatcher = Dispatchers.Unconfined, callbackDispatcher = Dispatchers.Unconfined,
+            sendControl = { msg ->
+                if (msg["type"]?.jsonPrimitive?.content == "host.desktop.frame.ack") acks.add(msg)
+                true
+            },
+        )
+        try {
+            controller.onScreenStarted()
+            val sid = controller.uiState.value.sessionId!!
+            val key = Crypto.randomBytes(32)
+            val token = "media-fallback-test-token"
+            DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { host ->
+                host.soTimeout = 2000
+                fun state(mode: String) = Json.parseToJsonElement("""{
+                    "type":"host.desktop.state","platform":"darwin","activeSessionId":"$sid","transportMode":"$mode",
+                    "policy":{"enabled":true,"allowInput":true},"permissions":{},"displays":[],
+                    "udpOffer":{"sessionKey":"${Crypto.toBase64Url(key)}","token":"$token","supportsDirectControl":true,
+                        "candidates":[{"address":"127.0.0.1","family":"ipv4","port":${host.localPort}}]}
+                }""").jsonObject
+                controller.consumeControlMessage(state("udp_p2p"))
+                val check = DatagramPacket(ByteArray(1500), 1500).also { host.receive(it) }
+                val pong = encodeOrbuControlPacket(ORBU_KIND_PONG, key, token.toByteArray() + ByteArray(4))
+                host.send(DatagramPacket(pong, pong.size, check.socketAddress))
+                host.receive(DatagramPacket(ByteArray(1500), 1500))
+                assertTrue(controller.uiState.value.udpMediaActive)
+                controller.consumeControlMessage(state("e2ee"))
+                assertFalse(controller.uiState.value.udpMediaActive)
+                val jpeg = RemoteDesktopMediaFrame("jpeg", true, 64, 64, 100, 12, 123, byteArrayOf(1))
+                controller.consumeBinaryFrame(ArtifactChunkFrame("host:desktop", sid, 12, encodeRemoteDesktopMediaFrame(jpeg)))
+                val ack = acks.poll(1, TimeUnit.SECONDS)
+                assertEquals(12, ack?.get("lastSeq")?.jsonPrimitive?.int)
+            }
+        } finally {
+            controller.stopSession(sendStop = false)
+            scope.cancel()
+        }
+    }
+
+    // A retained desktop lease is not permission to send new keys to a rolled-back strict Host.
+    @Test
+    fun rehandshakeToReleasedHostResumesWithoutV2Fields() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val sent = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
+        val started = CountDownLatch(1)
+        val controller = RemoteDesktopController(
+            scope = scope, hostId = "rollback", isReady = { true }, isTransportVerified = { true },
+            ioDispatcher = Dispatchers.Unconfined, callbackDispatcher = Dispatchers.Unconfined,
+            sendControl = { msg ->
+                sent.add(msg)
+                if (msg["type"]?.jsonPrimitive?.content == "host.desktop.start") started.countDown()
+                true
+            },
+        )
+        try {
+            controller.hostSupportsP2pV2 = true
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            val start = sent.first { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            assertEquals(1, start["udpCandidateGeneration"]?.jsonPrimitive?.int)
+            val sid = start.getValue("sessionId").jsonPrimitive.content
+            val key = Crypto.toBase64Url(Crypto.randomBytes(32))
+            controller.consumeControlMessage(Json.parseToJsonElement("""{
+                "type":"host.desktop.state","platform":"darwin","activeSessionId":"$sid",
+                "policy":{"enabled":true,"allowInput":true},"permissions":{},"displays":[],
+                "udpOffer":{"sessionKey":"$key","token":"rollback-test-token","candidates":[],
+                    "candidateGeneration":1,"supportsExplicitNomination":true}
+            }""").jsonObject)
+            controller.onTransportRehandshaking()
+            assertNull(controller.hostSupportsP2pV2)
+            controller.hostSupportsP2pV2 = false
+            sent.clear()
+            controller.onConnectionReady() // v0.1.37 ready, no host.p2p.v2
+            val resume = sent.single { it["requestKeyframe"]?.jsonPrimitive?.boolean == true }
+            assertEquals(sid, resume["sessionId"]?.jsonPrimitive?.content)
+            assertFalse("udpCandidateGeneration" in resume)
+            assertFalse("udpSupportsExplicitNomination" in resume)
+        } finally {
+            controller.stopSession(sendStop = false)
+            scope.cancel()
+        }
+    }
 
     @Test
     fun negotiatesRemoteDesktopFeatureAndPreservesLegacyHostCompatibility() {
@@ -1473,7 +1682,11 @@ class RemoteDesktopTest {
                     rxPkt.length = rxBuf.size
                     campusConeHost.receive(rxPkt)
                     val dec = decodeOrbuPacket(sessionKey, rxPkt.data, rxPkt.length)
-                    if (dec is OrbuDecodedPacket.Control) {
+                    // The primary socket also probes this address. Count only actual auxiliary ports,
+                    // otherwise the 12th packet can arrive before auxiliary socket #12 even binds.
+                    if (dec is OrbuDecodedPacket.Control && physicalBindSockets.any {
+                            it is java.net.MulticastSocket && it.localPort == rxPkt.port
+                        }) {
                         observedClientEndpoints.add(rxPkt.socketAddress)
                     }
                 }

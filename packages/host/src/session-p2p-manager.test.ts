@@ -1,9 +1,12 @@
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createSocket, type Socket as DgramSocket } from "node:dgram";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
@@ -17,6 +20,7 @@ import {
 import {
   EnvelopeReassembler,
   HOST_FEATURE_SESSION_P2P,
+  HOST_FEATURE_P2P_V2,
   KcpSession,
   LengthPrefixedFrameDecoder,
   PROTOCOL_VERSION,
@@ -82,6 +86,28 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       tempDir = undefined;
     }
   });
+
+  // Exercise the mobile router, not a second scripted device.features sender. The
+  // native test also runs standalone; this side checks the Host trace of the same exchange.
+  it.runIf(process.platform === "darwin" && existsSync("ios/Orbis/.build/debug/OrbisCoreTests.xctest"))(
+    "reconfirms via Relay before the stale KCP path expires and republishes only the live NIC",
+    async () => {
+      tempDir = await mkdtemp(join(tmpdir(), "orbis-native-rehandshake-"));
+      const report = join(tempDir, "host-trace.json");
+      await promisify(execFile)("swift", ["test", "--package-path", "ios/Orbis", "--skip-build",
+        "--filter", "rehandshakeDeviceFeatureRouteRestoresOriginalKCP"], {
+        env: { ...process.env, ORBIS_REHANDSHAKE_REPORT: report }, timeout: 25_000,
+      });
+      const { events, elapsed, conv, sessionId } = JSON.parse(await readFile(report, "utf8"));
+      expect(sessionId).toMatch(/^orbis-p2p:/);
+      expect(conv).toBeGreaterThan(0);
+      expect(elapsed).toBeLessThan(3_600);
+      expect(events).toEqual(expect.arrayContaining(["filtered", "kcp-down-1", "kcp-up-1", "kcp-down-2", "kcp-up-2"]));
+      expect(events.filter((e: string) => !e.startsWith("kcp-") && e !== "filtered")).toEqual([
+        "initial-1", "confirmed-1", "candidates-1", "cut", "initial-2", "confirmed-2", "candidates-2", "check", "nominate", "recovered",
+      ]);
+    }, 30_000,
+  );
 
   it("Upgrades Relay -> P2P (ORBU + KCP) under 10% UDP loss/jitter, falls back 0ms on background close, and yields to LAN", async () => {
     tempDir = await mkdtemp(join(tmpdir(), "orbis-host-session-p2p-"));
@@ -210,6 +236,7 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
     await vi.waitFor(() => expect(relayInbox.some((m) => m.type === "device.ready")).toBe(true));
     const initialReady = relayInbox.find((m) => m.type === "device.ready")!;
     expect(initialReady.hostFeatures).toContain(HOST_FEATURE_SESSION_P2P);
+    expect(initialReady.hostFeatures).toContain(HOST_FEATURE_P2P_V2);
     expect(host.activePathOf("phone-1")).toBe("relay");
 
     const lanMsg = await vi.waitFor(() => {
@@ -265,6 +292,8 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
     const offer = await vi.waitFor(() => {
       const found = relayInbox.find((m) => m.type === "host.p2p.offer" && m.requestId === "open-p2p-1");
       expect(found).toBeDefined();
+      expect(found).not.toHaveProperty("candidateGeneration");
+      expect(found).not.toHaveProperty("supportsExplicitNomination");
       return found as {
         conv: number;
         sessionKey: string;
@@ -463,6 +492,10 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
     );
 
     // 6. Re-open P2P on foreground resume, then bring up LAN WebSocket -> verify `lan > p2p > relay` priority!
+    // Only the second session negotiates v2; the v1 session above emulates a released client.
+    sendRelayE2e({ type: "device.features", features: [HOST_FEATURE_SESSION_P2P, "host.desktop.v1", HOST_FEATURE_P2P_V2] });
+    await vi.waitFor(() => expect(relayInbox.some(m => m.type === "device.ready" &&
+      Array.isArray(m.deviceFeatures) && m.deviceFeatures.includes(HOST_FEATURE_P2P_V2))).toBe(true));
     const resumedSessionId = "orbis-p2p:live-kcp-session-02";
     relayInbox.length = 0;
     sendRelayE2e({
@@ -474,6 +507,9 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
     await vi.waitFor(() =>
       expect(relayInbox.some((m) => m.type === "host.p2p.offer" && m.requestId === "open-p2p-2")).toBe(true),
     );
+
+    expect(relayInbox.find(m => m.type === "host.p2p.offer" && m.requestId === "open-p2p-2"))
+      .toMatchObject({ candidateGeneration: 1, supportsExplicitNomination: true });
 
     // Now connect local LAN TCP WebSocket (`lan` priority > `p2p`)
     const lanPort = lanMsg.endpoints[0]!.port;
@@ -1112,8 +1148,14 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
     const relay2 = await connectRelayPhone();
     relay2.send({ type: "host.lan.request" });
     await vi.waitFor(() => expect(relay2.inbox.some((m) => m.type === "device.ready")).toBe(true));
+    expect(relay2.inbox.some(m => m.type === "host.p2p.candidates")).toBe(false);
     relay2.send({ type: "device.features", features: [HOST_FEATURE_SESSION_P2P] });
-    await new Promise((r) => setTimeout(r, 250));
+    await vi.waitFor(() => {
+      const replay = relay2.inbox.filter(m => m.type === "host.p2p.candidates" && m.sessionId === p2pSid);
+      expect(replay).toHaveLength(1);
+      expect(replay[0]!.candidates).toContainEqual(hostCand);
+      expect(replay[0]).not.toHaveProperty("candidateGeneration");
+    });
     expect(host!.activePathOf("phone-1")).toBe("p2p");
 
     // 2. Now simulate phone force-kill & cold restart on Relay (P2P goes completely silent):

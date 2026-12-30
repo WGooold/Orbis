@@ -172,8 +172,94 @@ class LanConnectionTest {
         }
     }
 
+    @Test
+    fun `LAN-only in-place reconnect redeclares unacknowledged features without duplicating on RTT updates`() {
+        val filteredReady = """{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"phone","runtimes":[],"hostFeatures":["device.features","$HOST_FEATURE_REMOTE_DESKTOP","$HOST_FEATURE_SESSION_P2P","$HOST_FEATURE_P2P_V2"],"deviceFeatures":[]}"""
+        val relayServer = MockWebServer().apply {
+            dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse =
+                    MockResponse().setResponseCode(503)
+            }
+        }
+        val lanServer = MockWebServer()
+        val lanA = HostPeer(direct = true, initialReadyJson = filteredReady)
+        val lanB = HostPeer(direct = true, initialReadyJson = filteredReady)
+        lanServer.enqueue(MockResponse().withWebSocketUpgrade(lanA))
+        lanServer.enqueue(MockResponse().withWebSocketUpgrade(lanB))
+        relayServer.start()
+        lanServer.start()
+        val http = OkHttpClient()
+        val client = RelayClient(http)
+        val selectedB = CountDownLatch(1)
+        try {
+            client.connect(
+                DeviceCredential("ws://127.0.0.1:${relayServer.port}", "phone", "relay-only-secret"),
+                onMessage = { _, _ -> }, onOpen = {}, onClosed = {},
+                e2eOptions = E2eConnectOptions(
+                    "host", "phone", X25519KeyPair.generate(), pskRoot = psk,
+                    lanEndpoints = listOf(LanEndpoint("127.0.0.1", lanServer.port)),
+                ),
+            )
+            assertTrue("LAN-A handshake must finish without Relay", lanA.ready.await(4, TimeUnit.SECONDS))
+            val firstDeclaration = lanA.received.poll(3, TimeUnit.SECONDS)
+            org.junit.Assert.assertNotNull("LAN-A must declare device.features on filtered ready", firstDeclaration)
+            val firstJson = kotlinx.serialization.json.Json.parseToJsonElement(
+                firstDeclaration!!.second.toString(Charsets.UTF_8),
+            ).jsonObject
+            org.junit.Assert.assertEquals(
+                "device.features",
+                (firstJson["type"] as? kotlinx.serialization.json.JsonPrimitive)?.content,
+            )
+
+            // Drop LAN-A before any confirmed device.ready arrives; LAN-B must re-negotiate on its fresh session.
+            client.onPathChanged = { path, rtt -> if (path == "lan" && rtt == 2L) selectedB.countDown() }
+            lanA.socket!!.close(1011, "drop before confirmed ready")
+
+            assertTrue("LAN-B must auto-reconnect without Relay", lanB.ready.await(9, TimeUnit.SECONDS))
+            val secondDeclaration = lanB.received.poll(3, TimeUnit.SECONDS)
+            org.junit.Assert.assertNotNull("LAN-B must redeclare device.features instead of deduplicating against LAN-A", secondDeclaration)
+            val secondJson = kotlinx.serialization.json.Json.parseToJsonElement(
+                secondDeclaration!!.second.toString(Charsets.UTF_8),
+            ).jsonObject
+            org.junit.Assert.assertEquals(
+                "device.features",
+                (secondJson["type"] as? kotlinx.serialization.json.JsonPrimitive)?.content,
+            )
+
+            // Duplicate filtered ready on the same live LAN-B session must be deduplicated.
+            lanB.send(filteredReady)
+            org.junit.Assert.assertNull(
+                "Duplicate filtered ready on the same LAN-B session must not resend device.features",
+                lanB.received.poll(250, TimeUnit.MILLISECONDS),
+            )
+
+            // Confirm capabilities and send subsequent LAN RTT updates: zero duplicate declarations.
+            val confirmedReady = """{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"phone","runtimes":[],"dshDesktop":null,"hostFeatures":["device.features","$HOST_FEATURE_REMOTE_DESKTOP","$HOST_FEATURE_SESSION_P2P","$HOST_FEATURE_P2P_V2"],"deviceFeatures":${secondJson["features"]}}"""
+            lanB.send("""{"type":"device.path","protocolVersion":$PROTOCOL_VERSION,"path":"lan","rttMs":2}""")
+            assertTrue(selectedB.await(3, TimeUnit.SECONDS))
+            lanB.send(confirmedReady)
+            lanB.send("""{"type":"device.path","protocolVersion":$PROTOCOL_VERSION,"path":"lan","rttMs":3}""")
+            org.junit.Assert.assertNull(
+                "Confirmed LAN-B session must not emit duplicate device.features on RTT updates",
+                lanB.received.poll(300, TimeUnit.MILLISECONDS),
+            )
+        } finally {
+            client.disconnect()
+            lanA.socket?.close(1000, "done")
+            lanB.socket?.close(1000, "done")
+            relayServer.close()
+            lanServer.close()
+            http.dispatcher.executorService.shutdownNow()
+            http.connectionPool.evictAll()
+        }
+    }
+
     /** Real WS + HS1/2/3 + encryption. The LAN peer rejects relay authentication and plaintext. */
-    private inner class HostPeer(private val direct: Boolean = false, private val root: ByteArray = psk) : WebSocketListener() {
+    private inner class HostPeer(
+        private val direct: Boolean = false,
+        private val root: ByteArray = psk,
+        private val initialReadyJson: String = """{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"phone","runtimes":[]}""",
+    ) : WebSocketListener() {
         val ready = CountDownLatch(1)
         val received = LinkedBlockingQueue<Pair<String, ByteArray>>()
         @Volatile var socket: WebSocket? = null
@@ -210,7 +296,7 @@ class LanConnectionTest {
                         HandshakeE2e.handshakeMacFromDevice(keys!!, keyPair.publicRaw, devicePublic!!)))
                     channel = E2eChannel(keys!!, E2eChannel.ROLE_HOST)
                     // Real Hosts confirm their business codec before queued input is released.
-                    send("""{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"phone","runtimes":[]}""")
+                    send(initialReadyJson)
                     ready.countDown()
                 }
             } else {

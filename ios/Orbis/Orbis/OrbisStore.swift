@@ -1112,7 +1112,7 @@ final class HostConnection: ObservableObject {
     var canOpenRemoteDesktop: Bool {
         supportsRemoteDesktop || (!desktopCapabilitiesConfirmed && lastConfirmedRemoteDesktop != false)
     }
-    private var pendingDeviceFeatures: [String]?
+    private var pendingDeviceFeatures: (features: [String], route: FeatureRoute?, sent: Bool)?
     private var lastRequestedAgentFeatures: [String] = []
     let remoteDesktop = RemoteDesktopController()
 
@@ -1136,14 +1136,23 @@ final class HostConnection: ObservableObject {
         let features = lastRequestedAgentFeatures.isEmpty
             ? [hostRemoteDesktopFeature, hostDesktopStageFeature, hostDesktopNotificationsFeature, hostSessionP2PFeature]
             : lastRequestedAgentFeatures
-        let payload: [String: Any] = [
-            "type": "device.features",
-            "protocolVersion": orbisProtocolVersion,
-            "features": features,
-        ]
-        if !transport.send(payload) {
-            pendingDeviceFeatures = features
-        }
+        declareDeviceFeatures(features, via: transport.featureControlRoute)
+    }
+
+    private func declareDeviceFeatures(_ features: [String], via route: FeatureRoute?) {
+        let sent = transport.sendDeviceFeatures([
+            "type": "device.features", "protocolVersion": orbisProtocolVersion, "features": features,
+        ], via: route)
+        // Successful admission (in particular into KCP) says nothing about delivery.
+        pendingDeviceFeatures = (features, route, sent)
+    }
+
+    private func retryDeviceFeatures(pathChanged: Bool = false) {
+        guard let pending = pendingDeviceFeatures else { return }
+        let route = transport.featureControlRoute
+        guard route != nil || pending.route == nil else { return }
+        guard pathChanged || !pending.sent || route != pending.route else { return }
+        declareDeviceFeatures(pending.features, via: route)
     }
     @Published private(set) var resourceSnapshot: HostResourceSnapshotUi?
     @Published private(set) var resourcesLoading = false
@@ -1198,6 +1207,8 @@ final class HostConnection: ObservableObject {
         supportsDesktopNotifications = false
         desktopCapabilitiesConfirmed = false
         pendingDeviceFeatures = nil
+        lastRequestedAgentFeatures.removeAll { $0 == hostP2PV2Feature }
+        remoteDesktop.hostSupportsP2PV2 = nil
         remoteDesktop.setSupportsDesktopNotifications(false)
         if preserveRemoteDesktopLease {
             remoteDesktop.handleTransportRehandshaking()
@@ -2311,10 +2322,7 @@ final class HostConnection: ObservableObject {
             }
             else { self.ledgerOpenConnection() }
             self.connection = state
-            if state == .secured, let pendingFeatures = self.pendingDeviceFeatures {
-                self.pendingDeviceFeatures = nil
-                _ = self.transport.send(["type": "device.features", "protocolVersion": orbisProtocolVersion, "features": pendingFeatures])
-            }
+            if state == .secured { self.retryDeviceFeatures() }
             if state == .secured, self.supportsRemoteDesktop, self.filteredReady == nil {
                 self.remoteDesktop.handleConnectionNegotiated()
             }
@@ -3225,7 +3233,7 @@ final class HostConnection: ObservableObject {
         await localStores.flush()
     }
 
-    private var incomingMessages: [(message: [String: Any], channel: String?, payload: Data?, ownership: UUID?, directoryUpdate: Bool)] = []
+    private var incomingMessages: [(message: [String: Any], channel: String?, payload: Data?, ownership: UUID?, directoryUpdate: Bool, route: FeatureRoute?)] = []
     private var incomingBytes = 0
     private var inboundTask: Task<Void, Never>?
     private var admittedRuntimeSessions: [String: String] = [:]
@@ -3285,7 +3293,7 @@ final class HostConnection: ObservableObject {
         default: directoryUpdate = false
         }
         if directoryUpdate { notificationDirectoryUpdates += 1; notificationCleanupChanged.send() }
-        incomingMessages.append((message, channel, payload, ownership, directoryUpdate)); incomingBytes += bytes
+        incomingMessages.append((message, channel, payload, ownership, directoryUpdate, transport.receivedFeatureRoute)); incomingBytes += bytes
         guard inboundTask == nil else { return }
         let generation = connectionGeneration
         inboundTask = Task { [weak self] in
@@ -3294,7 +3302,7 @@ final class HostConnection: ObservableObject {
             while !Task.isCancelled, generation == self.connectionGeneration, !self.incomingMessages.isEmpty {
                 let item = self.incomingMessages.removeFirst()
                 self.incomingBytes -= item.payload?.count ?? 4096
-                await self.receive(item.message, channel: item.channel, payload: item.payload, ownership: item.ownership)
+                await self.receive(item.message, channel: item.channel, payload: item.payload, ownership: item.ownership, route: item.route)
                 if item.directoryUpdate, generation == self.connectionGeneration {
                     self.notificationDirectoryUpdates -= 1; self.notificationCleanupChanged.send()
                 }
@@ -4886,7 +4894,7 @@ final class HostConnection: ObservableObject {
         return owned
     }
 
-    private func receive(_ message: [String: Any], channel: String?, payload: Data? = nil, ownership: UUID? = nil) async {
+    private func receive(_ message: [String: Any], channel: String?, payload: Data? = nil, ownership: UUID? = nil, route: FeatureRoute? = nil) async {
         guard let type = message["type"] as? String else { return }
         guard channel != nil else {
             if type == "protocol.error" { recordConnectionEvent(String(describing: message)); if let condition = FeedbackText.protocolCondition(message["code"] as? String) { connectionFeedback(condition) }; connection = .error }
@@ -4989,6 +4997,8 @@ final class HostConnection: ObservableObject {
             // OpenClaw's echo is independent of Gateway readiness. The old Host
             // continues to signal Desktop acceptance with the presence of its status key.
             let features = Set(message["hostFeatures"] as? [String] ?? [])
+            remoteDesktop.hostSupportsP2PV2 = features.contains(hostP2PV2Feature)
+            if remoteDesktop.hostSupportsP2PV2 != true { lastRequestedAgentFeatures.removeAll { $0 == hostP2PV2Feature } }
             hostState.supportsCatalogScope = features.contains("session.catalog.scope.v1")
             if channel == "ctl", let host = selectedHost, message["deviceId"] as? String == host.relay.deviceId {
                 transfers.browserPreview.authenticated(host: host.hostId, supportsWeb: features.contains(ChatFilePreview.webFeature),
@@ -5017,6 +5027,7 @@ final class HostConnection: ObservableObject {
                features.contains(hostDesktopStageFeature) && !readyAdmitsDesktopStage(message) ||
                features.contains(hostDesktopNotificationsFeature) && !readyAdmitsDesktopNotifications(message) ||
                features.contains(hostSessionP2PFeature) && !readyAdmitsSessionP2P(message) ||
+               features.contains(hostP2PV2Feature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostP2PV2Feature) ||
                features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature) ||
                features.contains(hostBotFeature) && !readyAdmitsHostBot(message) ||
                features.contains(hostBotDispatchPoolFeature) && !readyAdmitsHostBotDispatchPool(message) ||
@@ -5032,11 +5043,11 @@ final class HostConnection: ObservableObject {
                 lastRequestedAgentFeatures = requested
             }
             if filtered, message["_orbisFilteredFallback"] == nil {
-                if filteredReady != nil { return }
-                let sentNow = transport.send(["type": "device.features", "protocolVersion": orbisProtocolVersion, "features": requested])
-                if !sentNow {
-                    pendingDeviceFeatures = requested
-                }
+                let source = route ?? transport.featureControlRoute
+                if let pending = pendingDeviceFeatures, pending.sent, pending.route == source, pending.features == requested { return }
+                declareDeviceFeatures(requested, via: source)
+                // The direct channel can close while the ready waits in the Store queue.
+                if pendingDeviceFeatures?.sent == false, source != transport.featureControlRoute { retryDeviceFeatures() }
                 let id = UUID()
                 filteredReady = (id, message, channel)
                 Task { [weak self] in
@@ -5048,7 +5059,8 @@ final class HostConnection: ObservableObject {
                 return
             }
             filteredReady = nil
-            pendingDeviceFeatures = nil
+            // The five-second directory fallback is not a feature acknowledgement.
+            if !filtered { pendingDeviceFeatures = nil }
             let management = readyAdmitsAgentEnablement(message)
             if management {
                 if !agentEnablementAvailable { agentEnablementAvailable = true }
@@ -5252,6 +5264,7 @@ final class HostConnection: ObservableObject {
             guard let path = message["path"] as? String, ["lan", "p2p", "relay"].contains(path) else { return }
             let previousPath = activePath
             activePath = path
+            if previousPath != nil, path != previousPath { retryDeviceFeatures(pathChanged: true) }
             pathRTT = (message["rttMs"] as? NSNumber)?.doubleValue
             transfers.handlePathTransition(from: previousPath, to: path)
             updateSyncing()

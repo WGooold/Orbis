@@ -5,6 +5,9 @@ import { request as httpRequest } from "node:http";
 import { networkInterfaces } from "node:os";
 import {
   DEFAULT_CHINA_STUN_SERVERS,
+  KCP_CMD_PUSH,
+  KCP_CMD_WINS,
+  KCP_HEADER_BYTES,
   NAT_PMP_PORT,
   REMOTE_DESKTOP_BIRTHDAY_AUX_SOCKETS,
   REMOTE_DESKTOP_BIRTHDAY_OPENER_BATCH_INTERVAL_MS,
@@ -44,6 +47,7 @@ import {
 
 export const REMOTE_DESKTOP_UDP_MAGIC = Uint8Array.from([0x4f, 0x52, 0x42, 0x55]); // "ORBU"
 export const REMOTE_DESKTOP_UDP_KIND_PING = 1 as const;
+export const REMOTE_DESKTOP_UDP_PING_FLAG_NOMINATE = 0x01 as const;
 export const REMOTE_DESKTOP_UDP_KIND_PONG = 2 as const;
 export const REMOTE_DESKTOP_UDP_KIND_MEDIA = 3 as const;
 export const REMOTE_DESKTOP_UDP_KIND_AUDIO = 4 as const;
@@ -521,6 +525,60 @@ export function candidatePathPriorityRank(address: string): number {
     return classifyUdpCandidateIpv6(clean, "", true).rank;
   }
   return classifyUdpCandidateIpv4(clean).rank;
+}
+
+export type UdpCandidateSnapshot = Pick<RemoteDesktopUdpOffer,
+  "candidates" | "natKind" | "portDelta" | "candidateGeneration" | "supportsExplicitNomination">;
+
+/** A missing generation is the v0.1.37 epoch (0), never a wildcard for a v2 session. */
+export function reconcileRemoteCandidates(
+  current: UdpCandidateSnapshot,
+  incoming: Omit<UdpCandidateSnapshot, "candidates"> & { candidates: readonly RemoteDesktopUdpCandidate[] },
+): UdpCandidateSnapshot | undefined {
+  const generation = incoming.candidateGeneration ?? 0;
+  const currentGen = current.candidateGeneration ?? 0;
+  if (generation < currentGen) return undefined;
+  const same = generation === currentGen ? current : undefined;
+  const natKind = incoming.natKind && incoming.natKind !== "unknown" ? incoming.natKind : same?.natKind;
+  const candidates = new Map<string, RemoteDesktopUdpCandidate>();
+  for (const c of same?.candidates ?? []) {
+    if (!generation && natKind === "cone" && isPublicIpv4UdpCandidate(c) &&
+        incoming.candidates.some(n => n.family === "ipv4" && n.address === c.address)) continue;
+    candidates.set(`${c.family}|${c.address}|${c.port}`, c);
+  }
+  for (const c of incoming.candidates) candidates.set(`${c.family}|${c.address}|${c.port}`, c);
+  return {
+    candidates: [...candidates.values()], candidateGeneration: incoming.candidateGeneration,
+    natKind, portDelta: incoming.portDelta ?? same?.portDelta,
+    supportsExplicitNomination: current.supportsExplicitNomination || incoming.supportsExplicitNomination,
+  };
+}
+
+export function birthdayOpenerSignature(ip: string, candidates: readonly RemoteDesktopUdpCandidate[]): string {
+  const ports = new Set(candidates.filter(c => c.family === "ipv4" && c.address === ip).map(c => c.port));
+  return `opener|${ip}|${[...ports].sort((a, b) => a - b).join(",")}`;
+}
+
+export function isNewerUint32Seq(candidate: number, previous: number): boolean {
+  if (candidate === previous) return false;
+  const diff = (candidate - previous) >>> 0;
+  return diff > 0 && diff < 0x8000_0000;
+}
+
+/** Only the controlling endpoint compares ranks. The controlled endpoint follows its authenticated choice. */
+export function decidePathNomination(
+  event: "probe" | "check" | "nominate" | "stream", ageMs: number | undefined,
+  { remoteRank = 0, localRank = 0, currentRemoteRank = 0, currentLocalRank = 0, seq = 0, highest = 0, sameTuple = false },
+): { accept: boolean; highest: number } {
+  const fresh = ageMs !== undefined && ageMs < 1_200;
+  if (event === "check") return { accept: false, highest };
+  if (event === "nominate") {
+    if (seq > 0 && (highest === 0 || isNewerUint32Seq(seq, highest))) return { accept: true, highest: seq };
+    return { accept: seq > 0 && seq === highest && sameTuple, highest };
+  }
+  if (event === "stream") return { accept: sameTuple || (highest === 0 && ageMs === undefined), highest };
+  return { accept: !fresh || remoteRank < currentRemoteRank ||
+    (remoteRank === currentRemoteRank && localRank < currentLocalRank), highest };
 }
 
 /**
@@ -1109,14 +1167,15 @@ function hasOrbuMagic(buf: Uint8Array): boolean {
 
 /**
  * Builds a client -> Host `"ORBU"` `kind=1` authenticated handshake / keepalive ping datagram.
- * Header: `"ORBU"` (4B) + `kind=1` (1B) + `reserved=0` (3B)
+ * Header: `"ORBU"` (4B) + `kind=1` (1B) + `flags` (1B) + `reserved=0` (2B)
  * Nonce : 12B random
- * Body  : AES-256-GCM(key, aad="ORBU\x01\0\0\0", plaintext=tokenUtf8 + uint32BE(clientSeq)) + 16B tag
+ * Body  : AES-256-GCM(key, aad=header, plaintext=tokenUtf8 + uint32BE(clientSeq)) + 16B tag
  */
 export function encodeUdpHandshakePing(
   sessionKeyBase64Url: string | Uint8Array,
   token: string,
   clientSeq = 1,
+  nominate = false,
 ): Buffer {
   const key = typeof sessionKeyBase64Url === "string"
     ? Buffer.from(sessionKeyBase64Url, "base64url")
@@ -1127,6 +1186,7 @@ export function encodeUdpHandshakePing(
   const header = Buffer.alloc(REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES);
   header.set(REMOTE_DESKTOP_UDP_MAGIC, 0);
   header[4] = REMOTE_DESKTOP_UDP_KIND_PING;
+  if (nominate) header[5] = REMOTE_DESKTOP_UDP_PING_FLAG_NOMINATE;
 
   const nonce = randomBytes(REMOTE_DESKTOP_UDP_NONCE_BYTES);
   const tokenBytes = Buffer.from(token, "utf8");
@@ -1186,6 +1246,88 @@ export function decodeUdpHandshakePong(
     throw new Error("UDP pong token mismatch");
   }
   return { clientSeq: parsed.clientSeq };
+}
+
+export function decodeRemoteDesktopUdpPacket(msg: Buffer, key: Uint8Array):
+  { kind: number; plaintext: Buffer; nominate: boolean } | undefined {
+  const minControlBytes =
+    REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES +
+    REMOTE_DESKTOP_UDP_NONCE_BYTES +
+    12 +
+    REMOTE_DESKTOP_UDP_TAG_BYTES;
+  if (
+    msg.length < minControlBytes ||
+    msg.length > REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES ||
+    !hasOrbuMagic(msg)
+  ) {
+    return;
+  }
+
+  const kind = msg[4]!;
+  if (
+    kind !== REMOTE_DESKTOP_UDP_KIND_PING &&
+    kind !== REMOTE_DESKTOP_UDP_KIND_PONG &&
+    kind !== REMOTE_DESKTOP_UDP_KIND_NACK &&
+    kind !== REMOTE_DESKTOP_UDP_KIND_CONTROL &&
+    kind !== REMOTE_DESKTOP_UDP_KIND_KCP &&
+    kind !== REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO &&
+    kind !== REMOTE_DESKTOP_UDP_KIND_CAMERA_VIDEO
+  ) {
+    return;
+  }
+  if (
+    (kind === REMOTE_DESKTOP_UDP_KIND_PING ||
+      kind === REMOTE_DESKTOP_UDP_KIND_PONG ||
+      kind === REMOTE_DESKTOP_UDP_KIND_KCP ||
+      kind === REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO ||
+      kind === REMOTE_DESKTOP_UDP_KIND_CAMERA_VIDEO) &&
+    ((msg[5]! & ~(kind === REMOTE_DESKTOP_UDP_KIND_PING ? REMOTE_DESKTOP_UDP_PING_FLAG_NOMINATE : 0)) !== 0 ||
+      msg[6] !== 0 || msg[7] !== 0)
+  ) {
+    return;
+  }
+  const nackCount = msg[5]!;
+  const nackFlags = msg[6]!;
+  if (
+    kind === REMOTE_DESKTOP_UDP_KIND_NACK &&
+    (nackCount < 1 ||
+      nackCount > REMOTE_DESKTOP_UDP_MAX_NACK_ENTRIES ||
+      (nackFlags !== 0 && nackFlags !== REMOTE_DESKTOP_UDP_NACK_FLAG_WIDE_INDEX) ||
+      msg[7] !== 0)
+  ) {
+    return;
+  }
+  const controlFlags = msg[5]!;
+  if (
+    kind === REMOTE_DESKTOP_UDP_KIND_CONTROL &&
+    ((controlFlags & ~REMOTE_DESKTOP_UDP_CONTROL_FLAG_REQUIRES_ACK) !== 0 || msg[6] !== 0 || msg[7] !== 0)
+  ) {
+    return;
+  }
+
+  const header = msg.subarray(0, REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES);
+  const nonce = msg.subarray(
+    REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES,
+    REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES + REMOTE_DESKTOP_UDP_NONCE_BYTES,
+  );
+  const tagStart = msg.length - REMOTE_DESKTOP_UDP_TAG_BYTES;
+  const ciphertext = msg.subarray(
+    REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES + REMOTE_DESKTOP_UDP_NONCE_BYTES,
+    tagStart,
+  );
+  const tag = msg.subarray(tagStart);
+
+  let plaintext: Buffer;
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+    decipher.setAAD(header);
+    decipher.setAuthTag(tag);
+    plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch {
+    // Unauthenticated / tampered UDP packet; silently drop.
+    return;
+  }
+  return { kind, plaintext, nominate: kind === REMOTE_DESKTOP_UDP_KIND_PING && msg[5] === REMOTE_DESKTOP_UDP_PING_FLAG_NOMINATE };
 }
 
 function verifyHandshakePlaintext(
@@ -1822,7 +1964,24 @@ export interface RemoteDesktopUdpPeerEndpoint {
   family?: "ipv4" | "ipv6";
 }
 
+// KCP input mutates its window segment-by-segment. Validate the entire compound before any path or KCP side effects.
+function validKcpCompound(packet: Buffer, expectedConv?: number): boolean {
+  if (packet.length < KCP_HEADER_BYTES) return false;
+  const conv = expectedConv ?? packet.readUInt32LE(0);
+  let offset = 0;
+  while (offset + KCP_HEADER_BYTES <= packet.length) {
+    const cmd = packet[offset + 4]!;
+    if (packet.readUInt32LE(offset) !== conv || cmd < KCP_CMD_PUSH || cmd > KCP_CMD_WINS) return false;
+    offset += KCP_HEADER_BYTES + packet.readUInt32LE(offset + 20);
+  }
+  return offset === packet.length;
+}
+
 export interface RemoteDesktopUdpTransportOptions {
+  expectedKcpConv?: number;
+  /** Exercise production interface selection with synthetic NICs and real loopback sockets. */
+  ipv4Interfaces?: typeof networkInterfaces;
+  mapIpv4BindAddress?: (address: string) => string;
   /** IPv4 bind address (default `"0.0.0.0"`, or `"127.0.0.1"` in local tests). */
   bindAddress?: string;
   /** Optional IPv6 bind address (default `"::"` when `enableIpv6` is active, or `false` to disable IPv6). */
@@ -1858,9 +2017,9 @@ export interface RemoteDesktopUdpTransportOptions {
   /** Invoked when a valid authenticated UDP handshake ping locks onto the mobile peer. */
   onActivated?: (peer: RemoteDesktopUdpPeerEndpoint) => void;
   /** Invoked when asynchronous STUN `srflx` discovery adds new public candidates or refines NAT classification. */
-  onCandidatesUpdated?: (offer: RemoteDesktopUdpOffer) => void;
+  onCandidatesUpdated?: (offer: RemoteDesktopUdpOffer, generationChanged: boolean) => void;
   /** Invoked when an authenticated direct UDP control packet (`input` / `frame.ack`) arrives from the peer. */
-  onControlMessage?: (payload: unknown, meta: { seq: number; requiresAck: boolean }) => void;
+  onControlMessage?: (payload: unknown, meta: { seq: number; requiresAck: boolean; onActivePath: boolean }) => void;
   /** Invoked when an authenticated `"ORBU"` `kind=8` KCP datagram arrives from the peer (ADR-0122). */
   onKcpPacket?: (compoundKcp: Buffer, peer: RemoteDesktopUdpPeerEndpoint) => void;
   /** Invoked when an authenticated `"ORBU"` `kind=9` uplink microphone `"ORBA"` audio packet arrives from the peer. */
@@ -1868,7 +2027,7 @@ export interface RemoteDesktopUdpTransportOptions {
   /** Invoked when an authenticated `"ORBU"` `kind=10` uplink camera `"ORBC"` video frame finishes reassembly. */
   onCameraPacket?: (rawOrbcPacket: Buffer) => void;
   /** Invoked when UDP liveness expires (4s with no valid ping or UDP frame ACK) or socket errors. */
-  onFallback?: (reason: "liveness_timeout" | "socket_error") => void;
+  onFallback?: (reason: "liveness_timeout" | "socket_error" | "interface_removed") => void;
   /** Invoked when PMTU blackhole auto-clamp downshifts max UDP media datagrams from 1200B to 940B so caller can emit an IDR keyframe. */
   onMtuClamped?: (maxDatagramBytes: number) => void;
   /** Optional low-level outbound datagram router hook used by the packet-level Campus/ISP NAT Matrix Lab. */
@@ -2041,6 +2200,8 @@ interface CachedUdpMediaSlice {
   retransmits: number;
 }
 
+type Ipv4Binding = { address: string; port: number; rank: number; isOverlay: boolean; socket: DgramSocket };
+
 export class RemoteDesktopUdpTransport {
   readonly #options: RemoteDesktopUdpTransportOptions;
   readonly #now: () => number;
@@ -2059,10 +2220,10 @@ export class RemoteDesktopUdpTransport {
   #natPmpCandidate: RemoteDesktopUdpCandidate | undefined;
   #upnpCleanup: (() => Promise<void>) | undefined;
   readonly #punchBurstTimers: Array<ReturnType<typeof setTimeout>> = [];
-  #lastRemoteCandidates: RemoteDesktopUdpCandidate[] = [];
-  readonly #latestRemotePortsByIp = new Map<string, { targetPort: number; portsKey: string }>();
-  #lastRemoteNatKind: RemoteDesktopNatKind | undefined;
-  #lastRemotePortDelta: number | undefined;
+  #remote: UdpCandidateSnapshot = { candidates: [] };
+  #candidateGeneration = 1;
+  #localSignature: string | undefined;
+  #highestNominatedProbeSeq = 0;
   readonly #lastExcludedScanPorts = new Set<number>();
   #birthdayMode: "none" | "scanner" | "opener" = "none";
   #birthdaySignature = "";
@@ -2088,8 +2249,9 @@ export class RemoteDesktopUdpTransport {
   #sentPunchPackets = 0;
 
   #socket: DgramSocket | undefined;
+  #refreshInFlight: Promise<RemoteDesktopUdpCandidate[]> | undefined;
   #primaryBindIpv4 = "0.0.0.0";
-  readonly #extraSockets4: Array<{ address: string; port: number; rank: number; isOverlay: boolean; socket: DgramSocket }> = [];
+  readonly #extraSockets4: Ipv4Binding[] = [];
   #srflxSocket: DgramSocket | undefined;
   #activePeerSocket: DgramSocket | undefined;
   #socket6: DgramSocket | undefined;
@@ -2184,6 +2346,7 @@ export class RemoteDesktopUdpTransport {
       sessionKey: this.#sessionKeyBase64Url,
       token: this.#token,
       candidates: [...this.#candidates],
+      ...(this.#remote.supportsExplicitNomination ? { candidateGeneration: this.#candidateGeneration, supportsExplicitNomination: true } : {}),
       ...(this.#natKind !== "unknown" ? { natKind: this.#natKind } : {}),
       ...(this.#portDelta !== undefined ? { portDelta: this.#portDelta } : {}),
       supportsDirectControl: true,
@@ -2445,16 +2608,15 @@ export class RemoteDesktopUdpTransport {
     } else if (extraIdx >= 0) {
       this.#extraSockets6.splice(extraIdx, 1);
     }
-    if (this.#activePeerSocket === deadSocket) {
-      this.#activePeerSocket = undefined;
-    }
+    if (this.#activePeerSocket === deadSocket) this.#triggerFallback("interface_removed");
     this.#rebuildCandidatesList();
     if (!this.#closed && JSON.stringify(this.#candidates) !== prevSig) {
-      this.#options.onCandidatesUpdated?.(this.offer);
+      this.#options.onCandidatesUpdated?.(this.offer, true);
     }
   }
 
   #rebuildCandidatesList(): RemoteDesktopUdpCandidate[] {
+    const interfaces = this.#options.ipv4Interfaces?.() ?? this.#options.interfaces;
     let local: RemoteDesktopUdpCandidate[];
     if (
       (this.#primaryBindIpv4 !== "0.0.0.0" && this.#primaryBindIpv4 !== "127.0.0.1") ||
@@ -2498,7 +2660,7 @@ export class RemoteDesktopUdpTransport {
         }
       } else {
         const v6Only = discoverLocalUdpCandidates(0, {
-          ...(this.#options.interfaces !== undefined ? { interfaces: this.#options.interfaces } : {}),
+          ...(interfaces !== undefined ? { interfaces } : {}),
           ...(this.#options.includeLoopbackCandidates !== undefined
             ? { includeLoopback: this.#options.includeLoopbackCandidates }
             : {}),
@@ -2525,13 +2687,20 @@ export class RemoteDesktopUdpTransport {
       local = items.map((i) => i.candidate);
     } else {
       local = discoverLocalUdpCandidates(this.#boundPort, {
-        ...(this.#options.interfaces !== undefined ? { interfaces: this.#options.interfaces } : {}),
+        ...(interfaces !== undefined ? { interfaces } : {}),
         ...(this.#options.includeLoopbackCandidates !== undefined
           ? { includeLoopback: this.#options.includeLoopbackCandidates }
           : {}),
         ...(this.#boundPort6 > 0 ? { ipv6Port: this.#boundPort6 } : {}),
       }).filter((c) => c.family !== "ipv6" || !this.#deadIpv6Addresses.has(c.address.toLowerCase()));
     }
+    // Compare the bound interfaces before STUN/PMP merging and the 16-candidate wire cap.
+    const signature = this.#primaryBindIpv4 + ";" + local.map(c => `${c.family}|${c.address}|${c.port}`).sort().join(",");
+    if (this.#localSignature !== undefined && signature !== this.#localSignature) {
+      this.#candidateGeneration++;
+      this.#exhaustedBirthdaySignature = "";
+    }
+    this.#localSignature = signature;
     const seen = new Set(local.map((c) => `${c.family}|${c.address}|${c.port}`));
     const merged = [...local];
     if (this.#natPmpCandidate) {
@@ -2561,21 +2730,6 @@ export class RemoteDesktopUdpTransport {
     return [...this.#candidates];
   }
 
-  #localInterfaceCandidateSignature(cands: readonly RemoteDesktopUdpCandidate[]): string {
-    const srflxKeys = new Set(this.#srflxSamples.map((s) => `${s.address}:${s.port}`));
-    const natPmpKey = this.#natPmpCandidate
-      ? `${this.#natPmpCandidate.address}:${this.#natPmpCandidate.port}`
-      : "";
-    return cands
-      .filter((c) => {
-        const k = `${c.address}:${c.port}`;
-        return k !== natPmpKey && !srflxKeys.has(k);
-      })
-      .map((c) => `${c.family}:${c.address}:${c.port}`)
-      .sort()
-      .join(",");
-  }
-
   /**
    * Refreshes local LAN / Tailscale / IPv6 + STUN `srflx` UDP candidates on the existing bound sockets
    * so mid-session network changes (ICE Restart) always advertise up-to-date Host endpoints.
@@ -2583,11 +2737,41 @@ export class RemoteDesktopUdpTransport {
    * unless the Host's local interface candidate set actually changed.
    */
   refreshCandidates(): RemoteDesktopUdpCandidate[] {
-    if (this.#closed || (this.#boundPort <= 0 && this.#boundPort6 <= 0)) return [...this.#candidates];
-    const prevLocalSig = this.#localInterfaceCandidateSignature(this.#candidates);
+    void this.refreshCandidatesAsync();
+    return [...this.#candidates];
+  }
+
+  /** Fixed binds rebuild synchronously. Automatic binds publish only after all sockets are ready. */
+  refreshCandidatesAsync(): Promise<RemoteDesktopUdpCandidate[]> {
+    if (this.#closed) return Promise.resolve([]);
+    if (this.#refreshInFlight) return this.#refreshInFlight;
+    if (!this.#autoBindIpv4) {
+      const generation = this.#candidateGeneration;
+      const candidates = this.#rebuildCandidatesList();
+      if (generation !== this.#candidateGeneration) this.#options.onCandidatesUpdated?.(this.offer, true);
+      void this.#fireStunRequests();
+      return Promise.resolve(candidates);
+    }
+    this.#refreshInFlight = this.#reconcileExplicitIpv4Bindings().catch(error => {
+      this.#options.log?.(`RemoteDesktop IPv4 refresh failed: ${String(error)}`);
+      return [...this.#candidates];
+    }).finally(() => { this.#refreshInFlight = undefined; });
+    return this.#refreshInFlight;
+  }
+
+  async #reconcileExplicitIpv4Bindings(): Promise<RemoteDesktopUdpCandidate[]> {
+    const targets = await this.#selectExplicitIpv4Targets();
+    if (this.#closed || !this.#socket) return [];
+    const previous = this.#socket;
+    const generation = this.#candidateGeneration;
+    await this.#applyIpv4Bindings(targets);
+    if (this.#closed) return [];
     const rebuilt = this.#rebuildCandidatesList();
-    if (this.#localInterfaceCandidateSignature(rebuilt) !== prevLocalSig) {
-      this.#exhaustedBirthdaySignature = "";
+    if (generation !== this.#candidateGeneration) {
+      this.#clearPunchBurstTimers();
+      this.#teardownBirthdayState(this.#activePeerSocket);
+      this.#options.onCandidatesUpdated?.(this.offer, true);
+      if (this.#socket !== previous) void this.#probeNatPmpSubRouter();
     }
     void this.#fireStunRequests();
     return rebuilt;
@@ -2602,6 +2786,7 @@ export class RemoteDesktopUdpTransport {
    * and preserves `sessionKey`, `token`, and IPv6/secondary sockets seamlessly.
    */
   async rebindPrimaryIpv4Port(): Promise<boolean> {
+    if (this.#refreshInFlight) await this.#refreshInFlight;
     if (this.#closed || this.#active || !this.#socket) return false;
     const oldSocket = this.#socket;
     const oldPort = this.#boundPort;
@@ -2620,56 +2805,14 @@ export class RemoteDesktopUdpTransport {
       }
       return false;
     }
-    boundNext.socket.on("message", (msg, rinfo) => {
-      this.#handleIncomingDatagram(msg, rinfo, boundNext.socket);
-    });
-    boundNext.socket.on("error", (err) => {
-      this.#options.log?.(`RemoteDesktop rebound UDPv4 socket error: ${err.message}`);
-      if (!this.#socket6 && this.#extraSockets4.length === 0) {
-        this.#triggerFallback("socket_error");
-      }
-    });
-
+    this.#candidateGeneration++;
+    this.#localSignature = undefined; // The next rebuild belongs to this same rebind.
     this.#socket = boundNext.socket;
     this.#boundPort = boundNext.port;
-    if (boundNext.port > 0) {
-      ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.add(boundNext.port);
-    }
-    if (oldPort > 0 && oldPort !== boundNext.port) {
-      ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.delete(oldPort);
-    }
-    if (this.#srflxSocket === oldSocket) {
-      this.#srflxSocket = undefined;
-    }
-    for (let i = this.#srflxSamples.length - 1; i >= 0; i -= 1) {
-      if (this.#sampleSockTag(this.#srflxSamples[i]!.serverKey) === "p0") {
-        this.#srflxSamples.splice(i, 1);
-      }
-    }
-    this.#pendingStunTx.clear();
-    this.#exhaustedBirthdaySignature = "";
-    this.#natPmpCandidate = undefined;
-    const prevUpnpCleanup = this.#upnpCleanup;
-    this.#upnpCleanup = undefined;
-    if (prevUpnpCleanup) {
-      void prevUpnpCleanup().catch(() => {});
-    }
-    const remainingSock = this.#authoritativeSrflxSockTag();
-    if (remainingSock) {
-      const classified = classifyDualStunSamples(this.#effectiveSrflxSamplesForSock(remainingSock));
-      this.#natKind = classified.natKind;
-      this.#portDelta = classified.portDelta;
-    } else {
-      this.#natKind = "unknown";
-      this.#portDelta = undefined;
-    }
-
-    oldSocket.removeAllListeners();
-    try {
-      oldSocket.close();
-    } catch {
-      // ignore
-    }
+    this.#retireIpv4Socket(oldSocket, oldPort);
+    this.#listenIpv4(boundNext);
+    this.#resetPrimaryMapping();
+    this.#pruneStunBindings();
 
     this.#rebuildCandidatesList();
     this.#suppressCandidatesUpdated = true;
@@ -3348,14 +3491,14 @@ export class RemoteDesktopUdpTransport {
       return;
     }
     const localKind = this.#natKind;
-    const remoteKind = this.#lastRemoteNatKind;
+    const remoteKind = this.#remote.natKind;
     const now = this.#now();
     const localPublicIps = new Set(
       this.#srflxSamples
         .map((s) => s.address)
         .filter((ip) => !ip.includes(":") && !isPrivateOrOverlayIpv4(ip) && !ip.startsWith("127.")),
     );
-    const remoteHasPrivateIpv4 = this.#lastRemoteCandidates.some(
+    const remoteHasPrivateIpv4 = this.#remote.candidates.some(
       (c) => c.family === "ipv4" && isPrivateOrOverlayIpv4(c.address),
     );
 
@@ -3366,8 +3509,8 @@ export class RemoteDesktopUdpTransport {
     if (localCanScanFixedPort && remoteEligibleForScan) {
       const targets: Array<{ address: string; basePorts: number[] }> = [];
       const targetByIp = new Map<string, { address: string; basePorts: number[] }>();
-      for (let i = this.#lastRemoteCandidates.length - 1; i >= 0; i -= 1) {
-        const cand = this.#lastRemoteCandidates[i]!;
+      for (let i = this.#remote.candidates.length - 1; i >= 0; i -= 1) {
+        const cand = this.#remote.candidates[i]!;
         if (cand.family !== "ipv4" || cand.port < 1 || cand.port > 65_535) continue;
         if (!this.#isEligibleBirthdayTargetIpv4(cand.address)) continue;
         if (remoteHasPrivateIpv4 && localPublicIps.has(cand.address)) continue;
@@ -3497,11 +3640,11 @@ export class RemoteDesktopUdpTransport {
     const localEligibleForOpener =
       localKind === "hard_sym" || (localKind === "unknown" && localHasEligiblePublicSrflx);
     const remoteHasFixedPortPerIp =
-      remoteKind === "cone" || (remoteKind === "easy_sym" && (this.#lastRemotePortDelta ?? 0) === 0);
+      remoteKind === "cone" || (remoteKind === "easy_sym" && (this.#remote.portDelta ?? 0) === 0);
     if (localEligibleForOpener && remoteHasFixedPortPerIp) {
       let coneTarget: { address: string; port: number } | undefined;
-      for (let i = this.#lastRemoteCandidates.length - 1; i >= 0; i -= 1) {
-        const cand = this.#lastRemoteCandidates[i]!;
+      for (let i = this.#remote.candidates.length - 1; i >= 0; i -= 1) {
+        const cand = this.#remote.candidates[i]!;
         if (cand.family !== "ipv4" || cand.port < 1 || cand.port > 65_535) continue;
         if (!this.#isEligibleBirthdayTargetIpv4(cand.address)) continue;
         if (remoteHasPrivateIpv4 && localPublicIps.has(cand.address)) continue;
@@ -3513,12 +3656,7 @@ export class RemoteDesktopUdpTransport {
         if (this.#birthdayMode !== "none") this.#teardownBirthdayState(undefined);
         return;
       }
-      const latestIpMeta = this.#latestRemotePortsByIp.get(coneTarget.address);
-      if (latestIpMeta) {
-        coneTarget = { address: coneTarget.address, port: latestIpMeta.targetPort };
-      }
-      const activePortsKey = latestIpMeta?.portsKey ?? String(coneTarget.port);
-      const sig = `opener|${coneTarget.address}|${activePortsKey}`;
+      const sig = birthdayOpenerSignature(coneTarget.address, this.#remote.candidates);
       if (this.#exhaustedBirthdaySignature === sig) {
         return;
       }
@@ -3737,56 +3875,28 @@ export class RemoteDesktopUdpTransport {
    */
   punchCandidates(
     candidates: readonly RemoteDesktopUdpCandidate[] | undefined,
-    remoteNat?: { natKind?: RemoteDesktopNatKind | undefined; portDelta?: number | undefined },
+    remoteNat?: Omit<UdpCandidateSnapshot, "candidates">,
   ): void {
-    if (this.#closed || (!this.#socket && !this.#socket6) || !candidates || candidates.length === 0) return;
-    const incomingPortsByIp = new Map<string, { lastPort: number; ports: Set<number> }>();
-    for (const c of candidates) {
-      if (c.family !== "ipv4" || c.port < 1 || c.port > 65_535) continue;
-      const entry = incomingPortsByIp.get(c.address);
-      if (entry) {
-        entry.lastPort = c.port;
-        entry.ports.add(c.port);
-      } else {
-        incomingPortsByIp.set(c.address, { lastPort: c.port, ports: new Set([c.port]) });
-      }
+    if (this.#closed || (!this.#socket && !this.#socket6)) return;
+    const next = reconcileRemoteCandidates(this.#remote, { ...remoteNat, candidates: candidates ?? [] });
+    if (!next) return;
+    if (next.candidateGeneration !== this.#remote.candidateGeneration) {
+      this.#clearPunchBurstTimers();
+      this.#teardownBirthdayState(this.#activePeerSocket);
+      this.#exhaustedBirthdaySignature = "";
+      this.#lastExcludedScanPorts.clear();
     }
-    for (const [ip, meta] of incomingPortsByIp) {
-      const portsKey = [...meta.ports].sort((a, b) => a - b).join(",");
-      const prev = this.#latestRemotePortsByIp.get(ip);
-      this.#latestRemotePortsByIp.set(ip, {
-        targetPort: prev && prev.portsKey === portsKey ? prev.targetPort : meta.lastPort,
-        portsKey,
-      });
-    }
-    const mergedRemote: RemoteDesktopUdpCandidate[] = [];
-    const seenRemoteKeys = new Set<string>();
-    for (const c of [...candidates].reverse()) {
-      const k = `${c.family}|${c.address}|${c.port}`;
-      if (!seenRemoteKeys.has(k)) {
-        seenRemoteKeys.add(k);
-        mergedRemote.push(c);
-      }
-    }
-    for (const c of [...this.#lastRemoteCandidates].reverse()) {
-      if (mergedRemote.length >= 24) break;
-      const k = `${c.family}|${c.address}|${c.port}`;
-      if (!seenRemoteKeys.has(k)) {
-        seenRemoteKeys.add(k);
-        mergedRemote.push(c);
-      }
-    }
-    this.#lastRemoteCandidates = mergedRemote.reverse();
-    if (remoteNat?.natKind && remoteNat.natKind !== "unknown") {
-      this.#lastRemoteNatKind = remoteNat.natKind;
-    } else if (this.#lastRemoteNatKind === undefined && remoteNat?.natKind) {
-      this.#lastRemoteNatKind = remoteNat.natKind;
-    }
-    if (remoteNat?.portDelta !== undefined) {
-      this.#lastRemotePortDelta = remoteNat.portDelta;
-    }
-    const effectiveRemoteKind = this.#lastRemoteNatKind ?? remoteNat?.natKind;
-    const effectiveDelta = remoteNat?.portDelta ?? this.#lastRemotePortDelta;
+    this.#remote = next;
+    if (candidates?.length) this.#punchTargets(candidates);
+  }
+
+  /** Reopen pinholes from replacement local sockets without replaying remote signaling. */
+  punchRemoteCandidates(): void {
+    if (!this.#closed && this.#remote.candidates.length) this.#punchTargets(this.#remote.candidates);
+  }
+
+  #punchTargets(candidates: readonly RemoteDesktopUdpCandidate[]): void {
+    const { natKind: effectiveRemoteKind, portDelta: effectiveDelta } = this.#remote;
     const allowLoopback = Boolean(this.#options.includeLoopbackCandidates);
     const punched = new Set<string>();
     const baseTargets: Array<{ address: string; port: number }> = [];
@@ -3955,29 +4065,16 @@ export class RemoteDesktopUdpTransport {
       if (!wasActiveAtPunchStart && this.#active) return;
       const curPeerKey = this.#peer ? `${this.#peer.address}:${this.#peer.port}` : undefined;
       if (wasActiveAtPunchStart && curPeerKey !== priorPeerKey) return;
-      for (const t of baseTargets) {
-        if (`${t.address}:${t.port}` === curPeerKey) continue;
+      const probe = (t: { address: string; port: number }) => {
         for (const sock of this.#socketsForPunchTarget(t.address)) {
+          if (sock === this.#activePeerSocket && `${t.address}:${t.port}` === curPeerKey) continue;
           this.#sentPunchPackets += 1;
           this.#sendPong(t.address, t.port, 0, sock);
         }
-      }
-      if (includePredicted) {
-        for (const t of predictedTargets) {
-          if (`${t.address}:${t.port}` === curPeerKey) continue;
-          for (const sock of this.#socketsForPunchTarget(t.address)) {
-            this.#sentPunchPackets += 1;
-            this.#sendPong(t.address, t.port, 0, sock);
-          }
-        }
-      }
-      for (const t of deferredSpentStunTargets) {
-        if (`${t.address}:${t.port}` === curPeerKey) continue;
-        for (const sock of this.#socketsForPunchTarget(t.address)) {
-          this.#sentPunchPackets += 1;
-          this.#sendPong(t.address, t.port, 0, sock);
-        }
-      }
+      };
+      baseTargets.forEach(probe);
+      if (includePredicted) predictedTargets.forEach(probe);
+      deferredSpentStunTargets.forEach(probe);
     };
 
     this.#clearPunchBurstTimers();
@@ -4145,10 +4242,7 @@ export class RemoteDesktopUdpTransport {
     }
     this.#clearPunchBurstTimers();
     this.#teardownBirthdayState(undefined);
-    this.#lastRemoteCandidates = [];
-    this.#latestRemotePortsByIp.clear();
-    this.#lastRemoteNatKind = undefined;
-    this.#lastRemotePortDelta = undefined;
+    this.#remote = { candidates: [] };
     this.#lastExcludedScanPorts.clear();
     this.#clearPendingPacer();
     this.#chunkCache.clear();
@@ -4225,6 +4319,11 @@ export class RemoteDesktopUdpTransport {
     return undefined;
   }
 
+  get #autoBindIpv4(): boolean {
+    return this.#options.bindAddress === undefined && (this.#options.ipv4Interfaces !== undefined ||
+      (!this.#options.sendHook && !this.#options.interfaces && !this.#options.includeLoopbackCandidates));
+  }
+
   /**
    * Discovers physical vs overlay (Tailscale / WireGuard / ZeroTier / Corporate VPN) local IPv4 addresses:
    * 1. Queries the OS kernel FIB (`#probeKernelDefaultRouteIpv4`) first so multi-NIC machines (e.g. offline
@@ -4237,15 +4336,8 @@ export class RemoteDesktopUdpTransport {
     primary?: string;
     extras: Array<{ address: string; rank: number; isOverlay: boolean }>;
   }> {
-    if (
-      this.#options.bindAddress !== undefined ||
-      this.#options.sendHook !== undefined ||
-      this.#options.interfaces !== undefined ||
-      this.#options.includeLoopbackCandidates
-    ) {
-      return { extras: [] };
-    }
-    const ifaces = networkInterfaces();
+    if (!this.#autoBindIpv4) return { extras: [] };
+    const ifaces = (this.#options.ipv4Interfaces ?? networkInterfaces)();
     const candidates: Array<{ ifaceName: string; address: string; rank: number; isOverlay: boolean }> = [];
     const seen = new Set<string>();
     for (const [ifaceName, entries] of Object.entries(ifaces)) {
@@ -4261,7 +4353,7 @@ export class RemoteDesktopUdpTransport {
         candidates.push({ ifaceName, address: entry.address, rank: c.rank, isOverlay });
       }
     }
-    const kernelDefaultIp = await this.#probeKernelDefaultRouteIpv4();
+    const kernelDefaultIp = this.#options.ipv4Interfaces ? undefined : await this.#probeKernelDefaultRouteIpv4();
     const kernelPhysical = kernelDefaultIp
       ? candidates.find((c) => c.address === kernelDefaultIp && !c.isOverlay && (c.rank === 1 || c.rank === 2 || c.rank === 3 || c.rank === 5))
       : undefined;
@@ -4307,6 +4399,97 @@ export class RemoteDesktopUdpTransport {
     return { primary, extras: chosenExtras };
   }
 
+  #listenIpv4({ socket, port }: { socket: DgramSocket; port: number }): void {
+    ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.add(port);
+    socket.on("message", (msg, rinfo) => this.#handleIncomingDatagram(msg, rinfo, socket));
+    socket.on("error", err => {
+      this.#options.log?.(`RemoteDesktop UDPv4 socket error: ${err.message}`);
+      if (socket === this.#socket && !this.#socket6 && !this.#extraSockets4.length) this.#triggerFallback("socket_error");
+    });
+  }
+
+  #retireIpv4Socket(socket: DgramSocket, port: number): void {
+    ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.delete(port);
+    if (this.#activePeerSocket === socket) this.#triggerFallback("interface_removed");
+    socket.removeAllListeners();
+    socket.close();
+  }
+
+  #resetPrimaryMapping(): void {
+    this.#exhaustedBirthdaySignature = "";
+    this.#natPmpCandidate = undefined;
+    void this.#upnpCleanup?.().catch(() => {});
+    this.#upnpCleanup = undefined;
+  }
+
+  // Socket identity is the bound address and port, never the current primary/extra ordinal.
+  #pruneStunBindings(): void {
+    const live = new Map(this.#physicalStunSockets().map(({ tag, socket }) => [tag, socket]));
+    for (const [tx, pending] of this.#pendingStunTx) {
+      if (!live.has(this.#sampleSockTag(pending.serverKey))) this.#pendingStunTx.delete(tx);
+    }
+    for (let i = this.#srflxSamples.length - 1; i >= 0; --i) {
+      if (!live.has(this.#sampleSockTag(this.#srflxSamples[i]!.serverKey))) this.#srflxSamples.splice(i, 1);
+    }
+    const tag = this.#authoritativeSrflxSockTag();
+    this.#srflxSocket = tag ? live.get(tag) : undefined;
+    const classified = classifyDualStunSamples(tag ? this.#effectiveSrflxSamplesForSock(tag) : []);
+    this.#natKind = classified.natKind;
+    this.#portDelta = classified.portDelta;
+  }
+
+  /** Bind additions before publishing; a promoted secondary retains its receive loop, port and STUN samples. */
+  async #applyIpv4Bindings(targets: {
+    primary?: string; extras: Array<{ address: string; rank: number; isOverlay: boolean }>;
+  }): Promise<void> {
+    const previous = this.#socket;
+    const available = new Map<string, { socket: DgramSocket; port: number }>();
+    if (previous) available.set(this.#primaryBindIpv4, { socket: previous, port: this.#boundPort });
+    for (const extra of this.#extraSockets4) available.set(extra.address, extra);
+    const additions: Array<{ socket: DgramSocket; port: number }> = [];
+    const acquire = async (address: string) => {
+      const existing = available.get(address);
+      if (existing) {
+        available.delete(address);
+        return { socket: existing.socket, port: existing.port };
+      }
+      const bound = await this.#bindOneIpv4Socket(address);
+      additions.push(bound);
+      return bound;
+    };
+    let address = this.#options.bindAddress ?? targets.primary ?? "0.0.0.0";
+    let primary;
+    try {
+      primary = await acquire(address);
+    } catch (err) {
+      if (!this.#autoBindIpv4 || address === "0.0.0.0") throw err;
+      address = "0.0.0.0";
+      primary = await acquire(address);
+    }
+    const extras: Ipv4Binding[] = [];
+    for (const extra of targets.extras) {
+      try {
+        extras.push({ ...extra, ...await acquire(extra.address) });
+      } catch {
+        // Interface vanished between enumeration and bind. Retry on the next refresh.
+      }
+    }
+    if (this.#closed || this.#socket !== previous) {
+      for (const { socket } of additions) socket.close();
+      return;
+    }
+    if (primary.socket === previous && !available.size && !additions.length &&
+        extras.every(e => this.#extraSockets4.some(old => old.socket === e.socket && old.isOverlay === e.isOverlay && old.rank === e.rank))) return;
+    this.#socket = primary.socket;
+    this.#boundPort = primary.port;
+    this.#primaryBindIpv4 = address;
+    this.#extraSockets4.splice(0, this.#extraSockets4.length, ...extras);
+    for (const old of available.values()) this.#retireIpv4Socket(old.socket, old.port);
+    for (const added of additions) this.#listenIpv4(added);
+    if (previous && previous !== primary.socket) this.#resetPrimaryMapping();
+    this.#pruneStunBindings();
+  }
+
   async #bindOneIpv4Socket(bindAddr: string): Promise<{ socket: DgramSocket; port: number }> {
     const socket = createSocket({
       type: "udp4",
@@ -4316,6 +4499,7 @@ export class RemoteDesktopUdpTransport {
     await new Promise<void>((resolveBind, rejectBind) => {
       const onError = (err: Error) => {
         socket.removeListener("listening", onListening);
+        socket.close();
         rejectBind(err);
       };
       const onListening = () => {
@@ -4324,7 +4508,7 @@ export class RemoteDesktopUdpTransport {
       };
       socket.once("error", onError);
       socket.once("listening", onListening);
-      socket.bind(0, bindAddr);
+      socket.bind(0, this.#options.mapIpv4BindAddress?.(bindAddr) ?? bindAddr);
     });
     try {
       socket.setSendBufferSize(REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES);
@@ -4499,61 +4683,7 @@ export class RemoteDesktopUdpTransport {
       this.#selectExplicitIpv4Targets(),
       wantIpv6 ? this.#selectExplicitIpv6Targets() : Promise.resolve(undefined),
     ]);
-    let bindAddress = this.#options.bindAddress ?? explicit.primary ?? "0.0.0.0";
-    let boundPrimary: { socket: DgramSocket; port: number };
-    try {
-      boundPrimary = await this.#bindOneIpv4Socket(bindAddress);
-    } catch (err) {
-      if (bindAddress !== "0.0.0.0" && this.#options.bindAddress === undefined) {
-        bindAddress = "0.0.0.0";
-        boundPrimary = await this.#bindOneIpv4Socket("0.0.0.0");
-      } else {
-        throw err;
-      }
-    }
-    const { socket, port } = boundPrimary;
-    this.#primaryBindIpv4 = bindAddress;
-    this.#boundPort = port;
-    if (port > 0) {
-      ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.add(port);
-    }
-
-    socket.on("message", (msg, rinfo) => {
-      this.#handleIncomingDatagram(msg, rinfo, socket);
-    });
-    socket.on("error", (err) => {
-      this.#options.log?.(`RemoteDesktop UDPv4 socket error: ${err.message}`);
-      if (!this.#socket6 && this.#extraSockets4.length === 0) {
-        this.#triggerFallback("socket_error");
-      }
-    });
-    this.#socket = socket;
-
-    if (bindAddress !== "0.0.0.0" && bindAddress !== "127.0.0.1") {
-      for (const extra of explicit.extras) {
-        try {
-          const boundExtra = await this.#bindOneIpv4Socket(extra.address);
-          boundExtra.socket.on("message", (msg, rinfo) => {
-            this.#handleIncomingDatagram(msg, rinfo, boundExtra.socket);
-          });
-          boundExtra.socket.on("error", (err) => {
-            this.#options.log?.(`RemoteDesktop extra UDPv4 (${extra.address}) error: ${err.message}`);
-          });
-          if (boundExtra.port > 0) {
-            ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.add(boundExtra.port);
-          }
-          this.#extraSockets4.push({
-            address: extra.address,
-            port: boundExtra.port,
-            rank: extra.rank,
-            isOverlay: extra.isOverlay,
-            socket: boundExtra.socket,
-          });
-        } catch {
-          // Ignore unavailable secondary/overlay interface bind.
-        }
-      }
-    }
+    await this.#applyIpv4Bindings(explicit);
 
     // Bind independent IPv6 socket (`ipv6Only: true`) so IPv6 candidates carry their exact bound port
     // (avoiding Tailscale #21754 dual-socket ephemeral port mismatch).
@@ -4564,14 +4694,14 @@ export class RemoteDesktopUdpTransport {
       }
       const skipWildcardDeadIpv6 =
         typeof this.#options.bindAddress6 !== "string" &&
-        bindAddress !== "127.0.0.1" &&
+        this.#primaryBindIpv4 !== "127.0.0.1" &&
         explicit6.primary === undefined &&
         explicit6.deadAddresses.length > 0;
       if (!skipWildcardDeadIpv6) {
         let bindAddr6 =
           typeof this.#options.bindAddress6 === "string"
             ? this.#options.bindAddress6
-            : bindAddress === "127.0.0.1"
+            : this.#primaryBindIpv4 === "127.0.0.1"
               ? "::1"
               : (explicit6.primary ?? "::");
         try {
@@ -4699,7 +4829,7 @@ export class RemoteDesktopUdpTransport {
       };
       this.#rebuildCandidatesList();
       if (JSON.stringify(this.#candidates) !== prevSig && !this.#suppressCandidatesUpdated) {
-        this.#options.onCandidatesUpdated?.(this.offer);
+        this.#options.onCandidatesUpdated?.(this.offer, false);
       }
     };
 
@@ -4758,12 +4888,12 @@ export class RemoteDesktopUdpTransport {
   #physicalStunSockets(): Array<{ tag: string; socket: DgramSocket }> {
     const out: Array<{ tag: string; socket: DgramSocket }> = [];
     if (this.#socket) {
-      out.push({ tag: "p0", socket: this.#socket });
+      out.push({ tag: `${this.#primaryBindIpv4}:${this.#boundPort}`, socket: this.#socket });
     }
     for (let i = 0; i < this.#extraSockets4.length; i += 1) {
       const extra = this.#extraSockets4[i]!;
       if (!extra.isOverlay && (extra.rank === 1 || extra.rank === 2 || extra.rank === 3 || extra.rank === 5)) {
-        out.push({ tag: `p${i + 1}`, socket: extra.socket });
+        out.push({ tag: `${extra.address}:${extra.port}`, socket: extra.socket });
       }
       if (out.length >= 3) break;
     }
@@ -4771,15 +4901,13 @@ export class RemoteDesktopUdpTransport {
   }
 
   #sampleSockTag(serverKey: string): string {
-    const parts = serverKey.split("|");
-    return parts.length >= 3 ? (parts[1] ?? "p0") : "p0";
+    return serverKey.split("|")[1]!;
   }
 
   #authoritativeSrflxSockTag(): string | undefined {
     if (this.#srflxSamples.length === 0) return undefined;
-    if (this.#srflxSamples.some((s) => this.#sampleSockTag(s.serverKey) === "p0")) {
-      return "p0";
-    }
+    const primary = `${this.#primaryBindIpv4}:${this.#boundPort}`;
+    if (this.#srflxSamples.some(s => this.#sampleSockTag(s.serverKey) === primary)) return primary;
     return this.#sampleSockTag(this.#srflxSamples[0]!.serverKey);
   }
 
@@ -4808,8 +4936,7 @@ export class RemoteDesktopUdpTransport {
     tierTag: string,
   ): Promise<boolean> {
     const slice = servers.slice(0, 4);
-    const stunSockets = this.#physicalStunSockets();
-    if (slice.length === 0 || stunSockets.length === 0 || this.#closed) {
+    if (slice.length === 0 || !this.#socket || this.#closed) {
       return Promise.resolve(false);
     }
     const resolveHost = this.#options.resolveStunHost ?? ((h: string) => resolveStunHostIpv4(h, this.#now));
@@ -4833,7 +4960,7 @@ export class RemoteDesktopUdpTransport {
             if (this.#closed) return;
             const ip = await resolveHost(srv.host);
             if (!ip || this.#closed) return;
-            for (const { tag: sockTag, socket: stunSock } of stunSockets) {
+            for (const { tag: sockTag, socket: stunSock } of this.#physicalStunSockets()) {
               const txId = randomBytes(12);
               const txHex = txId.toString("hex");
               const serverKey = `${tierTag}|${sockTag}|${srv.host}:${srv.port}`;
@@ -4910,8 +5037,7 @@ export class RemoteDesktopUdpTransport {
       const bySock = new Map<string, number>();
       for (const s of this.#srflxSamples) {
         if (!s.serverKey.startsWith(prefix)) continue;
-        const parts = s.serverKey.split("|");
-        const sockTag = parts.length >= 3 ? parts[1]! : "p0";
+        const sockTag = this.#sampleSockTag(s.serverKey);
         bySock.set(sockTag, (bySock.get(sockTag) ?? 0) + 1);
       }
       let best = 0;
@@ -5005,7 +5131,7 @@ export class RemoteDesktopUdpTransport {
     }
     this.#srflxSamples.sort((a, b) => a.sendOrder - b.sendOrder);
 
-    const authoritativeSock = this.#authoritativeSrflxSockTag() ?? "p0";
+    const authoritativeSock = this.#authoritativeSrflxSockTag()!;
     const samplePool = this.#effectiveSrflxSamplesForSock(authoritativeSock);
     if (samplePool.length >= 1) {
       const classified = classifyDualStunSamples(samplePool);
@@ -5022,7 +5148,7 @@ export class RemoteDesktopUdpTransport {
       d: this.#portDelta,
     });
     if (nextSig !== prevSig && !this.#suppressCandidatesUpdated) {
-      this.#options.onCandidatesUpdated?.(this.offer);
+      this.#options.onCandidatesUpdated?.(this.offer, false);
     }
     this.#reconcileBirthdayPunch();
     return true;
@@ -5033,96 +5159,21 @@ export class RemoteDesktopUdpTransport {
     if (this.#handleStunDatagram(msg, rxSocket)) {
       return;
     }
-    const minControlBytes =
-      REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES +
-      REMOTE_DESKTOP_UDP_NONCE_BYTES +
-      12 +
-      REMOTE_DESKTOP_UDP_TAG_BYTES;
-    if (
-      msg.length < minControlBytes ||
-      msg.length > REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES ||
-      !hasOrbuMagic(msg)
-    ) {
-      return;
-    }
-
-    const kind = msg[4]!;
-    if (
-      kind !== REMOTE_DESKTOP_UDP_KIND_PING &&
-      kind !== REMOTE_DESKTOP_UDP_KIND_PONG &&
-      kind !== REMOTE_DESKTOP_UDP_KIND_NACK &&
-      kind !== REMOTE_DESKTOP_UDP_KIND_CONTROL &&
-      kind !== REMOTE_DESKTOP_UDP_KIND_KCP &&
-      kind !== REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO &&
-      kind !== REMOTE_DESKTOP_UDP_KIND_CAMERA_VIDEO
-    ) {
-      return;
-    }
-    if (
-      (kind === REMOTE_DESKTOP_UDP_KIND_PING ||
-        kind === REMOTE_DESKTOP_UDP_KIND_PONG ||
-        kind === REMOTE_DESKTOP_UDP_KIND_KCP ||
-        kind === REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO ||
-        kind === REMOTE_DESKTOP_UDP_KIND_CAMERA_VIDEO) &&
-      (msg[5] !== 0 || msg[6] !== 0 || msg[7] !== 0)
-    ) {
-      return;
-    }
+    const decoded = decodeRemoteDesktopUdpPacket(msg, this.#key);
+    if (!decoded) return;
+    const { kind, plaintext, nominate } = decoded;
     const nackCount = msg[5]!;
     const nackFlags = msg[6]!;
-    if (
-      kind === REMOTE_DESKTOP_UDP_KIND_NACK &&
-      (nackCount < 1 ||
-        nackCount > REMOTE_DESKTOP_UDP_MAX_NACK_ENTRIES ||
-        (nackFlags !== 0 && nackFlags !== REMOTE_DESKTOP_UDP_NACK_FLAG_WIDE_INDEX) ||
-        msg[7] !== 0)
-    ) {
-      return;
-    }
     const controlFlags = msg[5]!;
-    if (
-      kind === REMOTE_DESKTOP_UDP_KIND_CONTROL &&
-      ((controlFlags & ~REMOTE_DESKTOP_UDP_CONTROL_FLAG_REQUIRES_ACK) !== 0 || msg[6] !== 0 || msg[7] !== 0)
-    ) {
-      return;
-    }
-
-    const header = msg.subarray(0, REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES);
-    const nonce = msg.subarray(
-      REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES,
-      REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES + REMOTE_DESKTOP_UDP_NONCE_BYTES,
-    );
-    const tagStart = msg.length - REMOTE_DESKTOP_UDP_TAG_BYTES;
-    const ciphertext = msg.subarray(
-      REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES + REMOTE_DESKTOP_UDP_NONCE_BYTES,
-      tagStart,
-    );
-    const tag = msg.subarray(tagStart);
-
-    let plaintext: Buffer;
-    try {
-      const decipher = createDecipheriv("aes-256-gcm", this.#key, nonce);
-      decipher.setAAD(header);
-      decipher.setAuthTag(tag);
-      plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    } catch {
-      // Unauthenticated / tampered UDP packet; silently drop.
-      return;
-    }
+    const cleanAddr = rinfo.address.toLowerCase().startsWith("::ffff:")
+      ? rinfo.address.slice(7)
+      : rinfo.address;
+    const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
+    const now = this.#now();
 
     if (kind === REMOTE_DESKTOP_UDP_KIND_KCP) {
-      if (plaintext.length < 24) return;
-      const now = this.#now();
-      const cleanAddr = rinfo.address.toLowerCase().startsWith("::ffff:")
-        ? rinfo.address.slice(7)
-        : rinfo.address;
-      const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
-      if (this.#shouldNominateInboundPeer(cleanAddr, rinfo.port, rxSocket, now, true)) {
-        const { wasActive, peerChanged } = this.#nominateInboundPeer(cleanAddr, rinfo.port, family, rxSocket, now);
-        if (!wasActive || peerChanged) {
-          this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
-        }
-      }
+      if (!validKcpCompound(plaintext, this.#options.expectedKcpConv)) return;
+      if (!this.#followStreamPeer(cleanAddr, rinfo.port, family, rxSocket, now)) return;
       this.#options.onKcpPacket?.(plaintext, { address: cleanAddr, port: rinfo.port, family });
       return;
     }
@@ -5130,17 +5181,7 @@ export class RemoteDesktopUdpTransport {
     if (kind === REMOTE_DESKTOP_UDP_KIND_MIC_AUDIO) {
       const orbaPayload = verifyMicAudioPlaintext(plaintext, this.#token);
       if (!orbaPayload) return;
-      const nowMic = this.#now();
-      const cleanAddr = rinfo.address.toLowerCase().startsWith("::ffff:")
-        ? rinfo.address.slice(7)
-        : rinfo.address;
-      const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
-      if (this.#shouldNominateInboundPeer(cleanAddr, rinfo.port, rxSocket, nowMic, true)) {
-        const { wasActive, peerChanged } = this.#nominateInboundPeer(cleanAddr, rinfo.port, family, rxSocket, nowMic);
-        if (!wasActive || peerChanged) {
-          this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
-        }
-      }
+      this.#followStreamPeer(cleanAddr, rinfo.port, family, rxSocket, now);
       this.#options.onMicAudioPacket?.(orbaPayload);
       return;
     }
@@ -5153,17 +5194,7 @@ export class RemoteDesktopUdpTransport {
       const chunkCount = plaintext.readUInt16BE(4);
       if (chunkCount < 1 || chunkCount > 256 || chunkIndex >= chunkCount) return;
 
-      const nowCam = this.#now();
-      const cleanAddr = rinfo.address.toLowerCase().startsWith("::ffff:")
-        ? rinfo.address.slice(7)
-        : rinfo.address;
-      const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
-      if (this.#shouldNominateInboundPeer(cleanAddr, rinfo.port, rxSocket, nowCam, true)) {
-        const { wasActive, peerChanged } = this.#nominateInboundPeer(cleanAddr, rinfo.port, family, rxSocket, nowCam);
-        if (!wasActive || peerChanged) {
-          this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
-        }
-      }
+      this.#followStreamPeer(cleanAddr, rinfo.port, family, rxSocket, now);
 
       const slice = plaintext.subarray(6);
       if (chunkCount === 1) {
@@ -5173,7 +5204,7 @@ export class RemoteDesktopUdpTransport {
 
       // Prune stale incomplete frames (> 350ms) and cap active assemblies at 8.
       for (const [id, entry] of this.#cameraAssemblies) {
-        if (nowCam - entry.createdAt > 350) {
+        if (now - entry.createdAt > 350) {
           this.#cameraAssemblies.delete(id);
         }
       }
@@ -5187,7 +5218,7 @@ export class RemoteDesktopUdpTransport {
           chunkCount,
           received: 0,
           chunks: new Array<Buffer | undefined>(chunkCount),
-          createdAt: nowCam,
+          createdAt: now,
         };
         this.#cameraAssemblies.set(frameId, entry);
       }
@@ -5208,15 +5239,7 @@ export class RemoteDesktopUdpTransport {
       const missingRefs = verifyNackPlaintext(plaintext, this.#token, nackCount, wideNack);
       if (!missingRefs) return;
 
-      const cleanAddr = rinfo.address.toLowerCase().startsWith("::ffff:")
-        ? rinfo.address.slice(7)
-        : rinfo.address;
-      const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
-      const nowNack = this.#now();
-      if (!this.#shouldNominateInboundPeer(cleanAddr, rinfo.port, rxSocket, nowNack, true)) {
-        return;
-      }
-      const { wasActive, peerChanged } = this.#nominateInboundPeer(cleanAddr, rinfo.port, family, rxSocket, nowNack);
+      if (!this.#followStreamPeer(cleanAddr, rinfo.port, family, rxSocket, now)) return;
 
       let matchedCachedChunk = false;
       for (const ref of missingRefs) {
@@ -5234,12 +5257,8 @@ export class RemoteDesktopUdpTransport {
       // by at least one complete decoded UDP frame; during initial PMTU probing, a short `< 940B` tail chunk alone can
       // trigger NACKs while all `1200B` slices are blackholed, which must NOT block `940B` clamp or Relay fallback!
       if (matchedCachedChunk && this.#fullMtuProvenInEpoch) {
-        this.#lastMediaProgressAt = nowNack;
+        this.#lastMediaProgressAt = now;
         this.#penalizedPeers.delete(cleanAddr.trim().toLowerCase());
-      }
-
-      if (!wasActive || peerChanged) {
-        this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
       }
       return;
     }
@@ -5248,22 +5267,15 @@ export class RemoteDesktopUdpTransport {
       const parsedControl = verifyControlPlaintext(plaintext, this.#token);
       if (!parsedControl) return;
 
-      const cleanAddr = rinfo.address.toLowerCase().startsWith("::ffff:")
-        ? rinfo.address.slice(7)
-        : rinfo.address;
-      const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
-      const nowCtrl = this.#now();
       const requiresAck = (controlFlags & REMOTE_DESKTOP_UDP_CONTROL_FLAG_REQUIRES_ACK) !== 0;
+      let decodedJson: unknown;
+      try {
+        decodedJson = JSON.parse(parsedControl.jsonBytes.toString("utf8"));
+      } catch {
+        return;
+      }
       if (requiresAck) {
         this.#sendControlAck(cleanAddr, rinfo.port, parsedControl.controlSeq, rxSocket);
-      }
-      if (this.#shouldNominateInboundPeer(cleanAddr, rinfo.port, rxSocket, nowCtrl, true)) {
-        const { wasActive, peerChanged } = this.#nominateInboundPeer(cleanAddr, rinfo.port, family, rxSocket, nowCtrl);
-        if (!wasActive || peerChanged) {
-          this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
-        }
-      }
-      if (requiresAck) {
         if (this.#seenReliableControlSeqs.has(parsedControl.controlSeq)) {
           return;
         }
@@ -5275,15 +5287,11 @@ export class RemoteDesktopUdpTransport {
           }
         }
       }
-      let decodedJson: unknown;
-      try {
-        decodedJson = JSON.parse(parsedControl.jsonBytes.toString("utf8"));
-      } catch {
-        return;
-      }
+      const onActivePath = this.#followStreamPeer(cleanAddr, rinfo.port, family, rxSocket, now);
       this.#options.onControlMessage?.(decodedJson, {
         seq: parsedControl.controlSeq,
         requiresAck,
+        onActivePath,
       });
       return;
     }
@@ -5293,37 +5301,38 @@ export class RemoteDesktopUdpTransport {
       return;
     }
 
-    const now = this.#now();
     const wasActive = this.#active;
-    const cleanAddr = rinfo.address.toLowerCase().startsWith("::ffff:")
-      ? rinfo.address.slice(7)
-      : rinfo.address;
-    const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
-
-    // Always answer authenticated probes with pong so multi-path RTT checks work,
-    // while nominating `(localSocket, remoteIp, remotePort)` using Best-Rank Path Priority so a slower
-    // Tailscale/WAN probe from the same burst never downgrades an already-active 1ms LAN / Campus-L3 path!
-    const shouldNominate = this.#shouldNominateInboundPeer(cleanAddr, rinfo.port, rxSocket, now);
 
     if (kind === REMOTE_DESKTOP_UDP_KIND_PING) {
       this.#sendPong(cleanAddr, rinfo.port, verified.clientSeq, rxSocket);
-    } else if (
-      kind === REMOTE_DESKTOP_UDP_KIND_PONG &&
-      verified.clientSeq === 0 &&
-      (!wasActive || !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port)
-    ) {
-      this.#sendPong(cleanAddr, rinfo.port, 1, rxSocket);
     }
-
-    if (!shouldNominate) {
+    if (this.#remote.supportsExplicitNomination && kind === REMOTE_DESKTOP_UDP_KIND_PONG) {
+      if (!wasActive && verified.clientSeq === 0) {
+        this.#sendSeqReply(REMOTE_DESKTOP_UDP_KIND_PING, cleanAddr, rinfo.port, 0, rxSocket);
+      }
       return;
     }
+    if (kind === REMOTE_DESKTOP_UDP_KIND_PONG && verified.clientSeq === 0 &&
+        (!wasActive || !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port)) {
+      this.#sendPong(cleanAddr, rinfo.port, 1, rxSocket);
+    }
+    if (!this.#acceptInboundPeer(nominate ? "nominate" : "check", cleanAddr, rinfo.port, rxSocket, now, verified.clientSeq)) return;
 
     const { peerChanged } = this.#nominateInboundPeer(cleanAddr, rinfo.port, family, rxSocket, now);
 
     if (!wasActive || peerChanged) {
       this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
     }
+  }
+
+  // Only a cold start can take its initial tuple from an unnumbered stream.
+  #followStreamPeer(
+    address: string, port: number, family: "ipv4" | "ipv6", socket: DgramSocket | undefined, now: number,
+  ): boolean {
+    if (!this.#acceptInboundPeer("stream", address, port, socket, now)) return false;
+    const { wasActive, peerChanged } = this.#nominateInboundPeer(address, port, family, socket, now);
+    if (!wasActive || peerChanged) this.#options.onActivated?.({ address, port, family });
+    return true;
   }
 
   #localSocketPriorityRank(sock?: DgramSocket): number {
@@ -5335,28 +5344,32 @@ export class RemoteDesktopUdpTransport {
     return 2;
   }
 
-  #shouldNominateInboundPeer(
-    cleanAddr: string,
-    port: number,
-    rxSocket: DgramSocket | undefined,
-    now: number,
-    fromStreamPacket = false,
+  #acceptInboundPeer(
+    event: "stream" | "nominate" | "check", cleanAddr: string, port: number,
+    rxSocket: DgramSocket | undefined, now: number, seq = 0,
   ): boolean {
     if (this.#isPeerPenalized(cleanAddr, now)) return false;
-    if (!this.#active || !this.#peer || now - this.#lastVerifiedAt >= 1_200) return true;
-    const curSock = this.#activePeerSocket ?? this.#socketForAddress(this.#peer.address);
-    const sameSocket = !rxSocket || !curSock || rxSocket === curSock;
-    if (this.#peer.address === cleanAddr && this.#peer.port === port && sameSocket) {
+    const curSock = this.#activePeerSocket ?? (this.#peer && this.#socketForAddress(this.#peer.address));
+    const sameTuple = this.#active && this.#peer?.address === cleanAddr && this.#peer.port === port &&
+      (rxSocket ?? curSock) === curSock;
+    if (this.#remote.supportsExplicitNomination || event === "nominate") {
+      const decision = decidePathNomination(event, this.#active ? now - this.#lastVerifiedAt : undefined,
+        { seq, highest: this.#highestNominatedProbeSeq, sameTuple });
+      if (!decision.accept) return false;
+      this.#remote.supportsExplicitNomination = true;
+      this.#highestNominatedProbeSeq = decision.highest;
       return true;
     }
+    // Only v0.1.37 ranks inbound probes or follows equal-rank stream rebinding.
+    if (!this.#active || !this.#peer || sameTuple) return true;
     const nextRemoteRank = candidatePathPriorityRank(cleanAddr);
     const curRemoteRank = candidatePathPriorityRank(this.#peer.address);
-    if (nextRemoteRank !== curRemoteRank) {
-      return nextRemoteRank < curRemoteRank;
-    }
     const nextLocalRank = this.#localSocketPriorityRank(rxSocket);
     const curLocalRank = this.#localSocketPriorityRank(curSock);
-    return fromStreamPacket ? nextLocalRank <= curLocalRank : nextLocalRank < curLocalRank;
+    return (event === "stream" && nextRemoteRank === curRemoteRank && nextLocalRank === curLocalRank) ||
+      decidePathNomination("probe", now - this.#lastVerifiedAt, {
+        remoteRank: nextRemoteRank, localRank: nextLocalRank, currentRemoteRank: curRemoteRank, currentLocalRank: curLocalRank,
+      }).accept;
   }
 
   #nominateInboundPeer(
@@ -5420,7 +5433,7 @@ export class RemoteDesktopUdpTransport {
     }
   }
 
-  #triggerFallback(reason: "liveness_timeout" | "socket_error"): void {
+  #triggerFallback(reason: "liveness_timeout" | "socket_error" | "interface_removed"): void {
     if (!this.#active || this.#closed) return;
     this.#active = false;
     this.#peer = undefined;

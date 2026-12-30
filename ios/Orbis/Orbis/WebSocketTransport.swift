@@ -118,10 +118,19 @@ final class OutboundEncodingQueue {
     }
 }
 
+// A ready and its declaration belong to one authenticated channel, not the current
+// business path. Carry the return address through both inbound queues, never on wire.
+enum FeatureRoute: Equatable {
+    case relay(UUID), lan(UUID), p2p(ObjectIdentifier)
+}
+
 @MainActor
 protocol OrbisTransport: AnyObject {
     /// Valid only during receive; the authenticated wire bytes avoid re-encoding large events.
     var receivedPayload: Data? { get }
+    var receivedFeatureRoute: FeatureRoute? { get }
+    var featureControlRoute: FeatureRoute? { get }
+    func sendDeviceFeatures(_ object: [String: Any], via route: FeatureRoute?) -> Bool
     var feedbackCondition: FeedbackCondition? { get }
     func pair(qr: PairingQR, deviceName: String, identity: DeviceIdentity, completion: @escaping (Result<HostPairing, Error>) -> Void)
     func connect(pairing: HostPairing, identity: DeviceIdentity, receive: @escaping ([String: Any], String?) -> Void, state: @escaping (ConnectionState, String?) -> Void)
@@ -139,6 +148,9 @@ protocol OrbisTransport: AnyObject {
 
 extension OrbisTransport {
     var receivedPayload: Data? { nil }
+    var receivedFeatureRoute: FeatureRoute? { nil }
+    var featureControlRoute: FeatureRoute? { nil }
+    func sendDeviceFeatures(_ object: [String: Any], via route: FeatureRoute?) -> Bool { send(object) }
     var feedbackCondition: FeedbackCondition? { nil }
     var allowsExternalImports: Bool { true } // Injected transports are also gated by the Store's authenticated ready.
     var isForegroundChannelVerified: Bool { true }
@@ -271,6 +283,7 @@ final class RelayTransport: NSObject, OrbisTransport {
     private var channel: E2EChannel?
     private var decoder = InboundFrameDecoder()
     private(set) var feedbackCondition: FeedbackCondition?
+    private(set) var receivedFeatureRoute: FeatureRoute?
     private(set) var receivedPayload: Data?
     private var receiveHandler: (([String: Any], String?) -> Void)?
     private var stateHandler: ((ConnectionState, String?) -> Void)?
@@ -291,6 +304,9 @@ final class RelayTransport: NSObject, OrbisTransport {
     private var foregroundActive = true
     private var immediateReconnectUntilUptime: TimeInterval = 0
     private var sessionP2PNegotiated = false
+    private var relayHostSupportsP2PV2: Bool? {
+        didSet { p2p?.relayHostSupportsP2PV2 = relayHostSupportsP2PV2 }
+    }
     private var activePath: String?
     private let inbound = InboundFrameLanes()
     private var deliveryTask: Task<Void, Never>?
@@ -395,6 +411,7 @@ final class RelayTransport: NSObject, OrbisTransport {
     }
 
     private func resetChannel() {
+        relayHostSupportsP2PV2 = nil
         bootstrapReady = false; relayAllowsExternalImports = false; relayFilePreviewFeatures = []
         sessionP2PNegotiated = false
         p2pRetryTask?.cancel(); p2pRetryTask = nil
@@ -456,6 +473,23 @@ final class RelayTransport: NSObject, OrbisTransport {
         return sendRelay(object)
     }
 
+    var featureControlRoute: FeatureRoute? {
+        if canUseDirectLanForOutbound, let lan { return .lan(lan.outboundGeneration) }
+        // Do not bootstrap via a retained KCP session, or replay a prior Host's
+        // capabilities before the new Relay handshake advertises its own.
+        if bootstrapReady, channel != nil, relayHostSupportsP2PV2 != nil { return .relay(outboundGeneration) }
+        return nil
+    }
+
+    func sendDeviceFeatures(_ object: [String: Any], via route: FeatureRoute?) -> Bool {
+        switch route {
+        case .relay(let generation): return generation == outboundGeneration && sendRelay(object)
+        case .lan(let generation): return lan.map { $0.outboundGeneration == generation && $0.send(object) } ?? false
+        case .p2p(let id): return p2p.map { ObjectIdentifier($0) == id && $0.send(object) } ?? false
+        case nil: return false
+        }
+    }
+
     // A replacement path must receive its own authenticated capability before a bounded command.
     func sendFilePreviewControl(_ object: [String: Any]) -> Bool {
         let command = object["command"] as? [String: Any]
@@ -468,9 +502,29 @@ final class RelayTransport: NSObject, OrbisTransport {
         return allows(relayFilePreviewFeatures) && sendRelay(object)
     }
 
+    // A retained direct path can keep the store secured while Relay negotiates a different Host.
+    static func relayPayload(_ object: [String: Any], supportsP2PV2: Bool?) -> [String: Any] {
+        guard supportsP2PV2 != true else { return object }
+        var payload = object
+        switch object["type"] as? String {
+        case "host.desktop.start", "host.desktop.configure":
+            payload["udpCandidateGeneration"] = nil
+            payload["udpSupportsExplicitNomination"] = nil
+        case "host.p2p.open", "host.p2p.candidates":
+            payload["candidateGeneration"] = nil
+            payload["supportsExplicitNomination"] = nil
+        case "device.features":
+            if let features = object["features"] as? [String] {
+                payload["features"] = features.filter { $0 != hostP2PV2Feature }
+            }
+        default: break
+        }
+        return payload
+    }
+
     private func sendRelay(_ object: [String: Any]) -> Bool {
         guard socket != nil, bootstrapReady, let channel else { return false }
-        return queueEncrypted(object, keys: channel.keys)
+        return queueEncrypted(Self.relayPayload(object, supportsP2PV2: relayHostSupportsP2PV2), keys: channel.keys)
     }
 
     private func queueEncrypted(_ object: [String: Any], keys: SessionKeys? = nil) -> Bool {
@@ -725,9 +779,6 @@ final class RelayTransport: NSObject, OrbisTransport {
             }
         case .authenticated(let header, let payload, let message):
             guard channel != nil else { return }
-            if !bootstrapReady, header.k == "data", header.ch == "ctl", message?["type"] as? String == "device.ready" {
-                activateRelay()
-            }
             switch header.k {
             case "ping":
                 if payload.first == 0x44 { break }
@@ -737,10 +788,14 @@ final class RelayTransport: NSObject, OrbisTransport {
             case "data":
                 guard let message else { return }
                 if message["type"] as? String == "device.ready", header.ch == "ctl" {
+                    relayHostSupportsP2PV2 = (message["hostFeatures"] as? [String])?.contains(hostP2PV2Feature) == true
+                    if !bootstrapReady { activateRelay() }
                     relayAllowsExternalImports = Self.externalImportCapability(message)
                     relayFilePreviewFeatures = Self.filePreviewFeatures(message, deviceID: fromId)
                 }
-                if header.ch != "ctl" || !handlePathControl(message) { deliver(payload, channel: header.ch, message: message) }
+                if header.ch != "ctl" || !handlePathControl(message) {
+                    deliver(payload, channel: header.ch, message: message, route: .relay(outboundGeneration))
+                }
             case "bin": deliver(payload, channel: header.ch, binary: true)
             default: break
             }
@@ -787,7 +842,9 @@ final class RelayTransport: NSObject, OrbisTransport {
         direct.receive = { [weak self, weak direct] data, channel, binary, message in
             guard let self, let direct, self.lan === direct else { return }
             if binary { self.deliver(data, channel: channel, binary: true) }
-            else if let message, channel != "ctl" || !self.handlePathControl(message) { self.deliver(data, channel: channel, message: message) }
+            else if let message, channel != "ctl" || !self.handlePathControl(message) {
+                self.deliver(data, channel: channel, message: message, route: .lan(direct.outboundGeneration))
+            }
         }
         direct.state = { [weak self, weak direct] ready in
             guard let self, let direct, self.lan === direct else { return }
@@ -821,7 +878,8 @@ final class RelayTransport: NSObject, OrbisTransport {
             hostId: hostId,
             deviceId: fromId,
             root: root,
-            relayUrl: credential?.relayUrl
+            relayUrl: credential?.relayUrl,
+            hostSupportsP2PV2: relayHostSupportsP2PV2
         )
         directP2P.sendRelaySignaling = { [weak self] payload in
             _ = self?.sendRelay(payload)
@@ -831,7 +889,7 @@ final class RelayTransport: NSObject, OrbisTransport {
             if binary {
                 self.deliver(data, channel: channel, binary: true)
             } else if let message, channel != "ctl" || !self.handlePathControl(message) {
-                self.deliver(data, channel: channel, message: message)
+                self.deliver(data, channel: channel, message: message, route: .p2p(ObjectIdentifier(directP2P)))
             }
         }
         directP2P.state = { [weak self, weak directP2P] ready in
@@ -944,8 +1002,9 @@ final class RelayTransport: NSObject, OrbisTransport {
         }
     }
 
-    private func deliver(_ payload: Data, channel: String?, binary: Bool = false, message: [String: Any]? = nil) {
-        inbound.offer(.init(payload: payload, channel: channel, binary: binary, message: message))
+    private func deliver(_ payload: Data, channel: String?, binary: Bool = false, message: [String: Any]? = nil,
+                         route: FeatureRoute? = nil) {
+        inbound.offer(.init(payload: payload, channel: channel, binary: binary, message: message, route: route))
         guard deliveryTask == nil else { return }
         let generation = deliveryGeneration
         deliveryTask = Task { [weak self] in
@@ -959,6 +1018,7 @@ final class RelayTransport: NSObject, OrbisTransport {
                     self.receiveHandler?(["type": "_transport.overflow", "controlFrames": overflow.control, "sessionFrames": overflow.session], "ctl")
                 }
                 guard let frame = self.inbound.take() else { self.deliveryTask = nil; return }
+                self.receivedFeatureRoute = frame.route
                 self.receivedPayload = frame.payload
                 if frame.binary {
                     self.receiveHandler?(["type": "_artifact.chunk", "data": frame.payload], frame.channel)
@@ -967,6 +1027,7 @@ final class RelayTransport: NSObject, OrbisTransport {
                     if let message = frame.message { self.receiveHandler?(message, frame.channel) }
                     consecutiveBinary = 0
                 }
+                self.receivedFeatureRoute = nil
                 self.receivedPayload = nil
                 if !frame.binary || consecutiveBinary >= 8 {
                     consecutiveBinary = 0
@@ -1058,6 +1119,7 @@ final class InboundFrameLanes {
         let channel: String?
         var binary = false
         var message: [String: Any]? = nil
+        var route: FeatureRoute? = nil
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.payload == rhs.payload && lhs.channel == rhs.channel && lhs.binary == rhs.binary
         }
@@ -1137,7 +1199,7 @@ final class LANTransport: NSObject, URLSessionWebSocketDelegate {
     private var socket: URLSessionWebSocketTask?
     private var channel: E2EChannel?
     private let outboundEncoding = OutboundEncodingQueue()
-    private var outboundGeneration = UUID()
+    fileprivate private(set) var outboundGeneration = UUID()
     private var handshake: DeviceHandshake?
     private var decoder = InboundFrameDecoder()
     private var retry: Task<Void, Never>?

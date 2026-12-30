@@ -38,6 +38,13 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
       controlEnabled: true,
     });
     expect(start.type).toBe("host.desktop.start");
+    for (const type of ["host.desktop.start", "host.desktop.configure"]) {
+      const request = { type, protocolVersion: PROTOCOL_VERSION, requestId: "ice",
+        sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+        udpCandidateGeneration: 1, udpSupportsExplicitNomination: true };
+      expect(DeviceE2ePayloadSchema.safeParse(request).success).toBe(true);
+      expect(DeviceE2ePayloadSchema.safeParse({ ...request, udpCandidateGeneration: 0 }).success).toBe(false);
+    }
 
     expect(() =>
       DeviceE2ePayloadSchema.parse({

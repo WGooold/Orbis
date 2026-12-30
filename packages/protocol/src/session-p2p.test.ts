@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DeviceE2ePayloadSchema,
   HOST_FEATURE_SESSION_P2P,
+  HOST_FEATURE_P2P_V2,
   KCP_CMD_PUSH,
   KCP_DEFAULT_MSS,
   KCP_DEFAULT_MTU,
@@ -23,8 +24,25 @@ import {
  * dead-link detection, and E2EE control signaling schemas.
  */
 describe("ADR-0122 Session P2P KCP & signaling contracts", () => {
+  // v1 payloads stay valid; the generation is a bounded integer, not a timer or STUN counter.
+  it("accepts v2 fields on open, offer and trickle", () => {
+    const base = { protocolVersion: PROTOCOL_VERSION, sessionId: "orbis-p2p:vector-session", candidates: [] };
+    const v2 = { candidateGeneration: 1, supportsExplicitNomination: true };
+    expect(DeviceE2ePayloadSchema.safeParse({ type: "host.p2p.open", requestId: "open", ...base, ...v2 }).success).toBe(true);
+    expect(RelayToDeviceMessageSchema.safeParse({ type: "host.p2p.offer", ...base, ...v2,
+      conv: 1, token: "t".repeat(16), sessionKey: "k".repeat(43) }).success).toBe(true);
+    for (const schema of [DeviceE2ePayloadSchema, RelayToDeviceMessageSchema]) {
+      const msg = { type: "host.p2p.candidates", ...base, ...v2 };
+      expect(schema.safeParse(msg).success).toBe(true);
+      for (const candidateGeneration of [0, 1.5, 1_000_001]) {
+        expect(schema.safeParse({ ...msg, candidateGeneration }).success).toBe(false);
+      }
+    }
+  });
+
   it("validates PathKindSchema and host.p2p.* E2EE control schemas", () => {
     expect(HOST_FEATURE_SESSION_P2P).toBe("host.p2p.v1");
+    expect(HOST_FEATURE_P2P_V2).toBe("host.p2p.v2");
     expect(PathKindSchema.options).toEqual(["lan", "p2p", "relay"]);
 
     const openParsed = DeviceE2ePayloadSchema.safeParse({

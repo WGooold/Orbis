@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { createCipheriv, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import {
@@ -1431,6 +1431,56 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
     }
   });
 
+  // Android v0.1.37 keeps its small authenticated control packets on UDP even after a media fallback.
+  it.each([false, true])("credits E2EE frames ACKed via penalized UDP without reviving it (explicit=%s)", async explicit => {
+    const h = await createHarness({ path: "relay" });
+    const sessionId = "orbis-desktop:android-ack";
+    const phone = createSocket("udp4");
+    const replies: Buffer[] = [];
+    phone.on("message", msg => replies.push(msg));
+    try {
+      await h.manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.start", protocolVersion: PROTOCOL_VERSION, requestId: "req-blackhole",
+        sessionId, quality: "auto", controlEnabled: true, udpSupportsExplicitNomination: explicit,
+      });
+      const state = h.sentMessages.find(m => m.message.type === "host.desktop.state" && m.message.udpOffer)?.message;
+      if (state?.type !== "host.desktop.state" || !state.udpOffer) throw new Error("missing offer");
+      const { sessionKey, token, candidates } = state.udpOffer;
+      const port = candidates.find(c => c.address === "127.0.0.1")!.port;
+      const ping = async (seq: number) => {
+        phone.send(encodeUdpHandshakePing(sessionKey, token, seq, explicit), port, "127.0.0.1");
+        await vi.waitFor(() => expect(replies.filter(p => p[4] === 2)).toHaveLength(seq), { interval: 5 });
+      };
+      const frame = (seq: number, keyframe = true) => h.helper.emitFrame({
+        codec: "h264", keyframe, seq, timestampMs: seq * 33, data: new Uint8Array(1500),
+      });
+      await ping(1);
+      frame(1);
+      h.advanceClock(900);
+      await ping(2);
+      frame(2); // blackholed even after MTU clamp
+      expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p");
+      h.advanceClock(1_600);
+      await ping(3);
+      frame(3);
+      expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("e2ee");
+      await ping(4);
+      for (let seq = 4; seq < 3 + REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT; seq++) frame(seq, false);
+      expect(h.sentBinaries).toHaveLength(REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT);
+      const lastSeq = 2 + REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT;
+      phone.send(encodeUdpControlPacket(sessionKey, token, 42, {
+        type: "host.desktop.frame.ack", sessionId, lastSeq, decodeMs: 3,
+      }, true), port, "127.0.0.1");
+      await vi.waitFor(() => expect(replies.some(p => p[4] === 7 && decodeUdpControlAck(p, sessionKey, token).controlSeq === 42)).toBe(true));
+      frame(lastSeq + 1, false);
+      expect(h.sentBinaries).toHaveLength(REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT + 1);
+      expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("e2ee");
+    } finally {
+      phone.close();
+      await h.manager.close();
+    }
+  });
+
   it("prevents multi-second freezes: detects asymmetric 60B-PING media blackholes, clears saturated in-flight windows on PLI without false ABR upscaling, deduplicates in-flight IDRs, and isolates active UDP P2P from background DeviceLink churn", async () => {
     const h = await createHarness({ path: "relay", udpLivenessTimeoutMs: 4_000, enableUdp: true });
     const sessionId = "orbis-desktop:anti-freeze-suite";
@@ -2851,7 +2901,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     }
   });
 
-  it("caps LAN E2EE TCP fallback profile and penalizes asymmetric media-blackhole UDP peers to prevent 400ms oscillation loops", async () => {
+  it.each([false, true])("caps LAN E2EE fallback and blocks media-blackhole reactivation (explicit=%s)", async (explicit) => {
     expect(
       selectDesktopStreamProfile({
         quality: "auto",
@@ -2887,6 +2937,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     });
 
     let nowMs = 1_000;
+    const replies: number[] = [];
     const activatedPeers: string[] = [];
     let fallbackCount = 0;
     const udp = await RemoteDesktopUdpTransport.create({
@@ -2897,9 +2948,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       now: () => nowMs,
       livenessTimeoutMs: 4_000,
       stallTimeoutMs: 1_200,
-      sendHook: () => {
-        // Drop outbound datagrams to simulate carrier IPv6 MTU/firewall asymmetric media blackhole
-      },
+      sendHook: (_, packet) => { replies.push(packet[4]!); },
       onActivated: (peer) => {
         activatedPeers.push(`${peer.address}:${peer.port}`);
       },
@@ -2910,18 +2959,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     try {
       const offer = udp.offer;
       const key = Buffer.from(offer.sessionKey, "base64url");
-      const tokenBytes = Buffer.from(offer.token, "utf8");
-      const makePing = (seq: number): Buffer => {
-        const header = Buffer.from([0x4f, 0x52, 0x42, 0x55, 1, 0, 0, 0]);
-        const nonce = Buffer.alloc(12, seq & 0xff);
-        const plain = Buffer.allocUnsafe(tokenBytes.length + 4);
-        tokenBytes.copy(plain, 0);
-        plain.writeUInt32BE(seq >>> 0, tokenBytes.length);
-        const cipher = createCipheriv("aes-256-gcm", key, nonce);
-        cipher.setAAD(header);
-        const enc = Buffer.concat([cipher.update(plain), cipher.final()]);
-        return Buffer.concat([header, nonce, enc, cipher.getAuthTag()]);
-      };
+      const makePing = (seq: number) => encodeUdpHandshakePing(key, offer.token, seq, explicit);
 
       // 1. Small 62B PING from blackholed IPv6 peer activates UDP
       udp.deliverVirtualDatagram(makePing(1), {
@@ -2958,12 +2996,11 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
 
       // 4. Another 62B PING from the same blackholed IPv6 peer 220ms later MUST NOT re-activate UDP (no oscillation loop!)
       nowMs += 220;
-      udp.deliverVirtualDatagram(makePing(4), {
-        address: "2409:8964:f09:a3::1",
-        family: "IPv6",
-        port: 37165,
-        size: 62,
-      });
+      const blocked = { address: "2409:8964:f09:a3::1", family: "IPv6", port: 37165, size: 62 } as const;
+      // Even an ahead-of-order nomination cannot poison the next unpenalized peer's sequence.
+      udp.deliverVirtualDatagram(makePing(100), blocked);
+      udp.deliverVirtualDatagram(encodeUdpControlPacket(key, offer.token, 1, {}, true), blocked);
+      expect(replies.slice(-2)).toEqual([2, 7]); // Still return PONG and CONTROL_ACK.
       expect(udp.isActive).toBe(false);
       expect(activatedPeers).toHaveLength(1);
 
@@ -4239,6 +4276,8 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
           (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
             m.type === "host.desktop.state" && m.udpOffer !== undefined,
         )!;
+        expect(firstOfferMsg.udpOffer).not.toHaveProperty("candidateGeneration");
+        expect(firstOfferMsg.udpOffer).not.toHaveProperty("supportsExplicitNomination");
         // Offer #1 MUST advertise LAN `192.168.1.103` (so iOS v0.1.37 binds `sock4`) while withholding `218.194.32.101`!
         expect(firstOfferMsg.udpOffer!.candidates.some((c) => c.address === hostLanIp)).toBe(true);
         expect(firstOfferMsg.udpOffer!.candidates.some((c) => c.address === hostWanIp)).toBe(false);

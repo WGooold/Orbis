@@ -593,6 +593,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         hostDesktopStageFeature,
         hostDesktopNotificationsFeature,
         hostSessionP2PFeature,
+        hostP2PV2Feature,
         hostSharedWorkspaceFeature,
         hostBotFeature,
         hostBotDispatchPoolFeature,

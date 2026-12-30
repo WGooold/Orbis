@@ -11,6 +11,7 @@ internal const val HOST_FEATURE_SHARED_WORKSPACE = "host.workspace.v1"
 internal const val HOST_FEATURE_REMOTE_DESKTOP = "host.desktop.v1"
 internal const val HOST_FEATURE_DESKTOP_STAGE = "host.desktop.stage.v1"
 internal const val HOST_FEATURE_DESKTOP_NOTIFICATIONS = "host.desktop.notifications.v1"
+internal const val HOST_FEATURE_P2P_V2 = "host.p2p.v2"
 internal const val HOST_FEATURE_SESSION_P2P = "host.p2p.v1"
 internal const val HOST_FEATURE_BOT = "host.bot.v2"
 internal const val HOST_FEATURE_BOT_DISPATCH_POOL = "host.bot.dispatch-pool.v1"
@@ -115,6 +116,7 @@ internal fun requestedAgentFeatures(
         (HOST_FEATURE_REMOTE_DESKTOP !in features || readyAdmitsRemoteDesktop(ready)) &&
         (HOST_FEATURE_DESKTOP_STAGE !in features || readyAdmitsRemoteDesktopStage(ready)) &&
         (HOST_FEATURE_DESKTOP_NOTIFICATIONS !in features || readyAdmitsDesktopNotifications(ready)) &&
+        (HOST_FEATURE_P2P_V2 !in features || HOST_FEATURE_P2P_V2 in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_SESSION_P2P !in features || readyAdmitsSessionP2p(ready)) &&
         (HOST_FEATURE_BOT !in features || readyAdmitsHostBot(ready)) &&
         (HOST_FEATURE_BOT_DISPATCH_POOL !in features || readyAdmitsHostBotDispatchPool(ready)) &&

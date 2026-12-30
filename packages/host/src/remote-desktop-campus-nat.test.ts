@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import type { RemoteInfo, Socket as DgramSocket } from "node:dgram";
 import type { NetworkInterfaceInfo } from "node:os";
@@ -24,6 +25,12 @@ import {
   REMOTE_DESKTOP_UDP_SAFE_MTU_SLICE_BYTES,
   RemoteDesktopUdpTransport,
   UdpMediaFrameReassembler,
+  birthdayOpenerSignature,
+  candidatePathPriorityRank,
+  decidePathNomination,
+  decodeRemoteDesktopUdpPacket,
+  reconcileRemoteCandidates,
+  type UdpCandidateSnapshot,
   classifyUdpCandidateIpv4,
   classifyUdpCandidateIpv6,
   decodeUdpHandshakePong,
@@ -35,6 +42,277 @@ import {
   encodeUdpMicAudioPacket,
   hasPublicIpv4UdpCandidate,
 } from "./remote-desktop-udp.js";
+
+function kcpAck(conv: number): Buffer {
+  const segment = Buffer.alloc(24);
+  segment.writeUInt32LE(conv);
+  segment[4] = 82;
+  return segment;
+}
+
+// All three platforms consume the same trace, including the rejected transitions.
+describe("ADR-0150 P2P v2", () => {
+  it("replays the cross-platform decision vectors", () => {
+    const vectors: {
+      ipClassification: { address: string; rank: number }[];
+      stunClassification: { samples: Parameters<typeof classifyDualStunSamples>[0]; natKind: string; portDelta?: number }[];
+      candidateGenerationAndOpener: { ip: string; natKind: RemoteDesktopNatKind; steps: {
+        gen: number | null; ports: number[]; generation: number; signature: string; drop?: boolean;
+      }[] }[];
+      pathNomination: { event: Parameters<typeof decidePathNomination>[0]; ageMs: number | null;
+        current?: number[]; next?: number[]; seq?: number; highest?: number; sameTuple?: boolean; accept: boolean; expectedHighest?: number }[];
+    } = JSON.parse(readFileSync(new URL("../../../shared/p2p-state-machine-vectors.json", import.meta.url), "utf8"));
+    for (const v of vectors.ipClassification) expect(candidatePathPriorityRank(v.address)).toBe(v.rank);
+    for (const v of vectors.stunClassification) {
+      expect(classifyDualStunSamples(v.samples)).toEqual({ natKind: v.natKind, portDelta: v.portDelta });
+    }
+    for (const trace of vectors.candidateGenerationAndOpener) {
+      let state: UdpCandidateSnapshot = { candidates: [] };
+      for (const step of trace.steps) {
+        const next = reconcileRemoteCandidates(state, {
+          candidateGeneration: step.gen ?? undefined, natKind: trace.natKind,
+          candidates: step.ports.map(port => ({ address: trace.ip, family: "ipv4", port })),
+        });
+        expect(!next).toBe(step.drop ?? false);
+        state = next ?? state;
+        expect(state.candidateGeneration ?? 0).toBe(step.generation);
+        expect(birthdayOpenerSignature(trace.ip, state.candidates)).toBe(step.signature);
+        expect(state.candidates.length).toBe(new Set(state.candidates.map(c => c.port)).size);
+      }
+    }
+    for (const v of vectors.pathNomination) {
+      expect(decidePathNomination(v.event, v.ageMs ?? undefined, {
+        remoteRank: v.next?.[0] ?? 0, localRank: v.next?.[1] ?? 0,
+        currentRemoteRank: v.current?.[0] ?? 0, currentLocalRank: v.current?.[1] ?? 0,
+        seq: v.seq ?? 0, highest: v.highest ?? 0, sameTuple: v.sameTuple ?? false,
+      })).toEqual({ accept: v.accept, highest: v.expectedHighest ?? 0 });
+    }
+  });
+
+  // A stream can bootstrap the first path, but only a newer nomination can move it or revive it after fallback.
+  it("validates entire KCP compounds and deduplicates reliable control before touching the nominated path", async () => {
+    let now = 1_000;
+    const sent: number[] = [];
+    const activated: number[] = [];
+    const kcp = vi.fn();
+    const control = vi.fn();
+    const udp = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1", bindAddress6: false, stunServers: false, now: () => now,
+      expectedKcpConv: 123, livenessTimeoutMs: 2_000, onKcpPacket: kcp, onControlMessage: control,
+      sendHook: (_, packet) => { sent.push(packet[4]!); }, onActivated: peer => { activated.push(peer.port); },
+    });
+    try {
+      udp.punchCandidates([], { candidateGeneration: 1, supportsExplicitNomination: true });
+      const { sessionKey, token } = udp.offer;
+      const receive = (msg: Buffer, port = 4001) => udp.deliverVirtualDatagram(msg,
+        { address: "10.1.2.3", port, family: "IPv4", size: msg.length });
+      const nominate = (seq: number, port: number) => receive(encodeUdpHandshakePing(sessionKey, token, seq, true), port);
+      const ack = kcpAck(123);
+      const badCmd = kcpAck(123);
+      badCmd[4] = 85;
+      const truncated = kcpAck(123);
+      truncated.writeUInt32LE(1, 20);
+      for (const invalid of [kcpAck(124), badCmd, truncated, Buffer.concat([ack, Buffer.of(0)]),
+        Buffer.concat([ack, kcpAck(124)]), Buffer.concat([ack, badCmd])]) {
+        receive(encodeUdpKcpDatagram(sessionKey, invalid));
+      }
+      receive(encodeUdpControlPacket(sessionKey, token, 10, "{!", true));
+      expect(udp.isActive).toBe(false);
+      expect(control).not.toHaveBeenCalled();
+      expect(kcp).not.toHaveBeenCalled();
+      const valid = encodeUdpKcpDatagram(sessionKey, Buffer.concat([ack, ack]));
+      receive(valid);
+      expect(udp.peer?.port).toBe(4001);
+      expect(kcp).toHaveBeenCalledOnce();
+      nominate(11, 4001);
+      const reliable = encodeUdpControlPacket(sessionKey, token, 10, { type: "input" }, true);
+      receive(reliable);
+      nominate(12, 4002);
+      now += 1_900;
+      receive(valid);
+      receive(reliable);
+      receive(reliable, 4002); // Even a duplicate on the winning socket must not refresh liveness.
+      expect(sent.slice(-2)).toEqual([7, 7]);
+      expect(control).toHaveBeenCalledOnce();
+      expect(kcp).toHaveBeenCalledOnce();
+      nominate(11, 4001);
+      nominate(12, 4001);
+      expect(udp.peer?.port).toBe(4002);
+      now += 100;
+      expect(udp.checkLiveness()).toBe(false);
+      nominate(11, 4001);
+      nominate(12, 4002);
+      receive(valid, 4002);
+      expect(udp.isActive).toBe(false);
+      nominate(13, 4003);
+      now += 1_900;
+      receive(valid, 4003);
+      now += 100;
+      expect(udp.checkLiveness()).toBe(true); // New traffic on the nominated tuple still refreshes it.
+      expect(activated).toEqual([4001, 4002, 4003]);
+    } finally {
+      udp.close();
+    }
+  });
+
+  // Exercise production multi-NIC selection with real UDP sockets, mapping only the bind address to loopback.
+  it("promotes the live Wi-Fi socket, retires stale STUN bindings and bumps the generation only on real changes", async () => {
+    const nic = (address: string): NetworkInterfaceInfo[] => [{ address, family: "IPv4", internal: false,
+      netmask: "255.255.255.0", mac: "00:11:22:33:44:55", cidr: `${address}/24` }];
+    const wired = "192.168.10.4", wifi = "192.168.20.4", hotspot = "192.168.30.4";
+    let interfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = { en0: nic(wired), en1: nic(wifi) };
+    const sockets = new Map<number, DgramSocket>();
+    const binds: string[] = [];
+    const changes: RemoteDesktopUdpOffer[] = [];
+    let receive: (msg: Buffer, info: RemoteInfo, socket?: DgramSocket) => void;
+    const udp = await RemoteDesktopUdpTransport.create({
+      ipv4Interfaces: () => interfaces, mapIpv4BindAddress: address => { binds.push(address); return "127.0.0.1"; },
+      bindAddress6: false, natPmpGateway: false, onCandidatesUpdated: offer => { changes.push(offer); },
+      stunServers: [{ host: "stun.test", port: 34780 }, { host: "stun.test", port: 34781 }],
+      resolveStunHost: async () => "111.206.174.3", registerVirtualReceiver: callback => { receive = callback; },
+      sendHook: (socket, packet, port, address) => {
+        const tx = decodeStunBindingRequest(packet);
+        if (!tx) return;
+        const localPort = socket.address().port;
+        sockets.set(localPort, socket);
+        const reply = Buffer.from(encodeStunBindingSuccessResponse(tx, "218.194.32.101", localPort));
+        receive(reply, { address, family: "IPv4", port, size: reply.length }, socket);
+      },
+    });
+    try {
+      udp.punchCandidates([], { candidateGeneration: 1, supportsExplicitNomination: true });
+      const portOf = (ip: string) => udp.offer.candidates.find(c => c.address === ip)?.port;
+      const wiredPort = portOf(wired)!, wifiPort = portOf(wifi)!;
+      const originalWifi = sockets.get(wifiPort)!;
+      const { sessionKey, token } = udp.offer;
+      const nominate = (socket: DgramSocket, seq: number) => udp.deliverVirtualDatagram(
+        encodeUdpHandshakePing(sessionKey, token, seq, true), { address: "10.1.2.3", family: "IPv4", port: 4000, size: 62 }, socket);
+      expect(portOf("218.194.32.101")).toBe(wiredPort);
+      expect(udp.offer.candidateGeneration).toBe(1);
+      nominate(originalWifi, 1);
+      changes.length = 0;
+      interfaces = { en1: nic(wifi), en2: nic(hotspot) };
+      await Promise.all([udp.refreshCandidatesAsync(), udp.refreshCandidatesAsync()]);
+      expect(binds).toEqual([wired, wifi, hotspot]);
+      expect(portOf(wired)).toBeUndefined();
+      expect(() => sockets.get(wiredPort)!.address()).toThrow();
+      expect(portOf(wifi)).toBe(wifiPort);
+      expect(sockets.get(wifiPort)).toBe(originalWifi);
+      expect(portOf("218.194.32.101")).toBe(wifiPort);
+      expect(udp.isActive).toBe(true);
+      expect(changes.map(o => o.candidateGeneration)).toEqual([2]);
+      const newSocket = sockets.get(portOf(hotspot)!)!;
+      expect(newSocket.address().port).toBe(portOf(hotspot));
+      // Same remote endpoint, different local socket: neither duplicate NOMINATE nor KCP can steal Wi-Fi.
+      nominate(newSocket, 1);
+      udp.deliverVirtualDatagram(encodeUdpKcpDatagram(sessionKey, kcpAck(123)),
+        { address: "10.1.2.3", family: "IPv4", port: 4000, size: 60 }, newSocket);
+      udp.refreshCandidates();
+      await udp.refreshCandidatesAsync();
+      expect(udp.offer.candidateGeneration).toBe(2);
+      expect(binds).toHaveLength(3);
+      // A default route change alone retains both sockets. Removing the selected NIC invalidates its tuple.
+      interfaces = { en2: nic(hotspot), en1: nic(wifi) };
+      await udp.refreshCandidatesAsync();
+      expect(udp.offer.candidateGeneration).toBe(3);
+      expect(portOf("218.194.32.101")).toBe(newSocket.address().port);
+      expect(udp.isActive).toBe(true);
+      interfaces = { en2: nic(hotspot) };
+      await udp.refreshCandidatesAsync();
+      expect(udp.offer.candidateGeneration).toBe(4);
+      expect(binds).toHaveLength(3);
+      expect(udp.isActive).toBe(false);
+      nominate(newSocket, 1);
+      expect(udp.isActive).toBe(false);
+      nominate(newSocket, 2);
+      expect(udp.isActive).toBe(true);
+    } finally {
+      udp.close();
+    }
+  });
+
+  // A valid nomination can race capability signaling. Only a changed local interface set starts a new generation.
+  it("learns v2 from an authenticated NOMINATE and keeps it through subsequent signaling", async () => {
+    const interfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = {};
+    const udp = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1", bindAddress6: false, stunServers: false, natPmpGateway: false, interfaces,
+      sendHook: () => {},
+    });
+    try {
+      const { sessionKey, token } = udp.offer;
+      const receive = (packet: Buffer, port: number) => udp.deliverVirtualDatagram(packet,
+        { address: "127.0.0.1", port, family: "IPv4", size: packet.length });
+      receive(encodeUdpHandshakePing(sessionKey, "incorrect-token-value", 1, true), 4000);
+      expect(udp.offer).not.toHaveProperty("supportsExplicitNomination");
+      receive(encodeUdpHandshakePing(sessionKey, token, 2, true), 4001);
+      udp.punchCandidates([], { candidateGeneration: 1 });
+      expect(udp.offer).toMatchObject({ supportsExplicitNomination: true, candidateGeneration: 1 });
+      interfaces.en0 = [{ address: "192.168.1.109", netmask: "255.255.255.0", family: "IPv4",
+        mac: "aa:bb:cc:00:00:01", internal: false, cidr: "192.168.1.109/24" }];
+      udp.refreshCandidates();
+      udp.refreshCandidates();
+      expect(udp.offer.candidateGeneration).toBe(2);
+      receive(encodeUdpHandshakePing(sessionKey, token, 3), 4002);
+      expect(udp.peer?.port).toBe(4001);
+    } finally {
+      udp.close();
+    }
+  });
+
+  it("keeps v0.1.37 offers clean, increments only on actual rebind, and follows authenticated nominations", async () => {
+    let now = 1_000;
+    const sent: Buffer[] = [];
+    const udp = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1", bindAddress6: false, stunServers: false, now: () => now,
+      sendHook: (_, packet) => sent.push(Buffer.from(packet)),
+    });
+    try {
+      expect(udp.offer).not.toHaveProperty("candidateGeneration");
+      expect(udp.offer).not.toHaveProperty("supportsExplicitNomination");
+      udp.punchCandidates([], { candidateGeneration: 1, supportsExplicitNomination: true });
+      udp.refreshCandidates();
+      udp.refreshCandidates();
+      expect(udp.offer.candidateGeneration).toBe(1);
+      expect(await udp.rebindPrimaryIpv4Port()).toBe(true);
+      expect(udp.offer.candidateGeneration).toBe(2);
+      const { sessionKey, token } = udp.offer;
+      const key = Buffer.from(sessionKey, "base64url");
+      const receive = (packet: Buffer, port: number) => udp.deliverVirtualDatagram(packet,
+        { address: "10.1.2.3", port, family: "IPv4", size: packet.length });
+      const ping = (seq: number, nominate = false) => encodeUdpHandshakePing(key, token, seq, nominate);
+      const tampered = ping(1);
+      tampered[5] = 1;
+      expect(decodeRemoteDesktopUdpPacket(tampered, key)).toBeUndefined();
+      expect(decodeRemoteDesktopUdpPacket(ping(2, true), key)?.nominate).toBe(true);
+      receive(ping(0), 4000);
+      receive(sent.at(-1)!, 4000); // Inactive PONG(0) gets a CHECK(0), never activation.
+      const check = decodeRemoteDesktopUdpPacket(sent.at(-1)!, key);
+      expect(check).toMatchObject({ kind: 1, nominate: false });
+      expect(check?.plaintext.readUInt32BE(Buffer.byteLength(token))).toBe(0);
+      expect(udp.isActive).toBe(false);
+      receive(ping(3), 4000);
+      expect(udp.isActive).toBe(false);
+      expect([...sent.at(-1)!.subarray(4, 8)]).toEqual([2, 0, 0, 0]);
+      receive(ping(4, true), 4001);
+      expect(udp.peer?.port).toBe(4001);
+      receive(ping(7, true), 4002);
+      expect(udp.peer?.port).toBe(4002);
+      now += 1_199;
+      receive(ping(5, true), 4001);
+      receive(ping(8), 4001);
+      receive(sent.at(-1)!, 4001); // PONG is never a v2 nomination.
+      expect(udp.peer?.port).toBe(4002);
+      now += 1; // CHECK and stale nominations did not keep the old path alive.
+      receive(ping(6, true), 4001);
+      receive(encodeUdpKcpDatagram(key, kcpAck(123)), 4003);
+      expect(udp.peer?.port).toBe(4002);
+      receive(ping(9, true), 4003);
+      expect(udp.peer?.port).toBe(4003);
+    } finally {
+      udp.close();
+    }
+  });
+});
 
 type NatMappingMode = "eim" | "edm_seq" | "edm_rand" | "campus_multi_wan_rand";
 type NatFilteringMode = "eif" | "adf" | "apdf";
@@ -2598,7 +2876,7 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
         removeAllListeners: () => {},
       } as unknown as DgramSocket;
       fakeNow += 700;
-      const kcpPkt = encodeUdpKcpDatagram(Buffer.from(transport.offer.sessionKey, "base64url"), Buffer.alloc(24, 1));
+      const kcpPkt = encodeUdpKcpDatagram(Buffer.from(transport.offer.sessionKey, "base64url"), kcpAck(123));
       deliver(kcpPkt, peer2AltPort, worseOverlaySock); // local rank 2 > primary rank 1 -> rejected & MUST NOT refresh `#lastVerifiedAt`!
       expect(transport.peer?.port).toBe(50_200);
 
@@ -2667,7 +2945,7 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
     try {
       expect(openerHost.natKind).toBe("hard_sym");
       const coneTarget = [{ address: "218.194.32.101", port: 44_321, family: "ipv4" as const }];
-      openerHost.punchCandidates(coneTarget, { natKind: "cone" });
+      openerHost.punchCandidates(coneTarget, { natKind: "cone", candidateGeneration: 1, supportsExplicitNomination: true });
       for (let step = 0; step < 15 && allAuxSockets.size < 8; step += 1) {
         await vi.advanceTimersByTimeAsync(10);
         await Promise.resolve();
@@ -2687,7 +2965,8 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
       for (let tick = 0; tick < 4; tick += 1) {
         await vi.advanceTimersByTimeAsync(3_000);
         openerHost.refreshCandidates();
-        openerHost.punchCandidates(coneTarget, { natKind: "cone" });
+        expect(openerHost.offer.candidateGeneration).toBe(1);
+        openerHost.punchCandidates(coneTarget, { natKind: "cone", candidateGeneration: 1, supportsExplicitNomination: true });
         await vi.advanceTimersByTimeAsync(100);
       }
       expect(allAuxSockets.size).toBe(8);
@@ -2700,7 +2979,7 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
       void origSendHook;
       openerHost.punchCandidates(
         [{ address: "218.194.32.101", port: 52_101, family: "ipv4" as const }],
-        { natKind: "cone" },
+        { natKind: "cone", candidateGeneration: 2 },
       );
       for (let step = 0; step < 15 && allAuxSockets.size < 16; step += 1) {
         await vi.advanceTimersByTimeAsync(10);

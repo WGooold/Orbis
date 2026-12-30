@@ -177,7 +177,6 @@ internal class HostConnection(
     )
     @Volatile private var negotiatingDeviceFeatures = false
     private val negotiatedDesktopGeneration = java.util.concurrent.atomic.AtomicInteger(0)
-    private val pendingDeviceFeatures = java.util.concurrent.atomic.AtomicReference<List<String>?>(null)
     @Volatile private var lastRequestedFeatures: List<String> = emptyList()
 
     private fun requestDesktopFeatureRenegotiation() {
@@ -188,14 +187,7 @@ internal class HostConnection(
                 HOST_FEATURE_SESSION_P2P,
             )
         }
-        val payload = buildJsonObject {
-            put("type", "device.features")
-            put("protocolVersion", PROTOCOL_VERSION)
-            put("features", JsonArray(features.map(::JsonPrimitive)))
-        }
-        if (!relay.sendDeviceMessage(payload)) {
-            pendingDeviceFeatures.set(features)
-        }
+        relay.renegotiateDeviceFeatures(features)
     }
 
     internal var monotonicClockMs: () -> Long = {
@@ -4810,7 +4802,8 @@ internal class HostConnection(
         relayEventJob?.cancel()
         val currentGeneration = ++generation
         negotiatingDeviceFeatures = false
-        pendingDeviceFeatures.set(null)
+        remoteDesktop.hostSupportsP2pV2 = null
+        lastRequestedFeatures = lastRequestedFeatures - HOST_FEATURE_P2P_V2
         browserPreview.resetConnection()
         imageThumbnails.resetConnection()
         if (!pairingMode && shouldConnect) {
@@ -5182,24 +5175,18 @@ internal class HostConnection(
                     // Wait for the acknowledged view without tying negotiation to whether Gateway is online.
                     val fallback = "_orbisFilteredFallback" in incomingMessage
                     if (fallback && filteredReady.get() != payload) continue
+                    remoteDesktop.hostSupportsP2pV2 = (incomingMessage["hostFeatures"] as? JsonArray)
+                        ?.contains(JsonPrimitive(HOST_FEATURE_P2P_V2)) == true
                     val allRequested = requestedAgentFeatures(incomingMessage)
-                    if (allRequested.isNotEmpty()) {
-                        lastRequestedFeatures = allRequested
-                    }
+                    if (allRequested.isNotEmpty()) lastRequestedFeatures = allRequested
+                    if (remoteDesktop.hostSupportsP2pV2 != true) lastRequestedFeatures = lastRequestedFeatures - HOST_FEATURE_P2P_V2
                     val features = if (fallback) emptyList() else allRequested
                     if (features.isNotEmpty()) {
-                        if (filteredReady.get() != null) continue
-                        val sentNow = relay.sendDeviceMessage(buildJsonObject {
-                            put("type", "device.features")
-                            put("protocolVersion", PROTOCOL_VERSION)
-                            put("features", JsonArray(features.map(::JsonPrimitive)))
-                        })
-                        if (!sentNow) {
-                            pendingDeviceFeatures.set(features)
-                        }
+                        // RelayClient has already replied on the ready's own E2EE path. This
+                        // timer only bounds how long the directory waits for the full view.
                         negotiatingDeviceFeatures = true
                         val frame = JsonObject(incomingMessage + ("_orbisFilteredFallback" to JsonPrimitive(true))).toString()
-                        filteredReady.set(frame)
+                        if (filteredReady.getAndSet(frame) == frame) continue
                         scope.launch {
                             delay(5_000)
                             if (currentGeneration == generation && filteredReady.get() == frame) lanes.offer(frame, interactiveChannel)
@@ -5207,7 +5194,7 @@ internal class HostConnection(
                         continue
                     }
                     filteredReady.set(null)
-                    negotiatingDeviceFeatures = false
+                    if (!fallback) negotiatingDeviceFeatures = false
                     supportsCatalogScope = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive("session.catalog.scope.v1")) == true
                     val supportsResources = readyAdmitsHostResources(incomingMessage)
                     val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
@@ -5753,7 +5740,7 @@ internal class HostConnection(
             if (!ready) {
                 filteredReady.set(null)
                 negotiatingDeviceFeatures = false
-                pendingDeviceFeatures.set(null)
+                lastRequestedFeatures = lastRequestedFeatures - HOST_FEATURE_P2P_V2
             }
             scope.launch {
                 var transitionedToReady = false
@@ -5803,13 +5790,6 @@ internal class HostConnection(
                     }
                 }
                 if (ready) {
-                    pendingDeviceFeatures.getAndSet(null)?.let { deferredFeatures ->
-                        relay.sendDeviceMessage(buildJsonObject {
-                            put("type", "device.features")
-                            put("protocolVersion", PROTOCOL_VERSION)
-                            put("features", JsonArray(deferredFeatures.map(::JsonPrimitive)))
-                        })
-                    }
                     if (transitionedToReady) {
                         if (!mutableState.value.agentDial.synchronized) refreshAgentEnablement()
                         if (mutableState.value.agentExtensions.available && mutableState.value.agentExtensions.snapshot == null && mutableState.value.agentExtensions.requestId == null) refreshAgentExtensions()

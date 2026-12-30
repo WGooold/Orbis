@@ -12,6 +12,124 @@ import Testing
 @Suite("Remote Desktop protocol, media codec, UDP crypto, decoder and store routing (ADR-0120)")
 @MainActor
 struct RemoteDesktopTests {
+    // No test-side state machine: decode the same trace used by JUnit and Vitest.
+    @Test func crossPlatformP2PStateMachine() throws {
+        struct Trace: Decodable {
+            struct IP: Decodable { let address: String; let rank: Int }
+            struct STUN: Decodable {
+                struct Sample: Decodable { let address: String; let port: Int; let serverKey: String }
+                let samples: [Sample]; let natKind: String; let portDelta: Int?
+            }
+            struct Candidates: Decodable {
+                struct Step: Decodable {
+                    let gen: Int?; let ports: [Int]; let drop: Bool?; let generation: Int; let signature: String
+                }
+                let ip: String; let natKind: String; let steps: [Step]
+            }
+            struct Path: Decodable {
+                let event: String; let ageMs: UInt64?; let current: [Int]?; let next: [Int]?
+                let seq: UInt32?; let highest: UInt32?; let sameTuple: Bool?; let accept: Bool; let expectedHighest: UInt32?
+            }
+            let ipClassification: [IP]
+            let stunClassification: [STUN]
+            let candidateGenerationAndOpener: [Candidates]
+            let pathNomination: [Path]
+        }
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../shared/p2p-state-machine-vectors.json").standardizedFileURL
+        let trace = try JSONDecoder().decode(Trace.self, from: Data(contentsOf: file))
+        for v in trace.ipClassification { #expect(remoteDesktopCandidatePriorityRank(v.address) == v.rank) }
+        for v in trace.stunClassification {
+            let result = RemoteDesktopStunCodec.classifySamples(v.samples.map { ($0.address, $0.port) },
+                serverKeys: v.samples.map(\.serverKey))
+            #expect(result.natKind == v.natKind)
+            #expect(result.portDelta == v.portDelta)
+        }
+        for v in trace.candidateGenerationAndOpener {
+            var state: RemoteDesktopUdpOffer?
+            for step in v.steps {
+                let incoming = RemoteDesktopUdpOffer(sessionKey: "key", token: "token", candidates: step.ports.map {
+                    RemoteDesktopUdpCandidate(address: v.ip, port: $0, family: "ipv4")
+                }, natKind: v.natKind, candidateGeneration: step.gen)
+                let next = reconcileUdpOffer(state, incoming)
+                #expect((next == nil) == (step.drop ?? false))
+                let snapshot = try #require(next ?? state)
+                #expect((snapshot.candidateGeneration ?? 0) == step.generation)
+                #expect(birthdayOpenerSignature(v.ip, snapshot.candidates) == step.signature)
+                #expect(Set(snapshot.candidates.map(\.port)).count == snapshot.candidates.count)
+                state = snapshot
+            }
+        }
+        for v in trace.pathNomination {
+            let decision = decidePathNomination(try #require(PathEvent(rawValue: v.event)), ageMs: v.ageMs,
+                remoteRank: v.next?[0] ?? 0, localRank: v.next?[1] ?? 0,
+                currentRemoteRank: v.current?[0] ?? 0, currentLocalRank: v.current?[1] ?? 0,
+                seq: v.seq ?? 0, highest: v.highest ?? 0, sameTuple: v.sameTuple ?? false)
+            #expect(decision.accept == v.accept)
+            #expect(decision.highest == (v.expectedHighest ?? 0))
+        }
+    }
+
+    // v0.1.37 strict objects have no extension keys and require three zero reserved bytes.
+    // The lease can retain its offer but not the previous handshake's signaling permissions.
+    @Test @MainActor func rehandshakeToReleasedHostResumesWithoutV2Fields() throws {
+        let desktop = RemoteDesktopController()
+        var sent: [[String: Any]] = []
+        desktop.isReady = { true }
+        desktop.isTransportVerified = { true }
+        desktop.send = { sent.append($0); return true }
+        desktop.hostSupportsP2PV2 = true
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+        defer { desktop.stopSession(sendStop: false) }
+        let sid = try #require(desktop.activeSessionId)
+        #expect(sent.contains { $0["udpCandidateGeneration"] as? Int == 1 })
+        desktop.consumeState([
+            "type": "host.desktop.state", "platform": "darwin", "activeSessionId": sid,
+            "policy": ["enabled": true, "allowInput": true], "permissions": [String: Any](), "displays": [],
+            "udpOffer": ["sessionKey": Base64URL.encode(Data(repeating: 7, count: 32)), "token": "rollback-test-token",
+                         "candidates": [], "candidateGeneration": 1, "supportsExplicitNomination": true],
+        ])
+        #expect(desktop.stateSnapshot?.udpOffer?.supportsExplicitNomination == true)
+        desktop.handleTransportRehandshaking()
+        #expect(desktop.hostSupportsP2PV2 == nil)
+        desktop.hostSupportsP2PV2 = false
+        sent.removeAll()
+        desktop.handleConnectionNegotiated() // v0.1.37 ready, no host.p2p.v2
+        let resume = try #require(sent.first { $0["requestKeyframe"] as? Bool == true })
+        #expect(resume["sessionId"] as? String == sid)
+        #expect(resume["udpCandidateGeneration"] == nil)
+        #expect(resume["udpSupportsExplicitNomination"] == nil)
+    }
+
+    @Test func v2NominationIsOptInOnTheWire() throws {
+        for v2 in [false, true] {
+            let features = ["device.features", hostSessionP2PFeature] + (v2 ? [hostP2PV2Feature] : [])
+            let announced = deviceAgentFeatures(["hostFeatures": features]).contains(hostP2PV2Feature)
+            #expect(announced == v2)
+            let sid = "orbis-desktop:compatibility"
+            let generation = announced ? 1 : nil
+            for msg in [buildHostDesktopStartMessage(requestId: "start", sessionId: sid, udpCandidateGeneration: generation),
+                        buildHostDesktopConfigureMessage(requestId: "cfg", sessionId: sid, udpCandidateGeneration: generation)] {
+                #expect((msg["udpCandidateGeneration"] != nil) == v2)
+                #expect((msg["udpSupportsExplicitNomination"] != nil) == v2)
+                for ready in [nil, false] {
+                    let replay = RelayTransport.relayPayload(msg, supportsP2PV2: ready)
+                    #expect(replay["udpCandidateGeneration"] == nil && replay["udpSupportsExplicitNomination"] == nil)
+                }
+            }
+            let key = SymmetricKey(size: .bits256)
+            let token = "orbis-compatibility-udp"
+            let check = try RemoteDesktopUdpPacket.encodePing(token: token, key: key, clientSeq: 1)
+            let selected = try RemoteDesktopUdpPacket.encodePing(token: token, key: key, clientSeq: 2, nominate: announced)
+            let pong = try RemoteDesktopUdpPacket.encodePing(token: token, key: key, clientSeq: 2,
+                packetType: RemoteDesktopUdpPacket.pongType, nominate: true)
+            #expect(check[5] == 0 && pong[5] == 0)
+            #expect(selected[5] == (v2 ? orbuProbeFlagNominate : 0))
+            #expect(check.count == selected.count)
+        }
+    }
+
     private final class Storage: SecureStorage {
         var hosts = [HostPairing(
             hostId: "host-1",
@@ -1216,6 +1334,7 @@ struct RemoteDesktopTests {
         let box = FrameBox()
         let client = RemoteDesktopUdpClient()
         defer { client.stop() }
+        client.steadyKeepaliveTickInterval = 20
         client.onActiveChanged = { box.setActive($0) }
         client.onRttMs = { box.setRtt($0) }
         client.onMediaFrame = { box.setFrame($0) }
@@ -1225,7 +1344,9 @@ struct RemoteDesktopTests {
             token: token,
             candidates: [RemoteDesktopUdpCandidate(address: "127.0.0.1", port: advertisedStunPort, family: "ipv4")],
             natKind: "easy_sym",
-            portDelta: 2
+            portDelta: 2,
+            candidateGeneration: 1,
+            supportsExplicitNomination: true
         ))
 
         let expectedFrame = RemoteDesktopMediaFrame(
@@ -1254,7 +1375,7 @@ struct RemoteDesktopTests {
             }
             guard n > 0 else { return false }
             let pkt = Data(bytes: buf, count: n)
-            guard let probe = try? RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
+            guard pkt[5] == 0, let probe = try? RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
                 pkt,
                 expectedType: RemoteDesktopUdpPacket.pingType,
                 key: key,
@@ -1278,10 +1399,22 @@ struct RemoteDesktopTests {
                     }
                 }
             }
-            return true
+            // The peer-reflexive sender (not the advertised port) must immediately receive NOMINATE.
+            let count = Darwin.recv(hostSock, &buf, buf.count, 0)
+            guard count == n && buf[4] == RemoteDesktopUdpPacket.pingType && buf[5] == orbuProbeFlagNominate else { return false }
+            // A silent downlink gets another nomination before the regular 20-tick keepalive.
+            let retry = Darwin.recv(hostSock, &buf, buf.count, 0)
+            return retry == n && buf[5] == orbuProbeFlagNominate
         }
 
         #expect(await hostTask.value)
+        client.setHostAllowsV2(false)
+        client.wakeOnForeground()
+        let legacyFlag = await Task.detached { () -> UInt8? in
+            var buf = [UInt8](repeating: 0, count: 1024)
+            return Darwin.recv(hostSock, &buf, buf.count, 0) > 5 ? buf[5] : nil
+        }.value
+        #expect(legacyFlag == 0)
         for _ in 0..<50 {
             if box.snapshot().2 != nil { break }
             try await Task.sleep(for: .milliseconds(20))

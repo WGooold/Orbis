@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 
+let hostP2PV2Feature = "host.p2p.v2"
 let hostSessionP2PFeature = "host.p2p.v1"
 let sessionP2PIdPrefix = "orbis-p2p:"
 let sessionP2PMaxFrameBytes = 4 * 1024 * 1024
@@ -1079,6 +1080,10 @@ final class P2PSessionTransport {
     private let deviceId: String
     private let root: Data
     private let relayUrl: String?
+    // Only a confirmed ready may revoke the current UDP offer; nil disables relay JSON only.
+    var relayHostSupportsP2PV2: Bool? {
+        didSet { if let relayHostSupportsP2PV2 { udpClient.setHostAllowsV2(relayHostSupportsP2PV2) } }
+    }
     private let udpClient = RemoteDesktopUdpClient()
     private let outboundEncoding = OutboundEncodingQueue()
 
@@ -1096,16 +1101,18 @@ final class P2PSessionTransport {
     private var drainingInbound = false
     private var openTimeoutTask: Task<Void, Never>?
 
-    init(hostId: String, deviceId: String, root: Data, relayUrl: String?) {
+    init(hostId: String, deviceId: String, root: Data, relayUrl: String?, hostSupportsP2PV2: Bool? = nil) {
+        self.relayHostSupportsP2PV2 = hostSupportsP2PV2
         self.hostId = hostId
         self.deviceId = deviceId
         self.root = root
         self.relayUrl = relayUrl
 
         udpClient.livenessTimeoutNs = 3_600_000_000
+        udpClient.setHostAllowsV2(hostSupportsP2PV2 != false)
         udpClient.steadyKeepaliveTickInterval = 5
         udpClient.relayUrlProvider = { [relayUrl] in relayUrl }
-        udpClient.onLocalCandidatesRefreshed = { [weak self] candidates, natKind, portDelta in
+        udpClient.onLocalCandidatesRefreshed = { [weak self] candidates, natKind, portDelta, generation in
             Task { @MainActor [weak self] in
                 guard let self, !self.closed, !candidates.isEmpty else { return }
                 guard self.openSignalingSent else {
@@ -1118,6 +1125,10 @@ final class P2PSessionTransport {
                     "sessionId": self.sessionId,
                     "candidates": encodeSessionP2PCandidates(candidates),
                 ]
+                if self.relayHostSupportsP2PV2 == true {
+                    msg["candidateGeneration"] = generation
+                    msg["supportsExplicitNomination"] = true
+                }
                 if natKind != "unknown" { msg["natKind"] = natKind }
                 if let portDelta { msg["portDelta"] = portDelta }
                 self.sendRelaySignaling?(msg)
@@ -1185,6 +1196,10 @@ final class P2PSessionTransport {
                     "sessionId": self.sessionId,
                     "candidates": encodeSessionP2PCandidates(finalCandidates),
                 ]
+                if self.relayHostSupportsP2PV2 == true {
+                    openMsg["candidateGeneration"] = 1 // First bind; path monitoring starts on the offer.
+                    openMsg["supportsExplicitNomination"] = true
+                }
                 if finalNatKind != "unknown" { openMsg["natKind"] = finalNatKind }
                 if let finalPortDelta { openMsg["portDelta"] = finalPortDelta }
                 self.sendRelaySignaling?(openMsg)
@@ -1210,7 +1225,9 @@ final class P2PSessionTransport {
             candidates: candidates,
             natKind: natKind,
             portDelta: portDelta,
-            supportsDirectControl: true
+            supportsDirectControl: true,
+            candidateGeneration: (message["candidateGeneration"] as? NSNumber)?.intValue,
+            supportsExplicitNomination: message["supportsExplicitNomination"] as? Bool == true
         )
         currentOffer = offer
         if kcpEngine == nil {
@@ -1245,21 +1262,14 @@ final class P2PSessionTransport {
             return
         }
         let candidates = decodeSessionP2PCandidates(message["candidates"])
-        guard !candidates.isEmpty else { return }
-        let merged = rankRemoteDesktopUdpCandidates(
-            base.candidates + candidates,
-            allowLoopback: true,
-            maxCount: 16
-        )
         let updated = RemoteDesktopUdpOffer(
-            sessionKey: base.sessionKey,
-            token: base.token,
-            candidates: merged,
-            natKind: (message["natKind"] as? String) ?? base.natKind,
-            portDelta: (message["portDelta"] as? NSNumber)?.intValue ?? base.portDelta,
-            supportsDirectControl: true
+            sessionKey: base.sessionKey, token: base.token, candidates: candidates,
+            natKind: message["natKind"] as? String,
+            portDelta: (message["portDelta"] as? NSNumber)?.intValue,
+            supportsDirectControl: true,
+            candidateGeneration: (message["candidateGeneration"] as? NSNumber)?.intValue,
+            supportsExplicitNomination: base.supportsExplicitNomination
         )
-        currentOffer = updated
         udpClient.connect(offer: updated)
     }
 

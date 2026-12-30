@@ -24,6 +24,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -750,6 +751,7 @@ internal class SessionP2pOutboundStallTracker {
  */
 internal class SessionP2pTransport(
     private val hostId: String,
+    hostSupportsP2pV2: Boolean? = null,
     private val deviceId: String,
     private val pskRoot: ByteArray,
     private val relayUrl: String?,
@@ -774,10 +776,10 @@ internal class SessionP2pTransport(
     private var openSignalingSent = false
     private var openDispatched = false
     private var pendingPreOpenCandidates: Triple<List<RemoteDesktopUdpCandidate>, String, Int?>? = null
-    private val deferredPostOpenSignaling = ArrayList<JsonObject>(4)
+    private val deferredPostOpenSignaling = ArrayList<() -> Unit>(4)
     private var handshakeStarted = false
     private var kcp: SessionP2pKcp? = null
-    private var currentOffer: RemoteDesktopUdpOffer? = null
+    @Volatile private var currentOffer: RemoteDesktopUdpOffer? = null
     private var channel: E2eChannel? = null
     private val stallTracker = SessionP2pOutboundStallTracker()
     private val tickWake = Channel<Unit>(Channel.CONFLATED)
@@ -806,21 +808,36 @@ internal class SessionP2pTransport(
     private var allowsNativeFilePreview = false
     private var allowsImageThumbnail = false
 
+    // null revokes relay JSON extensions immediately, not an already authenticated UDP offer.
+    @Volatile var relayHostSupportsP2pV2: Boolean? = hostSupportsP2pV2
+        set(value) {
+            field = value
+            if (value != null) udpClient.hostAllowsV2 = value
+        }
+
     private val udpClient = RemoteDesktopUdpClient(
+        hostAllowsV2 = hostSupportsP2pV2 != false,
         scope = scope,
         onUdpActive = { handleUdpActivated() },
         onMediaFrame = {},
         onAudioPacket = {},
         onKcpPacket = { pkt -> handleInboundKcp(pkt) },
         onUdpInactive = { fail("udp_liveness_timeout") },
-        onSrflxUpdated = { cands, natKind, portDelta ->
-            val msg = buildJsonObject {
-                put("type", "host.p2p.candidates")
-                put("protocolVersion", PROTOCOL_VERSION)
-                put("sessionId", sessionId)
-                put("candidates", encodeP2pCandidatesArray(cands))
-                if (natKind != "unknown") put("natKind", natKind)
-                if (portDelta != null) put("portDelta", portDelta)
+        onSrflxUpdated = { cands, natKind, portDelta, generation ->
+            // Resolve wire capabilities at dispatch, not when a trickle is queued behind OPEN.
+            val sendTrickle = {
+                sendRelaySignaling(buildJsonObject {
+                    put("type", "host.p2p.candidates")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("sessionId", sessionId)
+                    put("candidates", encodeP2pCandidatesArray(cands))
+                    if (relayHostSupportsP2pV2 == true) {
+                        put("candidateGeneration", generation)
+                        put("supportsExplicitNomination", true)
+                    }
+                    if (natKind != "unknown") put("natKind", natKind)
+                    if (portDelta != null) put("portDelta", portDelta)
+                })
             }
             val shouldPushNow = synchronized(lock) {
                 if (closed || cands.isEmpty()) {
@@ -830,14 +847,14 @@ internal class SessionP2pTransport(
                     false
                 } else if (!openDispatched) {
                     if (deferredPostOpenSignaling.size >= 4) deferredPostOpenSignaling.removeAt(0)
-                    deferredPostOpenSignaling.add(msg)
+                    deferredPostOpenSignaling.add(sendTrickle)
                     false
                 } else {
                     true
                 }
             }
             if (shouldPushNow) {
-                sendRelaySignaling(msg)
+                sendTrickle()
             }
         },
         enableStunDiscovery = true,
@@ -884,6 +901,10 @@ internal class SessionP2pTransport(
                     put("requestId", "p2p-open:${UUID.randomUUID()}")
                     put("sessionId", sessionId)
                     put("candidates", encodeP2pCandidatesArray(finalCandidates))
+                    if (relayHostSupportsP2pV2 == true) {
+                        put("candidateGeneration", udpClient.candidateGeneration.coerceAtLeast(1))
+                        put("supportsExplicitNomination", true)
+                    }
                     if (finalNatKind != "unknown") put("natKind", finalNatKind)
                     if (finalPortDelta != null) put("portDelta", finalPortDelta)
                 },
@@ -899,9 +920,7 @@ internal class SessionP2pTransport(
                     copy
                 }
             }
-            for (trickleMsg in queuedTrickle) {
-                sendRelaySignaling(trickleMsg)
-            }
+            for (sendTrickle in queuedTrickle) sendTrickle()
             // Handshake deadline: allow full 64-port PBA birthday scan + trans-Pacific Relay signaling + HS1..HS3
             kotlinx.coroutines.delay(9_600L)
             val timedOut = synchronized(lock) { !closed && channel == null }
@@ -929,6 +948,8 @@ internal class SessionP2pTransport(
             natKind = natKind,
             portDelta = portDelta,
             supportsDirectControl = true,
+            candidateGeneration = message["candidateGeneration"]?.jsonPrimitive?.intOrNull,
+            supportsExplicitNomination = message["supportsExplicitNomination"]?.jsonPrimitive?.booleanOrNull == true,
         )
         synchronized(lock) {
             if (closed) return
@@ -952,26 +973,14 @@ internal class SessionP2pTransport(
         val msgSessionId = message["sessionId"]?.jsonPrimitive?.contentOrNull ?: return
         if (msgSessionId != sessionId) return
         val candidates = decodeP2pCandidatesArray(message["candidates"] as? JsonArray)
-        if (candidates.isEmpty()) return
-        val natKind = message["natKind"]?.jsonPrimitive?.contentOrNull
-        val portDelta = message["portDelta"]?.jsonPrimitive?.intOrNull
-        val updated = synchronized(lock) {
-            if (closed) return
-            val base = currentOffer ?: return
-            val merged = rankRemoteDesktopUdpCandidates(
-                base.candidates + candidates,
-                allowLoopback = true,
-                maxCount = 16,
-            )
-            val next = base.copy(
-                candidates = merged,
-                natKind = natKind ?: base.natKind,
-                portDelta = portDelta ?: base.portDelta,
-            )
-            currentOffer = next
-            next
-        }
-        udpClient.applyOffer(updated)
+        val base = currentOffer ?: return
+        val update = base.copy(
+            candidates = candidates,
+            natKind = message["natKind"]?.jsonPrimitive?.contentOrNull,
+            portDelta = message["portDelta"]?.jsonPrimitive?.intOrNull,
+            candidateGeneration = message["candidateGeneration"]?.jsonPrimitive?.intOrNull,
+        )
+        udpClient.applyOffer(update)
     }
 
     fun sendPayload(payload: JsonObject, expectedImportChannel: Any? = null): Boolean = synchronized(lock) {

@@ -109,6 +109,12 @@
    - `28.0.0.0/8` 与 `198.18.0.0/15` 在四端候选分类器、网卡嗅探器与两阶段引导 `hasPublicIpv4UdpCandidate` 判定中统一定义为不可路由代理 Fake-IP，防止客户端 `28.0.0.1` 虚拟网卡伪装成公网候选提前释放 Host `srflx`。
    - `100.64.0.0/10`（RFC 6598）按**所属网卡类型**（物理网卡 = 校园网 IPoE / 运营商 CGNAT，含次级物理网卡 STUN；虚拟隧道网卡 = Tailscale / WireGuard，含 iOS 分流 VPN `IP_BOUND_IF` + `overlaySock4`）绑定本地候选端口，并在发包选路时先于单网卡 `/24` 快路径执行物理主套接字 + Overlay 套接字双路 Happy-Eyeballs 探测。
 
+### 2.6 `host.p2p.v2`：候选代次与单端提名
+
+- Host 在 `device.ready.hostFeatures` 公告，App 见到公告才回声明。App 出站扩展字段以当前握手为准，Relay 断线即停发扩展 JSON，但既有 UDP 会话按已认证的 Offer 继续提名；新 `device.ready` 确认不支持 v2 后才降为 `v0.1.37` 零标志 PING。
+- `candidateGeneration` 从 1 开始，仅本地重绑或网卡候选变化升代；显式 IPv4 绑定按地址复用存续网卡的 socket 与 STUN 样本，主次切换不重绑。同代 Trickle 取并集，新代替换，旧代丢弃。换网时 Host 从新绑定重探已知候选，App 对新代先发 CHECK，不拆存续路径；重握手恢复 `device.features` 后补发当前快照。未标代的 Cone 按公网 IPv4 淘汰旧端口。生日 opener 签名只取当前候选中该 IP 的有序去重端口。
+- App 为 Controlling：普通 CHECK 不选路，胜出路径立即及保活时发带 `ORBU_PROBE_FLAG_NOMINATE` 的 PING（AAD 第 5 字节，零基）。下行静默 ≥250ms 时，下一个探测 tick 用新序号重提名以穿过透明 NAT 重绑。Host 为 Controlled，会话内按 uint32 环序接受更新提名，超时也不回退；重复序号只在同一路径保活。有效流包仅可冷启动首条路径或刷新当前元组，黑洞惩罚对所有激活入口生效。回落后，旧客户端经受罚路径送达的认证帧 ACK 可释放 E2EE 在途额度，不证明 UDP 存活或 MTU。三端共用 `shared/p2p-state-machine-vectors.json` 校验地址、STUN、候选与提名转移。
+
 ---
 
 ## 3. 代码指针

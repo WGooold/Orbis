@@ -42,7 +42,7 @@ internal class LanTransport(
     private val hostId: String,
     private val deviceId: String,
     private val pskRoot: ByteArray,
-    private val onPlaintext: (String, String?) -> Unit,
+    private val onPlaintext: (String, String?, E2eChannel) -> Unit,
     private val onBinary: (ByteArray) -> Unit,
     private val onReady: () -> Unit,
     private val onDown: () -> Unit,
@@ -55,6 +55,10 @@ internal class LanTransport(
     private val lock = Any()
     private var attempt: Attempt? = null
     private var closed = false
+
+    @Volatile
+    var activeChannel: E2eChannel? = null
+        private set
 
     @Volatile
     var isReady: Boolean = false
@@ -75,6 +79,7 @@ internal class LanTransport(
 
     private fun syncPublishedStateLocked() {
         val active = attempt?.takeIf { !closed && it.channel != null }
+        activeChannel = active?.channel
         isReady = active != null
         importChannel = active?.importChannel
         protocolVersion = attempt?.protocolVersion ?: INITIAL_WIRE_PROTOCOL_VERSION
@@ -178,17 +183,19 @@ internal class LanTransport(
         }
     }
 
-    fun sendPayload(payload: JsonObject, importChannel: Any? = null): Boolean {
+    fun sendPayload(payload: JsonObject, importChannel: Any? = null, expectedChannel: E2eChannel? = null): Boolean {
         val current: Attempt
         val pv: Int
         synchronized(lock) {
             current = attempt ?: return false
-            if (closed || current.channel == null) return false
+            val active = current.channel ?: return false
+            if (closed) return false
+            if (expectedChannel != null && active !== expectedChannel) return false
             if (importChannel != null && current.importChannel !== importChannel) return false
             pv = current.protocolVersion
         }
         val bytes = payload.withWireProtocolVersion(pv).toString().toByteArray(Charsets.UTF_8)
-        return current.sealAndSend("data", bytes, "ctl")
+        return current.sealAndSend("data", bytes, "ctl", expectedChannel)
     }
 
     fun sendFilePreview(payload: JsonObject): Boolean {
@@ -282,7 +289,7 @@ internal class LanTransport(
                 probeBaselineSeq = -1L
             }
             var becameReady = false
-            var plainAction: Pair<String, String?>? = null
+            var plainAction: Triple<String, String?, E2eChannel>? = null
             var binAction: ByteArray? = null
             var notifyDown = false
             // Strictly decoupled rxLock vs txLock (DAG: rxLock -> txLock -> lock):
@@ -344,7 +351,7 @@ internal class LanTransport(
                                             }
                                         }
                                     }
-                                    plainAction = decodedText to envelope.hdr.ch
+                                    plainAction = Triple(decodedText, envelope.hdr.ch, crypto)
                                 }
                                 "bin" -> binAction = bytes
                                 "ping" -> {
@@ -370,7 +377,7 @@ internal class LanTransport(
             }
             if (becameReady) onReady()
             else if (clearedProbe && !notifyDown) onInboundVerified?.invoke()
-            plainAction?.let { (plain, ch) -> onPlaintext(plain, ch) }
+            plainAction?.let { (plain, ch, crypto) -> onPlaintext(plain, ch, crypto) }
             binAction?.let(onBinary)
             if (notifyDown) onDown()
         }
@@ -400,13 +407,13 @@ internal class LanTransport(
             return wasReady
         }
 
-        fun sealAndSend(kind: String, payload: ByteArray, channelName: String): Boolean {
+        fun sealAndSend(kind: String, payload: ByteArray, channelName: String, expectedChannel: E2eChannel? = null): Boolean {
             var notifyDown = false
             val ok = synchronized(txLock) {
                 val (crypto, pv) = synchronized(lock) {
                     if (!current()) null to protocolVersion else channel to protocolVersion
                 }
-                if (crypto == null) return@synchronized false
+                if (crypto == null || (expectedChannel != null && crypto !== expectedChannel)) return@synchronized false
                 val envelope = crypto.seal(kind, hostId, deviceId, hostId, payload, channelName)
                 val sent = sendFrameOnTxLock(envelope, pv)
                 if (!sent) {

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  CandidateGenerationSchema,
   RemoteDesktopNatKindSchema,
   RemoteDesktopUdpCandidateSchema,
 } from "./remote-desktop.js";
@@ -9,6 +10,7 @@ import {
  * (`ORBU` AES-256-GCM `kind=8` + standard 24-byte `ikcp` reliable stream).
  */
 export const HOST_FEATURE_SESSION_P2P = "host.p2p.v1";
+export const HOST_FEATURE_P2P_V2 = "host.p2p.v2";
 
 /** Prefix for `sessionId` values identifying P2P session transport instances. */
 export const SESSION_P2P_ID_PREFIX = "orbis-p2p:";
@@ -25,6 +27,8 @@ export const HostP2pOpenRequestSchema = z.strictObject({
     message: "sessionId must start with orbis-p2p:",
   }),
   candidates: z.array(RemoteDesktopUdpCandidateSchema).max(16),
+  candidateGeneration: CandidateGenerationSchema.optional(),
+  supportsExplicitNomination: z.boolean().optional(),
   natKind: RemoteDesktopNatKindSchema.optional(),
   portDelta: z.number().int().min(-64).max(64).optional(),
 });
@@ -43,6 +47,8 @@ export const HostP2pOfferMessageSchema = z.strictObject({
   /** Per-session authentication token verified during `ORBU` PING/PONG punching. */
   token: z.string().min(16).max(64).regex(/^[A-Za-z0-9_-]+$/),
   candidates: z.array(RemoteDesktopUdpCandidateSchema).max(16),
+  candidateGeneration: CandidateGenerationSchema.optional(),
+  supportsExplicitNomination: z.boolean().optional(),
   natKind: RemoteDesktopNatKindSchema.optional(),
   portDelta: z.number().int().min(-64).max(64).optional(),
 });
@@ -54,6 +60,8 @@ export const HostP2pCandidatesMessageSchema = z.strictObject({
     message: "sessionId must start with orbis-p2p:",
   }),
   candidates: z.array(RemoteDesktopUdpCandidateSchema).max(16),
+  candidateGeneration: CandidateGenerationSchema.optional(),
+  supportsExplicitNomination: z.boolean().optional(),
   natKind: RemoteDesktopNatKindSchema.optional(),
   portDelta: z.number().int().min(-64).max(64).optional(),
 });

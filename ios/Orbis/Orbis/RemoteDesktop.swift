@@ -28,6 +28,7 @@ let remoteDesktopMaxAudioPacketBytes = 16 * 1024
 
 private let remoteDesktopMediaMagic: [UInt8] = [0x4f, 0x52, 0x42, 0x44] // "ORBD"
 private let remoteDesktopAudioMagic: [UInt8] = [0x4f, 0x52, 0x42, 0x41] // "ORBA"
+let orbuProbeFlagNominate: UInt8 = 0x01
 private let remoteDesktopUdpMagic: [UInt8] = [0x4f, 0x52, 0x42, 0x55]   // "ORBU"
 private let kDarwinIpv6BoundIf: Int32 = 125
 
@@ -175,6 +176,8 @@ struct RemoteDesktopUdpOffer: Equatable, Sendable {
     let natKind: String?
     let portDelta: Int?
     let supportsDirectControl: Bool
+    let candidateGeneration: Int?
+    let supportsExplicitNomination: Bool
 
     init(
         sessionKey: String,
@@ -182,7 +185,9 @@ struct RemoteDesktopUdpOffer: Equatable, Sendable {
         candidates: [RemoteDesktopUdpCandidate],
         natKind: String? = nil,
         portDelta: Int? = nil,
-        supportsDirectControl: Bool = false
+        supportsDirectControl: Bool = false,
+        candidateGeneration: Int? = nil,
+        supportsExplicitNomination: Bool = false
     ) {
         self.sessionKey = sessionKey
         self.token = token
@@ -190,6 +195,55 @@ struct RemoteDesktopUdpOffer: Equatable, Sendable {
         self.natKind = natKind
         self.portDelta = portDelta
         self.supportsDirectControl = supportsDirectControl
+        self.candidateGeneration = candidateGeneration
+        self.supportsExplicitNomination = supportsExplicitNomination
+    }
+}
+
+func reconcileUdpOffer(_ current: RemoteDesktopUdpOffer?, _ incoming: RemoteDesktopUdpOffer) -> RemoteDesktopUdpOffer? {
+    let previous = current?.sessionKey == incoming.sessionKey && current?.token == incoming.token ? current : nil
+    let generation = incoming.candidateGeneration ?? 0
+    guard generation >= (previous?.candidateGeneration ?? 0) else { return nil }
+    let same = previous?.candidateGeneration == incoming.candidateGeneration ? previous : nil
+    let kind = (incoming.natKind == "unknown" ? nil : incoming.natKind) ?? same?.natKind
+    var retained = same?.candidates ?? []
+    if generation == 0 && kind == "cone" {
+        retained.removeAll { old in
+            old.family == "ipv4" && classifyRemoteDesktopUdpIpv4(old.address) == 5 &&
+                incoming.candidates.contains { $0.family == "ipv4" && $0.address == old.address }
+        }
+    }
+    var seen = Set<String>()
+    let merged = (retained + incoming.candidates).filter { seen.insert("\($0.family)|\($0.address)|\($0.port)").inserted }
+    return RemoteDesktopUdpOffer(
+        sessionKey: incoming.sessionKey, token: incoming.token, candidates: merged, natKind: kind,
+        portDelta: incoming.portDelta ?? same?.portDelta, supportsDirectControl: incoming.supportsDirectControl,
+        candidateGeneration: incoming.candidateGeneration,
+        supportsExplicitNomination: incoming.supportsExplicitNomination || previous?.supportsExplicitNomination == true
+    )
+}
+
+func birthdayOpenerSignature(_ ip: String, _ candidates: [RemoteDesktopUdpCandidate]) -> String {
+    let ports = Set(candidates.filter { $0.family == "ipv4" && $0.address == ip }.map(\.port))
+    return "opener|\(ip)|" + ports.sorted().map(String.init).joined(separator: ",")
+}
+
+enum PathEvent: String { case probe, check, nominate, stream }
+
+func decidePathNomination(
+    _ event: PathEvent, ageMs: UInt64?, remoteRank: Int, localRank: Int, currentRemoteRank: Int, currentLocalRank: Int,
+    seq: UInt32 = 0, highest: UInt32 = 0, sameTuple: Bool = false
+) -> (accept: Bool, highest: UInt32) {
+    let fresh = (ageMs ?? .max) < 1_200
+    switch event {
+    case .check: return (false, highest)
+    case .nominate:
+        let distance = seq &- highest
+        if seq != 0 && (highest == 0 || (distance > 0 && distance < 0x8000_0000)) { return (true, seq) }
+        return (seq != 0 && seq == highest && sameTuple, highest)
+    case .stream: return (sameTuple || (highest == 0 && ageMs == nil), highest)
+    case .probe: return (!fresh || remoteRank < currentRemoteRank ||
+        (remoteRank == currentRemoteRank && localRank < currentLocalRank), highest)
     }
 }
 
@@ -1209,6 +1263,7 @@ func buildHostDesktopStartMessage(
     cameraFacing: RemoteDesktopCameraFacing? = nil,
     clipboardSyncEnabled: Bool? = nil,
     udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
+    udpCandidateGeneration: Int? = nil,
     udpNatKind: String? = nil,
     udpPortDelta: Int? = nil,
     stageMode: RemoteDesktopStageMode? = nil,
@@ -1254,6 +1309,10 @@ func buildHostDesktopStartMessage(
     if let clipboardSyncEnabled {
         msg["clipboardSyncEnabled"] = clipboardSyncEnabled
     }
+    if let udpCandidateGeneration {
+        msg["udpCandidateGeneration"] = udpCandidateGeneration
+        msg["udpSupportsExplicitNomination"] = true
+    }
     if let udpCandidates, !udpCandidates.isEmpty {
         msg["udpCandidates"] = Array(udpCandidates.prefix(16)).map { $0.toWireObject() }
     }
@@ -1295,6 +1354,7 @@ func buildHostDesktopConfigureMessage(
     clipboardSyncEnabled: Bool? = nil,
     requestKeyframe: Bool? = nil,
     udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
+    udpCandidateGeneration: Int? = nil,
     udpNatKind: String? = nil,
     udpPortDelta: Int? = nil,
     stageMode: RemoteDesktopStageMode? = nil,
@@ -1320,6 +1380,10 @@ func buildHostDesktopConfigureMessage(
     if let cameraFacing { msg["cameraFacing"] = cameraFacing.rawValue }
     if let clipboardSyncEnabled { msg["clipboardSyncEnabled"] = clipboardSyncEnabled }
     if let requestKeyframe { msg["requestKeyframe"] = requestKeyframe }
+    if let udpCandidateGeneration {
+        msg["udpCandidateGeneration"] = udpCandidateGeneration
+        msg["udpSupportsExplicitNomination"] = true
+    }
     if let udpCandidates, !udpCandidates.isEmpty {
         msg["udpCandidates"] = Array(udpCandidates.prefix(16)).map { $0.toWireObject() }
     }
@@ -1609,7 +1673,9 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
             candidates: candidates,
             natKind: natKind,
             portDelta: portDelta,
-            supportsDirectControl: supportsDirectControl
+            supportsDirectControl: supportsDirectControl,
+            candidateGeneration: rdOptionalInt(offerDict["candidateGeneration"]),
+            supportsExplicitNomination: offerDict["supportsExplicitNomination"] as? Bool == true
         )
     }
 
@@ -2133,15 +2199,17 @@ enum RemoteDesktopUdpPacket {
         return SymmetricKey(data: keyData)
     }
 
-    /// `"ORBU" + 0x01 + 0x00,0x00,0x00 + 12B nonce + AES.GCM.seal(tokenBytes[+uint32BE(clientSeq)], using: key, nonce: nonce, authenticating: header[0..<8]).ciphertext+tag`
+    /// `"ORBU" + 0x01 + flags,0x00,0x00 + 12B nonce + AES.GCM.seal(tokenBytes[+uint32BE(clientSeq)], using: key, nonce: nonce, authenticating: header[0..<8]).ciphertext+tag`
     static func encodePing(
         token: String,
         key: SymmetricKey,
         clientSeq: UInt32? = nil,
         packetType: UInt8 = pingType,
+        nominate: Bool = false,
         nonce: AES.GCM.Nonce? = nil
     ) throws -> Data {
-        let header = Data(remoteDesktopUdpMagic + [packetType, 0x00, 0x00, 0x00])
+        let flags: UInt8 = packetType == pingType && nominate ? orbuProbeFlagNominate : 0
+        let header = Data(remoteDesktopUdpMagic + [packetType, flags, 0x00, 0x00])
         let actualNonce = nonce ?? AES.GCM.Nonce()
         var plaintext = Data(token.utf8)
         if let clientSeq {
@@ -2848,7 +2916,7 @@ func classifyRemoteDesktopUdpIpv4(_ address: String, allowLoopback: Bool = false
     if (a == 192 && b == 168) || a == 10 { return 1 }
     if a == 172 && (16...31).contains(b) { return 2 }
     if a == 100 && (64...127).contains(b) { return 3 } // Tailscale / WireGuard CGNAT
-    return 4
+    return 5
 }
 
 /// Rejects non-routable / proxy-hijacked Global-range IPv6 prefixes (`2001:0::/32` Teredo,
@@ -3514,7 +3582,14 @@ final class RemoteDesktopUdpClient {
     private var predictedEndpoints: [UdpEndpoint] = []
     private var verifiedPeer: UdpEndpoint?
     private var verifiedSockFd: Int32 = -1
+    private var candidateGeneration = 0
     private var activeOffer: RemoteDesktopUdpOffer?
+    // Owner changes permissions on the same serial queue as selection and keepalives.
+    private var hostAllowsV2 = true
+    private var explicitNomination: Bool { hostAllowsV2 && activeOffer?.supportsExplicitNomination == true }
+    func setHostAllowsV2(_ allowed: Bool) {
+        queue.async { [weak self] in self?.hostAllowsV2 = allowed }
+    }
     private var symmetricKey: SymmetricKey?
     private var pingTimer: DispatchSourceTimer?
     private var recoveryTimer: DispatchSourceTimer?
@@ -3548,7 +3623,7 @@ final class RemoteDesktopUdpClient {
     var onActiveChanged: ((Bool) -> Void)?
     var onPeerLanChanged: ((Bool) -> Void)?
     var onRttMs: ((Int) -> Void)?
-    var onLocalCandidatesRefreshed: (([RemoteDesktopUdpCandidate], String, Int?) -> Void)?
+    var onLocalCandidatesRefreshed: (([RemoteDesktopUdpCandidate], String, Int?, Int) -> Void)?
     var relayUrlProvider: (() -> String?)?
     var isWaitingForKeyframeProvider: (() -> Bool)?
     var livenessTimeoutNs: UInt64 = clientLivenessTimeoutNs
@@ -3578,9 +3653,9 @@ final class RemoteDesktopUdpClient {
         return reassembler.hasStuckIncompleteFrame(thresholdNs: thresholdNs)
     }
 
-    func connect(offer: RemoteDesktopUdpOffer) {
+    func connect(offer incoming: RemoteDesktopUdpOffer) {
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, let offer = reconcileUdpOffer(self.activeOffer, incoming) else { return }
             if !self.stopped, self.activeOffer == offer {
                 if !self.markedActive {
                     self.pingCount = 0
@@ -3598,6 +3673,12 @@ final class RemoteDesktopUdpClient {
                 && self.activeOffer?.token == offer.token
             let preserveActivePeer = sameSession && self.markedActive && self.verifiedPeer != nil
 
+            let advanced = (offer.candidateGeneration ?? 0) > (self.activeOffer?.candidateGeneration ?? 0)
+            let checkCandidates = offer.candidateGeneration != nil && (advanced || offer.candidates != self.activeOffer?.candidates)
+            if !sameSession || advanced {
+                self.exhaustedBirthdaySignature = ""
+                self.teardownBirthdayStateOnQueue(keepFd: preserveActivePeer ? self.verifiedSockFd : -1)
+            }
             self.activeOffer = offer
             self.symmetricKey = key
             self.stopped = false
@@ -3627,7 +3708,7 @@ final class RemoteDesktopUdpClient {
                 self.emitLocalCandidatesIfChanged()
             }
             self.resolveOfferEndpointsOnQueue(offer: offer)
-            if !preserveActivePeer {
+            if !preserveActivePeer || checkCandidates {
                 self.probeAllCandidates(includePredicted: true)
             }
 
@@ -4264,6 +4345,7 @@ final class RemoteDesktopUdpClient {
             overlayReadSource6 = ov6.source
         }
 
+        if sock4 >= 0 || sock6 >= 0 { candidateGeneration += 1 }
         emitLocalCandidatesIfChanged()
         launchStunDiscoveryAsync()
     }
@@ -4303,7 +4385,7 @@ final class RemoteDesktopUdpClient {
             + "|\(detectedNatKind)|\(detectedPortDelta ?? 0)"
         guard sig != advertisedLocalSignature else { return }
         advertisedLocalSignature = sig
-        onLocalCandidatesRefreshed?(merged, detectedNatKind, detectedPortDelta)
+        onLocalCandidatesRefreshed?(merged, detectedNatKind, detectedPortDelta, candidateGeneration)
     }
 
     private func launchStunDiscoveryAsync() {
@@ -4610,12 +4692,7 @@ final class RemoteDesktopUdpClient {
                 if birthdayMode != "none" { teardownBirthdayStateOnQueue(keepFd: -1) }
                 return
             }
-            let portsKey = Set(
-                ranked
-                    .filter { $0.family == "ipv4" && $0.address == coneCand.address && (1...65_535).contains($0.port) }
-                    .map(\.port)
-            ).sorted().map(String.init).joined(separator: ",")
-            let sig = "opener|\(coneCand.address)|\(portsKey)"
+            let sig = birthdayOpenerSignature(coneCand.address, offer.candidates)
             if exhaustedBirthdaySignature == sig { return }
             if birthdayMode == "opener" && birthdaySignature == sig { return }
             exhaustedBirthdaySignature = ""
@@ -4945,7 +5022,9 @@ final class RemoteDesktopUdpClient {
             self.pingCount += 1
             if self.markedActive {
                 let keepaliveInterval = max(1, self.steadyKeepaliveTickInterval)
-                if (self.pingCount % keepaliveInterval) == 0 {
+                // A transparent NAT rebind interrupts the downlink but does not change NWPath.
+                let silent = nowNs >= self.lastInboundAtNs && nowNs - self.lastInboundAtNs >= 250_000_000
+                if (self.pingCount % keepaliveInterval) == 0 || (self.explicitNomination && silent) {
                     if let peer = self.verifiedPeer {
                         self.sendPing(to: [peer])
                     } else {
@@ -5035,31 +5114,35 @@ final class RemoteDesktopUdpClient {
             var targets = filterPool(initialPrimaryEndpoints)
             targets.append(contentsOf: predictedEndpoints)
             targets.append(contentsOf: filterPool(deferredSpentStunEndpoints))
-            sendPing(to: targets)
+            sendPing(to: targets, scanning: true)
             return
         }
         var targets = filterPool(candidateEndpoints)
         if includePredicted && !predictedEndpoints.isEmpty {
             targets.append(contentsOf: predictedEndpoints)
         }
-        sendPing(to: targets)
+        sendPing(to: targets, scanning: true)
     }
 
-    private func sendPing(to endpoints: [UdpEndpoint], preferredFd: Int32 = -1) {
+    private func sendPing(to endpoints: [UdpEndpoint], preferredFd: Int32 = -1, scanning: Bool = false) {
         guard !endpoints.isEmpty,
               let offer = activeOffer,
               let key = symmetricKey else { return }
         let seq = nextPingSeq
         nextPingSeq &+= 1
         if nextPingSeq == 0 { nextPingSeq = 1 }
-        guard let packet = try? RemoteDesktopUdpPacket.encodePing(token: offer.token, key: key, clientSeq: seq) else { return }
+        let nominate = !scanning && explicitNomination && endpoints.count == 1 && endpoints.first == verifiedPeer
+            && verifiedSockFd >= 0 && (preferredFd == verifiedSockFd || (preferredFd < 0 && markedActive))
+        guard let packet = try? RemoteDesktopUdpPacket.encodePing(
+            token: offer.token, key: key, clientSeq: seq, nominate: nominate
+        ) else { return }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         pingSentAtNs[seq] = nowNs
         if pingSentAtNs.count > 32 {
             let cutoff = nowNs > 10_000_000_000 ? nowNs - 10_000_000_000 : 0
             pingSentAtNs = pingSentAtNs.filter { $0.value >= cutoff }
         }
-        let isProbing = !markedActive
+        let isProbing = scanning || !markedActive
         for ep in endpoints {
             sendRaw(packet, to: ep, isProbing: isProbing, preferredFd: preferredFd)
         }
@@ -5146,14 +5229,14 @@ final class RemoteDesktopUdpClient {
         }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let kind = data[s + 4]
-        if kind == RemoteDesktopUdpPacket.pongType {
+        if kind == RemoteDesktopUdpPacket.pongType || kind == RemoteDesktopUdpPacket.pingType {
             if let decoded = try? RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
                 data,
-                expectedType: RemoteDesktopUdpPacket.pongType,
+                expectedType: kind,
                 key: key,
                 expectedToken: offer.token
             ), decoded.token == offer.token {
-                if let seq = decoded.clientSeq, seq > 0, let sentAtNs = pingSentAtNs.removeValue(forKey: seq) {
+                if kind == RemoteDesktopUdpPacket.pongType, let seq = decoded.clientSeq, seq > 0, let sentAtNs = pingSentAtNs.removeValue(forKey: seq) {
                     if nowNs >= sentAtNs {
                         let rtt = min(9_999, max(0, Int((nowNs - sentAtNs) / 1_000_000)))
                         latestRttMs = min(500, max(1, rtt))
@@ -5161,9 +5244,9 @@ final class RemoteDesktopUdpClient {
                     }
                 }
                 let nominatedOrChanged = noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
-                // If this PONG actually nominated/switched our active peer or was a Host hole-punch PONG (seq == 0),
-                // reply immediately to `sender` via `viaFd` so Host locks onto our active tuple in 1 RTT!
-                if nominatedOrChanged || decoded.clientSeq == 0 {
+                // v2 sent the first nomination inside noteActive, including when a media packet won.
+                let alreadyNominated = nominatedOrChanged && explicitNomination
+                if !alreadyNominated && (nominatedOrChanged || decoded.clientSeq == 0) {
                     sendPing(to: [sender], preferredFd: viaFd)
                 }
             }
@@ -5281,21 +5364,14 @@ final class RemoteDesktopUdpClient {
         } else if isPeerPenalized(sender.address, nowNs: nowNs) {
             return false
         }
-        let freshActive = lastInboundAtNs > 0 && nowNs >= lastInboundAtNs && (nowNs - lastInboundAtNs) < 1_200_000_000
-        if let current = verifiedPeer, current != sender {
-            if freshActive {
-                let newRank = remoteDesktopCandidatePriorityRank(sender.address)
-                let curRank = remoteDesktopCandidatePriorityRank(current.address)
-                if fromMediaPacket ? (newRank > curRank) : (newRank >= curRank) {
-                    return false
-                }
-            }
-        } else if verifiedPeer != nil, viaFd >= 0, verifiedSockFd >= 0, verifiedSockFd != viaFd, freshActive {
-            let curViaOverlay = (overlaySock4 >= 0 && verifiedSockFd == overlaySock4) || (overlaySock6 >= 0 && verifiedSockFd == overlaySock6)
-            let newViaOverlay = (overlaySock4 >= 0 && viaFd == overlaySock4) || (overlaySock6 >= 0 && viaFd == overlaySock6)
-            if !fromMediaPacket && !(curViaOverlay && !newViaOverlay) {
-                return false
-            }
+        if let current = verifiedPeer, current != sender || (viaFd >= 0 && verifiedSockFd != viaFd) {
+            let remote = remoteDesktopCandidatePriorityRank(sender.address)
+            let currentRemote = remoteDesktopCandidatePriorityRank(current.address)
+            func localRank(_ fd: Int32) -> Int { fd >= 0 && (fd == overlaySock4 || fd == overlaySock6) ? 3 : 1 }
+            let legacyMedia = fromMediaPacket && !explicitNomination && remote == currentRemote
+            if !legacyMedia && !decidePathNomination(.probe, ageMs: (nowNs &- lastInboundAtNs) / 1_000_000,
+                remoteRank: remote, localRank: localRank(viaFd), currentRemoteRank: currentRemote,
+                currentLocalRank: localRank(verifiedSockFd)).accept { return false }
         }
         let sockChanged = viaFd >= 0 && verifiedSockFd >= 0 && verifiedSockFd != viaFd
         let peerChanged = verifiedPeer != sender || sockChanged
@@ -5314,7 +5390,8 @@ final class RemoteDesktopUdpClient {
                 viaFd >= 0 &&
                 (retainedBirthdaySocket?.fd == viaFd || birthdayAuxSockets.contains(where: { $0.fd == viaFd }))
             ) ? viaFd : -1
-            teardownBirthdayStateOnQueue(keepFd: keepBirthdayFd)
+            teardownBirthdayStateOnQueue(keepFd: keepBirthdayFd) // Restore normal TTL before the first nomination.
+            if explicitNomination { sendPing(to: [sender], preferredFd: viaFd) }
             let viaOverlay = (overlaySock4 >= 0 && viaFd == overlaySock4) || (overlaySock6 >= 0 && viaFd == overlaySock6)
             onPeerLanChanged?(isPhysicalLanUdpPeer(address: sender.address, viaOverlaySocket: viaOverlay))
         }
@@ -5376,6 +5453,7 @@ final class RemoteDesktopUdpClient {
         stopped = true
         markedActive = false
         activeOffer = nil
+        candidateGeneration = 0
         symmetricKey = nil
         lastInboundAtNs = 0
         lastMediaInboundAtNs = 0
@@ -6991,6 +7069,10 @@ final class RemoteDesktopController: ObservableObject {
     var isReady: (() -> Bool)?
     var isTransportVerified: (() -> Bool)?
     var monotonicUptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    // A missing ready suspends JSON extensions, not the live UDP offer's nomination permission.
+    var hostSupportsP2PV2: Bool? {
+        didSet { if let hostSupportsP2PV2 { udpClient.setHostAllowsV2(hostSupportsP2PV2) } }
+    }
     var requestFeatureRenegotiation: (() -> Void)?
     var send: (([String: Any]) -> Bool)?
     var sendBinary: ((Data) -> Bool)?
@@ -7231,7 +7313,7 @@ final class RemoteDesktopController: ObservableObject {
             }
         }
 
-        udpClient.onLocalCandidatesRefreshed = { [weak self] candidates, natKind, portDelta in
+        udpClient.onLocalCandidatesRefreshed = { [weak self] candidates, natKind, portDelta, generation in
             guard !candidates.isEmpty else { return }
             DispatchQueue.main.async {
                 guard let self, let sessionId = self.activeSessionId else { return }
@@ -7240,6 +7322,7 @@ final class RemoteDesktopController: ObservableObject {
                     requestId: reqId,
                     sessionId: sessionId,
                     udpCandidates: candidates,
+                    udpCandidateGeneration: self.hostSupportsP2PV2 == true ? generation : nil,
                     udpNatKind: natKind != "unknown" ? natKind : nil,
                     udpPortDelta: portDelta
                 ))
@@ -7454,6 +7537,7 @@ final class RemoteDesktopController: ObservableObject {
     /// E2E re-handshakes (`hs_reset`) within the Host's 60-second lease, resuming with a single
     /// `host.desktop.configure(requestKeyframe: true)` request once transport is ready in foreground.
     func handleTransportRehandshaking() {
+        hostSupportsP2PV2 = nil
         guard let sid = activeSessionId, startDispatchedSessionId == sid else {
             if isBackgroundSuspended {
                 stopSession(
@@ -7639,6 +7723,7 @@ final class RemoteDesktopController: ObservableObject {
             preferredCodecs: [.h264, .jpeg],
             controlEnabled: effectiveControl,
             audioEnabled: audioEnabled,
+            udpCandidateGeneration: hostSupportsP2PV2 == true ? 1 : nil,
             stageMode: useStage ? .stage : nil,
             viewportPoints: initialViewport,
             targetWindowId: initialTargetWindow,
@@ -7792,6 +7877,7 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     func handleDisconnect() {
+        hostSupportsP2PV2 = nil
         let shouldAutoStartOnReconnect = screenMounted || pendingStartAfterNegotiation || activeSessionId != nil || isStarting
         stopSession(sendStop: false, preserveViewOnlyPreference: true)
         pendingStartAfterNegotiation = shouldAutoStartOnReconnect && screenMounted
@@ -9368,10 +9454,10 @@ final class RemoteDesktopController: ObservableObject {
                 udpDirectActive = false
                 udpPeerIsLan = false
             }
-            if let offer = snapshot.udpOffer, !offer.candidates.isEmpty {
+            if let offer = snapshot.udpOffer, !offer.candidates.isEmpty || offer.candidateGeneration != nil {
                 udpClient.connect(offer: offer)
             }
-        } else if activeSessionId != nil, let offer = snapshot.udpOffer, !offer.candidates.isEmpty {
+        } else if activeSessionId != nil, let offer = snapshot.udpOffer, !offer.candidates.isEmpty || offer.candidateGeneration != nil {
             udpClient.connect(offer: offer)
         }
     }

@@ -840,6 +840,45 @@ class SessionP2pTransportTest {
         assertTrue("Expected onDown() to fire on pre-ready closeNotice failure", downLatch.await(1, java.util.concurrent.TimeUnit.SECONDS))
     }
 
+    // The real RelayClient (including its ready/feature handshake) talks to the same
+    // endpoint-filtering HostService fixture as Swift. No harness-sent control messages.
+    @Test
+    fun rehandshakeDeviceFeatureRouteRestoresOriginalKcp() {
+        val repo = generateSequence(java.io.File(".").canonicalFile) { it.parentFile }
+            .first { it.resolve("packages/host/src/session-p2p-rehandshake.fixture.mjs").isFile }
+        org.junit.Assume.assumeTrue(repo.resolve("packages/host/dist/host-service.js").isFile)
+        val process = ProcessBuilder("node", "packages/host/src/session-p2p-rehandshake.fixture.mjs")
+            .directory(repo).redirectError(ProcessBuilder.Redirect.INHERIT).start()
+        val output = process.inputStream.bufferedReader()
+        val client = RelayClient()
+        fun read(): JsonObject {
+            val deadline = System.nanoTime() + 12_000_000_000L
+            while (!output.ready() && process.isAlive && System.nanoTime() < deadline) Thread.sleep(20)
+            assertTrue("Host reply missing: active=${client.activePath}", output.ready())
+            return E2eJson.json.parseToJsonElement(output.readLine()).jsonObject
+        }
+        try {
+            val setup = read()
+            fun field(key: String) = (setup.getValue(key) as JsonPrimitive).content
+            val phone = field("deviceId")
+            client.connect(DeviceCredential(field("relayUrl"), phone, phone),
+                onMessage = { _, _ -> }, onOpen = {}, onClosed = {},
+                e2eOptions = E2eConnectOptions(field("hostId"), phone, X25519KeyPair.generate(),
+                    pskRoot = Crypto.fromBase64Url(field("pskRoot"), "pskRoot"), lanEndpoints = emptyList()))
+            val result = read()
+            assertEquals("p2p", client.activePath)
+            assertTrue((result.getValue("elapsed") as JsonPrimitive).content.toLong() < 3_600L)
+            val events = (result.getValue("events") as JsonArray).map { (it as JsonPrimitive).content }
+            val handshake = listOf("initial-2", "confirmed-2", "candidates-2", "check", "nominate", "recovered")
+            assertEquals(handshake, events.filter { it in handshake })
+            assertTrue(events.containsAll(listOf("filtered", "kcp-down-2", "kcp-up-2")))
+        } finally {
+            client.disconnect()
+            process.outputStream.close()
+            if (!process.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) process.destroyForcibly()
+        }
+    }
+
     @Test
     fun relayClientKeepsEstablishedWanP2pAliveAcrossRelayOutageWithoutLanEndpointsAndCleansUpTerminalClose() {
         val psk = ByteArray(32) { (it + 11).toByte() }
@@ -860,6 +899,7 @@ class SessionP2pTransportTest {
         val hostPieces = EnvelopeReassembler()
         val hostP2pChanRef = java.util.concurrent.atomic.AtomicReference<E2eChannel?>(null)
         val p2pReceived = java.util.concurrent.LinkedBlockingQueue<String>()
+        val pingFlags = java.util.concurrent.LinkedBlockingQueue<Int>()
         val p2pPathAnnounced = java.util.concurrent.atomic.AtomicBoolean(false)
 
         lateinit var hostKcp: SessionP2pKcp
@@ -890,14 +930,16 @@ class SessionP2pTransportTest {
                 }
                 if (!got) continue
                 clientEndpoint.set(pkt.socketAddress)
+                if (buf[4].toInt() == ORBU_KIND_PROBE) {
+                    // Authenticate the actual PING (the mobile decoder intentionally rejects flagged Host packets).
+                    val plain = Crypto.openAead(udpKeyBytes, buf.copyOfRange(8, 20), buf.copyOfRange(0, 8), buf.copyOfRange(20, pkt.length))
+                    if (!plain.copyOfRange(0, tokenBytes.size).contentEquals(tokenBytes)) continue
+                    pingFlags.add(buf[5].toInt())
+                    val pong = encodeOrbuControlPacket(ORBU_KIND_PONG, udpKeyBytes, plain)
+                    hostUdp.send(java.net.DatagramPacket(pong, pong.size, pkt.socketAddress))
+                    continue
+                }
                 when (val dec = decodeOrbuPacket(udpKeyBytes, pkt.data, pkt.length)) {
-                    is OrbuDecodedPacket.Control -> {
-                        if (dec.kind == ORBU_KIND_PROBE && dec.plaintext.size >= tokenBytes.size + 4) {
-                            val seqEcho = dec.plaintext.copyOfRange(0, tokenBytes.size + 4)
-                            val pong = encodeOrbuControlPacket(ORBU_KIND_PONG, udpKeyBytes, seqEcho)
-                            runCatching { hostUdp.send(java.net.DatagramPacket(pong, pong.size, pkt.socketAddress)) }
-                        }
-                    }
                     is OrbuDecodedPacket.Kcp -> {
                         synchronized(hostKcpLock) {
                             if (hostKcp.input(dec.compoundKcp, now)) {
@@ -937,7 +979,7 @@ class SessionP2pTransportTest {
                                                 val chan = E2eChannel(keysSaved!!, E2eChannel.ROLE_HOST)
                                                 hostP2pChanRef.set(chan)
                                                 for (msgJson in listOf(
-                                                    """{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"$deviceId","runtimes":[],"hostFeatures":["device.features","host.p2p.v1"],"deviceFeatures":["host.p2p.v1"]}""",
+                                                    """{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"$deviceId","runtimes":[],"dshDesktop":null,"hostFeatures":["device.features","host.p2p.v1","host.p2p.v2"],"deviceFeatures":["host.p2p.v1","host.p2p.v2"]}""",
                                                     """{"type":"device.path","protocolVersion":$PROTOCOL_VERSION,"path":"p2p","rttMs":9}""",
                                                 )) {
                                                     val sealed = chan.seal("data", hostId, hostId, deviceId, msgJson.toByteArray(Charsets.UTF_8), "ctl")
@@ -965,6 +1007,7 @@ class SessionP2pTransportTest {
         }.apply { isDaemon = true; start() }
 
         class WanRelayPeer(private val sendOfferOnOpen: Boolean) : okhttp3.WebSocketListener() {
+            val declarations = java.util.concurrent.LinkedBlockingQueue<JsonObject>()
             val ready = java.util.concurrent.CountDownLatch(1)
             @Volatile var socket: okhttp3.WebSocket? = null
             private val kp = X25519KeyPair.generate()
@@ -1017,8 +1060,9 @@ class SessionP2pTransportTest {
                             ),
                         )
                         chan = E2eChannel(keys!!, E2eChannel.ROLE_HOST)
+                        val hostFeatures = if (sendOfferOnOpen) "\"host.p2p.v1\",\"host.p2p.v2\"" else "\"host.p2p.v1\""
                         sendText(
-                            """{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"$deviceId","runtimes":[],"hostFeatures":["device.features","host.p2p.v1"],"deviceFeatures":["host.p2p.v1"]}""",
+                            """{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"$deviceId","runtimes":[],"hostFeatures":["device.features",$hostFeatures],"deviceFeatures":["host.p2p.v1"]}""",
                         )
                         ready.countDown()
                     }
@@ -1026,6 +1070,7 @@ class SessionP2pTransportTest {
                     val raw = chan!!.open(envelope) ?: return
                     val msgObj = runCatching { E2eJson.json.parseToJsonElement(raw.toString(Charsets.UTF_8)).jsonObject }.getOrNull() ?: return
                     val t = (msgObj["type"] as? JsonPrimitive)?.content
+                    if (t == "device.features") declarations.add(msgObj)
                     if (t == "host.p2p.open" && sendOfferOnOpen) {
                         val sid = (msgObj["sessionId"] as? JsonPrimitive)?.content ?: return
                         val reqId = (msgObj["requestId"] as? JsonPrimitive)?.content
@@ -1037,6 +1082,8 @@ class SessionP2pTransportTest {
                             put("conv", conv)
                             put("sessionKey", udpKeyB64)
                             put("token", udpToken)
+                            put("supportsExplicitNomination", true)
+                            put("candidateGeneration", 1)
                             put(
                                 "candidates",
                                 buildJsonArray {
@@ -1109,6 +1156,11 @@ class SessionP2pTransportTest {
             relay1.socket!!.close(1000, "wan relay transient drop")
             Thread.sleep(250L)
 
+            // Inside the two-second relay backoff, new PINGs still authorize transparent NAT rebinding.
+            pingFlags.clear()
+            assertEquals(ORBU_PROBE_FLAG_NOMINATE, pingFlags.poll(1300, java.util.concurrent.TimeUnit.MILLISECONDS))
+            assertEquals(1L, relay2.ready.count)
+
             // Established WAN P2P MUST stay alive (0 onClosed callbacks, E2E still ready, messages still route over P2P)!
             assertEquals(0, closedCount.get())
             assertTrue(client.hasE2eChannel())
@@ -1122,6 +1174,27 @@ class SessionP2pTransportTest {
             assertTrue("Expected background Relay reconnect while WAN P2P stayed active", relay2.ready.await(5, java.util.concurrent.TimeUnit.SECONDS))
             assertEquals("p2p", client.activePath)
             assertEquals(0, closedCount.get())
+
+            // Only the second (v0.1.37) ready revokes NOMINATE for the retained offer.
+            pingFlags.clear()
+            assertEquals(0, pingFlags.poll(1600, java.util.concurrent.TimeUnit.MILLISECONDS))
+
+            // The replacement v0.1.37 Relay's filtered ready must not feed the retained
+            // P2P. Lose the first confirmation, then announce fallback twice (RTT update).
+            val first = checkNotNull(relay2.declarations.poll(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(first.toString().contains(HOST_FEATURE_P2P_V2))
+            fun announce(path: String) = relay2.sendText(
+                """{"type":"device.path","protocolVersion":$PROTOCOL_VERSION,"path":"$path"}""",
+            )
+            announce("relay")
+            announce("relay")
+            assertEquals(first, relay2.declarations.poll(2, java.util.concurrent.TimeUnit.SECONDS))
+            relay2.sendText(
+                """{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,"deviceId":"$deviceId","runtimes":[],"dshDesktop":null,"hostFeatures":["device.features","host.p2p.v1"],"deviceFeatures":${first["features"]}}""",
+            )
+            announce("p2p")
+            assertNull(relay2.declarations.poll(250, java.util.concurrent.TimeUnit.MILLISECONDS))
+            assertEquals("p2p", client.activePath)
 
             // 3. When P2P is torn down (e.g. backgrounded) AND Relay then drops unrecoverably (503), terminal close fires cleanly!
             client.setForegroundActive(false)
@@ -1182,28 +1255,39 @@ class SessionP2pTransportTest {
         assertFalse(isPhysicalLanUdpPeer("221.218.44.10", viaOverlaySocket = false))
         assertFalse(isPhysicalLanUdpPeer("240c:c983:5:174::1", viaOverlaySocket = false))
 
-        val signalTypes = java.util.concurrent.CopyOnWriteArrayList<String>()
-        val openLatch = java.util.concurrent.CountDownLatch(1)
-        val transport = SessionP2pTransport(
-            hostId = "host-order-guard",
-            deviceId = "dev-order-guard",
-            pskRoot = ByteArray(32) { 9 },
-            relayUrl = null,
-            sendRelaySignaling = { msg ->
-                val t = (msg["type"] as? JsonPrimitive)?.content.orEmpty()
-                signalTypes.add(t)
-                if (t == "host.p2p.open") openLatch.countDown()
-            },
-            onPlaintext = { _, _ -> },
-            onBinary = {},
-            onReady = {},
-            onDown = {},
-            trace = {},
-        )
-        transport.start()
-        assertTrue(openLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
-        transport.close(sendCloseNotice = false, reason = "disconnect")
-        assertEquals("host.p2p.open", signalTypes.firstOrNull())
+        for (v2 in listOf(false, true)) {
+            val signalTypes = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val openLatch = java.util.concurrent.CountDownLatch(1)
+            val transport = SessionP2pTransport(
+                hostId = "host-order-guard",
+                deviceId = "dev-order-guard",
+                pskRoot = ByteArray(32) { 9 },
+                relayUrl = null,
+                hostSupportsP2pV2 = v2,
+                sendRelaySignaling = { msg ->
+                    val t = (msg["type"] as? JsonPrimitive)?.content.orEmpty()
+                    if (t == "host.p2p.open" || t == "host.p2p.candidates") {
+                        assertEquals(if (v2) "1" else null, msg["candidateGeneration"]?.toString())
+                        assertEquals(if (v2) "true" else null, msg["supportsExplicitNomination"]?.toString())
+                        for (ready in listOf(null, false)) {
+                            val replay = msg.forRelayP2pVersion(ready)
+                            assertFalse("candidateGeneration" in replay || "supportsExplicitNomination" in replay)
+                        }
+                    }
+                    signalTypes.add(t)
+                    if (t == "host.p2p.open") openLatch.countDown()
+                },
+                onPlaintext = { _, _ -> },
+                onBinary = {},
+                onReady = {},
+                onDown = {},
+                trace = {},
+            )
+            transport.start()
+            assertTrue(openLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            transport.close(sendCloseNotice = false, reason = "disconnect")
+            assertEquals("host.p2p.open", signalTypes.firstOrNull())
+        }
     }
 
     @Test

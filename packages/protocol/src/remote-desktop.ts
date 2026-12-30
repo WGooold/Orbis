@@ -76,11 +76,15 @@ export type RemoteDesktopUdpCandidate = z.infer<typeof RemoteDesktopUdpCandidate
 export const RemoteDesktopNatKindSchema = z.enum(["cone", "easy_sym", "hard_sym", "unknown"]);
 export type RemoteDesktopNatKind = z.infer<typeof RemoteDesktopNatKindSchema>;
 
+export const CandidateGenerationSchema = z.number().int().min(1).max(1_000_000);
+
 export const RemoteDesktopUdpOfferSchema = z.strictObject({
   /** 32-byte session AEAD key encoded in base64url (no padding). */
   sessionKey: z.string().min(42).max(64).regex(/^[A-Za-z0-9_-]+$/),
   token: z.string().min(16).max(64).regex(/^[A-Za-z0-9_-]+$/),
   candidates: z.array(RemoteDesktopUdpCandidateSchema).max(16),
+  candidateGeneration: CandidateGenerationSchema.optional(),
+  supportsExplicitNomination: z.boolean().optional(),
   natKind: RemoteDesktopNatKindSchema.optional(),
   portDelta: z.number().int().min(-64).max(64).optional(),
   supportsDirectControl: z.boolean().optional(),
@@ -184,6 +188,8 @@ export const HostDesktopStartRequestSchema = z.strictObject({
   cameraFacing: z.enum(["front", "back"]).optional(),
   clipboardSyncEnabled: z.boolean().optional(),
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
+  udpCandidateGeneration: CandidateGenerationSchema.optional(),
+  udpSupportsExplicitNomination: z.boolean().optional(),
   udpNatKind: RemoteDesktopNatKindSchema.optional(),
   udpPortDelta: z.number().int().min(-64).max(64).optional(),
   stageMode: RemoteDesktopStageModeSchema.optional(),
@@ -210,6 +216,8 @@ export const HostDesktopConfigureRequestSchema = z.strictObject({
   clipboardSyncEnabled: z.boolean().optional(),
   requestKeyframe: z.boolean().optional(),
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
+  udpCandidateGeneration: CandidateGenerationSchema.optional(),
+  udpSupportsExplicitNomination: z.boolean().optional(),
   udpNatKind: RemoteDesktopNatKindSchema.optional(),
   udpPortDelta: z.number().int().min(-64).max(64).optional(),
   stageMode: RemoteDesktopStageModeSchema.optional(),

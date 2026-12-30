@@ -151,6 +151,26 @@ export class SessionP2pManager {
     return this.#sessions.has(deviceId);
   }
 
+  async refreshCandidates(deviceId: string): Promise<void> {
+    await this.#sessions.get(deviceId)?.udp.refreshCandidatesAsync();
+  }
+
+  /** A relay handshake can temporarily hide updates until device.features is confirmed. */
+  publishCandidates(deviceId: string): void {
+    const entry = this.#sessions.get(deviceId);
+    if (!entry || entry.closed) return;
+    const offer = entry.udp.offer;
+    this.#options.sendSignaling(deviceId, {
+      type: "host.p2p.candidates",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: entry.sessionId,
+      candidates: offer.candidates,
+      ...(offer.supportsExplicitNomination ? { candidateGeneration: offer.candidateGeneration, supportsExplicitNomination: true } : {}),
+      ...(offer.natKind ? { natKind: offer.natKind } : {}),
+      ...(offer.portDelta !== undefined ? { portDelta: offer.portDelta } : {}),
+    });
+  }
+
   async handleMessage(deviceId: string, message: HostP2pDeviceRequest): Promise<void> {
     if (this.#closed) return;
     if (message.type === "host.p2p.open") {
@@ -216,6 +236,7 @@ export class SessionP2pManager {
         now: this.#now,
         ...(relayUrl ? { relayUrl } : {}),
         ...this.#options.udpOptions,
+        expectedKcpConv: conv,
         onActivated: (peer) => {
           this.#options.log?.(
             `SessionP2P UDP activated for ${deviceId} (${request.sessionId}) -> ${peer.address}:${peer.port} (${peer.family ?? "ipv4"})`,
@@ -225,26 +246,21 @@ export class SessionP2pManager {
             this.#flushAndSyncTimer(entryRef);
           }
         },
-        onCandidatesUpdated: (offer) => {
+        onCandidatesUpdated: (offer, generationChanged) => {
           if (!entryRef || entryRef.closed) return;
           this.#options.log?.(
             `SessionP2P host UDP offer updated for ${deviceId} (${request.sessionId}): nat=${offer.natKind ?? "unknown"} candidates=${offer.candidates.map((c) => `${c.address}:${c.port}`).join(",")}`,
           );
-          this.#options.sendSignaling(deviceId, {
-            type: "host.p2p.candidates",
-            protocolVersion: PROTOCOL_VERSION,
-            sessionId: request.sessionId,
-            candidates: offer.candidates,
-            ...(offer.natKind ? { natKind: offer.natKind } : {}),
-            ...(offer.portDelta !== undefined ? { portDelta: offer.portDelta } : {}),
-          });
+          if (generationChanged || !entryRef.udp.isActive) entryRef.udp.punchRemoteCandidates();
+          this.publishCandidates(deviceId);
         },
         onKcpPacket: (compoundKcp) => {
           if (!entryRef || entryRef.closed) return;
           this.#handleInboundKcp(entryRef, compoundKcp);
         },
-        onFallback: () => {
-          if (!entryRef || entryRef.closed) return;
+        onFallback: (reason) => {
+          // Re-enumeration publishes replacement candidates for the same KCP session.
+          if (!entryRef || entryRef.closed || reason === "interface_removed") return;
           this.#destroyEntry(deviceId, entryRef, true, "timeout", false);
         },
         ...(this.#options.log ? { log: this.#options.log } : {}),
@@ -373,6 +389,7 @@ export class SessionP2pManager {
     entryRef = entry;
     this.#sessions.set(deviceId, entry);
 
+    udp.punchCandidates(request.candidates, request);
     const offer = udp.offer;
     this.#options.log?.(
       `SessionP2P open for ${deviceId} (${request.sessionId}): hostNat=${offer.natKind ?? "unknown"} hostCands=${offer.candidates.map((c) => `${c.address}:${c.port}`).join(",")} clientNat=${request.natKind ?? "unknown"} delta=${request.portDelta ?? 0} clientCands=${request.candidates.map((c) => `${c.address}:${c.port}`).join(",")}`,
@@ -386,23 +403,16 @@ export class SessionP2pManager {
       sessionKey: offer.sessionKey,
       token: offer.token,
       candidates: offer.candidates,
+      ...(offer.supportsExplicitNomination ? { candidateGeneration: offer.candidateGeneration, supportsExplicitNomination: true } : {}),
       ...(offer.natKind ? { natKind: offer.natKind } : {}),
       ...(offer.portDelta !== undefined ? { portDelta: offer.portDelta } : {}),
-    });
-
-    udp.punchCandidates(request.candidates, {
-      ...(request.natKind ? { natKind: request.natKind } : {}),
-      ...(request.portDelta !== undefined ? { portDelta: request.portDelta } : {}),
     });
 
     const buffered = this.#pendingCandidates.get(request.sessionId);
     if (buffered?.gen === gen && buffered.deviceId === deviceId) {
       this.#pendingCandidates.delete(request.sessionId);
       for (const item of buffered.items) {
-        udp.punchCandidates(item.candidates, {
-          ...(item.natKind ? { natKind: item.natKind } : {}),
-          ...(item.portDelta !== undefined ? { portDelta: item.portDelta } : {}),
-        });
+        udp.punchCandidates(item.candidates, item);
       }
     }
   }
@@ -414,10 +424,7 @@ export class SessionP2pManager {
       this.#options.log?.(
         `SessionP2P client UDP candidates for ${deviceId} (${message.sessionId}): nat=${message.natKind ?? "unknown"} delta=${message.portDelta ?? 0} cands=${message.candidates.map((c) => `${c.address}:${c.port}`).join(",")}`,
       );
-      entry.udp.punchCandidates(message.candidates, {
-        ...(message.natKind ? { natKind: message.natKind } : {}),
-        ...(message.portDelta !== undefined ? { portDelta: message.portDelta } : {}),
-      });
+      entry.udp.punchCandidates(message.candidates, message);
       return;
     }
     const pending = this.#pendingCandidates.get(message.sessionId);

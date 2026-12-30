@@ -86,6 +86,7 @@ internal const val REMOTE_DESKTOP_UDP_DIRECT_MOVE_INTERVAL_MS = 8L
 internal const val REMOTE_DESKTOP_CURSOR_ECHO_SUPPRESS_MS = 1_500L
 
 internal const val ORBU_KIND_PROBE = 0x01
+internal const val ORBU_PROBE_FLAG_NOMINATE = 0x01
 internal const val ORBU_KIND_PONG = 0x02
 internal const val ORBU_KIND_MEDIA = 0x03
 internal const val ORBU_KIND_AUDIO = 0x04
@@ -195,7 +196,51 @@ internal data class RemoteDesktopUdpOffer(
     val natKind: String? = null,
     val portDelta: Int? = null,
     val supportsDirectControl: Boolean = false,
+    val candidateGeneration: Int? = null,
+    val supportsExplicitNomination: Boolean = false,
 )
+
+internal fun reconcileUdpOffer(current: RemoteDesktopUdpOffer?, incoming: RemoteDesktopUdpOffer): RemoteDesktopUdpOffer? {
+    val previous = current?.takeIf { it.sessionKey == incoming.sessionKey && it.token == incoming.token }
+    val generation = incoming.candidateGeneration ?: 0
+    if (generation < (previous?.candidateGeneration ?: 0)) return null
+    val same = previous?.takeIf { it.candidateGeneration == incoming.candidateGeneration }
+    val kind = incoming.natKind?.takeUnless { it == "unknown" } ?: same?.natKind
+    val retained = same?.candidates.orEmpty().filterNot { old ->
+        generation == 0 && kind == "cone" && old.family == "ipv4" && classifyRemoteDesktopUdpIpv4(old.address) == 5 &&
+            incoming.candidates.any { it.family == "ipv4" && it.address == old.address }
+    }
+    return incoming.copy(
+        candidates = (retained + incoming.candidates).distinct(), natKind = kind,
+        portDelta = incoming.portDelta ?: same?.portDelta,
+        supportsExplicitNomination = incoming.supportsExplicitNomination || previous?.supportsExplicitNomination == true,
+    )
+}
+
+internal fun birthdayOpenerSignature(ip: String, candidates: List<RemoteDesktopUdpCandidate>): String {
+    val ports = candidates.filter { it.family == "ipv4" && it.address == ip }.map { it.port }.distinct().sorted()
+    return "opener|$ip|${ports.joinToString(",")}"
+}
+
+internal enum class PathEvent { PROBE, CHECK, NOMINATE, STREAM }
+
+internal fun decidePathNomination(
+    event: PathEvent, ageMs: Long?, remoteRank: Int, localRank: Int, currentRemoteRank: Int, currentLocalRank: Int,
+    seq: Long = 0, highest: Long = 0, sameTuple: Boolean = false,
+): Pair<Boolean, Long> {
+    val fresh = ageMs != null && ageMs < 1_200
+    return when (event) {
+        PathEvent.CHECK -> false to highest
+        PathEvent.NOMINATE -> {
+            val distance = (seq - highest) and 0xffff_ffffL
+            val newer = seq != 0L && (highest == 0L || distance in 1L..0x7fff_ffffL)
+            if (newer) true to seq else (seq != 0L && seq == highest && sameTuple) to highest
+        }
+        PathEvent.STREAM -> (sameTuple || (highest == 0L && ageMs == null)) to highest
+        PathEvent.PROBE -> (!fresh || remoteRank < currentRemoteRank ||
+            (remoteRank == currentRemoteRank && localRank < currentLocalRank)) to highest
+    }
+}
 
 internal data class RemoteDesktopCursorStateUi(
     val displayId: String,
@@ -390,6 +435,7 @@ internal fun buildHostDesktopStartPayload(
     cameraFacing: String? = null,
     clipboardSyncEnabled: Boolean? = null,
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
+    udpCandidateGeneration: Int? = null,
     udpNatKind: String? = null,
     udpPortDelta: Int? = null,
     stageMode: RemoteDesktopStageMode? = null,
@@ -420,6 +466,10 @@ internal fun buildHostDesktopStartPayload(
         cameraEnabled?.let { put("cameraEnabled", it) }
         cameraFacing?.takeIf { it == "front" || it == "back" }?.let { put("cameraFacing", it) }
         clipboardSyncEnabled?.let { put("clipboardSyncEnabled", it) }
+        udpCandidateGeneration?.let {
+            put("udpCandidateGeneration", it)
+            put("udpSupportsExplicitNomination", true)
+        }
         udpCandidates?.take(16)?.takeIf { it.isNotEmpty() }?.let { candidates ->
             put("udpCandidates", encodeUdpCandidatesJson(candidates))
         }
@@ -455,6 +505,7 @@ internal fun buildHostDesktopConfigurePayload(
     clipboardSyncEnabled: Boolean? = null,
     requestKeyframe: Boolean? = null,
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
+    udpCandidateGeneration: Int? = null,
     udpNatKind: String? = null,
     udpPortDelta: Int? = null,
     stageMode: RemoteDesktopStageMode? = null,
@@ -479,6 +530,10 @@ internal fun buildHostDesktopConfigurePayload(
     cameraFacing?.takeIf { it == "front" || it == "back" }?.let { put("cameraFacing", it) }
     clipboardSyncEnabled?.let { put("clipboardSyncEnabled", it) }
     requestKeyframe?.let { put("requestKeyframe", it) }
+    udpCandidateGeneration?.let {
+        put("udpCandidateGeneration", it)
+        put("udpSupportsExplicitNomination", true)
+    }
     udpCandidates?.take(16)?.takeIf { it.isNotEmpty() }?.let { candidates ->
         put("udpCandidates", encodeUdpCandidatesJson(candidates))
     }
@@ -687,6 +742,8 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
                 natKind = natKind,
                 portDelta = portDelta,
                 supportsDirectControl = supportsDirectControl,
+                candidateGeneration = (offerObj["candidateGeneration"] as? JsonPrimitive)?.intOrNull,
+                supportsExplicitNomination = offerObj.bool("supportsExplicitNomination", false),
             )
         }
     }
@@ -1147,6 +1204,7 @@ internal fun encodeOrbuControlPacket(
     sessionKey: ByteArray,
     plaintext: ByteArray,
     nonce: ByteArray = Crypto.randomBytes(ORBU_NONCE_BYTES),
+    nominate: Boolean = false,
 ): ByteArray {
     require(kind == ORBU_KIND_PROBE || kind == ORBU_KIND_PONG || kind == ORBU_KIND_CONTROL_ACK) {
         "invalid ORBU control kind"
@@ -1158,7 +1216,7 @@ internal fun encodeOrbuControlPacket(
         'B'.code.toByte(),
         'U'.code.toByte(),
         kind.toByte(),
-        0,
+        (if (kind == ORBU_KIND_PROBE && nominate) ORBU_PROBE_FLAG_NOMINATE else 0).toByte(),
         0,
         0,
     )
@@ -1827,7 +1885,7 @@ internal fun classifyRemoteDesktopUdpIpv4(address: String, allowLoopback: Boolea
     if ((a == 192 && b == 168) || a == 10) return 1
     if (a == 172 && b in 16..31) return 2
     if (a == 100 && b in 64..127) return 3 // Tailscale / WireGuard CGNAT
-    return 4
+    return 5
 }
 
 /**
@@ -2740,7 +2798,7 @@ internal class RemoteDesktopUdpClient(
     private val onRttMs: (Int) -> Unit = {},
     private val onUdpInactive: () -> Unit = {},
     private val onUdpPeerUpdated: (isLanPeer: Boolean) -> Unit = {},
-    private val onSrflxUpdated: (candidates: List<RemoteDesktopUdpCandidate>, natKind: String, portDelta: Int?) -> Unit = { _, _, _ -> },
+    private val onSrflxUpdated: (candidates: List<RemoteDesktopUdpCandidate>, natKind: String, portDelta: Int?, generation: Int) -> Unit = { _, _, _, _ -> },
     private val enableStunDiscovery: Boolean = false,
     private val relayUrl: String? = null,
     private val bindPhysicalSocket: ((DatagramSocket) -> Boolean)? = null,
@@ -2748,6 +2806,7 @@ internal class RemoteDesktopUdpClient(
     private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
     private val stallTimeoutMs: Long = REMOTE_DESKTOP_UDP_CLIENT_STALL_MS,
     private val steadyKeepaliveTicks: Int = 2,
+    @Volatile var hostAllowsV2: Boolean = true,
     private val isWaitingForKeyframeProvider: () -> Boolean = { false },
     private val allowPrivateBirthdayTargetsForTesting: Boolean = false,
     private val stunTargetsOverrideForTesting: List<Pair<String, Int>>? = null,
@@ -2796,7 +2855,10 @@ internal class RemoteDesktopUdpClient(
     @Volatile private var overlaySocket: DatagramSocket? = null
     @Volatile private var localCandidates: List<RemoteDesktopUdpCandidate> = emptyList()
     @Volatile private var lastLocalIpSignature: String = ""
+    @Volatile var candidateGeneration = 0
+        private set
     @Volatile private var currentOffer: RemoteDesktopUdpOffer? = null
+    private val explicitNomination get() = hostAllowsV2 && currentOffer?.supportsExplicitNomination == true
     @Volatile private var supportsDirectControl: Boolean = false
     @Volatile private var sessionKeyBytes: ByteArray? = null
     @Volatile private var tokenBytes: ByteArray? = null
@@ -2808,7 +2870,7 @@ internal class RemoteDesktopUdpClient(
     @Volatile private var lastMediaInboundMs: Long = 0L
     private val penalizedPeerIps = java.util.concurrent.ConcurrentHashMap<String, Long>()
     @Volatile private var latestRttMs: Int = 35
-    @Volatile private var activeOfferSignature: String? = null
+    private var needsReprobe = true
     private var receiveJob: Job? = null
     private var ipv6ReceiveJob: Job? = null
     private var overlayReceiveJob: Job? = null
@@ -3114,19 +3176,20 @@ internal class RemoteDesktopUdpClient(
         return thread
     }
 
-    private fun encodeProbeDatagram(nowMs: Long): ByteArray? {
+    private fun encodeProbeDatagram(nowMs: Long, nominate: Boolean = false): ByteArray? {
         val activeKey = sessionKeyBytes ?: return null
         val activeToken = tokenBytes ?: return null
-        val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
+        var seq = probeSeq.getAndIncrement()
+        if (seq == 0) seq = probeSeq.getAndIncrement() // Zero is reserved for hole punching.
         val pingPlaintext = ByteArray(activeToken.size + 4)
         activeToken.copyInto(pingPlaintext, 0)
         ByteBuffer.wrap(pingPlaintext, activeToken.size, 4)
             .order(ByteOrder.BIG_ENDIAN)
             .putInt(seq.toInt())
         val pkt = runCatching {
-            encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, pingPlaintext)
+            encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, pingPlaintext, nominate = nominate)
         }.getOrNull() ?: return null
-        probeSentAtMs[seq] = nowMs
+        probeSentAtMs[seq.toLong() and 0xffff_ffffL] = nowMs
         if (probeSentAtMs.size > 32) {
             val cutoff = nowMs - 10_000L
             probeSentAtMs.entries.removeIf { it.value < cutoff }
@@ -3180,14 +3243,7 @@ internal class RemoteDesktopUdpClient(
                 teardownBirthdayState(keepSocket = null)
                 return
             }
-            val portsKey = ranked
-                .asSequence()
-                .filter { it.family == "ipv4" && it.address == coneCand.address && it.port in 1..65_535 }
-                .map { it.port }
-                .distinct()
-                .sorted()
-                .joinToString(",")
-            val sig = "opener|${coneCand.address}|$portsKey"
+            val sig = birthdayOpenerSignature(coneCand.address, offer.candidates)
             val totalAux = birthdayAuxSocketCount.coerceIn(0, 256)
             if (totalAux == 0) return
 
@@ -3522,6 +3578,7 @@ internal class RemoteDesktopUdpClient(
             } else {
                 null
             }
+            candidateGeneration++
             socket = created
             ipv6Socket = createdIpv6
             overlaySocket = createdOverlay
@@ -3715,7 +3772,7 @@ internal class RemoteDesktopUdpClient(
 
         var notifyInactive = false
         val reboundResult = synchronized(lock) {
-            if (closed.get()) return null
+            if (closed.get() || freshSig == lastLocalIpSignature) return null
             penalizedPeerIps.clear()
             synchronized(birthdayLock) { exhaustedBirthdaySignature = "" }
             teardownBirthdayState(keepSocket = null)
@@ -3735,7 +3792,7 @@ internal class RemoteDesktopUdpClient(
             lastLocalIpSignature = ipSignature(rebound)
             val offer = currentOffer
             if (offer != null) {
-                activeOfferSignature = null
+                needsReprobe = true
                 applyOffer(offer)
             }
             rebound
@@ -3770,7 +3827,7 @@ internal class RemoteDesktopUdpClient(
             val offer = synchronized(lock) { currentOffer }
             if (offer != null && probeJob?.isActive != true) {
                 synchronized(lock) {
-                    activeOfferSignature = null
+                    needsReprobe = true
                 }
                 applyOffer(offer)
             } else if (offer != null) {
@@ -3780,31 +3837,34 @@ internal class RemoteDesktopUdpClient(
         return null
     }
 
-    fun applyOffer(offer: RemoteDesktopUdpOffer) {
+    fun applyOffer(incoming: RemoteDesktopUdpOffer) {
         if (closed.get()) return
-        val signature = "${offer.sessionKey}|${offer.token}|${offer.natKind}|${offer.portDelta}|${offer.candidates.joinToString(",") { "${it.address}:${it.port}" }}"
-        if (signature == activeOfferSignature) {
-            if (!signaledActive.get() && probeJob?.isActive != true) {
-                activeOfferSignature = null
-            } else {
-                return
-            }
-        }
         val key = runCatching {
-            Crypto.fromBase64UrlFixed(offer.sessionKey, Crypto.SYMMETRIC_KEY_BYTES, "udpOffer.sessionKey")
+            Crypto.fromBase64UrlFixed(incoming.sessionKey, Crypto.SYMMETRIC_KEY_BYTES, "udpOffer.sessionKey")
         }.getOrNull() ?: return
-        val tok = offer.token.toByteArray(Charsets.UTF_8)
+        val tok = incoming.token.toByteArray(Charsets.UTF_8)
 
         ensureBound()
         var resyncSrflx: Triple<List<RemoteDesktopUdpCandidate>, String, Int?>? = null
         var notifyInactive = false
         synchronized(lock) {
             if (closed.get()) return
+            val offer = reconcileUdpOffer(currentOffer, incoming) ?: return
+            if (offer == currentOffer && !needsReprobe && (signaledActive.get() || probeJob?.isActive == true)) return
             val sameSession = currentOffer?.sessionKey == offer.sessionKey && currentOffer?.token == offer.token
             val preserveActivePeer = sameSession && signaledActive.get() && verifiedPeer != null
+            // Reconciliation already discarded stale generations. Probe replacements and later STUN
+            // additions without withdrawing the selected tuple or nominating the entire candidate set.
+            val advanced = (offer.candidateGeneration ?: 0) > (currentOffer?.candidateGeneration ?: 0)
+            val checkCandidates = preserveActivePeer && offer.candidateGeneration != null &&
+                (advanced || offer.candidates != currentOffer?.candidates)
+            if (sameSession && advanced) {
+                synchronized(birthdayLock) { exhaustedBirthdaySignature = "" }
+                teardownBirthdayState(keepSocket = verifiedSocket)
+            }
             currentOffer = offer
             supportsDirectControl = offer.supportsDirectControl
-            activeOfferSignature = signature
+            needsReprobe = false
             sessionKeyBytes = key
             tokenBytes = tok
             if (!preserveActivePeer) {
@@ -3992,8 +4052,6 @@ internal class RemoteDesktopUdpClient(
                         burstRemaining = 8
                     }
 
-                    val activeKey = sessionKeyBytes ?: break
-                    val activeToken = tokenBytes ?: break
                     val isCurrentlyActive = signaledActive.get()
                     val keepaliveMod = steadyKeepaliveTicks.coerceAtLeast(1)
                     val shouldSendProbe = when {
@@ -4001,34 +4059,18 @@ internal class RemoteDesktopUdpClient(
                             burstRemaining -= 1
                             true
                         }
-                        isCurrentlyActive -> (tick % keepaliveMod) == 0
+                        // A transparent WAN rebind needs a fresh numbered nomination, not an unsequenced stream.
+                        isCurrentlyActive -> (tick % keepaliveMod) == 0 || (explicitNomination && now - lastInboundMs >= 250L)
                         else -> (tick % 36) == 0 || (tick % 36) == 1 // ~8s background Relay->P2P upgrade re-probe
                     }
 
                     if (shouldSendProbe) {
-                        val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
-                        val pingPlaintext = ByteArray(activeToken.size + 4)
-                        activeToken.copyInto(pingPlaintext, 0)
-                        ByteBuffer.wrap(pingPlaintext, activeToken.size, 4)
-                            .order(ByteOrder.BIG_ENDIAN)
-                            .putInt(seq.toInt())
-                        val probeBytes = runCatching {
-                            encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, pingPlaintext)
-                        }.getOrNull() ?: break
-                        probeSentAtMs[seq] = now
-                        if (probeSentAtMs.size > 32) {
-                            val cutoff = now - 10_000L
-                            probeSentAtMs.entries.removeIf { it.value < cutoff }
-                        }
                         val peer = verifiedPeer
-                        if (peer != null && isCurrentlyActive) {
-                            val activeSock = verifiedSocket?.takeIf { !it.isClosed }
-                                ?: socketsForProbingTarget(peer, currentSock).firstOrNull()
-                                ?: currentSock
-                            runCatching {
-                                sendUdpDatagram(activeSock, probeBytes, probeBytes.size, peer)
-                            }
+                        if (peer != null && isCurrentlyActive && !(checkCandidates && tick == 0)) {
+                            val activeSock = verifiedSocket?.takeIf { !it.isClosed } ?: currentSock
+                            sendImmediateProbeTo(activeSock, peer)
                         } else {
+                            val probeBytes = encodeProbeDatagram(now) ?: break
                             val includePredictedNow = burstRemaining >= 6 && predictedTargets.isNotEmpty()
                             val orderedCandidatePool = if (includePredictedNow && dualSequentialEasySym) {
                                 initialPrimaryTargets
@@ -4085,7 +4127,7 @@ internal class RemoteDesktopUdpClient(
             onUdpInactive()
         }
         resyncSrflx?.let { (cands, kind, delta) ->
-            onSrflxUpdated(cands, kind, delta)
+            onSrflxUpdated(cands, kind, delta, candidateGeneration)
         }
     }
 
@@ -4227,19 +4269,12 @@ internal class RemoteDesktopUdpClient(
         return true
     }
 
+    // A keepalive must not allocate a newer nomination sequence for a tuple just replaced by another RX thread.
+    @Synchronized
     private fun sendImmediateProbeTo(sock: DatagramSocket, peerAddress: SocketAddress) {
-        val activeKey = sessionKeyBytes ?: return
-        val activeToken = tokenBytes ?: return
-        val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
-        val pingPlaintext = ByteArray(activeToken.size + 4)
-        activeToken.copyInto(pingPlaintext, 0)
-        ByteBuffer.wrap(pingPlaintext, activeToken.size, 4)
-            .order(ByteOrder.BIG_ENDIAN)
-            .putInt(seq.toInt())
-        val probeBytes = runCatching {
-            encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, pingPlaintext)
-        }.getOrNull() ?: return
-        probeSentAtMs[seq] = monoMs()
+        val nominate = explicitNomination && signaledActive.get() &&
+            verifiedSocket === sock && verifiedPeer == peerAddress
+        val probeBytes = encodeProbeDatagram(monoMs(), nominate) ?: return
         runCatching {
             sendUdpDatagram(sock, probeBytes, probeBytes.size, peerAddress)
         }
@@ -4255,12 +4290,15 @@ internal class RemoteDesktopUdpClient(
         return true
     }
 
+    // Primary, overlay and birthday sockets have independent readers. Serialize selection and the first PING.
+    @Synchronized
     private fun noteVerifiedInbound(
         sock: DatagramSocket,
         peerAddress: SocketAddress,
         nowMs: Long,
         fromMediaPacket: Boolean = false,
     ): Boolean {
+        if (closed.get() || sock.isClosed) return false
         val newIp = (peerAddress as? InetSocketAddress)?.address?.hostAddress
         if (fromMediaPacket && newIp != null) {
             penalizedPeerIps.remove(newIp.lowercase())
@@ -4269,22 +4307,15 @@ internal class RemoteDesktopUdpClient(
         }
         val existing = verifiedPeer
         val curSock = verifiedSocket
-        val freshActive = lastInboundMs > 0L && (nowMs - lastInboundMs) < 1_200L
-        if (existing != null && existing != peerAddress) {
-            val curIp = (existing as? InetSocketAddress)?.address?.hostAddress
-            if (freshActive && curIp != null && newIp != null) {
-                val newRank = remoteDesktopCandidatePriorityRank(newIp)
-                val curRank = remoteDesktopCandidatePriorityRank(curIp)
-                if (if (fromMediaPacket) newRank > curRank else newRank >= curRank) {
-                    return false
-                }
-            }
-        } else if (existing != null && curSock != null && curSock !== sock && freshActive) {
-            val curViaOverlay = overlaySocket != null && curSock === overlaySocket
-            val newViaOverlay = overlaySocket != null && sock === overlaySocket
-            if (!fromMediaPacket && !(curViaOverlay && !newViaOverlay)) {
-                return false
-            }
+        if (existing != null && (existing != peerAddress || curSock !== sock)) {
+            val curIp = (existing as? InetSocketAddress)?.address?.hostAddress.orEmpty()
+            val remote = remoteDesktopCandidatePriorityRank(newIp.orEmpty())
+            val currentRemote = remoteDesktopCandidatePriorityRank(curIp)
+            val local = if (sock === overlaySocket) 3 else 1
+            val currentLocal = if (curSock === overlaySocket) 3 else 1
+            val legacyMedia = fromMediaPacket && !explicitNomination && remote == currentRemote
+            if (!legacyMedia && !decidePathNomination(PathEvent.PROBE, nowMs - lastInboundMs,
+                    remote, local, currentRemote, currentLocal).first) return false
         }
         val sockChanged = curSock != null && curSock !== sock
         val changed = existing != peerAddress || sockChanged
@@ -4297,7 +4328,8 @@ internal class RemoteDesktopUdpClient(
         }
         if (becameActive || changed) {
             peerActivatedAtMs = nowMs
-            teardownBirthdayState(keepSocket = sock)
+            teardownBirthdayState(keepSocket = sock) // Restore normal TTL before the first nomination.
+            if (explicitNomination) sendImmediateProbeTo(sock, peerAddress)
             val viaOverlay = overlaySocket != null && sock === overlaySocket
             onUdpPeerUpdated(isPhysicalLanUdpPeer(newIp, viaOverlaySocket = viaOverlay))
         }
@@ -4316,9 +4348,11 @@ internal class RemoteDesktopUdpClient(
         )
         if (missing.isEmpty()) return
         val pktBytes = runCatching { encodeOrbuNackPacket(key, tok, missing) }.getOrNull() ?: return
+        // A late chunk on a losing socket must not move the Host back via its authenticated NACK.
         val dest = verifiedPeer ?: peerAddress
+        val activeSock = verifiedSocket ?: sock
         runCatching {
-            sendUdpDatagram(sock, pktBytes, pktBytes.size, dest)
+            sendUdpDatagram(activeSock, pktBytes, pktBytes.size, dest)
         }
     }
 
@@ -4456,7 +4490,8 @@ internal class RemoteDesktopUdpClient(
                         }
                     }
                     val peerChanged = noteVerifiedInbound(sock, peerAddress, now)
-                    if (peerChanged || echoedSeq == 0L || decoded.kind == ORBU_KIND_PROBE) {
+                    val alreadyNominated = peerChanged && explicitNomination
+                    if (!alreadyNominated && (peerChanged || echoedSeq == 0L || decoded.kind == ORBU_KIND_PROBE)) {
                         sendImmediateProbeTo(sock, peerAddress)
                     }
                 } else if (
@@ -4537,7 +4572,7 @@ internal class RemoteDesktopUdpClient(
                             )
                             detectedNatKind = natKindCls
                             detectedPortDelta = delta
-                            onSrflxUpdated(mergedCandidatesWithSrflx(), natKindCls, delta)
+                            onSrflxUpdated(mergedCandidatesWithSrflx(), natKindCls, delta, candidateGeneration)
                             reconcileBirthdayPunch()
                         }
                     }
@@ -4581,7 +4616,7 @@ internal class RemoteDesktopUdpClient(
             verifiedPeer = null
             verifiedSocket = null
             supportsDirectControl = false
-            activeOfferSignature = null
+            needsReprobe = true
             pendingControlAcks.clear()
             signaledActive.set(false)
             flushAllHeldFrames()
@@ -7488,6 +7523,14 @@ internal class RemoteDesktopController(
     private fun resolveDesiredControl(policy: RemoteDesktopPolicyUi? = mutableUi.value.hostState?.policy): Boolean =
         !userRequestedViewOnly && (policy?.allowInput != false)
     @Volatile private var udpClient: RemoteDesktopUdpClient? = null
+    // Unknown handshake: omit JSON extensions, but keep the live UDP offer's last confirmed permission.
+    @Volatile var hostSupportsP2pV2: Boolean? = null
+        set(value) {
+            field = value
+            if (value != null) udpClient?.hostAllowsV2 = value
+        }
+    private fun udpGeneration(generation: Int? = udpClient?.candidateGeneration): Int? =
+        generation?.takeIf { it > 0 && hostSupportsP2pV2 == true }
     private val audioPlayer = RemoteDesktopAudioPlayer()
     private val statsTracker = RemoteDesktopStatsTracker()
     private val pendingStateReadSentAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -7572,12 +7615,15 @@ internal class RemoteDesktopController(
         }.getOrDefault(false)
     }
 
+    private val directControlClient: RemoteDesktopUdpClient?
+        get() = if (mutableUi.value.udpMediaActive) udpClient else null
+
     private fun dispatchRealtimeControl(
         payload: JsonObject,
         reliable: Boolean,
         coalescableKey: String? = null,
     ) {
-        val sentViaUdp = udpClient?.sendDirectControl(
+        val sentViaUdp = directControlClient?.sendDirectControl(
             payload = payload,
             requiresAck = reliable,
             onFallback = if (reliable) {
@@ -7722,6 +7768,7 @@ internal class RemoteDesktopController(
                 requestId = reqId,
                 requestKeyframe = true,
                 udpCandidates = refreshedCands?.takeIf { it.isNotEmpty() },
+                udpCandidateGeneration = udpGeneration(),
                 stageMode = if (pendingVp != null) RemoteDesktopStageMode.Stage else null,
                 viewportPoints = pendingVp,
             ),
@@ -7890,6 +7937,7 @@ internal class RemoteDesktopController(
      * `host.desktop.configure(requestKeyframe = true)` request once transport is ready in foreground.
      */
     fun onTransportRehandshaking() {
+        hostSupportsP2pV2 = null
         notificationsFeatureNegotiated = false
         val sid = mutableUi.value.sessionId ?: return
         if (startDispatchedSessionId != sid) {
@@ -7939,6 +7987,7 @@ internal class RemoteDesktopController(
     }
 
     fun onConnectionReset() {
+        hostSupportsP2pV2 = null
         synchronized(backgroundLifecycleLock) {
             pendingForegroundResumeSid = null
             pendingForegroundUdpCandidates = null
@@ -7999,6 +8048,7 @@ internal class RemoteDesktopController(
 
         val nextUdp = RemoteDesktopUdpClient(
             scope = scope,
+            hostAllowsV2 = hostSupportsP2pV2 != false,
             onUdpActive = {
                 mutableUi.update { if (it.sessionId == sessionId) it.copy(udpMediaActive = true) else it }
             },
@@ -8026,7 +8076,7 @@ internal class RemoteDesktopController(
             bindPhysicalIpv6Socket = bindPhysicalIpv6Socket,
             resolveOnPhysicalNetwork = resolveOnPhysicalNetwork,
             isWaitingForKeyframeProvider = { decoder.isAwaitingKeyframe },
-            onSrflxUpdated = { cands, natKind, portDelta ->
+            onSrflxUpdated = { cands, natKind, portDelta, generation ->
                 if (
                     mutableUi.value.sessionId == sessionId &&
                     startDispatchedSessionId == sessionId &&
@@ -8040,6 +8090,7 @@ internal class RemoteDesktopController(
                             sessionId = sessionId,
                             requestId = cfgReqId,
                             udpCandidates = cands,
+                            udpCandidateGeneration = udpGeneration(generation),
                             udpNatKind = natKind.takeIf { it != "unknown" },
                             udpPortDelta = portDelta,
                         ),
@@ -8157,6 +8208,7 @@ internal class RemoteDesktopController(
                                 sessionId = sessionId,
                                 requestId = cfgReqId,
                                 udpCandidates = refreshedCands,
+                                udpCandidateGeneration = udpGeneration(),
                             ),
                         )
                     }
@@ -8249,6 +8301,7 @@ internal class RemoteDesktopController(
                     controlEnabled = effectiveControl,
                     audioEnabled = effectiveAudio,
                     udpCandidates = candidates.takeIf { it.isNotEmpty() },
+                    udpCandidateGeneration = udpGeneration(),
                     udpNatKind = initNatKind.takeIf { it != "unknown" },
                     udpPortDelta = initPortDelta,
                     stageMode = effectiveStageMode,
@@ -8954,7 +9007,7 @@ internal class RemoteDesktopController(
             )
             val now = clockMs()
             val elapsed = now - lastMoveSentMs
-            val moveIntervalMs = if (udpClient?.canSendDirectControl() == true) {
+            val moveIntervalMs = if (directControlClient?.canSendDirectControl() == true) {
                 REMOTE_DESKTOP_UDP_DIRECT_MOVE_INTERVAL_MS
             } else {
                 REMOTE_DESKTOP_MOVE_INTERVAL_MS
@@ -9103,7 +9156,7 @@ internal class RemoteDesktopController(
             synchronized(moveLock) {
                 val now = clockMs()
                 val elapsed = now - lastTouchMoveSentMs
-                val intervalMs = if (udpClient?.canSendDirectControl() == true) 8L else 12L
+                val intervalMs = if (directControlClient?.canSendDirectControl() == true) 8L else 12L
                 if (elapsed >= intervalMs) {
                     pendingTouchMove = null
                     touchMoveFlushJob?.cancel()

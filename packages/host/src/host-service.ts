@@ -126,6 +126,7 @@ import {
   HOST_FEATURE_DESKTOP_NOTIFICATIONS,
   HOST_FEATURE_DESKTOP_STAGE,
   HOST_FEATURE_SESSION_P2P,
+  HOST_FEATURE_P2P_V2,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
   MESSAGE_FILE_PREFIX,
   DEVICE_FEATURE_EXPLICIT_TUI,
@@ -3167,7 +3168,7 @@ export class HostService {
     }
     // Policy visibility never changes the set of parsers negotiated by this device.
     const ready = message as { type?: string; deviceFeatures?: string[] };
-    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#options.botManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P)) && ready.type === "device.ready" ? {
+    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#options.botManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_P2P_V2)) && ready.type === "device.ready" ? {
       ...visible,
       ...(ready.deviceFeatures ? { deviceFeatures: ready.deviceFeatures } : {}),
       ...(this.#disabledSources.has("dshDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("dshDesktop")!) ? { dshDesktop: null } : {}),
@@ -3477,6 +3478,7 @@ export class HostService {
         ...(process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isStageSupported() ? [HOST_FEATURE_DESKTOP_STAGE] : []),
         ...(process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isNotificationsSupported() ? [HOST_FEATURE_DESKTOP_NOTIFICATIONS] : []),
         HOST_FEATURE_SESSION_P2P,
+        HOST_FEATURE_P2P_V2,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
         DEVICE_FEATURE_MESSAGE_RENDER,
@@ -3496,7 +3498,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_STAGE) || features.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
+      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_STAGE) || features.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || features.has(HOST_FEATURE_SESSION_P2P) || features.has(HOST_FEATURE_P2P_V2) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -6794,7 +6796,9 @@ export class HostService {
       if (!nextDesktopNotifications) {
         this.#remoteDesktopManager.setDeviceNotificationsCapable(deviceId, false);
       }
-      const sessionP2pChanged = !!previous?.has(HOST_FEATURE_SESSION_P2P) !== message.features.includes(HOST_FEATURE_SESSION_P2P);
+      const sessionP2pChanged = [HOST_FEATURE_SESSION_P2P, HOST_FEATURE_P2P_V2].some(
+        feature => !!previous?.has(feature) !== message.features.includes(feature),
+      );
       if (
         (previous?.has(HOST_FEATURE_SESSION_P2P) || this.#sessionP2pManager.hasSession(deviceId)) &&
         !message.features.includes(HOST_FEATURE_SESSION_P2P)
@@ -6827,11 +6831,22 @@ export class HostService {
         this.#historyInterests.set(deviceId, null);
       }
       const after = this.#agentView(deviceId);
-      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !desktopNotificationsChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
+      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !desktopNotificationsChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) {
+        // A path change can lose the acknowledgement after the declaration was applied.
+        // Confirm retries on their own path without resetting the device view again.
+        if (previous?.has(HOST_FEATURE_SESSION_P2P)) {
+          this.#sendToDeviceOn(deviceId, path, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
+          this.#sessionP2pManager.publishCandidates(deviceId);
+        }
+        return;
+      }
       if (codexViewChanged) this.#invalidateCatalog();
       this.#resetAgentView(deviceId);
       // ADR-0146 §2.3：原路应答亲和性——严禁从活的入站路径收 device.features 却把 device.ready 发进怀疑态旧路径。
       this.#sendToDeviceOn(deviceId, path, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
+      if (!previous?.has(HOST_FEATURE_SESSION_P2P) && message.features.includes(HOST_FEATURE_SESSION_P2P)) {
+        this.#sessionP2pManager.publishCandidates(deviceId);
+      }
       if (nextDesktopNotifications) {
         this.#remoteDesktopManager.setDeviceNotificationsCapable(deviceId, true);
         if (desktopNotificationsChanged) {
@@ -7146,7 +7161,10 @@ export class HostService {
         this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown });
         return;
       }
-      void this.#remoteDesktopManager.handleDeviceMessage(deviceId, message).catch(error => {
+      const desktopRequest = (message.type === "host.desktop.start" || message.type === "host.desktop.configure") &&
+        this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_P2P_V2)
+        ? { ...message, udpSupportsExplicitNomination: true } : message;
+      void this.#remoteDesktopManager.handleDeviceMessage(deviceId, desktopRequest).catch(error => {
         this.#options.onDeviceError?.(deviceId, error);
       });
       return;
@@ -7156,7 +7174,9 @@ export class HostService {
         this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown });
         return;
       }
-      void this.#sessionP2pManager.handleMessage(deviceId, message).catch(error => {
+      const p2pRequest = message.type !== "host.p2p.close" && this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_P2P_V2)
+        ? { ...message, supportsExplicitNomination: true } : message;
+      void this.#sessionP2pManager.handleMessage(deviceId, p2pRequest).catch(error => {
         this.#options.onDeviceError?.(deviceId, error);
       });
       return;
@@ -9052,7 +9072,10 @@ export class HostService {
         this.#sessionP2pManager.hasSession(deviceId);
       this.#deviceFeatures.delete(deviceId);
       if (preservedSessionP2p) {
-        this.#deviceFeatures.set(deviceId, new Set([HOST_FEATURE_SESSION_P2P]));
+        this.#deviceFeatures.set(deviceId, new Set([
+          HOST_FEATURE_SESSION_P2P,
+          ...(existingFeatures.has(HOST_FEATURE_P2P_V2) ? [HOST_FEATURE_P2P_V2] : []),
+        ]));
       }
       if (withinSessionLease && hadRemoteDesktop) {
         const preservedDesktop = new Set<string>([
@@ -9078,6 +9101,8 @@ export class HostService {
       link?.probeHigherPathsOnHandshake(kind);
       if (!withinSessionLease) {
         this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
+      } else if (kind === "relay") {
+        void this.#sessionP2pManager.refreshCandidates(deviceId);
       }
     }
     if (previousUnifiedCodex || previousView !== this.#agentView(deviceId)) this.#deviceViewEpochs.set(deviceId, randomUUID());
@@ -9152,6 +9177,7 @@ export class HostService {
     if (link?.hasReachablePath) {
       this.#clearDeviceOfflineLeaseTimer(deviceId);
       this.#remoteDesktopManager.handleDevicePathChanged(deviceId, change.to);
+      if (change.to === "relay") void this.#sessionP2pManager.refreshCandidates(deviceId);
       this.#sendToDevice(deviceId, {
         type: "device.path",
         protocolVersion: PROTOCOL_VERSION,

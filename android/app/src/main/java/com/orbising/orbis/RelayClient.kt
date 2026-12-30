@@ -13,6 +13,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -42,6 +43,20 @@ internal const val RELOAD_TRACE_TAG = "Orbis.ReloadTrace"
 private const val TRACE_LOG_LIMIT = 200
 /** 超过这个长度就不再整棵解析入站帧（见 `traceIncoming`）：大帧是 E2E 密文分片。 */
 private const val TRACE_INCOMING_PARSE_LIMIT = 4096
+
+// Check at seal time: a queued request can outlive its originating relay handshake.
+internal fun JsonObject.forRelayP2pVersion(supportsV2: Boolean?): JsonObject {
+    if (supportsV2 == true) return this
+    return when (this["type"]?.jsonPrimitive?.contentOrNull) {
+        "host.desktop.start", "host.desktop.configure" -> JsonObject(this - "udpCandidateGeneration" - "udpSupportsExplicitNomination")
+        "host.p2p.open", "host.p2p.candidates" -> JsonObject(this - "candidateGeneration" - "supportsExplicitNomination")
+        "device.features" -> {
+            val features = this["features"] as? JsonArray ?: return this
+            JsonObject(this + ("features" to JsonArray(features - JsonPrimitive(HOST_FEATURE_P2P_V2))))
+        }
+        else -> this
+    }
+}
 
 internal fun isSupportedRelayUrl(value: String): Boolean = runCatching {
     val uri = URI(value.trim())
@@ -209,6 +224,11 @@ class RelayClient internal constructor(
     @Volatile private var currentRelayUrl: String? = null
     @Volatile private var foregroundActive: Boolean = true
     @Volatile private var desiredForegroundActive: Boolean = true
+    @Volatile private var relayHostSupportsP2pV2: Boolean? = null
+        set(value) {
+            field = value
+            p2p?.relayHostSupportsP2pV2 = value // Direct transports can outlive the relay handshake.
+        }
     @Volatile private var sessionP2pNegotiated: Boolean = false
     var onLanEndpointsChanged: ((List<LanEndpoint>) -> Unit)? = null
 
@@ -450,7 +470,8 @@ class RelayClient internal constructor(
         p2pRetryJob = null
         val old = p2p
         p2p = null
-        if (activePath == "p2p") activePath = null
+        invalidatePendingFeatureRouteLocked()
+        if (activePath == "p2p") changeActivePathLocked(null)
         return old
     }
 
@@ -496,6 +517,7 @@ class RelayClient internal constructor(
         p2pRetryJob = null
         val transportRef = java.util.concurrent.atomic.AtomicReference<SessionP2pTransport?>(null)
         val transport = SessionP2pTransport(
+            hostSupportsP2pV2 = relayHostSupportsP2pV2,
             hostId = state!!.options.hostId,
             deviceId = state.options.deviceId,
             pskRoot = psk,
@@ -509,7 +531,10 @@ class RelayClient internal constructor(
                 }
             },
             onPlaintext = { text, channel ->
-                if (e2e === state && !handlePathControl(text)) messageSink?.invoke(text, channel)
+                val selfTransport = transportRef.get()
+                if (e2e === state && (selfTransport == null || !handlePathControl(text, FeatureRoute.P2p(selfTransport)))) {
+                    messageSink?.invoke(text, channel)
+                }
             },
             onBinary = { bytes -> if (e2e === state) binarySink?.invoke(bytes) },
             onReady = {
@@ -529,7 +554,8 @@ class RelayClient internal constructor(
                     if (e2e === state && selfTransport != null && p2p === selfTransport) {
                         val wasEstablished = selfTransport.hadEstablishedSession
                         p2p = null
-                        if (activePath == "p2p") activePath = null
+                        invalidatePendingFeatureRouteLocked()
+                        if (activePath == "p2p") changeActivePathLocked(null)
                         notifyE2eState(hasE2eChannel())
                         val retryMs = if (wasEstablished) {
                             p2pFailureStreak = 0
@@ -680,6 +706,9 @@ class RelayClient internal constructor(
                 }
                 p2pRetryJob?.cancel()
                 p2pRetryJob = null
+                relayHostSupportsP2pV2 = null
+                sessionP2pNegotiated = false
+                invalidatePendingFeatureRouteLocked()
                 val keepInFlightOrReadyP2p = p2p?.let { it.isReady || it.hasRemoteOffer } == true
                 if (!keepInFlightOrReadyP2p) {
                     stopP2pTransportAsyncLocked(sendCloseNotice = false, reason = "relay_reset")
@@ -890,8 +919,10 @@ class RelayClient internal constructor(
                 val transport = LanTransport(
                     http = http.newBuilder().connectTimeout(3, TimeUnit.SECONDS).pingInterval(10, TimeUnit.SECONDS).build(),
                     endpoints = valid, hostId = state.options.hostId, deviceId = state.options.deviceId, pskRoot = psk,
-                    onPlaintext = { text, channel ->
-                        if (e2e === state && !handlePathControl(text)) messageSink?.invoke(text, channel)
+                    onPlaintext = { text, channel, lanCrypto ->
+                        if (e2e === state && !handlePathControl(text, FeatureRoute.Lan(lanCrypto))) {
+                            messageSink?.invoke(text, channel)
+                        }
                     },
                     onBinary = { bytes -> if (e2e === state) binarySink?.invoke(bytes) },
                     onReady = {
@@ -904,7 +935,10 @@ class RelayClient internal constructor(
                     },
                     onDown = {
                         if (e2e === state) {
-                            if (activePath == "lan") activePath = null
+                            synchronized(relayLock) {
+                                invalidatePendingFeatureRouteLocked()
+                                if (activePath == "lan") changeActivePathLocked(null)
+                            }
                             notifyE2eState(hasE2eChannel())
                             val oldP2p = synchronized(relayLock) { reconcileP2pTransportLocked() }
                             oldP2p?.let { reconnectScope.launch { it.close(sendCloseNotice = true, reason = "lan_ready") } }
@@ -916,18 +950,108 @@ class RelayClient internal constructor(
                     if (e2e === state) onForegroundPathVerified?.invoke()
                 }
                 lan = transport
+                invalidatePendingFeatureRouteLocked()
                 transport.start()
+            } else {
+                invalidatePendingFeatureRouteLocked()
             }
         }
         oldLanToClose?.let { reconnectScope.launch { it.close() } }
         changedValid?.let { onLanEndpointsChanged?.invoke(it) }
     }
 
+    private sealed interface FeatureRoute {
+        class Relay(val channel: E2eChannel) : FeatureRoute {
+            override fun equals(other: Any?): Boolean = other is Relay && other.channel === channel
+            override fun hashCode(): Int = System.identityHashCode(channel)
+        }
+        class Lan(val channel: E2eChannel) : FeatureRoute {
+            override fun equals(other: Any?): Boolean = other is Lan && other.channel === channel
+            override fun hashCode(): Int = System.identityHashCode(channel)
+        }
+        class P2p(val transport: SessionP2pTransport) : FeatureRoute {
+            override fun equals(other: Any?): Boolean = other is P2p && other.transport === transport
+            override fun hashCode(): Int = System.identityHashCode(transport)
+        }
+    }
+
+    // Guarded by relayLock. Enqueue success is not a feature acknowledgement, and path names are not connection identities.
+    private data class FeatureDeclaration(val features: List<String>, val sentVia: FeatureRoute?)
+    private var pendingDeviceFeatures: FeatureDeclaration? = null
+
+    private fun isFeatureRouteLiveLocked(route: FeatureRoute?): Boolean = when (route) {
+        is FeatureRoute.Lan -> lan?.activeChannel === route.channel
+        is FeatureRoute.P2p -> p2p === route.transport && route.transport.isReady
+        is FeatureRoute.Relay -> e2e?.let { state ->
+            synchronized(state.lock) { !state.disconnected && state.bootstrapReady && state.channel === route.channel }
+        } == true
+        null -> false
+    }
+
+    private fun invalidatePendingFeatureRouteLocked() {
+        val pending = pendingDeviceFeatures ?: return
+        if (pending.sentVia != null && !isFeatureRouteLiveLocked(pending.sentVia)) {
+            pendingDeviceFeatures = pending.copy(sentVia = null)
+        }
+    }
+
+    private fun featureControlRouteLocked(): FeatureRoute? {
+        val state = e2e
+        if (shouldRouteViaLan(state)) {
+            lan?.activeChannel?.let { return FeatureRoute.Lan(it) }
+        }
+        if (state != null && relayHostSupportsP2pV2 != null) {
+            val relayChannel = synchronized(state.lock) {
+                state.channel?.takeIf { !state.disconnected && state.bootstrapReady }
+            }
+            if (relayChannel != null) return FeatureRoute.Relay(relayChannel)
+        }
+        return null // A retained KCP session is not a bootstrap control channel.
+    }
+
+    fun renegotiateDeviceFeatures(features: List<String>) = synchronized(relayLock) {
+        declareDeviceFeaturesLocked(features, featureControlRouteLocked())
+    }
+
+    private fun changeActivePathLocked(path: String?) {
+        val previous = activePath
+        activePath = path
+        if (previous != path && path != null) retryDeviceFeaturesLocked(pathChanged = previous != null)
+    }
+
+    private fun retryDeviceFeaturesLocked(pathChanged: Boolean = false) {
+        invalidatePendingFeatureRouteLocked()
+        val pending = pendingDeviceFeatures ?: return
+        val route = featureControlRouteLocked() ?: return
+        if (pathChanged || pending.sentVia != route) {
+            declareDeviceFeaturesLocked(pending.features, route)
+        }
+    }
+
+    private fun declareDeviceFeaturesLocked(features: List<String>, route: FeatureRoute?) {
+        val payload = buildJsonObject {
+            put("type", "device.features")
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("features", JsonArray(features.map(::JsonPrimitive)))
+        }
+        val sent = when (route) {
+            is FeatureRoute.Lan -> lan?.sendPayload(payload, expectedChannel = route.channel) == true
+            is FeatureRoute.P2p -> p2p === route.transport && route.transport.sendPayload(payload)
+            is FeatureRoute.Relay -> e2e?.let { state ->
+                synchronized(state.lock) {
+                    !state.disconnected && state.bootstrapReady && state.channel === route.channel && sealAndSendLocked(state, payload)
+                }
+            } == true
+            null -> false
+        }
+        pendingDeviceFeatures = FeatureDeclaration(features, route.takeIf { sent })
+    }
+
     /**
      * 路径控制消息（spec §6.2）：device.path 路径宣布与 LAN 地址更新。
      * 返回 true 表示已消化，不进业务消息泵。
      */
-    private fun handlePathControl(text: String): Boolean {
+    private fun handlePathControl(text: String, source: FeatureRoute): Boolean {
         val message = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return false
         when (message["type"]?.jsonPrimitive?.contentOrNull) {
             "host.lan" -> {
@@ -945,7 +1069,7 @@ class RelayClient internal constructor(
                 if (path != "lan" && path != "p2p" && path != "relay") return true
                 if (supportedProtocolVersion(message["protocolVersion"]) == null) return true
                 val rttMs = message["rttMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-                activePath = path
+                synchronized(relayLock) { changeActivePathLocked(path) }
                 onPathChanged?.invoke(path, rttMs)
                 if (hasVerifiedForegroundChannel()) {
                     onForegroundPathVerified?.invoke()
@@ -996,6 +1120,17 @@ class RelayClient internal constructor(
                     ?.mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull }
                     .orEmpty()
                 synchronized(relayLock) {
+                    // Reply on the authenticated ingress, before a stale activePath can divert the
+                    // declaration into KCP. Only the full device.ready acknowledges this exchange.
+                    val features = requestedAgentFeatures(message)
+                    if (features.isEmpty()) {
+                        pendingDeviceFeatures = null
+                    } else {
+                        val current = pendingDeviceFeatures
+                        if (current == null || current.features != features || current.sentVia != source || !isFeatureRouteLiveLocked(current.sentVia)) {
+                            declareDeviceFeaturesLocked(features, source)
+                        }
+                    }
                     if (HOST_FEATURE_SESSION_P2P !in hostFeatures) {
                         sessionP2pNegotiated = false
                         stopP2pTransportAsyncLocked(sendCloseNotice = false, reason = "unsupported")
@@ -1319,6 +1454,7 @@ class RelayClient internal constructor(
             }
         }
         e2e = null
+        pendingDeviceFeatures = null
         openRelayNow = null
         relayDownNow = null
         relayProbeBaselineSeq = -1L
@@ -1354,6 +1490,7 @@ class RelayClient internal constructor(
 
     /** 通知 UI 加密通道状态。回调可能在 WebSocket 读线程上执行。 */
     private fun notifyE2eState(ready: Boolean) {
+        if (ready) synchronized(relayLock) { retryDeviceFeaturesLocked() }
         onE2eStateChanged?.invoke(ready)
     }
 
@@ -1379,6 +1516,10 @@ class RelayClient internal constructor(
     private fun startHandshake(state: E2eSession, preservePending: Boolean = false, proposedVersion: Int = INITIAL_WIRE_PROTOCOL_VERSION) {
         val pskRoot = state.options.pskRoot ?: return
         val handshake = DeviceHandshake(pskRoot, supportsHistoryStreams = webSocket?.supportsHistoryStreams == true)
+        relayHostSupportsP2pV2 = null
+        sessionP2pNegotiated = false
+        // Preserve the unacknowledged snapshot, not its receipt on the previous Relay.
+        pendingDeviceFeatures?.takeIf { it.sentVia is FeatureRoute.Relay }?.let { pendingDeviceFeatures = it.copy(sentVia = null) }
         val wasBootstrapReady: Boolean
         synchronized(state.lock) {
             wasBootstrapReady = state.bootstrapReady
@@ -1573,6 +1714,8 @@ class RelayClient internal constructor(
                         return
                     }
                     if (envelope.hdr.ch == "ctl") synchronized(state.lock) {
+                        relayHostSupportsP2pV2 = (message["hostFeatures"] as? JsonArray)
+                            ?.contains(JsonPrimitive(HOST_FEATURE_P2P_V2)) == true
                         state.importChannel = if (announcesImportTarget(message)) state.importChannel ?: Any() else null
                         state.allowsFilePreview = announcesFilePreview(message, state.options.deviceId)
                         state.allowsNativeFilePreview = announcesFilePreview(message, state.options.deviceId, ChatFilePreview.NATIVE_FEATURE)
@@ -1584,7 +1727,7 @@ class RelayClient internal constructor(
                         activateRelay(state)
                     }
                 }
-                if (handlePathControl(text)) return
+                if (handlePathControl(text, FeatureRoute.Relay(channel))) return
                 // 把 `hdr.ch` 一并交出去：接收侧要按它分优先级派发，否则分片会堵住控制帧。
                 onMessage(text, envelope.hdr.ch)
             }
@@ -1626,7 +1769,8 @@ class RelayClient internal constructor(
             state.room,
             state.options.deviceId,
             state.options.hostId,
-            payload.withWireProtocolVersion(state.hostProtocolVersion).toString().toByteArray(Charsets.UTF_8),
+            payload.forRelayP2pVersion(relayHostSupportsP2pV2).withWireProtocolVersion(state.hostProtocolVersion)
+                .toString().toByteArray(Charsets.UTF_8),
             outboundChannel(),
         )
         return sendV2Frame(envelope, state.relayProtocolVersion)
