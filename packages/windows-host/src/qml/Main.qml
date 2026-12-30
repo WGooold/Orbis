@@ -4413,7 +4413,7 @@ ApplicationWindow {
                                                 autoSwitchEnabled: host.autoSwitch.enabled === true
                                                 canAdd: true
                                                 canImportNative: window.detailProviderGroup === "codex" && !!(host.codexAccounts.nativeLogin && !host.codexAccounts.nativeLogin.savedAccountId)
-                                                busy: host.accountSwitching || host.busy || !window.canEditProviders
+                                                busy: !host.bridgeReady || host.accountSwitching || host.busy
                                                 showRefresh: true
                                                 addExpanded: window.detailProviderGroup === "codex"
                                                     ? (window.codexAddDrawerOpen || !!window.oauthPending.deviceCode)

@@ -2285,14 +2285,23 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         auto *codexDock = findVisualItem(detail, "accountSwitcherDock-codex");
         auto *codexAddSlot = findVisualItem(detail, "addAccountSlot-codex");
         auto *codexAutoToggle = findVisualItem(detail, "autoSwitchToggle-codex");
+        auto *codexAutoLabel = findVisualItem(detail, "autoSwitchLabel-codex");
         auto *headerPill = findVisualItem(detail, "headerAccountSwitchPill");
         QVERIFY(codexDock && codexDock->isVisible());
         QVERIFY(codexAddSlot && codexAddSlot->isVisible());
         QVERIFY(codexAutoToggle && codexAutoToggle->isVisible());
+        QVERIFY(codexAutoLabel && codexAutoLabel->isVisible());
+        QVERIFY(findVisualItem(codexAutoToggle, "agentLatchSocket") != nullptr);
+        QVERIFY(findVisualItem(codexAutoToggle, "agentLatchMovingKnob") != nullptr);
         QVERIFY(headerPill && headerPill->isVisible());
         QCOMPARE(controller.autoSwitch().value("enabled").toBool(), false);
-        controller.setAutoSwitchEnabled(true);
+        QCOMPARE(codexAutoToggle->property("powered").toBool(), false);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          codexAutoToggle->mapToScene(codexAutoToggle->boundingRect().center()).toPoint());
+        QTest::mouseMove(window, QPoint(8, 8));
         QTRY_COMPARE(controller.autoSwitch().value("enabled").toBool(), true);
+        QCOMPARE(codexAutoToggle->property("powered").toBool(), true);
+        QVERIFY(codexAutoToggle->isVisible());
         controller.setAccountPaused("codex", "acc-personal", true);
         QTRY_VERIFY(findVisualItem(detail, "accountAutoSwitchBadge-codex-acc-personal") &&
                     findVisualItem(detail, "accountAutoSwitchBadge-codex-acc-personal")->isVisible());
@@ -2312,11 +2321,36 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         controller.selectAccount("codex", "acc-personal");
         QTRY_COMPARE(controller.codexAccounts().value("activeAccountId").toString(), QString("acc-personal"));
 
-        // 2. Claude Code: even with 1 native login, the roster pill + dashed "+" slot make multi-account obvious.
+        // 2. Claude Code: even with 1 native login, the roster pill + dashed "+" slot make multi-account obvious,
+        // and toggling the mechanical auto-switch latch OFF/ON on a 1-account dock never hides the control.
         QVERIFY(QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, QString("claude"))));
         QTRY_VERIFY(findVisualItem(detail, "accountCard-claude-__native__") != nullptr);
         auto *claudeAddSlot = findVisualItem(detail, "addAccountSlot-claude");
+        auto *claudeAutoToggle = findVisualItem(detail, "autoSwitchToggle-claude");
+        auto *claudeAutoLabel = findVisualItem(detail, "autoSwitchLabel-claude");
         QVERIFY(claudeAddSlot && claudeAddSlot->isVisible());
+        QVERIFY(claudeAutoToggle && claudeAutoToggle->isVisible());
+        QVERIFY(claudeAutoLabel && claudeAutoLabel->isVisible());
+        QTRY_VERIFY(claudeAutoToggle->isEnabled() && claudeAutoToggle->width() >= 60);
+        QTest::qWait(40);
+        QCOMPARE(claudeAutoToggle->property("powered").toBool(), true);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          claudeAutoToggle->mapRectToScene(claudeAutoToggle->boundingRect()).center().toPoint());
+        QTest::mouseMove(window, QPoint(8, 8));
+        QTRY_COMPARE(controller.autoSwitch().value("enabled").toBool(), false);
+        QCOMPARE(claudeAutoToggle->property("powered").toBool(), false);
+        QVERIFY(claudeAutoToggle->isVisible());
+        QVERIFY(claudeAutoLabel->isVisible());
+        if (!screenshotDir.isEmpty()) {
+            QTest::qWait(60);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/desktop-claude-accounts-off-light.png"));
+        }
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          claudeAutoToggle->mapRectToScene(claudeAutoToggle->boundingRect()).center().toPoint());
+        QTest::mouseMove(window, QPoint(8, 8));
+        QTRY_COMPARE(controller.autoSwitch().value("enabled").toBool(), true);
+        QCOMPARE(claudeAutoToggle->property("powered").toBool(), true);
+        QVERIFY(claudeAutoToggle->isVisible());
         QVERIFY(headerPill->isVisible());
         if (!screenshotDir.isEmpty()) {
             QTest::qWait(60);

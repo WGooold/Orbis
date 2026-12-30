@@ -194,70 +194,34 @@ ColumnLayout {
             color: root.statusColor
         }
 
-        AbstractButton {
-            id: autoSwitchBtn
-            objectName: "autoSwitchToggle-" + root.kind
-            visible: (root.accounts || []).length >= 2 || root.autoSwitchEnabled
-            padding: 0
-            implicitHeight: 28
-            implicitWidth: Theme.capsuleWidth(28, autoSwitchRow.implicitWidth, true, false, 6, 0)
-            hoverEnabled: true
-            enabled: !root.busy
-            Accessible.role: Accessible.CheckBox
-            Accessible.name: "自动切号"
-            Accessible.checked: root.autoSwitchEnabled
-            HoverHandler { cursorShape: autoSwitchBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
-            onClicked: root.autoSwitchToggled(!root.autoSwitchEnabled)
+        RowLayout {
+            id: autoSwitchGroup
+            Layout.leftMargin: root.statusText.length > 0 ? 6 : 0
+            spacing: 6
 
-            background: Surface {
-                anchors.fill: parent
-                anchors.margins: -6
-                margin: 6
-                cornerRadius: 14
-                shadowScale: 0.4
-                inset: root.autoSwitchEnabled || autoSwitchBtn.down
-                hovered: autoSwitchBtn.hovered && !root.autoSwitchEnabled
-                focused: autoSwitchBtn.activeFocus
-                disabled: !autoSwitchBtn.enabled
+            Label {
+                objectName: "autoSwitchLabel-" + root.kind
+                text: "自动切号"
+                font.pixelSize: Theme.caption
+                font.weight: Font.Medium
+                color: !autoSwitchLatch.enabled ? Theme.inkFaint : Theme.inkMuted
+                HoverHandler { cursorShape: autoSwitchLatch.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                TapHandler {
+                    enabled: autoSwitchLatch.enabled
+                    onTapped: root.autoSwitchToggled(!root.autoSwitchEnabled)
+                }
             }
 
-            contentItem: Item {
-                scale: autoSwitchBtn.down ? 0.95 : 1
-                opacity: autoSwitchBtn.down ? 0.84 : 1
-                Behavior on scale {
-                    enabled: Theme.motionEnabled
-                    NumberAnimation { duration: autoSwitchBtn.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic }
-                }
-                Row {
-                    id: autoSwitchRow
-                    anchors.centerIn: parent
-                    anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(28, true, false)
-                    spacing: 6
-
-                    Rectangle {
-                        width: 6
-                        height: 6
-                        radius: 3
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: root.autoSwitchEnabled ? root.accentColor : "transparent"
-                        border.width: root.autoSwitchEnabled ? 0 : 1.5
-                        border.color: Theme.inkFaint
-                    }
-
-                    Label {
-                        text: "自动切号"
-                        font.pixelSize: Theme.caption
-                        font.weight: root.autoSwitchEnabled ? Font.DemiBold : Font.Medium
-                        color: !autoSwitchBtn.enabled
-                            ? Theme.inkFaint
-                            : root.autoSwitchEnabled
-                                ? root.accentColor
-                                : autoSwitchBtn.hovered
-                                    ? Theme.ink
-                                    : Theme.inkMuted
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
-                }
+            AgentLatch {
+                id: autoSwitchLatch
+                objectName: "autoSwitchToggle-" + root.kind
+                powered: root.autoSwitchEnabled
+                tint: root.accentColor
+                enabled: !root.busy
+                Accessible.name: "自动切号"
+                ToolTip.text: powered ? "关闭自动切号" : "开启自动切号"
+                HoverHandler { cursorShape: autoSwitchLatch.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                onClicked: root.autoSwitchToggled(!root.autoSwitchEnabled)
             }
         }
 

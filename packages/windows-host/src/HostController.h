@@ -766,6 +766,7 @@ private:
         QVariantMap previousAccounts;
     };
     QHash<int, OptimisticAccountSelect> m_optimisticAccountSelects;
+    QHash<int, QVariantMap> m_optimisticAutoSwitchUpdates;
     struct OptimisticBotScheduleToggle {
         QString botId;
         QString scheduleId;

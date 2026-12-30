@@ -607,7 +607,7 @@ void HostController::finishBridge(int code) {
     m_nextBridgeFrame = 0;
     m_agentVersionRequirements.clear();
     ++m_agyBridgeGeneration; m_agySetup.clear(); m_agyVaultPath.clear(); emit agySetupChanged();
-    m_codexAccounts.clear(); m_claudeAccounts.clear(); m_optimisticAccountSelects.clear(); m_accountSwitching = false; emit accountsChanged();
+    m_codexAccounts.clear(); m_claudeAccounts.clear(); m_optimisticAccountSelects.clear(); m_optimisticAutoSwitchUpdates.clear(); m_accountSwitching = false; emit accountsChanged();
     m_claudeLogin.clear(); emit claudeLoginChanged();
     m_agentEnablement.clear(); m_agentChoices.clear(); m_agentReview.reset(); m_agentInFlight.reset(); m_agentWriteId = -1; m_agentChoiceRecheck = false; m_agentReadPending = false;
     emit agentEnablementChanged();
@@ -924,6 +924,11 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 if (m_optimisticBotScheduleToggles.contains(id)) {
                     restoreOptimisticBotScheduleToggle(m_optimisticBotScheduleToggles.take(id));
                 }
+                if (m_optimisticAutoSwitchUpdates.contains(id)) {
+                    m_autoSwitch = m_optimisticAutoSwitchUpdates.take(id);
+                    emit autoSwitchChanged();
+                    emit accountsChanged();
+                }
                 setMessage(line.value("error").toString());
             }
             if (method == "start" && line.value("error").toString().startsWith("Relay 认证失败：unauthorized ")) invalidateActivation();
@@ -931,6 +936,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         else {
             m_optimisticBotScheduleToggles.remove(id);
             m_optimisticAccountSelects.remove(id);
+            m_optimisticAutoSwitchUpdates.remove(id);
             if (callback) callback(line.value("result"));
         }
         runSettled();
@@ -2231,14 +2237,21 @@ void HostController::loadAutoSwitch() {
 }
 void HostController::setAutoSwitchEnabled(bool enabled) {
     if (!m_bridgeReady) return;
+    const QVariantMap previous = m_autoSwitch;
     m_autoSwitch.insert("enabled", enabled);
     emit autoSwitchChanged();
-    command("provider.autoSwitch.update", {{"enabled", enabled}}, [this](const QJsonValue &value) {
+    const auto id = command("provider.autoSwitch.update", {{"enabled", enabled}}, [this](const QJsonValue &value) {
         if (!value.isObject()) return;
         m_autoSwitch = value.toObject().toVariantMap();
         emit autoSwitchChanged();
         emit accountsChanged();
     });
+    if (id < 0) {
+        m_autoSwitch = previous;
+        emit autoSwitchChanged();
+    } else {
+        m_optimisticAutoSwitchUpdates.insert(id, previous);
+    }
 }
 void HostController::setAccountPaused(const QString &kind, const QString &accountId, bool paused) {
     if (!m_bridgeReady || kind.trimmed().isEmpty() || accountId.trimmed().isEmpty()) return;
