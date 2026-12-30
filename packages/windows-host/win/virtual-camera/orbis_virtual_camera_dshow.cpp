@@ -1224,16 +1224,226 @@ private:
     std::atomic<long> refCount_;
 };
 
+static constexpr const wchar_t* kVideoInputCategoryInstanceRelKey =
+    L"CLSID\\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\\Instance\\Orbis Camera";
+
 HRESULT SetRegKeyString(HKEY root, const std::wstring& subKey, const wchar_t* valueName, const std::wstring& data) {
     HKEY key = nullptr;
     LONG rc = RegCreateKeyExW(root, subKey.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
-                              KEY_WRITE, nullptr, &key, nullptr);
+                              KEY_WRITE | KEY_WOW64_64KEY, nullptr, &key, nullptr);
     if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
     rc = RegSetValueExW(key, valueName, 0, REG_SZ,
                         reinterpret_cast<const BYTE*>(data.c_str()),
                         static_cast<DWORD>((data.size() + 1) * sizeof(wchar_t)));
     RegCloseKey(key);
     return HRESULT_FROM_WIN32(rc);
+}
+
+std::wstring CanonicalizeDllPath(const std::wstring& raw) {
+    size_t first = 0;
+    size_t last = raw.size();
+    while (first < last && (raw[first] == L' ' || raw[first] == L'\t' || raw[first] == L'"')) {
+        ++first;
+    }
+    while (last > first &&
+           (raw[last - 1] == L' ' || raw[last - 1] == L'\t' || raw[last - 1] == L'"' || raw[last - 1] == L'\0')) {
+        --last;
+    }
+    if (first >= last) return L"";
+    std::wstring trimmed = raw.substr(first, last - first);
+    if (trimmed.find(L'%') != std::wstring::npos) {
+        wchar_t expanded[4096] = {};
+        const DWORD expLen = ExpandEnvironmentStringsW(trimmed.c_str(), expanded, 4096);
+        if (expLen > 0 && expLen < 4096) {
+            trimmed.assign(expanded);
+        }
+    }
+    wchar_t fullBuf[4096] = {};
+    const DWORD fullLen = GetFullPathNameW(trimmed.c_str(), 4096, fullBuf, nullptr);
+    if (fullLen > 0 && fullLen < 4096) {
+        return std::wstring(fullBuf, fullLen);
+    }
+    return trimmed;
+}
+
+bool DllFileExists(const std::wstring& path) {
+    if (path.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+std::wstring ResolveSelfDllPath() {
+    wchar_t rawDllPath[4096] = {};
+    const DWORD rawLen = GetModuleFileNameW(g_hModule, rawDllPath, 4096);
+    if (rawLen == 0 || rawLen >= 4096) return L"";
+    return CanonicalizeDllPath(std::wstring(rawDllPath, rawLen));
+}
+
+bool SubKeyExistsInClasses(HKEY classesKey, const wchar_t* relSubKey) {
+    HKEY sub = nullptr;
+    if (RegOpenKeyExW(classesKey, relSubKey, 0, KEY_READ | KEY_WOW64_64KEY, &sub) == ERROR_SUCCESS && sub) {
+        RegCloseKey(sub);
+        return true;
+    }
+    return false;
+}
+
+std::wstring QueryInprocPathInClasses(HKEY classesKey, const std::wstring& clsidRelKey) {
+    const std::wstring inprocRel = clsidRelKey + L"\\InprocServer32";
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(classesKey, inprocRel.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS || !key) {
+        return L"";
+    }
+    DWORD valType = 0;
+    DWORD byteLen = 0;
+    std::wstring out;
+    if (RegQueryValueExW(key, nullptr, nullptr, &valType, nullptr, &byteLen) == ERROR_SUCCESS &&
+        (valType == REG_SZ || valType == REG_EXPAND_SZ) &&
+        byteLen >= sizeof(wchar_t) && byteLen <= 16384) {
+        std::vector<wchar_t> buf((byteLen / sizeof(wchar_t)) + 2, L'\0');
+        if (RegQueryValueExW(key, nullptr, nullptr, &valType, reinterpret_cast<LPBYTE>(buf.data()), &byteLen) == ERROR_SUCCESS) {
+            out = CanonicalizeDllPath(std::wstring(buf.data()));
+        }
+    }
+    RegCloseKey(key);
+    return out;
+}
+
+enum class ClassesHiveOwnership {
+    NotPresent,
+    OwnedBySelf,
+    IncompleteWithoutPath,
+    ValidOtherLiveInstall,
+    BrokenOrOfflineOtherPath,
+};
+
+ClassesHiveOwnership InspectClassesHiveOwnership(
+    HKEY classesKey,
+    const std::wstring& clsidRelKey,
+    const std::wstring& selfDllPath) {
+    const bool hasClsid = SubKeyExistsInClasses(classesKey, clsidRelKey.c_str());
+    const bool hasCategory = SubKeyExistsInClasses(classesKey, kVideoInputCategoryInstanceRelKey);
+    if (!hasClsid && !hasCategory) {
+        return ClassesHiveOwnership::NotPresent;
+    }
+    const std::wstring regPath = QueryInprocPathInClasses(classesKey, clsidRelKey);
+    if (regPath.empty()) {
+        return ClassesHiveOwnership::IncompleteWithoutPath;
+    }
+    if (!selfDllPath.empty() && _wcsicmp(regPath.c_str(), selfDllPath.c_str()) == 0) {
+        return ClassesHiveOwnership::OwnedBySelf;
+    }
+    if (hasClsid && hasCategory && DllFileExists(regPath)) {
+        return ClassesHiveOwnership::ValidOtherLiveInstall;
+    }
+    return ClassesHiveOwnership::BrokenOrOfflineOtherPath;
+}
+
+bool ShouldUninstallRemoveHive(ClassesHiveOwnership ownership) {
+    // Positive path ownership: an uninstaller for directory B may only remove registrations
+    // positively pointing to B (or half-written entries with no path), never an explicit path
+    // belonging to another directory A (even if A resides on a temporarily offline volume).
+    return ownership == ClassesHiveOwnership::OwnedBySelf ||
+           ownership == ClassesHiveOwnership::IncompleteWithoutPath;
+}
+
+bool ShouldPromotionPurgeUserShadow(ClassesHiveOwnership ownership) {
+    // Machine-level HKLM promotion of B purges B's own redundant HKCU fallback shadow and
+    // any incomplete/broken/missing shadows, while preserving complete live /CURRENTUSER installs at other paths.
+    return ownership == ClassesHiveOwnership::OwnedBySelf ||
+           ownership == ClassesHiveOwnership::IncompleteWithoutPath ||
+           ownership == ClassesHiveOwnership::BrokenOrOfflineOtherPath;
+}
+
+HRESULT RegisterInClassesHive(
+    HKEY classesKey,
+    IFilterMapper2* fm2,
+    const REGFILTER2& rf2,
+    const std::wstring& clsidRelKey,
+    const std::wstring& dllPath) {
+    HRESULT hr = SetRegKeyString(classesKey, clsidRelKey, nullptr, kFilterFriendlyName);
+    if (SUCCEEDED(hr)) {
+        hr = SetRegKeyString(classesKey, clsidRelKey + L"\\InprocServer32", nullptr, dllPath);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = SetRegKeyString(classesKey, clsidRelKey + L"\\InprocServer32", L"ThreadingModel", L"Both");
+    }
+    if (FAILED(hr)) return hr;
+
+    const LONG ovRc = RegOverridePredefKey(HKEY_CLASSES_ROOT, classesKey);
+    if (ovRc != ERROR_SUCCESS) {
+        return HRESULT_FROM_WIN32(ovRc);
+    }
+    fm2->UnregisterFilter(&CLSID_VideoInputDeviceCategory, kFilterFriendlyName, CLSID_OrbisVirtualCamera);
+    hr = fm2->RegisterFilter(
+        CLSID_OrbisVirtualCamera,
+        kFilterFriendlyName,
+        nullptr,
+        &CLSID_VideoInputDeviceCategory,
+        kFilterFriendlyName,
+        &rf2);
+    RegOverridePredefKey(HKEY_CLASSES_ROOT, nullptr);
+    return hr;
+}
+
+HRESULT PurgeFromClassesHive(HKEY classesKey, IFilterMapper2* fm2, const std::wstring& clsidRelKey) {
+    if (fm2) {
+        if (RegOverridePredefKey(HKEY_CLASSES_ROOT, classesKey) == ERROR_SUCCESS) {
+            fm2->UnregisterFilter(&CLSID_VideoInputDeviceCategory, kFilterFriendlyName, CLSID_OrbisVirtualCamera);
+            RegOverridePredefKey(HKEY_CLASSES_ROOT, nullptr);
+        }
+    }
+    const LONG catRc = RegDeleteTreeW(classesKey, kVideoInputCategoryInstanceRelKey);
+    const LONG clsRc = RegDeleteTreeW(classesKey, clsidRelKey.c_str());
+    if (catRc != ERROR_SUCCESS && catRc != ERROR_FILE_NOT_FOUND && catRc != ERROR_PATH_NOT_FOUND) {
+        return HRESULT_FROM_WIN32(catRc);
+    }
+    if (clsRc != ERROR_SUCCESS && clsRc != ERROR_FILE_NOT_FOUND && clsRc != ERROR_PATH_NOT_FOUND) {
+        return HRESULT_FROM_WIN32(clsRc);
+    }
+    return S_OK;
+}
+
+void PurgeLoadedUserClassesHives(
+    IFilterMapper2* fm2,
+    const std::wstring& clsidRelKey,
+    bool forUninstall,
+    const std::wstring& selfDllPath) {
+    auto maybePurgeSubKey = [&](HKEY root, const wchar_t* subKeyPath) {
+        HKEY readKey = nullptr;
+        if (RegOpenKeyExW(root, subKeyPath, 0, KEY_READ | KEY_WOW64_64KEY, &readKey) != ERROR_SUCCESS || !readKey) {
+            return;
+        }
+        const auto ownership = InspectClassesHiveOwnership(readKey, clsidRelKey, selfDllPath);
+        RegCloseKey(readKey);
+        const bool shouldPurge = forUninstall
+            ? ShouldUninstallRemoveHive(ownership)
+            : ShouldPromotionPurgeUserShadow(ownership);
+        if (!shouldPurge) return;
+
+        HKEY writeKey = nullptr;
+        if (RegOpenKeyExW(root, subKeyPath, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &writeKey) == ERROR_SUCCESS && writeKey) {
+            PurgeFromClassesHive(writeKey, fm2, clsidRelKey);
+            RegCloseKey(writeKey);
+        }
+    };
+
+    maybePurgeSubKey(HKEY_CURRENT_USER, L"Software\\Classes");
+
+    for (DWORD idx = 0;; ++idx) {
+        wchar_t nameBuf[256] = {};
+        DWORD nameLen = 256;
+        const LONG enumRc = RegEnumKeyExW(HKEY_USERS, idx, nameBuf, &nameLen, nullptr, nullptr, nullptr, nullptr);
+        if (enumRc == ERROR_NO_MORE_ITEMS) break;
+        if (enumRc != ERROR_SUCCESS || nameLen < 9) continue;
+        const std::wstring subName(nameBuf, nameLen);
+        static constexpr const wchar_t* kClassesSuffix = L"_Classes";
+        const size_t suffixLen = 8;
+        if (subName.size() > suffixLen &&
+            _wcsicmp(subName.c_str() + (subName.size() - suffixLen), kClassesSuffix) == 0) {
+            maybePurgeSubKey(HKEY_USERS, subName.c_str());
+        }
+    }
 }
 
 } // namespace
@@ -1264,116 +1474,130 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
 }
 
 STDAPI DllRegisterServer() {
-    wchar_t dllPath[MAX_PATH] = {};
-    if (GetModuleFileNameW(g_hModule, dllPath, MAX_PATH) == 0) {
-        return HRESULT_FROM_WIN32(GetLastError());
+    const std::wstring dllPath = ResolveSelfDllPath();
+    if (dllPath.empty()) {
+        return HRESULT_FROM_WIN32(GetLastError() ? GetLastError() : ERROR_FILENAME_EXCED_RANGE);
     }
 
-    const std::wstring clsidKey = std::wstring(L"CLSID\\") + kFilterClsidStr;
-    HKEY hkcuClasses = nullptr;
-    bool overriddenHkcr = false;
+    const std::wstring clsidRelKey = std::wstring(L"CLSID\\") + kFilterClsidStr;
 
-    HRESULT hr = SetRegKeyString(HKEY_CLASSES_ROOT, clsidKey, nullptr, kFilterFriendlyName);
+    static const REGPINTYPES kPinTypes[] = {
+        {&MEDIATYPE_Video, &MEDIASUBTYPE_YUY2},
+        {&MEDIATYPE_Video, &MEDIASUBTYPE_RGB24},
+    };
+    REGFILTERPINS2 pinReg{};
+    pinReg.dwFlags = REG_PINFLAG_B_OUTPUT;
+    pinReg.cInstances = 1;
+    pinReg.nMediaTypes = 2;
+    pinReg.lpMediaType = kPinTypes;
+    pinReg.nMediums = 0;
+    pinReg.lpMedium = nullptr;
+    pinReg.clsPinCategory = &PIN_CATEGORY_CAPTURE;
+
+    REGFILTER2 rf2{};
+    rf2.dwVersion = 2;
+    rf2.dwMerit = MERIT_DO_NOT_USE;
+    rf2.cPins2 = 1;
+    rf2.rgPins2 = &pinReg;
+
+    const bool comInited = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    IFilterMapper2* fm2 = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_IFilterMapper2, reinterpret_cast<void**>(&fm2));
+    if (FAILED(hr) || !fm2) {
+        if (comInited) CoUninitialize();
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    // 1. Prefer explicit hive-isolated machine-wide HKLM\Software\Classes registration when elevated.
+    HKEY hklmClasses = nullptr;
+    LONG hklmOpenRc = RegCreateKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"Software\\Classes",
+        0,
+        nullptr,
+        REG_OPTION_NON_VOLATILE,
+        KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+        nullptr,
+        &hklmClasses,
+        nullptr);
+    if (hklmOpenRc == ERROR_SUCCESS && hklmClasses) {
+        hr = RegisterInClassesHive(hklmClasses, fm2, rf2, clsidRelKey, dllPath);
+        RegCloseKey(hklmClasses);
+        if (SUCCEEDED(hr)) {
+            // Purge per-user HKCU / HKEY_USERS\*_Classes shadows across all loaded user profiles
+            // so interactive apps (Zoom, Teams, Chrome, OBS) resolve directly to this HKLM registration
+            // even when DllRegisterServer runs under LocalSystem (--session-worker) or UAC runas.
+            PurgeLoadedUserClassesHives(fm2, clsidRelKey, false, dllPath);
+        }
+    } else {
+        hr = HRESULT_FROM_WIN32(hklmOpenRc);
+    }
+
+    // 2. Non-elevated per-user fallback (Portable without admin): write both CLSID and DirectShow
+    //    category registration atomically into HKCU\Software\Classes.
     if (hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) || hr == E_ACCESSDENIED) {
-        // Non-elevated per-user registration: redirect HKCR to HKCU\Software\Classes
-        // so both CLSID and IFilterMapper2::RegisterFilter succeed without UAC.
-        LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes", 0, nullptr,
-                                  REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, nullptr, &hkcuClasses, nullptr);
-        if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
-        rc = RegOverridePredefKey(HKEY_CLASSES_ROOT, hkcuClasses);
-        if (rc != ERROR_SUCCESS) {
-            RegCloseKey(hkcuClasses);
+        HKEY hkcuClasses = nullptr;
+        const LONG rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Classes",
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+            nullptr,
+            &hkcuClasses,
+            nullptr);
+        if (rc != ERROR_SUCCESS || !hkcuClasses) {
+            fm2->Release();
+            if (comInited) CoUninitialize();
             return HRESULT_FROM_WIN32(rc);
         }
-        overriddenHkcr = true;
-        hr = SetRegKeyString(HKEY_CLASSES_ROOT, clsidKey, nullptr, kFilterFriendlyName);
-    }
-
-    if (SUCCEEDED(hr)) {
-        hr = SetRegKeyString(HKEY_CLASSES_ROOT, clsidKey + L"\\InprocServer32", nullptr, dllPath);
-    }
-    if (SUCCEEDED(hr)) {
-        hr = SetRegKeyString(HKEY_CLASSES_ROOT, clsidKey + L"\\InprocServer32", L"ThreadingModel", L"Both");
-    }
-
-    if (SUCCEEDED(hr)) {
-        const bool comInited = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
-
-        // Ensure CoCreateInstance(CLSID_FilterMapper2) resolves against real HKCR before overriding,
-        // or create FilterMapper2 with real HKCR first if overridden.
-        if (overriddenHkcr) {
-            RegOverridePredefKey(HKEY_CLASSES_ROOT, nullptr);
-        }
-        IFilterMapper2* fm2 = nullptr;
-        hr = CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER,
-                              IID_IFilterMapper2, reinterpret_cast<void**>(&fm2));
-        if (overriddenHkcr) {
-            RegOverridePredefKey(HKEY_CLASSES_ROOT, hkcuClasses);
-        }
-
-        if (SUCCEEDED(hr) && fm2) {
-            static const REGPINTYPES kPinTypes[] = {
-                {&MEDIATYPE_Video, &MEDIASUBTYPE_YUY2},
-                {&MEDIATYPE_Video, &MEDIASUBTYPE_RGB24},
-            };
-            REGFILTERPINS2 pinReg{};
-            pinReg.dwFlags = REG_PINFLAG_B_OUTPUT;
-            pinReg.cInstances = 1;
-            pinReg.nMediaTypes = 2;
-            pinReg.lpMediaType = kPinTypes;
-            pinReg.nMediums = 0;
-            pinReg.lpMedium = nullptr;
-            pinReg.clsPinCategory = &PIN_CATEGORY_CAPTURE;
-
-            REGFILTER2 rf2{};
-            rf2.dwVersion = 2;
-            rf2.dwMerit = MERIT_DO_NOT_USE;
-            rf2.cPins2 = 1;
-            rf2.rgPins2 = &pinReg;
-
-            hr = fm2->RegisterFilter(
-                CLSID_OrbisVirtualCamera,
-                kFilterFriendlyName,
-                nullptr,
-                &CLSID_VideoInputDeviceCategory,
-                kFilterFriendlyName,
-                &rf2);
-            fm2->Release();
-        }
-
-        if (comInited) CoUninitialize();
-    }
-
-    if (overriddenHkcr) {
-        RegOverridePredefKey(HKEY_CLASSES_ROOT, nullptr);
+        hr = RegisterInClassesHive(hkcuClasses, fm2, rf2, clsidRelKey, dllPath);
         RegCloseKey(hkcuClasses);
     }
+
+    fm2->Release();
+    if (comInited) CoUninitialize();
     return hr;
 }
 
 STDAPI DllUnregisterServer() {
+    const std::wstring selfDllPath = ResolveSelfDllPath();
+    const std::wstring clsidRelKey = std::wstring(L"CLSID\\") + kFilterClsidStr;
+
     const bool comInited = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
-
     IFilterMapper2* fm2 = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER,
-                                   IID_IFilterMapper2, reinterpret_cast<void**>(&fm2))) && fm2) {
-        fm2->UnregisterFilter(&CLSID_VideoInputDeviceCategory, kFilterFriendlyName, CLSID_OrbisVirtualCamera);
+    CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER,
+                     IID_IFilterMapper2, reinterpret_cast<void**>(&fm2));
 
-        HKEY hkcuClasses = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes", 0, KEY_ALL_ACCESS, &hkcuClasses) == ERROR_SUCCESS) {
-            if (RegOverridePredefKey(HKEY_CLASSES_ROOT, hkcuClasses) == ERROR_SUCCESS) {
-                fm2->UnregisterFilter(&CLSID_VideoInputDeviceCategory, kFilterFriendlyName, CLSID_OrbisVirtualCamera);
-                RegOverridePredefKey(HKEY_CLASSES_ROOT, nullptr);
+    // Path-owned per-user cleanup: remove HKCU / loaded HKEY_USERS\*_Classes entries ONLY if they
+    // belong to this DLL path or are already dangling (never tear down another live install's camera).
+    PurgeLoadedUserClassesHives(fm2, clsidRelKey, true, selfDllPath);
+
+    HRESULT finalHr = S_OK;
+    HKEY hklmRead = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Classes", 0, KEY_READ | KEY_WOW64_64KEY, &hklmRead) == ERROR_SUCCESS && hklmRead) {
+        const auto ownership = InspectClassesHiveOwnership(hklmRead, clsidRelKey, selfDllPath);
+        RegCloseKey(hklmRead);
+        if (ShouldUninstallRemoveHive(ownership)) {
+            HKEY hklmWrite = nullptr;
+            const LONG openRc = RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                L"Software\\Classes",
+                0,
+                KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+                &hklmWrite);
+            if (openRc != ERROR_SUCCESS || !hklmWrite) {
+                finalHr = HRESULT_FROM_WIN32(openRc ? openRc : ERROR_ACCESS_DENIED);
+            } else {
+                finalHr = PurgeFromClassesHive(hklmWrite, fm2, clsidRelKey);
+                RegCloseKey(hklmWrite);
             }
-            RegCloseKey(hkcuClasses);
         }
-        fm2->Release();
     }
 
+    if (fm2) fm2->Release();
     if (comInited) CoUninitialize();
-
-    const std::wstring clsidKey = std::wstring(L"CLSID\\") + kFilterClsidStr;
-    RegDeleteTreeW(HKEY_CLASSES_ROOT, clsidKey.c_str());
-    RegDeleteTreeW(HKEY_CURRENT_USER, (std::wstring(L"Software\\Classes\\") + clsidKey).c_str());
-    return S_OK;
+    return finalHr;
 }

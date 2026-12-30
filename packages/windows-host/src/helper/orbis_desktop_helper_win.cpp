@@ -10176,6 +10176,7 @@ struct DesktopServiceProbeInfo {
     bool installed = false;
     DWORD currentState = 0;
     DWORD processId = 0;
+    bool pathMatchesSelf = false;
     bool binaryMatches = false;
     RunningServiceImageState runningImageState = RunningServiceImageState::NotRunning;
     std::wstring binaryPath;
@@ -10303,8 +10304,9 @@ DesktopServiceProbeInfo queryDesktopServiceInfo() {
         auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(cfgBuf.data());
         if (QueryServiceConfigW(svc, cfg, bytesNeeded, &bytesNeeded) && cfg->lpBinaryPathName) {
             info.binaryPath = extractExecutableFromServiceCommand(cfg->lpBinaryPathName);
+            info.pathMatchesSelf = equalsPathCaseInsensitive(info.binaryPath, selfExe);
             info.binaryMatches =
-                equalsPathCaseInsensitive(info.binaryPath, selfExe) &&
+                info.pathMatchesSelf &&
                 cfg->dwStartType == SERVICE_DEMAND_START;
         }
     }
@@ -10408,8 +10410,9 @@ int installOrUpdateDesktopService(bool quiet = false) {
     return 0;
 }
 
-void runHiddenSystemCommandBounded(const std::wstring& exePath, const std::wstring& args, DWORD timeoutMs = 10000) {
-    if (exePath.empty()) return;
+bool runHiddenSystemCommandBounded(const std::wstring& exePath, const std::wstring& args, DWORD timeoutMs = 10000, DWORD* outExitCode = nullptr) {
+    if (outExitCode) *outExitCode = static_cast<DWORD>(-1);
+    if (exePath.empty()) return false;
     std::wstring cmdLine = L"\"" + exePath + L"\" " + args;
     std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
     mutableCmd.push_back(L'\0');
@@ -10430,24 +10433,26 @@ void runHiddenSystemCommandBounded(const std::wstring& exePath, const std::wstri
             nullptr,
             &si,
             &pi)) {
-        return;
+        return false;
     }
     CloseHandle(pi.hThread);
     if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_TIMEOUT) {
         TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        return false;
     }
+    DWORD exitCode = 1;
+    const BOOL gotCode = GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hProcess);
+    if (outExitCode && gotCode) *outExitCode = exitCode;
+    return gotCode && exitCode == 0;
 }
 
-void ensureUdpP2pFirewallRuleBestEffort() {
+void deleteUdpP2pFirewallRuleForCurrentAppBestEffort() {
     const std::wstring exePath = currentExecutablePathWide();
     const size_t sep = exePath.find_last_of(L"\\/");
     if (sep == std::wstring::npos) return;
     const std::wstring nodeExe = exePath.substr(0, sep) + L"\\runtime\\node\\node.exe";
-    const DWORD attrs = GetFileAttributesW(nodeExe.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        return;
-    }
     wchar_t sysDir[MAX_PATH]{};
     const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
     if (sysLen == 0 || sysLen >= MAX_PATH) return;
@@ -10456,17 +10461,136 @@ void ensureUdpP2pFirewallRuleBestEffort() {
     runHiddenSystemCommandBounded(
         netshExe,
         L"advfirewall firewall delete rule name=\"Orbis Host UDP P2P\" program=\"" + nodeExe + L"\"");
+}
+
+std::wstring resolveBundledRuntimeNodeExePath() {
+    const std::wstring exePath = currentExecutablePathWide();
+    const size_t sep = exePath.find_last_of(L"\\/");
+    if (sep == std::wstring::npos) return L"";
+    return orbis_win_cam::WinVirtualCameraController::canonicalizeWinPath(
+        exePath.substr(0, sep) + L"\\runtime\\node\\node.exe");
+}
+
+bool hasUdpP2pFirewallRuleForCurrentApp();
+
+bool ensureUdpP2pFirewallRuleForCurrentApp(bool quiet = false) {
+    const std::wstring nodeExe = resolveBundledRuntimeNodeExePath();
+    if (nodeExe.empty() || !orbis_win_cam::WinVirtualCameraController::fileExistsOnDisk(nodeExe)) {
+        return true;
+    }
+    if (hasUdpP2pFirewallRuleForCurrentApp()) {
+        return true;
+    }
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (sysLen == 0 || sysLen >= MAX_PATH) return false;
+    const std::wstring netshExe = std::wstring(sysDir, sysLen) + L"\\netsh.exe";
+
     runHiddenSystemCommandBounded(
         netshExe,
+        L"advfirewall firewall delete rule name=\"Orbis Host UDP P2P\" program=\"" + nodeExe + L"\"");
+    DWORD addExitCode = 1;
+    const bool ranOk = runHiddenSystemCommandBounded(
+        netshExe,
         L"advfirewall firewall add rule name=\"Orbis Host UDP P2P\" dir=in action=allow program=\"" +
-            nodeExe + L"\" protocol=UDP edge=yes profile=any");
+            nodeExe + L"\" protocol=UDP edge=yes profile=any",
+        10000,
+        &addExitCode);
+    const bool verified = ranOk && hasUdpP2pFirewallRuleForCurrentApp();
+    if (!verified && !quiet) {
+        std::fprintf(stderr, "Failed to configure Orbis Host UDP P2P firewall rule (exit=%lu)\n", static_cast<unsigned long>(addExitCode));
+    }
+    return verified;
+}
+
+bool hasUdpP2pFirewallRuleForCurrentApp() {
+    const std::wstring exePath = currentExecutablePathWide();
+    const size_t sep = exePath.find_last_of(L"\\/");
+    if (sep == std::wstring::npos) return false;
+    const std::wstring expectedNode =
+        orbis_win_cam::WinVirtualCameraController::canonicalizeWinPath(exePath.substr(0, sep) + L"\\runtime\\node\\node.exe");
+    if (expectedNode.empty()) return false;
+
+    HKEY rulesKey = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &rulesKey) != ERROR_SUCCESS || !rulesKey) {
+        return false;
+    }
+    bool found = false;
+    for (DWORD idx = 0;; ++idx) {
+        wchar_t valName[256] = {};
+        DWORD valNameLen = 256;
+        DWORD valType = 0;
+        DWORD dataBytes = 0;
+        const LONG rc = RegEnumValueW(rulesKey, idx, valName, &valNameLen, nullptr, &valType, nullptr, &dataBytes);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc != ERROR_SUCCESS || valType != REG_SZ || dataBytes < sizeof(wchar_t) || dataBytes > 32768) continue;
+        std::vector<wchar_t> dataBuf((dataBytes / sizeof(wchar_t)) + 2, L'\0');
+        valNameLen = 256;
+        if (RegEnumValueW(rulesKey, idx, valName, &valNameLen, nullptr, &valType, reinterpret_cast<LPBYTE>(dataBuf.data()), &dataBytes) != ERROR_SUCCESS) {
+            continue;
+        }
+        const std::wstring rule(dataBuf.data());
+        if (rule.find(L"|Name=Orbis Host UDP P2P|") == std::wstring::npos) continue;
+        const size_t appPos = rule.find(L"|App=");
+        if (appPos == std::wstring::npos) continue;
+        const size_t valStart = appPos + 5;
+        const size_t valEnd = rule.find(L'|', valStart);
+        const std::wstring ruleApp = orbis_win_cam::WinVirtualCameraController::canonicalizeWinPath(
+            valEnd == std::wstring::npos ? rule.substr(valStart) : rule.substr(valStart, valEnd - valStart));
+        if (!ruleApp.empty() && _wcsicmp(ruleApp.c_str(), expectedNode.c_str()) == 0) {
+            found = true;
+            break;
+        }
+    }
+    RegCloseKey(rulesKey);
+    return found;
+}
+
+bool isServicePositivelyOwnedByCurrentApp(const DesktopServiceProbeInfo& svc) {
+    if (!svc.installed) return false;
+    if (svc.pathMatchesSelf) return true;
+    return svc.binaryPath.empty();
 }
 
 bool isWindowsSystemProvisioned() {
     const auto svc = queryDesktopServiceInfo();
-    return svc.installed && svc.binaryMatches &&
-           svc.runningImageState != RunningServiceImageState::Mismatch &&
-           orbis_stage_win::isStageIddAdapterInstalled();
+    if (!svc.installed || !svc.binaryMatches ||
+        svc.runningImageState == RunningServiceImageState::Mismatch ||
+        !orbis_stage_win::isStageIddAdapterInstalled()) {
+        return false;
+    }
+    const std::wstring nodeExe = resolveBundledRuntimeNodeExePath();
+    if (!nodeExe.empty() && orbis_win_cam::WinVirtualCameraController::fileExistsOnDisk(nodeExe)) {
+        if (!hasUdpP2pFirewallRuleForCurrentApp()) {
+            return false;
+        }
+    }
+    const std::wstring camDll = orbis_win_cam::WinVirtualCameraController::resolveBundledCameraDllPath();
+    if (!camDll.empty() && orbis_win_cam::WinVirtualCameraController::fileExistsOnDisk(camDll)) {
+        if (!orbis_win_cam::WinVirtualCameraController::isVirtualCameraMachineProvisioned(camDll)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool needsMachineUnprovisionForCurrentApp() {
+    const auto svc = queryDesktopServiceInfo();
+    if (isServicePositivelyOwnedByCurrentApp(svc)) {
+        return true;
+    }
+    if (orbis_win_cam::WinVirtualCameraController::doesMachineHiveNeedUnprovisionForBundledDll()) {
+        return true;
+    }
+    if (hasUdpP2pFirewallRuleForCurrentApp()) {
+        return true;
+    }
+    return false;
 }
 
 int provisionWindowsSystem(bool quiet = false) {
@@ -10477,6 +10601,7 @@ int provisionWindowsSystem(bool quiet = false) {
         }
         return static_cast<int>(ERROR_ACCESS_DENIED);
     }
+    int firstFailureRc = 0;
     const auto svc = queryDesktopServiceInfo();
     const bool serviceUpToDate =
         svc.installed &&
@@ -10485,8 +10610,8 @@ int provisionWindowsSystem(bool quiet = false) {
          svc.runningImageState == RunningServiceImageState::Matches);
     if (!serviceUpToDate) {
         const int svcRc = installOrUpdateDesktopService(quiet);
-        if (svcRc != 0) {
-            return svcRc;
+        if (svcRc != 0 && firstFailureRc == 0) {
+            firstFailureRc = svcRc;
         }
     }
     if (!orbis_stage_win::isStageIddAdapterInstalled()) {
@@ -10495,12 +10620,28 @@ int provisionWindowsSystem(bool quiet = false) {
         if (SUCCEEDED(hr)) {
             CoUninitialize();
         }
-        if (drvRc != 0) {
-            return drvRc;
+        if (drvRc != 0 && firstFailureRc == 0) {
+            firstFailureRc = drvRc;
         }
     }
-    ensureUdpP2pFirewallRuleBestEffort();
-    return 0;
+    // Firewall and HKLM virtual camera registration do not depend on SudoVDA driver acceptance;
+    // always execute them independently before reporting aggregated status.
+    if (!ensureUdpP2pFirewallRuleForCurrentApp(quiet) && firstFailureRc == 0) {
+        firstFailureRc = 1;
+    }
+    const std::wstring camDll = orbis_win_cam::WinVirtualCameraController::resolveBundledCameraDllPath();
+    if (!camDll.empty() && orbis_win_cam::WinVirtualCameraController::fileExistsOnDisk(camDll)) {
+        std::string camErr;
+        if (!orbis_win_cam::WinVirtualCameraController::ensureVirtualCameraMachineRegistered(&camErr)) {
+            if (!quiet) {
+                std::fprintf(stderr, "Failed to register OrbisVirtualCamera.dll (%s)\n", camErr.c_str());
+            }
+            if (firstFailureRc == 0) {
+                firstFailureRc = 1;
+            }
+        }
+    }
+    return firstFailureRc;
 }
 
 enum class IdleStopPipeOutcome {
@@ -10631,6 +10772,16 @@ int stopDesktopService(bool quiet = false) {
 }
 
 int uninstallDesktopService(bool quiet = false) {
+    const auto probe = queryDesktopServiceInfo();
+    if (!probe.installed) {
+        return 0;
+    }
+    if (!isServicePositivelyOwnedByCurrentApp(probe)) {
+        if (!quiet) {
+            std::fprintf(stderr, "Skipping OrbisDesktopService uninstall: service is registered to another Orbis directory\n");
+        }
+        return 0;
+    }
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
         const DWORD err = GetLastError();
@@ -10660,6 +10811,47 @@ int uninstallDesktopService(bool quiet = false) {
         return static_cast<int>(delErr ? delErr : 1);
     }
     return 0;
+}
+
+int unprovisionWindowsSystem(bool quiet = false) {
+    const auto& self = getSelfPrivilege();
+    if (self.integrityRid < SECURITY_MANDATORY_HIGH_RID) {
+        if (!quiet) {
+            std::fprintf(stderr, "unprovision-system requires Administrator privileges\n");
+        }
+        return static_cast<int>(ERROR_ACCESS_DENIED);
+    }
+
+    const auto svcProbe = queryDesktopServiceInfo();
+    const bool ownsServiceOrNoService = !svcProbe.installed || isServicePositivelyOwnedByCurrentApp(svcProbe);
+
+    deleteUdpP2pFirewallRuleForCurrentAppBestEffort();
+
+    int finalRc = 0;
+    std::string camErr;
+    if (!orbis_win_cam::WinVirtualCameraController::unregisterBundledVirtualCameraDll(&camErr)) {
+        if (!quiet) {
+            std::fprintf(stderr, "Failed to unregister OrbisVirtualCamera.dll (%s)\n", camErr.c_str());
+        }
+        finalRc = 1;
+    }
+
+    if (ownsServiceOrNoService) {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const int drvRc = orbis_stage_win::uninstallStageIddDriverCli(quiet);
+        if (SUCCEEDED(hr)) {
+            CoUninitialize();
+        }
+        if (drvRc != 0 && !quiet) {
+            std::fprintf(stderr, "uninstallStageIddDriverCli returned %d\n", drvRc);
+        }
+
+        const int svcRc = uninstallDesktopService(quiet);
+        if (svcRc != 0) {
+            finalRc = svcRc;
+        }
+    }
+    return finalRc;
 }
 
 const char* serviceStateToString(DWORD st) {
@@ -10857,8 +11049,18 @@ private:
     SERVICE_STATUS status_{};
     HANDLE stopEvent_ = nullptr;
 
-    static void WINAPI serviceMainThunk(DWORD, LPWSTR*) {
-        instance().serviceMain();
+    static void WINAPI serviceMainThunk(DWORD argc, LPWSTR* argv) {
+        ULONGLONG idleTimeoutMs = 8000;
+        for (DWORD i = 1; i < argc && argv && argv[i]; ++i) {
+            static constexpr const wchar_t* kPrefix = L"--idle-timeout-ms=";
+            if (_wcsnicmp(argv[i], kPrefix, 18) == 0) {
+                const unsigned long parsed = std::wcstoul(argv[i] + 18, nullptr, 10);
+                if (parsed >= 1000 && parsed <= 120000) {
+                    idleTimeoutMs = static_cast<ULONGLONG>(parsed);
+                }
+            }
+        }
+        instance().serviceMain(idleTimeoutMs);
     }
 
     static DWORD WINAPI controlHandlerThunk(DWORD control, DWORD, LPVOID, LPVOID ctx) {
@@ -10966,7 +11168,7 @@ private:
         return outBytes > 0;
     }
 
-    void serviceMain() {
+    void serviceMain(ULONGLONG idleAutoStopMs = 8000) {
         statusHandle_ = RegisterServiceCtrlHandlerExW(
             kOrbisServiceName,
             &OrbisDesktopServiceRuntime::controlHandlerThunk,
@@ -11038,7 +11240,7 @@ private:
         };
 
         ULONGLONG lastActivityTick = GetTickCount64();
-        constexpr ULONGLONG kIdleAutoStopMs = 8000;
+        const ULONGLONG kIdleAutoStopMs = idleAutoStopMs;
 
         while (WaitForSingleObject(stopEvent_, 0) != WAIT_OBJECT_0) {
             OVERLAPPED connectOv{};
@@ -11281,6 +11483,7 @@ int runSessionWorkerMain(const std::wstring& nonce, DWORD expectedClientPid, con
         std::lock_guard<std::mutex> lock(gSessionClientSidMu);
         gAllowedSessionClientSid = allowedClientSid;
     }
+    orbis_win_cam::WinVirtualCameraController::setInteractiveUserSid(allowedClientSid);
 
     ensureOptimusIgpuPreferenceBeforeDxgi();
 
@@ -11829,12 +12032,26 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--check-provisioned") == 0) {
             return isWindowsSystemProvisioned() ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--check-needs-unprovision") == 0) {
+            return needsMachineUnprovisionForCurrentApp() ? 0 : 1;
+        }
+        if (std::strcmp(argv[i], "--unprovision-user") == 0) {
+            orbis_win_cam::WinVirtualCameraController::unprovisionUserScopeForBundledDll();
+            return 0;
+        }
         if (std::strcmp(argv[i], "--provision-system") == 0) {
             bool quiet = false;
             for (int j = 1; j < argc; ++j) {
                 if (std::strcmp(argv[j], "--quiet") == 0) quiet = true;
             }
             return provisionWindowsSystem(quiet);
+        }
+        if (std::strcmp(argv[i], "--unprovision-system") == 0) {
+            bool quiet = false;
+            for (int j = 1; j < argc; ++j) {
+                if (std::strcmp(argv[j], "--quiet") == 0) quiet = true;
+            }
+            return unprovisionWindowsSystem(quiet);
         }
         if (std::strcmp(argv[i], "--install-service") == 0) {
             return installOrUpdateDesktopService(false);

@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { lstat, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
   RuntimeEventSchema,
@@ -560,7 +561,7 @@ describe("ADR-0139 Antigravity Hub C/S runtime & ACP fallback", () => {
           },
         },
       );
-      const sessionId = activated.sessionId;
+      const sessionId = activated.sessionId!;
       const nativeId = sessionId.slice(4);
       expect(sessionId).toBe("agy:conv-2");
       expect(metadataUpdates.at(-1)?.modelSelection).toEqual({
@@ -986,6 +987,7 @@ describe("ADR-0139 Antigravity Hub C/S runtime & ACP fallback", () => {
       runtime.dispatchCommand(sessionId, "cmd-quit-view", {
         type: "session.close",
         sessionId,
+        confirmed: true,
         closeGeneration: closeCmd!.closeGeneration!,
       });
       await vi.waitFor(() =>
@@ -1116,7 +1118,7 @@ if (args.includes("--hub")) {
       await expect(stat(personalProfile.lock)).rejects.toMatchObject({ code: "ENOENT" });
     } finally {
       await server.stop();
-      await rm(stateDir, { recursive: true, force: true });
+      await rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 
@@ -1530,7 +1532,7 @@ if (args.includes("--hub")) {
         summary: "Long conversation",
         stepCount: totalLongSteps,
         status: "CASCADE_RUN_STATUS_IDLE",
-        workspaces: [`file://${workspace}`],
+        workspaces: [pathToFileURL(workspace).href],
         annotations: { title: "Long Conv", archived: false },
       });
       server.stepsByCascade.set("long-conv", longSteps);
@@ -1569,7 +1571,7 @@ if (args.includes("--hub")) {
 
       // 4. Queued `followUp` cancellation + concurrent stream frames must delete the server queued step once and never resurrect it!
       const created = await runtime.activate({ type: "new", cwd: workspace });
-      const qSessionId = created.sessionId;
+      const qSessionId = created.sessionId!;
       const qNativeId = qSessionId.slice(4);
       await vi.waitFor(() => expect((server.stateSubscribers.get(qNativeId)?.size ?? 0) > 0).toBe(true));
 
@@ -1720,8 +1722,8 @@ if (args.includes("--hub")) {
       await runtime.stop();
     } finally {
       await server.stop();
-      await rm(workspace, { recursive: true, force: true });
-      await rm(stateDir, { recursive: true, force: true });
+      await rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      await rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 
@@ -1914,7 +1916,7 @@ if (args[0] === "__daemon__") {
       expect(switchedConn.pid).not.toBe(daemonPid);
       expect(await readAgyCliServerSshAuthMode(stateDir, cliDir, env)).toBe(true);
       await switchedConn.stop();
-      await stopAgyCliServer({ cli: { command: fakeCli, prefixArgs: [] }, env, cliDir });
+      await stopAgyCliServer({ cli: { command: process.execPath, prefixArgs: [fakeCli] }, env, cliDir });
 
       await acctMgr.remove(savedSwitched.account.id);
       expect(await acctMgr.adoptLegacy(undefined, false)).toEqual([]);
@@ -1997,7 +1999,7 @@ if (args[0] === "__daemon__") {
             status: "CASCADE_RUN_STATUS_IDLE",
             lastModifiedTime: "2026-11-20T10:00:00.000Z",
             createdTime: "2026-11-20T09:50:00.000Z",
-            workspaces: [{ workspaceFolderAbsoluteUri: `file://${workspace}` }],
+            workspaces: [{ workspaceFolderAbsoluteUri: pathToFileURL(workspace).href }],
             annotations: { archived: false },
           },
         },
@@ -2022,7 +2024,7 @@ if (args[0] === "__daemon__") {
         lastModifiedTime: summaryNow,
         createdTime: summaryNow,
         // agy 1.6.4 emits workspace objects rather than bare URI strings.
-        workspaces: [{ workspaceFolderAbsoluteUri: `file://${workspace}` }],
+        workspaces: [{ workspaceFolderAbsoluteUri: pathToFileURL(workspace).href }],
         annotations: { archived: false },
       });
       mockServer.pushSummaryDelta({
@@ -2052,10 +2054,10 @@ if (args[0] === "__daemon__") {
       const postRefreshCatalog = await runtime.catalog(false);
       expect(postRefreshCatalog.some(r => r.sessionId === `agy:${nonResidentId}` && r.cwd === workspace)).toBe(true);
       expect(parseAgyWorkspaceUris([
-        `file://${workspace}`,
-        { workspaceFolderAbsoluteUri: `file://${workspace}/app` },
-        { gitRootAbsoluteUri: `file://${workspace}/repo` },
-      ])).toEqual([workspace, `${workspace}/app`, `${workspace}/repo`]);
+        pathToFileURL(workspace).href,
+        { workspaceFolderAbsoluteUri: pathToFileURL(join(workspace, "app")).href },
+        { gitRootAbsoluteUri: pathToFileURL(join(workspace, "repo")).href },
+      ])).toEqual([workspace, join(workspace, "app"), join(workspace, "repo")]);
       expect(openedWindows).toEqual([]);
       const reactivatedTui = await runtime.activate(
         { type: "resume", sessionId: `agy:${tuiConvId}` },
@@ -2076,18 +2078,19 @@ if (args[0] === "__daemon__") {
         { type: "new", cwd: workspace },
         hasDesktopSession() ? { spawnMode: "tui" } : { spawnMode: "headless" },
       );
-      const phoneNativeId = phoneCreated.sessionId.slice(4);
+      const phoneSessionId = phoneCreated.sessionId!;
+      const phoneNativeId = phoneSessionId.slice(4);
       if (hasDesktopSession()) {
         expect(phoneCreated.spawnMode).toBe("tui");
         expect(openedWindows).toEqual([{ sessionId: phoneNativeId, cwd: workspace }]);
       }
-      runtime.dispatchCommand(phoneCreated.sessionId, "cmd-close-phone", {
+      runtime.dispatchCommand(phoneSessionId, "cmd-close-phone", {
         type: "session.close",
-        sessionId: phoneCreated.sessionId,
+        sessionId: phoneSessionId,
         confirmed: true,
       });
       await vi.waitFor(() =>
-        expect(runtime.directoryEntries().some(r => r.runtimeId === phoneCreated.sessionId)).toBe(false),
+        expect(runtime.directoryEntries().some(r => r.runtimeId === phoneSessionId)).toBe(false),
       );
       if (hasDesktopSession()) {
         expect(closedWindowIds).toContain(phoneNativeId);
@@ -2095,11 +2098,11 @@ if (args[0] === "__daemon__") {
 
       await runtime.stop();
     } finally {
-      await stopAgyCliServer({ cli: { command: fakeCli, prefixArgs: [] }, env, cliDir }).catch(() => {});
+      await stopAgyCliServer({ cli: { command: process.execPath, prefixArgs: [fakeCli] }, env, cliDir }).catch(() => {});
       await mockServer.stop();
-      await rm(workspace, { recursive: true, force: true });
-      await rm(homeDir, { recursive: true, force: true });
-      await rm(stateDir, { recursive: true, force: true });
+      await rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      await rm(homeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      await rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 

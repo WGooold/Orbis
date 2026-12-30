@@ -7,7 +7,7 @@
 [Setup]
 AppId={{7D5CE083-9F47-48CA-B802-CC14F269FAE1}
 AppName=Orbis Host
-AppVersion=0.1.36
+AppVersion=0.1.37
 AppPublisher=Orbis
 AppPublisherURL=https://github.com/WGooold/Orbis
 DefaultDirName={localappdata}\Programs\Orbis Host
@@ -18,7 +18,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir={#OutputDir}
-OutputBaseFilename=OrbisHost-0.1.36-windows-x64-setup
+OutputBaseFilename=OrbisHost-0.1.37-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -43,6 +43,17 @@ Name: "{userdesktop}\Orbis Host"; Filename: "{app}\OrbisHost.exe"; Tasks: deskto
 Filename: "{app}\OrbisHost.exe"; Parameters: "{code:PostInstallHostLaunchParams}"; Description: "Launch Orbis Host"; Flags: nowait postinstall runasoriginaluser skipifsilent; Check: not RelaunchAfterUpdate
 
 [Code]
+type
+  TServiceStatus = record
+    dwServiceType: LongWord;
+    dwCurrentState: LongWord;
+    dwControlsAccepted: LongWord;
+    dwWin32ExitCode: LongWord;
+    dwServiceSpecificExitCode: LongWord;
+    dwCheckPoint: LongWord;
+    dwWaitHint: LongWord;
+  end;
+
 var
   InspectionExtracted: Boolean;
   ProvisionDeclinedDuringSetup: Boolean;
@@ -76,6 +87,16 @@ function OpenForReplacement(Path: String; Access, Share, Security, Disposition, 
   external 'CreateFileW@kernel32.dll stdcall';
 function CloseNativeHandle(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function OpenSCManagerNative(lpMachineName, lpDatabaseName: THandle; dwDesiredAccess: LongWord): THandle;
+  external 'OpenSCManagerW@advapi32.dll stdcall';
+function OpenServiceNative(hSCManager: THandle; lpServiceName: String; dwDesiredAccess: LongWord): THandle;
+  external 'OpenServiceW@advapi32.dll stdcall';
+function QueryServiceStatusNative(hService: THandle; var lpServiceStatus: TServiceStatus): Boolean;
+  external 'QueryServiceStatus@advapi32.dll stdcall';
+function ControlServiceNative(hService: THandle; dwControl: LongWord; var lpServiceStatus: TServiceStatus): Boolean;
+  external 'ControlService@advapi32.dll stdcall';
+function CloseServiceHandleNative(hSCObject: THandle): Boolean;
+  external 'CloseServiceHandle@advapi32.dll stdcall';
 
 const
   DeleteAccess = $10000;
@@ -83,6 +104,12 @@ const
   ShareAll = 7;
   OpenExisting = 3;
   ReadOnlyAttribute = 1;
+  ScManagerConnect = $0001;
+  ServiceQueryStatus = $0004;
+  ServiceStop = $0020;
+  ServiceControlStop = $00000001;
+  ServiceStopped = $00000001;
+  ServiceStopPending = $00000003;
 
 function CanReplaceInstalledFile(const Path: String): Boolean;
 var
@@ -114,26 +141,66 @@ begin
   LowerImage := AnsiLowerCase(Trim(ServiceImagePath));
   LowerQuoted := '"' + AnsiLowerCase(InstalledHelper) + '"';
   LowerUnquoted := AnsiLowerCase(InstalledHelper);
-  Result := (Pos(LowerQuoted, LowerImage) = 1) or
+  Result := (Pos(LowerQuoted + ' ', LowerImage) = 1) or
+            (LowerImage = LowerQuoted) or
             (Pos(LowerUnquoted + ' ', LowerImage) = 1) or
             (LowerImage = LowerUnquoted);
 end;
 
-procedure StopInstalledDesktopServiceForApp(const InstalledHelper: String);
+function StopInstalledDesktopServiceForApp(const InstalledHelper: String): Boolean;
 var
-  StopExitCode, Attempt: Integer;
+  Scm, Svc: THandle;
+  Status: TServiceStatus;
+  Attempt: Integer;
 begin
-  if not FileExists(InstalledHelper) or not IsDesktopServiceRegisteredForApp(InstalledHelper) then
+  if not FileExists(InstalledHelper) then begin
+    Result := True;
     Exit;
-  if CanReplaceInstalledFile(InstalledHelper) then
+  end;
+  // ADR-0075 HOST-UPDATE-03: stop OrbisDesktopService directly via Win32 SCM without executing any binary inside {app}.
+  if IsDesktopServiceRegisteredForApp(InstalledHelper) then begin
+    Scm := OpenSCManagerNative(0, 0, ScManagerConnect);
+    if Scm <> 0 then begin
+      Svc := OpenServiceNative(Scm, 'OrbisDesktopService', ServiceStop or ServiceQueryStatus);
+      if Svc <> 0 then begin
+        if QueryServiceStatusNative(Svc, Status) and (Status.dwCurrentState <> ServiceStopped) then begin
+          Log(Format('Stopping OrbisDesktopService via Win32 SCM (state=%d).', [Status.dwCurrentState]));
+          if Status.dwCurrentState <> ServiceStopPending then begin
+            if ControlServiceNative(Svc, ServiceControlStop, Status) then
+              Log('Sent SERVICE_CONTROL_STOP to OrbisDesktopService via Win32 SCM.')
+            else
+              Log('ControlService(SERVICE_CONTROL_STOP) returned false for OrbisDesktopService.');
+          end;
+          for Attempt := 1 to 100 do begin
+            if QueryServiceStatusNative(Svc, Status) and (Status.dwCurrentState = ServiceStopped) then begin
+              Log('OrbisDesktopService reached SERVICE_STOPPED via Win32 SCM.');
+              Break;
+            end;
+            Sleep(100);
+          end;
+        end;
+        CloseServiceHandleNative(Svc);
+      end;
+      CloseServiceHandleNative(Scm);
+    end;
+  end;
+  if CanReplaceInstalledFile(InstalledHelper) then begin
+    Result := True;
     Exit;
-  StopExitCode := 0;
-  Exec(InstalledHelper, '--stop-service', '', SW_HIDE, ewWaitUntilTerminated, StopExitCode);
-  for Attempt := 1 to 95 do begin
-    if CanReplaceInstalledFile(InstalledHelper) then
+  end;
+  if not IsDesktopServiceRegisteredForApp(InstalledHelper) then begin
+    Result := False;
+    Exit;
+  end;
+  // Also allows non-elevated /CURRENTUSER updates to wait out OrbisDesktopService's 8s idle auto-stop window.
+  for Attempt := 1 to 100 do begin
+    if CanReplaceInstalledFile(InstalledHelper) then begin
+      Result := True;
       Exit;
+    end;
     Sleep(100);
   end;
+  Result := CanReplaceInstalledFile(InstalledHelper);
 end;
 
 function RunInstallationInspector(const Mode: String; const WaitPid: Integer; var Details: String): Integer;
@@ -180,7 +247,10 @@ begin
   { ADR-0075 HOST-UPDATE-03: a verified idle install can be repaired without executing old code. }
   Inspection := RunInstallationInspector('Inspect', WaitPid, Details);
   if Inspection = 0 then begin
-    StopInstalledDesktopServiceForApp(InstalledHelper);
+    if not StopInstalledDesktopServiceForApp(InstalledHelper) then begin
+      Result := '无法停止旧版 OrbisDesktopService 后台服务或文件仍被占用，未覆盖安装。请以管理员身份重试。';
+      Exit;
+    end;
     Log('Orbis installation is idle; continuing without old Host cleanup.');
     Exit;
   end;
@@ -217,9 +287,10 @@ begin
       Inspection := RunInstallationInspector('Inspect', 0, Details);
     end;
   end;
-  if Inspection = 0 then
-    StopInstalledDesktopServiceForApp(InstalledHelper)
-  else if Inspection = 10 then
+  if Inspection = 0 then begin
+    if not StopInstalledDesktopServiceForApp(InstalledHelper) then
+      Result := '无法停止旧版 OrbisDesktopService 后台服务或文件仍被占用，未覆盖安装。请以管理员身份重试。';
+  end else if Inspection = 10 then
     Result := '仍有后台运行，未覆盖文件。请关闭以下进程后重试：' + #13#10 + Details
   else
     Result := '无法确认剩余后台是否已退出，未覆盖文件。' + #13#10 + Details;
@@ -262,11 +333,13 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ExitCode: Integer;
-  RuntimeRoot, HelperExe: String;
+  NeedsPerUserCameraFallback: Boolean;
+  RuntimeRoot, HelperExe, CameraDll: String;
 begin
   if CurStep <> ssPostInstall then Exit;
   RuntimeRoot := ExpandConstant('{app}\runtime');
   HelperExe := ExpandConstant('{app}\orbis-desktop-helper.exe');
+  CameraDll := ExpandConstant('{app}\OrbisVirtualCamera.dll');
   { CODEX-DESKTOP-BOOTSTRAP-01: repair a registered legacy bootstrap before the user opens Codex from Start. }
   ExitCode := -1;
   if not ExecUserNode(RuntimeRoot + '\node\node.exe',
@@ -289,8 +362,10 @@ begin
     ExitCode) or (ExitCode <> 0) then
     Log('Could not register Orbis with Claude Code. The desktop app will retry when opened.');
   // Provision OrbisDesktopService (LocalSystem + TokenUIAccess=1), Stage virtual display driver (SudoVDA),
-  // and UDP P2P firewall allowance before launching OrbisHost.exe so Setup is the sole UAC owner.
+  // UDP P2P firewall allowance, and machine-wide HKLM OrbisVirtualCamera.dll before launching OrbisHost.exe
+  // so Setup is the sole UAC owner.
   ProvisionDeclinedDuringSetup := False;
+  NeedsPerUserCameraFallback := False;
   if FileExists(HelperExe) then begin
     if IsAdminInstallMode or IsAdmin then begin
       ExitCode := -1;
@@ -299,15 +374,32 @@ begin
     end else begin
       ExitCode := -1;
       if not Exec(HelperExe, '--check-provisioned', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
-        ExitCode := -1;
-        if not ShellExec('runas', HelperExe, '--provision-system --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
-          Log(Format('Elevated Orbis Windows system provisioning was skipped or failed (exit=%d).', [ExitCode]));
+        if WizardSilent then begin
+          NeedsPerUserCameraFallback := True;
+        end else begin
           ExitCode := -1;
-          if not Exec(HelperExe, '--check-provisioned', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
-            ProvisionDeclinedDuringSetup := True;
+          if not ShellExec('runas', HelperExe, '--provision-system --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
+            Log(Format('Elevated Orbis Windows system provisioning was skipped or failed (exit=%d).', [ExitCode]));
+            ExitCode := -1;
+            if not Exec(HelperExe, '--check-provisioned', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
+              ProvisionDeclinedDuringSetup := True;
+              NeedsPerUserCameraFallback := True;
+            end;
+          end;
         end;
       end;
     end;
+  end else if FileExists(CameraDll) then begin
+    ExitCode := -1;
+    if not Exec(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + CameraDll + '"', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+      Log(Format('Could not register OrbisVirtualCamera.dll during post-install (exit=%d).', [ExitCode]));
+  end;
+  // Non-elevated /CURRENTUSER fallback ONLY when machine-wide provisioning is actually absent:
+  // register OrbisVirtualCamera.dll into HKCU\Software\Classes without creating a shadow on an already-provisioned install.
+  if not (IsAdminInstallMode or IsAdmin) and NeedsPerUserCameraFallback and FileExists(CameraDll) then begin
+    ExitCode := -1;
+    if not Exec(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + CameraDll + '"', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+      Log(Format('Could not register per-user OrbisVirtualCamera.dll fallback during post-install (exit=%d).', [ExitCode]));
   end;
   if RelaunchAfterUpdate then begin
     ExitCode := -1;
@@ -319,16 +411,37 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ExitCode: Integer;
-  RuntimeRoot, HelperExe: String;
+  RuntimeRoot, HelperExe, CameraDll: String;
 begin
   if CurUninstallStep <> usUninstall then Exit;
   RuntimeRoot := ExpandConstant('{app}\runtime');
   HelperExe := ExpandConstant('{app}\orbis-desktop-helper.exe');
-  if (IsAdminInstallMode or IsAdmin) and FileExists(HelperExe) then begin
-    ExitCode := 0;
-    Exec(HelperExe, '--uninstall-stage-driver --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
-    ExitCode := 0;
-    Exec(HelperExe, '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
+  CameraDll := ExpandConstant('{app}\OrbisVirtualCamera.dll');
+  if FileExists(HelperExe) then begin
+    ExitCode := -1;
+    if not Exec(HelperExe, '--unprovision-user --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+      Log(Format('Could not unprovision per-user Orbis virtual camera registration (exit=%d).', [ExitCode]));
+    if IsAdminInstallMode or IsAdmin then begin
+      StopInstalledDesktopServiceForApp(HelperExe);
+      ExitCode := -1;
+      if not Exec(HelperExe, '--unprovision-system --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+        Log(Format('Could not unprovision Orbis Windows system components during uninstall (exit=%d).', [ExitCode]));
+    end else begin
+      ExitCode := -1;
+      if Exec(HelperExe, '--check-needs-unprovision', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0) then begin
+        if UninstallSilent then begin
+          Log('Machine-level Orbis components belong to this /CURRENTUSER install, but silent non-admin uninstall cannot prompt for elevation.');
+        end else begin
+          ExitCode := -1;
+          if not ShellExec('runas', HelperExe, '--unprovision-system --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+            Log(Format('Elevated unprovision during /CURRENTUSER uninstall was skipped or failed (exit=%d).', [ExitCode]));
+        end;
+      end;
+    end;
+  end else if FileExists(CameraDll) then begin
+    ExitCode := -1;
+    if not Exec(ExpandConstant('{sys}\regsvr32.exe'), '/u /s "' + CameraDll + '"', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+      Log(Format('Could not unregister OrbisVirtualCamera.dll during uninstall (exit=%d).', [ExitCode]));
   end;
   if FileExists(RuntimeRoot + '\packages\host\dist\pi-integration-install.js') then begin
     ExitCode := -1;

@@ -1505,7 +1505,7 @@ export class GeminiWebRuntime implements AgentBackend {
       this.#noteTurnMcpActivity(session, callId, "start");
       const projection = this.#createToolProjection(session, callId, event);
       this.#toolCalls.set(callId, projection);
-      projection.ready = this.#beginToolProjection(projection, event).catch(error => {
+      projection.ready = this.#beginToolProjection(projection).catch(error => {
         this.#log(`Gemini MCP tool content start failed: ${error instanceof Error ? error.message : String(error)}`);
       });
       return;
@@ -1525,7 +1525,7 @@ export class GeminiWebRuntime implements AgentBackend {
       this.#noteTurnMcpActivity(session, callId, "finish");
       const projection = this.#createToolProjection(session, callId, event);
       this.#toolCalls.set(callId, projection);
-      projection.ready = this.#beginToolProjection(projection, { ...event, phase: "start" }).catch(error => {
+      projection.ready = this.#beginToolProjection(projection).catch(error => {
         this.#log(`Gemini MCP tool content start failed: ${error instanceof Error ? error.message : String(error)}`);
       });
       void projection.ready.then(() => this.#finishToolProjection(projection, event)).catch(error => {
@@ -3668,7 +3668,7 @@ export class GeminiWebRuntime implements AgentBackend {
     };
   }
 
-  async #beginToolProjection(projection: ToolProjection, _event: GeminiMcpToolCallEvent): Promise<void> {
+  async #beginToolProjection(projection: ToolProjection): Promise<void> {
     const store = this.#toolStore;
     if (store) {
       const argStatus = await store.begin(projection.argumentLocator, "json");

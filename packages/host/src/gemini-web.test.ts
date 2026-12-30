@@ -1255,7 +1255,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
 
     const { runtime, config } = await makeRuntime(stateDir, { hostName: "Orbis · Studio" });
     const events: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
-    const metadataNotifications: Array<{ runtimeId: string; sessionGraphSync?: boolean }> = [];
+    const metadataNotifications: Array<{ runtimeId: string; sessionGraphSync?: boolean | undefined }> = [];
     let catalogChanges = 0;
     runtime.setEventSink((event, runtimeId) => events.push({ runtimeId, event }));
     runtime.onMetadataChange = meta => metadataNotifications.push({ runtimeId: meta.runtimeId, sessionGraphSync: meta.sessionGraphSync });
@@ -1512,7 +1512,8 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
       }
 
       closest(selectorGroup: string): MockNode | null {
-        let cur: MockNode | null = this;
+        if (this.nodeType === 1 && this.matches(selectorGroup)) return this;
+        let cur = this.parentElement;
         while (cur) {
           if (cur.nodeType === 1 && cur.matches(selectorGroup)) return cur;
           cur = cur.parentElement;
@@ -1932,7 +1933,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
       childNodes: StopMockNode[] = [];
       parentElement: StopMockNode | null = null;
       style: Record<string, string> = {};
-      onClick?: () => void;
+      onClick?: (() => void) | undefined;
       constructor(type: number, tag = "div", attrs: Record<string, string> = {}, val: string | null = null, onClick?: () => void) {
         this.nodeType = type;
         this.tagName = tag.toUpperCase();
@@ -2000,8 +2001,12 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
         return false;
       }
       closest(g: string): StopMockNode | null {
-        let cur: StopMockNode | null = this;
-        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        if (this.nodeType === 1 && this.matches(g)) return this;
+        let cur = this.parentElement;
+        while (cur) {
+          if (cur.nodeType === 1 && cur.matches(g)) return cur;
+          cur = cur.parentElement;
+        }
         return null;
       }
       querySelectorAll(g: string): StopMockNode[] {
@@ -2525,12 +2530,12 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     expect(coldRt.pairedBrowserKind()).toBe("edge");
 
     // First activate() experiences transient launch failure -> #lastBrowserLaunchAt is NOT poisoned
-    await coldRt.activate({ type: "resume", sessionId: firstSession.sessionId });
+    await coldRt.activate({ type: "resume", sessionId: firstSession.sessionId! });
     await new Promise(resolve => setTimeout(resolve, 35));
     expect(launched).toHaveLength(0);
 
     // Immediate retry activate() succeeds and stamps cooldown
-    const resumed = await coldRt.activate({ type: "resume", sessionId: firstSession.sessionId });
+    const resumed = await coldRt.activate({ type: "resume", sessionId: firstSession.sessionId! });
     await eventually(() => (launched.length === 1 ? true : undefined));
     expect(launched).toEqual([{ url: "https://gemini.google.com/app", browserKind: "edge" }]);
 
@@ -2612,7 +2617,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     };
 
     // Resuming session bound to CHAT_URL queues warmupUrl = CHAT_URL (without OS focus-stealing launch)
-    await coldRt.activate({ type: "resume", sessionId: resumed.sessionId });
+    await coldRt.activate({ type: "resume", sessionId: resumed.sessionId! });
     expect(launched).toHaveLength(1);
 
     const extFetch = async (input: string, init?: RequestInit): Promise<Response> => {
@@ -2736,7 +2741,7 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
       childNodes: PickerNode[] = [];
       parentElement: PickerNode | null = null;
       style: Record<string, string> = {};
-      onClick?: () => void;
+      onClick?: (() => void) | undefined;
       constructor(type: number, tag = "div", attrs: Record<string, string> = {}, val: string | null = null, onClick?: () => void) {
         this.nodeType = type;
         this.tagName = tag.toUpperCase();
@@ -2820,8 +2825,12 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
         return false;
       }
       closest(g: string): PickerNode | null {
-        let cur: PickerNode | null = this;
-        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        if (this.nodeType === 1 && this.matches(g)) return this;
+        let cur = this.parentElement;
+        while (cur) {
+          if (cur.nodeType === 1 && cur.matches(g)) return cur;
+          cur = cur.parentElement;
+        }
         return null;
       }
       querySelectorAll(g: string): PickerNode[] {
@@ -3172,8 +3181,12 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
         return false;
       }
       closest(g: string): VirtNode | null {
-        let cur: VirtNode | null = this;
-        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        if (this.nodeType === 1 && this.matches(g)) return this;
+        let cur = this.parentElement;
+        while (cur) {
+          if (cur.nodeType === 1 && cur.matches(g)) return cur;
+          cur = cur.parentElement;
+        }
         return null;
       }
       querySelectorAll(g: string): VirtNode[] {
@@ -3484,19 +3497,36 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
         if (box) this.box = box;
       }
       get style() {
-        const self = this;
+        const applyRight = (rPx: number): void => {
+          if (!this.parentElement) return;
+          const pr = this.parentElement.box;
+          this.box = {
+            left: pr.right - rPx - 26,
+            top: pr.top + 5,
+            right: pr.right - rPx,
+            bottom: pr.top + 31,
+            width: 26,
+            height: 26,
+          };
+        };
         return new Proxy(this.styleObj, {
           get(target, prop: string) {
-            if (prop === "setProperty") return (k: string, v: string) => { target[k] = v; };
-            if (prop === "removeProperty") return (k: string) => { delete target[k]; };
+            if (prop === "setProperty") {
+              return (k: string, v: string) => {
+                target[k] = v;
+              };
+            }
+            if (prop === "removeProperty") {
+              return (k: string) => {
+                delete target[k];
+              };
+            }
             return target[prop] ?? "";
           },
           set(target, prop: string, val: string) {
             target[prop] = val;
-            if (prop === "right" && self.parentElement) {
-              const rPx = parseFloat(val) || 0;
-              const pr = self.parentElement.box;
-              self.box = { left: pr.right - rPx - 26, top: pr.top + 5, right: pr.right - rPx, bottom: pr.top + 31, width: 26, height: 26 };
+            if (prop === "right") {
+              applyRight(parseFloat(val) || 0);
             }
             return true;
           },
@@ -3601,8 +3631,12 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
         return false;
       }
       closest(g: string): SideNode | null {
-        let cur: SideNode | null = this;
-        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        if (this.nodeType === 1 && this.matches(g)) return this;
+        let cur = this.parentElement;
+        while (cur) {
+          if (cur.nodeType === 1 && cur.matches(g)) return cur;
+          cur = cur.parentElement;
+        }
         return null;
       }
       querySelectorAll(g: string): SideNode[] {
@@ -3827,7 +3861,10 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
     runtime.onOffline = meta => {
       toolInventory.closeRuntime(meta.runtimeId);
       toolIngestion.release(meta.runtimeId);
-      convModel.offline({ kind: "agent", key: { hostId: "gemini-web-test-host", agentKind: "geminiWeb", sessionId: meta.sessionId } });
+      convModel.offline({
+        kind: "agent",
+        key: { hostId: "gemini-web-test-host", agentKind: "geminiWeb", sessionId: meta.sessionId! },
+      });
     };
     runtime.setEventSink((event, rid) => {
       events.push({ runtimeId: rid, event });
@@ -4171,8 +4208,12 @@ describe("Gemini Web persistent sessions and AgentBackend runtime", () => {
         return false;
       }
       closest(g: string): CardNode | null {
-        let cur: CardNode | null = this;
-        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        if (this.nodeType === 1 && this.matches(g)) return this;
+        let cur = this.parentElement;
+        while (cur) {
+          if (cur.nodeType === 1 && cur.matches(g)) return cur;
+          cur = cur.parentElement;
+        }
         return null;
       }
       querySelectorAll(g: string): CardNode[] {
@@ -5125,7 +5166,9 @@ describe("Gemini Web interactive requests, waiting_local_interaction lifecycle, 
       get textContent(): string { return this.innerText; }
       set textContent(v: string) { this.childNodes = [new SubDomNode(3, "", {}, v)]; }
       appendChild(c: SubDomNode) { c.parentElement = this; this.childNodes.push(c); return c; }
-      insertBefore(c: SubDomNode, _ref: SubDomNode | null) { return this.appendChild(c); }
+      insertBefore(c: SubDomNode) {
+        return this.appendChild(c);
+      }
       removeChild(c: SubDomNode) { const i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentElement = null; } return c; }
       remove() { if (this.parentElement) this.parentElement.removeChild(this); }
       cloneNode(deep = false): SubDomNode {
@@ -5178,8 +5221,12 @@ describe("Gemini Web interactive requests, waiting_local_interaction lifecycle, 
         });
       }
       closest(g: string): SubDomNode | null {
-        let cur: SubDomNode | null = this;
-        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        if (this.nodeType === 1 && this.matches(g)) return this;
+        let cur = this.parentElement;
+        while (cur) {
+          if (cur.nodeType === 1 && cur.matches(g)) return cur;
+          cur = cur.parentElement;
+        }
         return null;
       }
       querySelectorAll(g: string): SubDomNode[] {
@@ -5191,10 +5238,12 @@ describe("Gemini Web interactive requests, waiting_local_interaction lifecycle, 
       querySelector(g: string): SubDomNode | null { return this.querySelectorAll(g)[0] ?? null; }
       compareDocumentPosition(other: SubDomNode): number {
         const all: SubDomNode[] = [];
-        const walk = (n: SubDomNode) => { all.push(n); for (const c of n.childNodes) walk(c); };
-        let root: SubDomNode = this;
-        while (root.parentElement) root = root.parentElement;
-        walk(root);
+        const walk = (n: SubDomNode) => {
+          all.push(n);
+          for (const c of n.childNodes) walk(c);
+        };
+        const topOf = (n: SubDomNode): SubDomNode => (n.parentElement ? topOf(n.parentElement) : n);
+        walk(topOf(this));
         return all.indexOf(other) > all.indexOf(this) ? 4 : 2;
       }
     }
@@ -5263,7 +5312,11 @@ describe("Gemini Web interactive requests, waiting_local_interaction lifecycle, 
     const bridgeApi = winObj.__orbisGeminiWebBridge as { dispose: () => void };
 
     try {
-      await eventually(() => (sentContextUpdates.length >= 1 ? true : undefined));
+      await eventually(() =>
+        sentContextUpdates.length >= 1 && runtime.directoryEntries()[0]?.model?.id === "helium"
+          ? true
+          : undefined,
+      );
       expect(sentContextUpdates[0]).toMatchObject({ model: "helium", modelLabel: "快速" });
       expect(sentContextUpdates[0]?.mode).toBeUndefined();
 
@@ -5741,7 +5794,9 @@ describe("Gemini Web interactive requests, waiting_local_interaction lifecycle, 
         const idx = this.parentElement.childNodes.indexOf(this);
         if (idx >= 0) { c.parentElement = this.parentElement; this.parentElement.childNodes[idx] = c; this.parentElement = null; }
       }
-      insertBefore(c: TestDomNode, _ref: TestDomNode | null) { return this.appendChild(c); }
+      insertBefore(c: TestDomNode) {
+        return this.appendChild(c);
+      }
       removeChild(c: TestDomNode) { const i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentElement = null; } return c; }
       remove() { if (this.parentElement) this.parentElement.removeChild(this); }
       focus() {}
@@ -5814,8 +5869,12 @@ describe("Gemini Web interactive requests, waiting_local_interaction lifecycle, 
         });
       }
       closest(g: string): TestDomNode | null {
-        let cur: TestDomNode | null = this;
-        while (cur) { if (cur.nodeType === 1 && cur.matches(g)) return cur; cur = cur.parentElement; }
+        if (this.nodeType === 1 && this.matches(g)) return this;
+        let cur = this.parentElement;
+        while (cur) {
+          if (cur.nodeType === 1 && cur.matches(g)) return cur;
+          cur = cur.parentElement;
+        }
         return null;
       }
       querySelectorAll(g: string): TestDomNode[] {
@@ -5827,10 +5886,12 @@ describe("Gemini Web interactive requests, waiting_local_interaction lifecycle, 
       querySelector(g: string): TestDomNode | null { return this.querySelectorAll(g)[0] ?? null; }
       compareDocumentPosition(other: TestDomNode): number {
         const all: TestDomNode[] = [];
-        const walk = (n: TestDomNode) => { all.push(n); for (const c of n.childNodes) walk(c); };
-        let root: TestDomNode = this;
-        while (root.parentElement) root = root.parentElement;
-        walk(root);
+        const walk = (n: TestDomNode) => {
+          all.push(n);
+          for (const c of n.childNodes) walk(c);
+        };
+        const topOf = (n: TestDomNode): TestDomNode => (n.parentElement ? topOf(n.parentElement) : n);
+        walk(topOf(this));
         return all.indexOf(other) > all.indexOf(this) ? 4 : 2;
       }
     }

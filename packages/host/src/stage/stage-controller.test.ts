@@ -96,7 +96,8 @@ class MockStageHelper implements DesktopHelperDriver {
     };
   }
 
-  async screenshot(_params: DesktopHelperScreenshotParams): Promise<DesktopHelperScreenshotResult> {
+  async screenshot(params: DesktopHelperScreenshotParams): Promise<DesktopHelperScreenshotResult> {
+    void params;
     return {
       displayId: SAMPLE_DISPLAY.id,
       mimeType: "image/jpeg",
@@ -111,14 +112,20 @@ class MockStageHelper implements DesktopHelperDriver {
     };
   }
 
-  async startStream(_params: DesktopHelperStreamStartParams): Promise<DesktopHelperStreamStartResult> {
+  async startStream(params: DesktopHelperStreamStartParams): Promise<DesktopHelperStreamStartResult> {
+    void params;
     return { displayId: SAMPLE_DISPLAY.id, codec: "h264" };
   }
 
-  async configureStream(_params: DesktopHelperStreamConfigureParams): Promise<void> {}
+  async configureStream(params: DesktopHelperStreamConfigureParams): Promise<void> {
+    void params;
+  }
   async stopStream(): Promise<void> {}
-  async sendInput(_params: DesktopHelperInputParams): Promise<void> {}
-  async clipboard(_params: DesktopHelperClipboardParams): Promise<DesktopHelperClipboardResult> {
+  async sendInput(params: DesktopHelperInputParams): Promise<void> {
+    void params;
+  }
+  async clipboard(params: DesktopHelperClipboardParams): Promise<DesktopHelperClipboardResult> {
+    void params;
     return { text: "" };
   }
 
@@ -1306,12 +1313,12 @@ describe("RemoteDesktopManager Stage bridge", () => {
     const sentStates: RemoteDesktopStageState[] = [];
 
     const winHelper: DesktopHelperDriver = {
+      isRunning: true,
       setCallbacks() {},
       async probe() {
         return {
           displays: [SAMPLE_DISPLAY],
           permissions: { screenRecording: "granted", accessibility: "granted" },
-          supportedCodecs: ["h264"],
           supportedCodecs: ["h264", "jpeg"],
           capabilities: ["stage_core", "win_idd_super_stage"],
         };
@@ -1472,11 +1479,9 @@ describe("RemoteDesktopManager Stage bridge", () => {
       setCallbacks() {},
       async probe() {
         return {
-          ok: true,
-          platform: "win32",
-          helperVersion: 1,
           displays: [],
           permissions: { screenRecording: "granted", accessibility: "granted" },
+          supportedCodecs: ["h264", "jpeg"],
           capabilities: ["stage_core", "win_idd_super_stage"],
         };
       },
@@ -1800,6 +1805,7 @@ describe("RemoteDesktopManager Stage bridge", () => {
         requestId: "req-win-stage-start",
         sessionId: "orbis-desktop:win-stage-order-1",
         quality: "auto",
+        controlEnabled: true,
         stageMode: "stage",
         viewportPoints: { width: 590, height: 1278, scale: 3 },
       });

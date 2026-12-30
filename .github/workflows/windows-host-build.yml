@@ -132,6 +132,7 @@ jobs:
             $calls = @(Get-Content $env:ORBIS_CLAUDE_INSTALL_TEST_LOG | ForEach-Object { ,($_ | ConvertFrom-Json) })
             if ($calls.Count -ne 3 -or ($calls[0][0..2] -join ' ') -ne 'plugin marketplace add' -or ($calls[1] -join ' ') -ne 'plugin install orbis-host-session-link@orbis-host --scope user' -or ($calls[2] -join ' ') -ne 'plugin update orbis-host-session-link@orbis-host --scope user') { throw 'Installer did not register and update the Claude plugin' }
             if (!(Test-Path "$installDir\runtime\packages\claude-mod\.claude-plugin\plugin.json")) { throw 'Claude plugin missing from installed package' }
+            if (!(Test-Path "$installDir\OrbisVirtualCamera.dll")) { throw 'OrbisVirtualCamera.dll missing from installed package' }
             $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
             $app = Start-Process -FilePath "$installDir\OrbisHost.exe" -ArgumentList '--smoke-test','--data-dir',('"' + $smokeDir + '"'),'--screenshot',('"' + $smokeDir + '\preview.png"') -WindowStyle Hidden -PassThru -Wait -RedirectStandardError "$smokeDir\qml.log"
             if ($app.ExitCode -ne 0) { throw "Installed application smoke test failed: $($app.ExitCode)" }
@@ -237,10 +238,29 @@ jobs:
               Invoke-Setup -Arguments ($installArgs + @('/ORBISHOSTCLOSED=1',('/LOG="' + $lockLog + '"'))) -TimeoutSeconds 45 -LogPath $lockLog -ExpectedBlocker 'styles\qmodernwindowsstyle.dll'
               if ([IO.File]::ReadAllText($sentinel) -ne '// old bridge') { throw 'Setup overwrote the bridge before detecting the DLL lock' }
             } finally { $lock.Dispose() }
-            # HOST-UPDATE-05: an in-app update launches setup right before the old Host process finishes exiting.
-            $exiting = Start-Process -FilePath $node -ArgumentList @('-e', 'setTimeout(()=>process.exit(0),1500)') -WindowStyle Hidden -PassThru
+            # HOST-UPDATE-05 / OrbisDesktopService SCM drain: an in-app silent update must actively stop a running Session 0 OrbisDesktopService via Win32 SCM.
+            & sc.exe start OrbisDesktopService --idle-timeout-ms=60000 | Out-Null
+            for ($svcWait = 0; $svcWait -lt 30; $svcWait++) {
+              $svcBefore = Get-CimInstance Win32_Service -Filter "Name = 'OrbisDesktopService'" -OperationTimeoutSec 10 | Select-Object -First 1
+              if ($svcBefore -and $svcBefore.State -eq 'Running' -and $svcBefore.ProcessId -gt 0) { break }
+              Start-Sleep -Milliseconds 200
+            }
+            if (!$svcBefore -or $svcBefore.State -ne 'Running' -or $svcBefore.ProcessId -le 0) {
+              throw "Expected OrbisDesktopService to be actively Running before Setup, got state=$($svcBefore.State) pid=$($svcBefore.ProcessId)"
+            }
+            $exiting = Start-Process -FilePath $node -ArgumentList @('-e', 'setTimeout(()=>process.exit(0),300)') -WindowStyle Hidden -PassThru
             $waitPidLog = Join-Path $smokeDir 'waitpid-upgrade.log'
             Invoke-Setup -Arguments ($installArgs + @('/ORBISHOSTCLOSED=1',"/ORBISWAITPID=$($exiting.Id)",('/LOG="' + $waitPidLog + '"'))) -TimeoutSeconds 240 -LogPath $waitPidLog
+            if (!(Select-String -LiteralPath $waitPidLog -SimpleMatch 'Sent SERVICE_CONTROL_STOP to OrbisDesktopService via Win32 SCM.' -Quiet) -or
+                !(Select-String -LiteralPath $waitPidLog -SimpleMatch 'OrbisDesktopService reached SERVICE_STOPPED via Win32 SCM.' -Quiet)) {
+              Get-Content -LiteralPath $waitPidLog -Tail 50 | Write-Output
+              throw 'Setup did not actively send SERVICE_CONTROL_STOP and observe SERVICE_STOPPED via Win32 SCM'
+            }
+            $registeredCamDll = (Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\Software\Classes\CLSID\{7B9E2A41-5D3C-4E8B-9F1A-2C6D8E4A1B90}\InprocServer32' -ErrorAction Stop).'(default)'
+            $expectedCamDll = [IO.Path]::GetFullPath((Join-Path $installDir 'OrbisVirtualCamera.dll'))
+            if (![string]::Equals([IO.Path]::GetFullPath($registeredCamDll), $expectedCamDll, [StringComparison]::OrdinalIgnoreCase)) {
+              throw "Expected HKLM OrbisVirtualCamera InprocServer32='$expectedCamDll', got '$registeredCamDll'"
+            }
             if ((Get-FileHash -LiteralPath $missing -Algorithm SHA256).Hash -ne $expectedModuleHash) { throw 'WaitPid upgrade did not restore the missing runtime module' }
             if ((Get-Item -LiteralPath $license).IsReadOnly) { throw 'WaitPid upgrade retained the read-only license attribute' }
             (Get-Item -LiteralPath $license).IsReadOnly = $true
@@ -290,6 +310,12 @@ jobs:
               $deadline = (Get-Date).AddSeconds(120)
               while ((Test-Path -LiteralPath $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
               if (Test-Path -LiteralPath $license) { throw 'Uninstall left the read-only license behind' }
+              if ($null -ne (Get-Service -Name OrbisDesktopService -ErrorAction SilentlyContinue)) {
+                throw 'Uninstall left OrbisDesktopService registered'
+              }
+              if (Test-Path -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\Software\Classes\CLSID\{7B9E2A41-5D3C-4E8B-9F1A-2C6D8E4A1B90}') {
+                throw 'Uninstall left HKLM OrbisVirtualCamera CLSID registered'
+              }
             }
             $env:DSH_HOME = $originalDshHome
             $env:Path = $originalPath

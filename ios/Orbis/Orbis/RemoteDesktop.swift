@@ -6211,10 +6211,15 @@ final class RemoteDesktopAudioPlayer: @unchecked Sendable {
         #if canImport(UIKit)
         let audioSession = AVAudioSession.sharedInstance()
         if micPassthroughActive {
+            #if compiler(>=6.2)
+            let btOption: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+            #else
+            let btOption: AVAudioSession.CategoryOptions = .allowBluetooth
+            #endif
             try? audioSession.setCategory(
                 .playAndRecord,
                 mode: .voiceChat,
-                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
+                options: [.defaultToSpeaker, btOption, .allowBluetoothA2DP, .mixWithOthers]
             )
         } else {
             try? audioSession.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -6468,10 +6473,15 @@ final class RemoteDesktopMicCapturer: @unchecked Sendable {
         #if canImport(UIKit)
         let audioSession = AVAudioSession.sharedInstance()
         do {
+            #if compiler(>=6.2)
+            let btOption: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+            #else
+            let btOption: AVAudioSession.CategoryOptions = .allowBluetooth
+            #endif
             try audioSession.setCategory(
                 .playAndRecord,
                 mode: .voiceChat,
-                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
+                options: [.defaultToSpeaker, btOption, .allowBluetoothA2DP, .mixWithOthers]
             )
             try? audioSession.setPreferredSampleRate(48_000)
             try? audioSession.setPreferredIOBufferDuration(0.02)

@@ -238,7 +238,8 @@ export class SessionSyncTasks {
           const foldedSpans = response.foldedSpans?.filter(span => ids.has(span.anchorEntryId) && ids.has(span.parentEntryId));
           const messages = new Set(display?.entries.flatMap(row => row.message ? [row.message.messageId] : []) ?? []);
           const spanTurnIds = new Set(foldedSpans?.flatMap(span => span.turnIds ?? []) ?? []);
-          const { foldedSpans: _prevSpans, ...restResponse } = response;
+          const restResponse = { ...response };
+          delete restResponse.foldedSpans;
           response = { ...restResponse, entries, ...(display ? { display } : {}),
             ...(foldedSpans && foldedSpans.length > 0 ? { foldedSpans } : {}),
             turnTimings: response.turnTimings?.filter(timing => timing.messageId === undefined || ids.has(timing.messageId) || messages.has(timing.messageId) || spanTurnIds.has(timing.turnId)),

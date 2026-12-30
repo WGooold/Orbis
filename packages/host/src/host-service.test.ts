@@ -8826,7 +8826,7 @@ describe("ADR-0137 折叠过程摘要与按需展开 (E2EE Relay + HostService)"
       stateFile: join(rootDir, "relay-state.json"),
     });
     host = await HostService.create({
-      ...relayBusinessHostOptions(relay),
+      ...relayBusinessHostOptions(relay.url),
       relayUrl: relay.url,
       credential: "runtime-secret",
       adminToken: "owner-secret",
@@ -8926,10 +8926,10 @@ describe("ADR-0137 折叠过程摘要与按需展开 (E2EE Relay + HostService)"
 
     // 4. Modern phone syncs modern runtime with processFold: "fold", then expands multi-page via session.process.read.
     const allEntries = [
-      { entryId: "u1", parentId: null, type: "message", timestamp: "2026-12-25T00:00:00Z",
+      { entryId: "u1", parentId: null as string | null, type: "message", timestamp: "2026-12-25T00:00:00Z",
         data: { message: { messageId: "u1", role: "user", timestamp: 1, content: [{ type: "text", text: "run 5 tools" }] } } },
     ];
-    let parentId = "u1";
+    let parentId: string | null = "u1";
     for (let i = 1; i <= 5; i++) {
       const callId = `tc-${i}`;
       const cId = `p${i}-call`;

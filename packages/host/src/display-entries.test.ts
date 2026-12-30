@@ -262,7 +262,7 @@ describe("显示投影：路径不完整时如实报告", () => {
     const blocks = projected.entries[0]?.message?.content ?? [];
     expect(blocks).toHaveLength(2);
     expect(blocks[0]).toMatchObject({ type: "thinking", text: "前导思考" });
-    expect(blocks[0]?.truncated).toBeUndefined();
+    expect(blocks[0] && "truncated" in blocks[0] ? blocks[0].truncated : undefined).toBeUndefined();
     expect(blocks[1]).toMatchObject({ type: "text", text: "截断后的可见正文", truncated: true, originalBytes: 40960 });
   });
 });

@@ -315,7 +315,11 @@ if (args[0] === '__daemon__') {
       await runtime.close();
       await relay.close();
       const { execFileSync } = await import("node:child_process");
-      try { execFileSync(cli, ["server", "stop"], { env: { ...process.env, HOME: fakeHome } }); } catch {}
+      try {
+        execFileSync(cli, ["server", "stop"], { env: { ...process.env, HOME: fakeHome } });
+      } catch {
+        // Ignore fixture stop error during test teardown.
+      }
       vi.unstubAllEnvs();
       await rm(root, { recursive: true, force: true });
     }

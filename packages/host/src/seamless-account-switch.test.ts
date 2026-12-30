@@ -172,7 +172,7 @@ describe("Seamless zero-jank account hot-switching", () => {
     } as unknown as CodexAppServer;
 
     const desktopRuntime = new CodexRuntime({
-      kind: "codexDesktop",
+      runtimeId: "codex-desktop",
       server: mockDesktopServer,
       onEvent: () => {},
     });
@@ -207,6 +207,7 @@ describe("Seamless zero-jank account hot-switching", () => {
 
     const responded = await new Promise<unknown>((resolve, reject) => {
       capturedHandler?.({
+        id: "req-refresh-1",
         method: "account/chatgptAuthTokens/refresh",
         params: { reason: "unauthorized", previousAccountId: "acct_desktop" },
         respond: resolve,
@@ -320,7 +321,7 @@ describe("Seamless zero-jank account hot-switching", () => {
     expect(second.calls.some((c) => c.method === "session/load")).toBe(true);
 
     // 2. Mid-turn account switch: defers until active turn completes!
-    const dispatched = runtime.dispatchCommand(activated.sessionId, "cmd-1", {
+    const dispatched = runtime.dispatchCommand(activated.sessionId!, "cmd-1", {
       type: "user_message",
       messageId: "msg-1",
       text: "Hello mid-turn",
@@ -393,7 +394,12 @@ describe("Seamless zero-jank account hot-switching", () => {
       const bridge = new ClaudeModsBridge({
         onRuntimeOffline: (_id, reason) => offlineReasons.push(reason),
         processControl: {
-          capture: async (pid) => ({ pid, token: `tok-${pid}` }),
+          capture: async (pid) => ({
+            pid,
+            started: "start",
+            executable: "claude",
+            command: "claude",
+          }),
           terminate: async () => {
             terminateCount += 1;
             // Stage the next account script and terminate only the inner fake-claude child, keeping wrapperPid alive!

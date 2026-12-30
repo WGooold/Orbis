@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { access, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, posix as posixPath, resolve, win32 as win32Path } from "node:path";
+import { posix as posixPath, win32 as win32Path } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -221,11 +221,11 @@ async function resolveMacTargets(
   exists: (candidate: string) => Promise<boolean>,
 ): Promise<Map<GeminiWebBrowserKind, ResolvedBrowserTarget>> {
   const found = new Map<GeminiWebBrowserKind, ResolvedBrowserTarget>();
-  const roots = ["/Applications", join(home, "Applications")];
+  const roots = ["/Applications", posixPath.join(home, "Applications")];
   for (const kind of BROWSER_PRIORITY) {
     for (const root of roots) {
       for (const bundle of MAC_APP_NAMES[kind]) {
-        const candidate = join(root, bundle);
+        const candidate = posixPath.join(root, bundle);
         if (await exists(candidate)) {
           found.set(kind, { kind, executable: candidate });
           break;
@@ -242,7 +242,10 @@ async function detectMacDefaultBrowser(
   exists: (candidate: string) => Promise<boolean>,
   run: (file: string, args: readonly string[], timeoutMs: number) => Promise<string>,
 ): Promise<GeminiWebBrowserKind | undefined> {
-  const plist = join(home, "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist");
+  const plist = posixPath.join(
+    home,
+    "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist",
+  );
   if (!await exists(plist)) return undefined;
   try {
     const raw = await run("plutil", ["-convert", "json", "-o", "-", plist], 1500);
@@ -285,31 +288,31 @@ async function resolveWindowsTargets(
   const found = new Map<GeminiWebBrowserKind, ResolvedBrowserTarget>();
   const pf = env.PROGRAMFILES || "C:\\Program Files";
   const pfx86 = env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
-  const localAppData = env.LOCALAPPDATA || join(home, "AppData", "Local");
+  const localAppData = env.LOCALAPPDATA || win32Path.join(home, "AppData", "Local");
 
   const staticCandidates: Readonly<Record<GeminiWebBrowserKind, readonly string[]>> = {
     chrome: [
-      join(pf, "Google", "Chrome", "Application", "chrome.exe"),
-      join(pfx86, "Google", "Chrome", "Application", "chrome.exe"),
-      join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
+      win32Path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+      win32Path.join(pfx86, "Google", "Chrome", "Application", "chrome.exe"),
+      win32Path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
     ],
     edge: [
-      join(pfx86, "Microsoft", "Edge", "Application", "msedge.exe"),
-      join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
-      join(localAppData, "Microsoft", "Edge", "Application", "msedge.exe"),
+      win32Path.join(pfx86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      win32Path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+      win32Path.join(localAppData, "Microsoft", "Edge", "Application", "msedge.exe"),
     ],
     brave: [
-      join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-      join(pfx86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-      join(localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      win32Path.join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      win32Path.join(pfx86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      win32Path.join(localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
     ],
     arc: [
-      join(localAppData, "Microsoft", "WindowsApps", "Arc.exe"),
-      join(pf, "Arc", "Application", "Arc.exe"),
+      win32Path.join(localAppData, "Microsoft", "WindowsApps", "Arc.exe"),
+      win32Path.join(pf, "Arc", "Application", "Arc.exe"),
     ],
     chromium: [
-      join(localAppData, "Chromium", "Application", "chrome.exe"),
-      join(pf, "Chromium", "Application", "chrome.exe"),
+      win32Path.join(localAppData, "Chromium", "Application", "chrome.exe"),
+      win32Path.join(pf, "Chromium", "Application", "chrome.exe"),
     ],
   };
 
@@ -323,11 +326,11 @@ async function resolveWindowsTargets(
   }
 
   if (!found.has("arc")) {
-    const packagesRoot = join(localAppData, "Packages");
+    const packagesRoot = win32Path.join(localAppData, "Packages");
     const pkgEntries = await listDir(packagesRoot);
     const arcPkg = pkgEntries.find(entry => entry.startsWith("TheBrowserCompany.Arc_"));
     if (arcPkg) {
-      const msixArc = join(packagesRoot, arcPkg, "LocalCache", "Local", "Arc", "Application", "Arc.exe");
+      const msixArc = win32Path.join(packagesRoot, arcPkg, "LocalCache", "Local", "Arc", "Application", "Arc.exe");
       if (await exists(msixArc)) found.set("arc", { kind: "arc", executable: msixArc });
     }
   }
@@ -391,7 +394,7 @@ async function resolveLinuxTargets(
   for (const kind of BROWSER_PRIORITY) {
     for (const bin of LINUX_BINARIES[kind]) {
       for (const dir of pathDirs) {
-        const full = join(dir, bin);
+        const full = posixPath.join(dir, bin);
         if (await exists(full)) {
           found.set(kind, { kind, executable: full });
           break;
@@ -532,7 +535,7 @@ function normalizeExtensionComparisonPath(rawPath: string, platform: NodeJS.Plat
   if (!trimmed) return "";
   const normalized = platform === "win32"
     ? trimmed.replace(/\//gu, "\\")
-    : resolve(trimmed);
+    : posixPath.resolve(trimmed);
   return platform === "win32" || platform === "darwin"
     ? normalized.toLowerCase()
     : normalized;

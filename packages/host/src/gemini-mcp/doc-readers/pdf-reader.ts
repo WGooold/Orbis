@@ -28,8 +28,9 @@ const PDF_MIME = formatToMimeType("pdf");
 const ENCRYPTED_PDF_ERROR =
   "Document is password-protected / encrypted (pdf); please provide an unprotected copy.";
 const AUTO_MAX_VISUAL_IMAGES = 4;
-const DEFAULT_HELPER_TIMEOUT_MS = 25_000;
-const DEFAULT_EXTERNAL_TIMEOUT_MS = 20_000;
+const DEFAULT_HELPER_TIMEOUT_MS = 14_000;
+const WINDOWS_HELPER_TIMEOUT_MS = 12_000;
+const DEFAULT_EXTERNAL_TIMEOUT_MS = 15_000;
 const HELPER_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const MAX_PDF_SINGLE_STREAM_BYTES = 32 * 1024 * 1024;
 const MAX_PDF_TOTAL_DECODED_STREAM_BYTES = 96 * 1024 * 1024;
@@ -66,7 +67,7 @@ export async function readPdfDocument(
     return readPdfOnMac(options, buffer, warnings);
   }
   if (process.platform === "win32") {
-    return readPdfOnWindows(options, buffer, warnings);
+    return readPdfOnWindows(options, buffer, warnings, pdfBuffer !== undefined);
   }
   return readPdfOnLinux(options, buffer, warnings);
 }
@@ -1017,12 +1018,12 @@ $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Ob
 function Await($op, $type) {
   $m = $asTaskGeneric.MakeGenericMethod($type)
   $t = $m.Invoke($null, @($op))
-  $t.Wait(-1) | Out-Null
+  if (-not $t.Wait(10000)) { throw 'WinRT async operation timed out' }
   return $t.Result
 }
 function AwaitAction($action) {
   $t = $asTaskAction.Invoke($null, @($action))
-  $t.Wait(-1) | Out-Null
+  if (-not $t.Wait(10000)) { throw 'WinRT async action timed out' }
 }
 
 $ocrEngine = $null
@@ -1155,8 +1156,12 @@ async function runWindowsPdfRender(params: {
   const powershell = getWindowsPowerShellPath(params.options.elevated);
   const baseEnv: NodeJS.ProcessEnv = params.options.elevated
     ? {
+        SystemDrive: process.env.SystemDrive || "C:",
         SystemRoot: "C:\\Windows",
         WINDIR: "C:\\Windows",
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        ProgramData: process.env.ProgramData || "C:\\ProgramData",
         PATH: "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\WindowsPowerShell\\v1.0",
         TEMP: getSafeTempRoot(params.options.elevated),
         TMP: getSafeTempRoot(params.options.elevated),
@@ -1170,15 +1175,19 @@ async function runWindowsPdfRender(params: {
     ORBIS_PDF_MAX_DIM: String(Math.round(params.options.maxDimension)),
     ORBIS_PDF_QUALITY: String(Math.round(params.options.quality)),
   };
+  const helperAbort = AbortSignal.timeout(WINDOWS_HELPER_TIMEOUT_MS);
+  const childSignal = params.options.signal
+    ? AbortSignal.any([params.options.signal, helperAbort])
+    : helperAbort;
   const { stdout } = await execFileAsync(
     powershell,
     ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", WINDOWS_WINRT_PDF_SCRIPT],
     {
-      timeout: DEFAULT_HELPER_TIMEOUT_MS,
+      timeout: WINDOWS_HELPER_TIMEOUT_MS,
       maxBuffer: HELPER_MAX_BUFFER_BYTES,
       windowsHide: true,
       env,
-      ...(params.options.signal ? { signal: params.options.signal } : {}),
+      signal: childSignal,
     },
   );
   const trimmed = stdout.trim();
@@ -1195,6 +1204,7 @@ async function readPdfOnWindows(
   options: NormalizedReadDocumentOptions,
   buffer: Buffer,
   warnings: string[],
+  isSyntheticBuffer = false,
 ): Promise<ParsedDocumentOutput> {
   const pure = parsePdfPureTs(buffer, options.signal);
   const selection = computeSelection(options, pure.pageCount);
@@ -1250,7 +1260,10 @@ async function readPdfOnWindows(
     }
     let materialized: { readonly path: string; readonly cleanup: () => Promise<void> } | undefined;
     try {
-      const inputPath = buffer ? (materialized = await materializePdfInput(buffer, options.elevated)).path : options.path;
+      const inputPath =
+        isSyntheticBuffer || !options.path || !existsSync(options.path)
+          ? (materialized = await materializePdfInput(buffer, options.elevated)).path
+          : options.path;
       const response = await runWindowsPdfRender({ inputPath, renderPages, ocrPages, options });
       if (response.ok !== true) {
         const msg = typeof response.error === "string" ? response.error : "WinRT PDF rendering failed";
@@ -1287,7 +1300,7 @@ async function readPdfOnWindows(
         warnings.push("Windows WinRT PDF renderer returned no page images.");
       }
     } catch (err) {
-      if (isAbortError(err) || options.signal?.aborted) throw err;
+      if (options.signal?.aborted) throw err;
       warnings.push(`Windows WinRT PDF rendering/OCR failed: ${errorMessage(err)}`);
       visualMode = "unavailable";
     } finally {

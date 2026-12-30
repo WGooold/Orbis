@@ -77,6 +77,12 @@ try {
             New-Item -ItemType Directory -Path $stage -Force | Out-Null
             Copy-Item -LiteralPath "$buildDir\OrbisHost.exe" -Destination $stage
             Copy-Item -LiteralPath "$buildDir\orbis-desktop-helper.exe" -Destination $stage
+            Copy-Item -LiteralPath "$buildDir\OrbisVirtualCamera.dll" -Destination $stage
+            if (Test-Path -LiteralPath "$repoRoot\packages\windows-host\drivers") {
+                Copy-Item -LiteralPath "$repoRoot\packages\windows-host\drivers" -Destination "$stage\drivers" -Recurse -Force
+            } elseif (Test-Path -LiteralPath "$buildDir\drivers") {
+                Copy-Item -LiteralPath "$buildDir\drivers" -Destination "$stage\drivers" -Recurse -Force
+            }
             & "$QtRoot\bin\windeployqt.exe" --release --compiler-runtime --no-translations --verbose 0 --qmldir "$repoRoot\packages\windows-host\src\qml" "$stage\OrbisHost.exe"
             if ($LASTEXITCODE -ne 0) { throw 'Qt deployment failed' }
             node scripts/prune-deployed-qt.mjs "$stage" --qml-source "$repoRoot\packages\windows-host\src\qml"
@@ -170,10 +176,16 @@ try {
                 throw "Packaged app smoke test failed: $($testProcess.ExitCode). Diagnostics printed above."
             }
             Get-ChildItem -LiteralPath $releaseRoot -File -Filter 'preview.png.*.png' -ErrorAction SilentlyContinue | Remove-Item -Force
+            foreach ($requiredNative in @('OrbisHost.exe', 'orbis-desktop-helper.exe', 'OrbisVirtualCamera.dll', 'drivers\sudovda\SudoVDA.inf', 'drivers\sudovda\SudoVDA.dll', 'drivers\sudovda\sudovda.cat', 'runtime\bin\codex-launcher.exe')) {
+                $requiredPath = Join-Path $stage $requiredNative
+                if (!(Test-Path -LiteralPath $requiredPath)) {
+                    throw "Packaged Host stage missing required native component: $requiredNative"
+                }
+            }
             # Bind installer cleanup support to this exact executable; stale markers after a downgrade
             # must not send an unknown option to an older Qt app (which may show an error dialog).
             [IO.File]::WriteAllText((Join-Path $stage 'installer-update-v1.sha256'), (Get-FileHash -LiteralPath "$stage\OrbisHost.exe" -Algorithm SHA256).Hash.ToLowerInvariant() + "`n", [Text.Encoding]::ASCII)
-            $archive = Join-Path $releaseRoot 'OrbisHost-0.1.36-windows-x64.zip'
+            $archive = Join-Path $releaseRoot 'OrbisHost-0.1.37-windows-x64.zip'
             $sevenZip = (Get-Command '7z.exe' -ErrorAction SilentlyContinue)?.Source
             if (!$sevenZip -and (Test-Path -LiteralPath 'C:\Program Files\7-Zip\7z.exe')) {
                 $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
@@ -206,7 +218,7 @@ try {
                 } finally {
                     if ($installerDrive) { & "$env:SystemRoot\System32\subst.exe" $installerDrive /D }
                 }
-                $installer = Join-Path $releaseRoot 'OrbisHost-0.1.36-windows-x64-setup.exe'
+                $installer = Join-Path $releaseRoot 'OrbisHost-0.1.37-windows-x64-setup.exe'
                 [IO.File]::WriteAllText("$installer.sha256", (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + (Split-Path -Leaf $installer) + "`n", [Text.Encoding]::ASCII)
             }
             Write-Output "Portable release: $archive"

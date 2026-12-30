@@ -2690,8 +2690,12 @@ class RemoteDesktopTest {
 
             // Longer background switch (> graceMs): gracefully stops the session after grace expires.
             controller.onScreenBackgrounded(graceMs = 80L)
-            val deadlineStop = System.nanoTime() + 2_000_000_000L
-            while (controller.uiState.value.sessionId != null && System.nanoTime() < deadlineStop) {
+            val deadlineStop = System.nanoTime() + 5_000_000_000L
+            while (
+                (controller.uiState.value.sessionId != null ||
+                    sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.stop" }) &&
+                System.nanoTime() < deadlineStop
+            ) {
                 kotlinx.coroutines.delay(20L)
             }
             assertNull(controller.uiState.value.sessionId)

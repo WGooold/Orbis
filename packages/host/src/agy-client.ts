@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { AcpCleanupError, AcpClient, AcpResponseError, record, type AcpConnection } from "./acp-client.js";
-import { agentInvocation, cliPathDirs } from "./agent-command.js";
+import { agentCommandForEntry, agentInvocation, cliPathDirs } from "./agent-command.js";
 import { meetsMinimumAgentVersion } from "./agent-installation.js";
 import { agyKey, agyKeyFailure, verifyAgyKey, type AgyKeyCheck } from "./agy-credential.js";
 import {
@@ -135,8 +135,17 @@ export async function resolveAgy(env: NodeJS.ProcessEnv): Promise<PiCommand> {
   const dirs = [...cliPathDirs(env), join(home, ".local", "bin")];
   if (process.platform === "win32" && env.LOCALAPPDATA) dirs.push(join(env.LOCALAPPDATA, "agy", "bin"));
   for (const candidate of entry ? [entry] : dirs.filter(isAbsolute).map(dir => join(dir, name))) {
-    if (await stat(candidate).then(s => s.isFile(), () => false)
-      && await access(candidate, constants.X_OK).then(() => true, () => false)) return { command: candidate, prefixArgs: [] };
+    if (!await stat(candidate).then(s => s.isFile(), () => false)) continue;
+    if (/\.[cm]?js$/iu.test(candidate)) return agentCommandForEntry(candidate, env);
+    if (process.platform === "win32" && entry) {
+      const firstLine = await readFile(candidate, "utf8").then(raw => raw.split(/\r?\n/u, 1)[0] ?? "", () => "");
+      if (firstLine.startsWith("#!") && /\bnode(?:\.exe)?\b/iu.test(firstLine)) {
+        return { command: process.execPath, prefixArgs: [candidate] };
+      }
+    }
+    if (await access(candidate, constants.X_OK).then(() => true, () => false)) {
+      return { command: candidate, prefixArgs: [] };
+    }
   }
   throw new AgyCliMissingError();
 }

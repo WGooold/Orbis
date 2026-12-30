@@ -2078,7 +2078,7 @@ export class HostService {
   #attachCodexBackend(codex: CodexRuntime): void {
     if (this.#backends.includes(codex)) return;
     if (this.#toolContentStore) codex.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
-    codex.setHotAuthRefresher(async ({ reason }) => {
+    codex.setHotAuthRefresher?.(async ({ reason }) => {
       if (!this.#options.providers) return null;
       const auth = await this.#options.providers.freshCodexHotAuth(reason === "unauthorized");
       return auth?.type === "chatgptAuthTokens" ? auth : null;
@@ -2286,7 +2286,7 @@ export class HostService {
   detachCodexRuntime(runtime: CodexRuntime): void {
     const index = this.#backends.indexOf(runtime);
     if (index < 0 || runtime.kind !== "codex") return;
-    runtime.setHotAuthRefresher(undefined);
+    runtime.setHotAuthRefresher?.(undefined);
     runtime.setEventSink(() => {});
     runtime.onMetadataChange = undefined;
     runtime.onCatalogChange = undefined;
@@ -2314,7 +2314,7 @@ export class HostService {
   detachCodexDesktopRuntime(runtime: CodexRuntime): void {
     const index = this.#backends.indexOf(runtime);
     if (index < 0 || runtime.kind !== "codexDesktop") return;
-    runtime.setHotAuthRefresher(undefined);
+    runtime.setHotAuthRefresher?.(undefined);
     runtime.setEventSink(() => {});
     runtime.onMetadataChange = undefined;
     runtime.onCatalogChange = undefined;

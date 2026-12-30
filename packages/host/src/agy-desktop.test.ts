@@ -1111,7 +1111,13 @@ process.stdout.write("ok\\n");
     await installOrUpdateAgyDesktopPlugin(paths);
 
     const events: RuntimeEvent[] = [];
-    const diagnostics: Array<{ sessionId?: string; category: string; severity: string; message: string; detail?: Record<string, string> }> = [];
+    const diagnostics: Array<{
+      sessionId?: string | undefined;
+      category: string;
+      severity: string;
+      message: string;
+      detail?: Record<string, string> | undefined;
+    }> = [];
     let launchCount = 0;
     const runtime = new AgyDesktopRuntime({
       stateDir,

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(OrbisHost VERSION 0.1.36 LANGUAGES CXX)
+project(OrbisHost VERSION 0.1.37 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Widgets Quick QuickControls2 Network Concurrent)
@@ -201,16 +201,33 @@ elseif(WIN32)
     win/virtual-camera/orbis_virtual_camera_dshow.def)
   target_link_libraries(OrbisVirtualCamera PRIVATE
     strmiids ole32 oleaut32 uuid advapi32 winmm)
+  if(MINGW)
+    # InprocServer32 COM DLLs are loaded directly into third-party processes (Chrome, Zoom, Teams, OBS, regsvr32)
+    # whose executable directory and PATH do not contain Orbis's bundled MinGW runtime DLLs.
+    target_link_options(OrbisVirtualCamera PRIVATE -static -static-libgcc -static-libstdc++)
+  endif()
   set_target_properties(OrbisVirtualCamera PROPERTIES
     PREFIX ""
     OUTPUT_NAME "OrbisVirtualCamera"
     RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:orbis-desktop-helper>")
   add_dependencies(OrbisHost OrbisVirtualCamera)
+  set(ORBIS_WIN_DRIVER_COMMANDS)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/drivers/sudovda/SudoVDA.inf")
+    list(APPEND ORBIS_WIN_DRIVER_COMMANDS
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:orbis-desktop-helper>/drivers/sudovda"
+      COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/drivers/sudovda" "$<TARGET_FILE_DIR:orbis-desktop-helper>/drivers/sudovda")
+  endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/drivers/vbcable/vbMmeCable64_win10.inf")
-    add_custom_command(TARGET orbis-desktop-helper POST_BUILD
+    list(APPEND ORBIS_WIN_DRIVER_COMMANDS
       COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:orbis-desktop-helper>/drivers/vbcable"
-      COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/drivers/vbcable" "$<TARGET_FILE_DIR:orbis-desktop-helper>/drivers/vbcable"
+      COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/drivers/vbcable" "$<TARGET_FILE_DIR:orbis-desktop-helper>/drivers/vbcable")
+  endif()
+  if(ORBIS_WIN_DRIVER_COMMANDS)
+    add_custom_target(orbis-stage-drivers ALL
+      ${ORBIS_WIN_DRIVER_COMMANDS}
       VERBATIM)
+    add_dependencies(orbis-stage-drivers orbis-desktop-helper)
+    add_dependencies(OrbisHost orbis-stage-drivers)
   endif()
 endif()
 set_source_files_properties(src/qml/Main.qml PROPERTIES QT_RESOURCE_ALIAS Main.qml)
