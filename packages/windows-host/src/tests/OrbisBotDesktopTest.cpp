@@ -59,6 +59,16 @@ private slots:
         QDir().mkpath(dataDir);
         QDir().mkpath(stateDir);
 
+        // Cold start through the real BotManager vault, without network access or user credentials.
+        {
+            const QString vault = stateDir + "/connector-vault/default";
+            QVERIFY(QDir().mkpath(vault));
+            QFile file(vault + "/connectors.json");
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write(R"JSON({"connectors":[{"id":"cold-qq","enabled":false,"label":"QQ 邮箱",
+                "config":{"kind":"email","preset":"qq","address":"cold@qq.com"}}]})JSON");
+        }
+
         {
             QSettings appearance(dataDir + "/appearance.ini", QSettings::IniFormat);
             appearance.beginGroup("Appearance");
@@ -117,6 +127,10 @@ private slots:
         auto *botPane = findVisualItem(window->contentItem(), "orbisBotPane");
         QTRY_VERIFY_WITH_TIMEOUT(botPane && botPane->isVisible(), 5000);
         QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() >= 0 && !controller.busy(), 10000);
+
+        QTRY_COMPARE(controller.hostBot().value("connectors").toList().size(), 1);
+        QTRY_VERIFY(findVisualItem(botPane, "connectorAccount_cold-qq"));
+        QCOMPARE(findVisualItem(botPane, "connectorAccount_cold-qq")->property("text").toString(), QString("cold@qq.com"));
 
         auto *headerCard = findVisualItem(botPane, "botHeaderCard");
         auto *dispatchCard = findVisualItem(botPane, "botDispatchCard");
@@ -1959,6 +1973,245 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
                  "v1 spawnMode and agentKind must remain absent after engine switching");
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();
+    }
+
+    void workChannelsStayVisibleAndScopedToSelectedBot() {
+        const QString nodeBin = QStandardPaths::findExecutable("node");
+        QVERIFY2(!nodeBin.isEmpty(), "node executable must be on PATH");
+
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString runtimeRoot = temp.path();
+        const QString dataDir = temp.filePath("desktop");
+        const QString stateDir = temp.filePath("host-state");
+        QDir().mkpath(runtimeRoot + "/packages/host/dist");
+        QDir().mkpath(dataDir);
+        QDir().mkpath(stateDir);
+        // Exercise the actual JSON -> QVariantList -> QML path, without opening a real mailbox.
+        {
+            QFile bridgeFile(runtimeRoot + "/packages/host/dist/desktop-bridge.js");
+            QVERIFY(bridgeFile.open(QIODevice::WriteOnly));
+            bridgeFile.write(R"JS(
+const out = value => process.stdout.write(JSON.stringify(value) + "\n");
+let revision = 1;
+let connectors = [{ id: "qq", label: "QQ 邮箱", kind: "email", enabled: true, status: "idle",
+  config: {kind:"email", preset:"qq", address:"demo@qq.com", allowedSenders:["guest@test.com"]},
+  configuredSecretKeys:["password"], access:{ownerIds:["owner"]} }];
+const bots = [{id:"default", name:"Default", isDefault:true}, {id:"other", name:"Other"}];
+const snapshot = (botId = "default") => ({ botId, bots, revision, enabled:true, name:botId,
+  items:[], collabGroups:[], settledRecords:[], connectors:botId === "default" ? connectors : [] });
+require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+  const { id, method, params:p = {} } = JSON.parse(line);
+  if (method === "initialize") return out({ id, result:{hostId:"fixture", devices:[], hostBot:snapshot()} });
+  if (method === "bot.read") return out({ id, result:{snapshot:snapshot(p.botId)} });
+  if (method === "bot.connector.upsert" && p.config.kind === "webhook")
+    return out({id, result:{status:"applied", generatedSigningSecret:"fixture-only"}});
+  if (method === "bot.connector.upsert" && p.label === "Rejected")
+    return out({id, result:{status:"conflict", message:"fixture conflict"}});
+  if (p.secrets) {
+    const ok = p.config.authMethod === "xoauth2" && p.secrets.oauthAccessToken?.length === 4096 && !("password" in p.secrets);
+    if (method === "bot.connector.test") return out({id, result:{connectorTest:{kind:"email", ok, detail:"OAuth"}}});
+    return out({id, result:{status:"error", message:ok ? "fixture token checked" : "bad token patch"}});
+  }
+  if (method === "bot.connector.test" && p.connectorId === "qq" && p.botId === "default")
+    return out({ id, result:{connectorTest:{connectorId:"qq", kind:"email", ok:true, latencyMs:42, detail:"OK"}} });
+  if (p.botId === "default" && p.expectedRevision === revision && p.connectorId === "qq") {
+    if (method === "bot.connector.remove") connectors = [];
+    if (method === "bot.connector.upsert" && !p.secrets && p.config.address === "demo@qq.com" &&
+        p.access.ownerIds[0] === "owner" && p.config.allowedSenders[0] === "guest@test.com")
+      connectors = [{...connectors[0], ...p}];
+    if (p.label === "Inbox") {
+      connectors[0].config.authMethod = "xoauth2";
+      connectors[0].configuredSecretKeys = ["oauthAccessToken"];
+    }
+    revision++;
+    return out({id, result:{status:"applied", snapshot:snapshot()}});
+  }
+  if (method === "shutdown") process.exit(0);
+  out({id, result:{}});
+});
+)JS");
+        }
+        HostController controller(runtimeRoot, dataDir, stateDir, dataDir, false);
+        controller.m_settings.setValue("relayUrl", "ws://127.0.0.1:1");
+        controller.m_settings.setValue("runHost", false);
+        controller.m_tick.stop();
+        controller.m_credential = "orbis_host_qa_bot";
+
+        QQmlApplicationEngine engine;
+        QList<QQmlError> qmlWarnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&qmlWarnings](const QList<QQmlError> &w) {
+            qmlWarnings.append(w);
+        });
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1180, 860);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 15000);
+
+        // Navigate to OrbisBotPane (page 7)
+        auto *botNavBtn = findVisualItem(window->contentItem(), "page-button-7");
+        QVERIFY(botNavBtn && botNavBtn->isVisible());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          botNavBtn->mapToScene(botNavBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 7);
+
+        auto *botPane = findVisualItem(window->contentItem(), "orbisBotPane");
+        QTRY_VERIFY_WITH_TIMEOUT(botPane && botPane->isVisible() && botPane->property("loadedRevision").toInt() >= 0, 5000);
+
+        auto *section = findVisualItem(botPane, "botHomeConnectorsSection");
+        QVERIFY(section);
+        QTRY_COMPARE(controller.hostBot().value("connectors").toList().size(), 1);
+        const auto item = [section](const QString &name) { return findVisualItem(section, name); };
+        const auto click = [](QQuickItem *button) {
+            return button && button->isVisible() && button->isEnabled() && QMetaObject::invokeMethod(button, "clicked");
+        };
+        QTRY_VERIFY(item("connectorRow_qq") && item("connectorRow_qq")->isVisible() && item("connectorRow_qq")->height() > 48);
+        QVERIFY(item("connectorAccount_qq")->width() > 80);
+        QCOMPARE(item("connectorAccount_qq")->property("text").toString(), QString("demo@qq.com"));
+        QCOMPARE(item("connectorCount")->property("text").toString(), QString("1/1"));
+        const auto capture = [window](const QString &name) {
+            const auto dir = qEnvironmentVariable("ORBIS_CONNECTOR_SCREENSHOT_DIR");
+            if (dir.isEmpty()) return;
+            QDir().mkpath(dir);
+            QTest::qWait(150);
+            QVERIFY(window->grabWindow().save(dir + "/" + name + ".png"));
+        };
+        const auto hitTarget = [](QQuickItem *control) {
+            return control && control->isVisible() && control->width() >= 48 && control->height() >= 48;
+        };
+        for (const auto name : {"addConnector", "testConnector_qq", "editConnector_qq", "toggleConnector_qq"})
+            QTRY_VERIFY2(hitTarget(item(name)), name);
+        capture("channels");
+        // A cold switch must clear the previous Bot's account before bot.read completes.
+        controller.m_botSnapshots.remove("other");
+        controller.selectBot("other");
+        QVERIFY(controller.hostBot().value("connectors").toList().isEmpty());
+        QTRY_VERIFY(!controller.busy() && !item("connectorRow_qq"));
+        QVERIFY(item("quickAddConnector_email")->isVisible());
+        QTRY_VERIFY(hitTarget(item("quickAddConnector_email")));
+        capture("empty");
+        controller.selectBot("default");
+        QTRY_VERIFY(!controller.busy() && item("connectorRow_qq"));
+        // Click above the compact visual face, not its centre or the synthetic clicked signal.
+        const auto clickTopEdge = [window](QQuickItem *button) {
+            QVERIFY(button && button->isVisible() && button->isEnabled());
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              button->mapToScene(QPointF(button->width() / 2, 2)).toPoint());
+        };
+        QTRY_VERIFY(hitTarget(item("testConnector_qq")));
+        clickTopEdge(item("testConnector_qq"));
+        QTRY_VERIFY(controller.botConnectorTestResult().value("ok").toBool());
+        QTRY_VERIFY(item("connectorListFeedback")->isVisible());
+        capture("feedback");
+        clickTopEdge(item("toggleConnector_qq"));
+        QTRY_COMPARE(item("connectorCount")->property("text").toString(), QString("0/1"));
+        QVERIFY(click(item("editConnector_qq")));
+        auto *popup = section->findChild<QObject *>("botConnectorEditorPopup");
+        QVERIFY(popup);
+        auto *content = popup->property("contentItem").value<QQuickItem *>();
+        QTRY_VERIFY(content && content->isVisible());
+        QCOMPARE(popup->property("emailAddress").toString(), QString("demo@qq.com"));
+        QCOMPARE(popup->property("emailAllowedSenders").toString(), QString("guest@test.com"));
+        QCOMPARE(popup->property("accessOwnerIds").toString(), QString("owner"));
+        for (const auto name : {"saveConnector", "deleteConnector", "testConnectorDraft", "connectorEnabled",
+                                "connectorChoice_emailPreset_qq", "connectorSetting_emailAllowDirectSend"})
+            QTRY_VERIFY2(hitTarget(findVisualItem(content, name)), name);
+        capture("editor");
+        const auto reject = [&](const char *field, const QString &invalid) {
+            const auto original = popup->property(field);
+            QVERIFY(popup->setProperty(field, invalid));
+            const int nextId = controller.m_nextId;
+            for (const auto action : {"testConnectorDraft", "saveConnector"}) {
+                QVERIFY(click(findVisualItem(content, action)));
+                QCOMPARE(controller.m_nextId, nextId);
+                QVERIFY(content->isVisible());
+                QVERIFY(!popup->property("validationError").toString().isEmpty());
+                QCOMPARE(popup->property(field).toString(), invalid);
+            }
+            QVERIFY(popup->setProperty(field, original));
+        };
+        const auto ids = [](int count) {
+            QStringList result;
+            for (int i = 0; i < count; ++i) result << QString::number(i);
+            return result.join(',');
+        };
+        reject("labelText", QString(129, 'x'));
+        for (const auto address : {"@", "a@", "a b@c", "a@@b"}) reject("emailAddress", address);
+        reject("emailAddress", QString(255, 'a') + "@b");
+        reject("accessOwnerIds", ids(33));
+        reject("accessWhoCanAsk", ids(257));
+        reject("accessAllowedChats", ids(129));
+        reject("accessAllowedChats", QString(161, 'x'));
+        reject("emailAllowedSenders", ids(129));
+        reject("emailPassword", QString(513, 'x'));
+        reject("emailImapPort", "65536");
+        reject("emailSmtpPort", "0");
+        reject("emailPollMinutes", "1441");
+        QVERIFY(popup->setProperty("labelText", "Rejected"));
+        QVERIFY(click(findVisualItem(content, "saveConnector")));
+        QVERIFY(popup->property("saving").toBool());
+        for (const auto name : {"connectorField_labelText", "connectorEnabled", "connectorChoice_emailPreset_qq", "saveConnector"}) {
+            auto *control = findVisualItem(content, name);
+            QVERIFY(control && !control->isEnabled());
+        }
+        QTRY_COMPARE(popup->property("validationError").toString(), QString("fixture conflict"));
+        QVERIFY(content->isVisible() && content->isEnabled());
+        QCOMPARE(popup->property("labelText").toString(), QString("Rejected"));
+        auto *nameField = findVisualItem(content, "connectorField_labelText");
+        QVERIFY(nameField && nameField->isVisible());
+        nameField->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        for (char key : QByteArray("Inbox")) QTest::keyClick(window, key);
+        QTRY_COMPARE(popup->property("labelText").toString(), QString("Inbox"));
+        QVERIFY(click(findVisualItem(content, "saveConnector")));
+        QTRY_COMPARE(item("connectorName_qq")->property("text").toString(), QString("Inbox"));
+        QVERIFY(click(item("editConnector_qq")));
+        QTRY_VERIFY(content->isVisible());
+        QVERIFY(popup->property("oauth").toBool());
+        reject("emailPassword", QString(4097, 'x'));
+        QVERIFY(popup->setProperty("emailPassword", QString(4096, 'x')));
+        QVERIFY(click(findVisualItem(content, "testConnectorDraft")));
+        QTRY_COMPARE(controller.botConnectorTestResult().value("detail").toString(), QString("OAuth"));
+        QVERIFY(controller.botConnectorTestResult().value("ok").toBool());
+        QVERIFY(click(findVisualItem(content, "saveConnector")));
+        QTRY_COMPARE(popup->property("validationError").toString(), QString("fixture token checked"));
+        QVERIFY(content->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(popup, "close"));
+        QVERIFY(click(item("editConnector_qq")));
+        QTRY_VERIFY(content->isVisible());
+        QCOMPARE(popup->property("emailPassword").toString(), QString());
+        QVERIFY(click(findVisualItem(content, "deleteConnector")));
+        QVERIFY(item("connectorRow_qq"));
+        capture("delete");
+        QVERIFY(click(findVisualItem(content, "confirmDeleteConnector")));
+        QTRY_VERIFY(!item("connectorRow_qq") && item("quickAddConnector_email")->isVisible());
+        QVERIFY(click(item("quickAddConnector_email")));
+        QTRY_VERIFY(hitTarget(findVisualItem(content, "connectorChoice_kind_email")));
+        QCOMPARE(popup->property("kind").toString(), QString("email"));
+        QCOMPARE(popup->property("emailAddress").toString(), QString());
+        QVERIFY(QMetaObject::invokeMethod(popup, "close"));
+        QVERIFY(click(item("quickAddConnector_webhook")));
+        QVERIFY(click(findVisualItem(content, "saveConnector")));
+        auto *secret = section->findChild<QObject *>("botWebhookSecretPopup");
+        QVERIFY(secret);
+        QTRY_VERIFY(secret->property("visible").toBool());
+        QCOMPARE(controller.lastGeneratedWebhookSecret(), QString("fixture-only"));
+        auto *secretContent = secret->property("contentItem").value<QQuickItem *>();
+        QTRY_VERIFY(hitTarget(findVisualItem(secretContent, "copyConnectorSecret")));
+        QTRY_VERIFY(hitTarget(findVisualItem(secretContent, "closeConnectorSecret")));
+        capture("secret");
+        clickTopEdge(findVisualItem(secretContent, "closeConnectorSecret"));
+        QTRY_VERIFY(controller.lastGeneratedWebhookSecret().isEmpty());
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
     }
 
     void scheduledTasksRenderToggleUpsertAndRunNow() {

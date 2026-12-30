@@ -10,7 +10,11 @@ Item {
     property bool busyWrite: false
     property int loadedRevision: -1
 
-    readonly property var connectors: (snapshot && Array.isArray(snapshot.connectors)) ? snapshot.connectors : []
+    // QJsonArray reaches QML as a QVariantList sequence, not necessarily a JS Array.
+    function list(value) {
+        return value && typeof value.length === "number" ? Array.prototype.slice.call(value) : []
+    }
+    readonly property var connectors: list(snapshot && snapshot.connectors)
     readonly property int enabledCount: {
         var n = 0
         for (var i = 0; i < connectors.length; ++i) {
@@ -19,6 +23,7 @@ Item {
         return n
     }
     readonly property bool controlsEnabled: !busyWrite && loadedRevision >= 0 && controller !== null
+        && controller.selectedBotId === botId && snapshot.connectors !== undefined
 
     implicitHeight: sectionCard.implicitHeight
 
@@ -31,18 +36,6 @@ Item {
         case "slack": return "Slack"
         case "webhook": return "Webhook"
         default: return kind || "渠道"
-        }
-    }
-
-    function connectorAccent(kind) {
-        switch (kind) {
-        case "feishu": return "#3370FF"
-        case "wecom": return "#2B7FF6"
-        case "dingtalk": return "#0089FF"
-        case "email": return "#4F6DF5"
-        case "slack": return "#E01E5A"
-        case "webhook": return "#8B5CF6"
-        default: return Theme.accent
         }
     }
 
@@ -126,7 +119,7 @@ Item {
         if (item.kind === "email") {
             return (item.config && item.config.allowDirectSend === true) ? "允许直发" : "仅草稿"
         }
-        var who = (item.access && Array.isArray(item.access.whoCanAsk)) ? item.access.whoCanAsk : []
+        var who = list(item.access && item.access.whoCanAsk)
         if (who.indexOf("*") >= 0) return "全员可问"
         if (who.length > 0) return "指定成员"
         return "仅限本人"
@@ -135,7 +128,7 @@ Item {
     function isWarningBadge(item) {
         if (!item) return false
         if (item.kind === "email") return item.config && item.config.allowDirectSend === true
-        var who = (item.access && Array.isArray(item.access.whoCanAsk)) ? item.access.whoCanAsk : []
+        var who = list(item.access && item.access.whoCanAsk)
         return who.indexOf("*") >= 0
     }
 
@@ -151,11 +144,11 @@ Item {
     }
 
     function formatCsvList(arr) {
-        return Array.isArray(arr) ? arr.join(", ") : ""
+        return list(arr).join(", ")
     }
 
     function hasSecretKey(item, key) {
-        return item && Array.isArray(item.configuredSecretKeys) && item.configuredSecretKeys.indexOf(key) >= 0
+        return item && list(item.configuredSecretKeys).indexOf(key) >= 0
     }
 
     function isDomesticEmailPreset(preset) {
@@ -175,6 +168,12 @@ Item {
 
     Connections {
         target: section.controller
+        function onBotConnectorSaveFinished(error) {
+            if (!editorPopup.saving) return
+            editorPopup.saving = false
+            if (error) editorPopup.validationError = error
+            else editorPopup.close()
+        }
         function onBotConnectorSecretGenerated() {
             if (section.controller && section.controller.lastGeneratedWebhookSecret && section.controller.lastGeneratedWebhookSecret.length > 0) {
                 webhookSecretPopup.copied = false
@@ -183,279 +182,334 @@ Item {
         }
     }
 
-    Card {
-        id: sectionCard
-        anchors.left: parent.left
-        anchors.right: parent.right
-        topPadding: 12
-        bottomPadding: 12
-        leftPadding: 16
-        rightPadding: 14
+    readonly property string botId: snapshot.botId || "default"
+    readonly property bool testing: controller && controller.botConnectorTestBusy
+    property string testTarget: ""
+    property string testedId: ""
+    onBotIdChanged: {
+        testTarget = ""
+        testedId = ""
+        if (editorPopup && editorPopup.visible) editorPopup.close()
+    }
 
-        ColumnLayout {
-            id: sectionCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            spacing: 10
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
-
-                Label {
-                    text: "工作渠道"
-                    color: Theme.ink
-                    font.pixelSize: Theme.label
-                    font.weight: Font.DemiBold
-                }
-
-                Rectangle {
-                    visible: section.connectors.length > 0
-                    radius: 9
-                    color: Theme.accentSoft
-                    implicitHeight: 18
-                    implicitWidth: countBadgeLbl.implicitWidth + 12
-
-                    Label {
-                        id: countBadgeLbl
-                        anchors.centerIn: parent
-                        text: section.enabledCount + "/" + section.connectors.length
-                        color: Theme.accent
-                        font.pixelSize: 11
-                        font.weight: Font.DemiBold
-                        font.features: ({ "tnum": 1 })
+    component Caption: Label {
+        font.pixelSize: Theme.label
+        font.features: ({ "tnum": 1 })
+        color: Theme.inkMuted
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
+    }
+    component Brand: Image {
+        required property string kind
+        Layout.preferredWidth: 24
+        Layout.preferredHeight: 24
+        sourceSize.width: Math.ceil(24 * Screen.devicePixelRatio)
+        sourceSize.height: Math.ceil(24 * Screen.devicePixelRatio)
+        source: section.connectorIconSource(kind)
+        fillMode: Image.PreserveAspectFit
+    }
+    component IconAction: AbstractButton {
+        id: action
+        required property string glyph
+        implicitWidth: 48; implicitHeight: 48
+        Accessible.name: text
+        hoverEnabled: true
+        ToolTip.visible: hovered
+        ToolTip.text: text
+        ToolTip.delay: 300
+        background: Surface {
+            anchors.fill: parent; anchors.margins: -8; margin: 12
+            cornerRadius: 20; inset: action.down; hovered: action.hovered
+            focused: action.activeFocus; outerShadowEnabled: false
+        }
+        contentItem: Item {
+            SymbolIcon {
+                anchors.centerIn: parent; width: 20; height: 20
+                name: action.glyph; color: action.enabled ? Theme.accent : Theme.inkFaint
+            }
+        }
+    }
+    // Inset only the face. The native button owns the full 48 px hit area and focus.
+    component SmallButton: ActionButton {
+        id: small
+        compact: true; implicitHeight: 48; Layout.minimumWidth: 48; font.pixelSize: Theme.label
+        background: Surface {
+            anchors.fill: parent; anchors.margins: -12; anchors.topMargin: -8; anchors.bottomMargin: -8; margin: 12
+            cornerRadius: small.pill ? 20 : Theme.radiusMd
+            inset: small.down; focused: small.activeFocus; hovered: small.hovered; disabled: !small.enabled
+        }
+    }
+    component ConnectorLatch: AgentLatch {
+        id: latch
+        implicitHeight: 48
+        background: Surface {
+            anchors.fill: parent; anchors.topMargin: 9; anchors.bottomMargin: 9
+            margin: 3; cornerRadius: 15; inset: true; shadowScale: 0.4
+            focused: latch.activeFocus; hovered: latch.hovered && latch.enabled; disabled: !latch.enabled
+        }
+    }
+    component FlatPanel: Pane {
+        readonly property int orbisSurfaceLevel: 1
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        padding: 12
+        background: Rectangle { radius: Theme.radiusMd; color: Theme.surfaceLift }
+    }
+    component Feedback: FlatPanel {
+        id: feedback
+        readonly property var result: section.controller ? section.controller.botConnectorTestResult : ({})
+        readonly property bool hasResult: section.testTarget !== "" && (section.testing || result.ok !== undefined)
+        visible: hasResult
+        RowLayout {
+            width: parent.width; spacing: 8
+            StatusDot {
+                color: message.color; syncing: section.testing
+            }
+            Flickable {
+                Layout.fillWidth: true; Layout.minimumWidth: 0
+                implicitHeight: Math.min(96, message.implicitHeight)
+                contentHeight: message.implicitHeight; clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar {}
+                Caption {
+                    id: message
+                    width: parent.width - 12
+                    color: section.testing ? Theme.inkMuted : feedback.result.ok ? Theme.success : Theme.danger
+                    text: {
+                        const r = feedback.result
+                        if (section.testing) return section.testTarget + "  测试中…"
+                        return section.testTarget + "  " + (r.ok ? "测试通过" : "测试失败") + (r.latencyMs ? "  " + r.latencyMs + " ms" : "")
+                            + (r.detail ? "\n" + r.detail : "")
                     }
-                }
-
-                // Compact icon dock when no connector is added yet
-                Row {
-                    visible: section.connectors.length === 0
-                    spacing: 6
-
-                    Repeater {
-                        model: editorPopup.kindOptions
-
-                        AbstractButton {
-                            id: quickIconBtn
-                            required property var modelData
-                            objectName: "quickAddConnector_" + modelData.id
-                            implicitWidth: 30
-                            implicitHeight: 30
-                            padding: 0
-                            hoverEnabled: true
-                            enabled: section.controlsEnabled
-                            Accessible.role: Accessible.Button
-                            Accessible.name: "接入 " + modelData.label
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 250
-                            ToolTip.text: "接入 " + modelData.label
-                            HoverHandler { cursorShape: quickIconBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
-                            onClicked: section.openAddDialog(modelData.id)
-                            background: Rectangle {
-                                radius: 9
-                                color: quickIconBtn.down
-                                    ? Qt.alpha(section.connectorAccent(quickIconBtn.modelData.id), Theme.dark ? 0.26 : 0.16)
-                                    : (quickIconBtn.hovered
-                                        ? Qt.alpha(section.connectorAccent(quickIconBtn.modelData.id), Theme.dark ? 0.20 : 0.11)
-                                        : Theme.surfaceLift)
-                                border.width: 1
-                                border.color: quickIconBtn.hovered
-                                    ? Qt.alpha(section.connectorAccent(quickIconBtn.modelData.id), 0.42)
-                                    : Theme.hairline
-                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
-                            }
-                            contentItem: Item {
-                                Image {
-                                    anchors.centerIn: parent
-                                    width: 17
-                                    height: 17
-                                    sourceSize.width: Math.max(1, Math.ceil(17 * Screen.devicePixelRatio))
-                                    sourceSize.height: Math.max(1, Math.ceil(17 * Screen.devicePixelRatio))
-                                    fillMode: Image.PreserveAspectFit
-                                    smooth: true
-                                    source: section.connectorIconSource(quickIconBtn.modelData.id)
-                                    opacity: quickIconBtn.enabled ? 1.0 : 0.45
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Compact configured connector pills when 1+ connectors exist
-                Flow {
-                    visible: section.connectors.length > 0
-                    Layout.fillWidth: true
-                    spacing: 8
-
-                    Repeater {
-                        model: section.connectors
-
-                        AbstractButton {
-                            id: connChip
-                            required property var modelData
-                            objectName: "botConnectorChip_" + (modelData.id || "")
-                            implicitHeight: 30
-                            leftPadding: 9
-                            rightPadding: 11
-                            hoverEnabled: true
-                            enabled: section.controlsEnabled
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 300
-                            ToolTip.text: {
-                                var parts = [section.kindTitle(modelData.kind), section.statusTitle(modelData.status), section.safetyBadgeText(modelData)]
-                                if (modelData.status === "error" && modelData.statusMessage) parts.push(modelData.statusMessage)
-                                else if (modelData.howToAsk) parts.push(modelData.howToAsk)
-                                return parts.join(" · ")
-                            }
-                            HoverHandler { cursorShape: connChip.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
-                            onClicked: section.openEditDialog(modelData)
-                            background: Rectangle {
-                                radius: 15
-                                color: connChip.down ? Theme.surfaceBase
-                                    : (connChip.hovered ? Theme.surfaceTop : Theme.surfaceLift)
-                                border.width: 1
-                                border.color: connChip.modelData.status === "error"
-                                    ? Qt.alpha(Theme.danger, 0.55)
-                                    : (connChip.hovered ? Qt.alpha(section.connectorAccent(connChip.modelData.kind), 0.42) : Theme.hairline)
-                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
-                            }
-                            contentItem: Row {
-                                spacing: 6
-
-                                Image {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: 15
-                                    height: 15
-                                    sourceSize.width: Math.max(1, Math.ceil(15 * Screen.devicePixelRatio))
-                                    sourceSize.height: Math.max(1, Math.ceil(15 * Screen.devicePixelRatio))
-                                    fillMode: Image.PreserveAspectFit
-                                    smooth: true
-                                    source: section.connectorIconSource(connChip.modelData.kind)
-                                    opacity: connChip.modelData.enabled === true ? 1.0 : 0.45
-                                }
-
-                                StatusDot {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    color: section.statusColor(connChip.modelData.status)
-                                    idle: connChip.modelData.status === "idle" || connChip.modelData.status === "disabled"
-                                    syncing: connChip.modelData.status === "connecting"
-                                }
-
-                                Label {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: connChip.modelData.label || section.kindTitle(connChip.modelData.kind)
-                                    color: connChip.modelData.enabled === true ? Theme.ink : Theme.inkMuted
-                                    font.pixelSize: Theme.caption
-                                    font.weight: Font.Medium
-                                    elide: Text.ElideRight
-                                    width: Math.min(implicitWidth, 128)
-                                }
-
-                                Rectangle {
-                                    visible: section.isWarningBadge(connChip.modelData)
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    radius: 7
-                                    color: Qt.alpha(Theme.warning, 0.16)
-                                    implicitHeight: 16
-                                    implicitWidth: warnMiniLbl.implicitWidth + 8
-                                    Label {
-                                        id: warnMiniLbl
-                                        anchors.centerIn: parent
-                                        text: section.safetyBadgeText(connChip.modelData)
-                                        color: Theme.warning
-                                        font.pixelSize: 10
-                                        font.weight: Font.DemiBold
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Item {
-                    visible: section.connectors.length === 0
-                    Layout.fillWidth: true
-                }
-
-                ActionButton {
-                    objectName: "addBotConnectorBtn"
-                    text: section.connectors.length === 0 ? "接入" : "+"
-                    compact: true
-                    pill: true
-                    implicitHeight: 30
-                    font.pixelSize: Theme.caption
-                    ToolTip.visible: hovered && section.connectors.length > 0
-                    ToolTip.delay: 300
-                    ToolTip.text: "添加工作渠道"
-                    enabled: section.controlsEnabled
-                    onClicked: section.openAddDialog()
                 }
             }
-
-            Rectangle {
-                visible: section.controller !== null
-                    && !editorPopup.visible
-                    && (section.controller.botConnectorTestBusy || Object.keys(section.controller.botConnectorTestResult || {}).length > 0)
-                Layout.fillWidth: true
-                implicitHeight: inlineTestRow.implicitHeight + 12
-                radius: Theme.radiusXs
-                color: {
-                    if (section.controller && section.controller.botConnectorTestBusy) return Theme.surfaceTop
-                    var res = section.controller ? section.controller.botConnectorTestResult : ({})
-                    return res.ok ? Qt.alpha(Theme.success, 0.14) : Qt.alpha(Theme.danger, 0.14)
-                }
-
-                RowLayout {
-                    id: inlineTestRow
-                    anchors.fill: parent
-                    anchors.margins: 6
-                    spacing: 8
-
-                    Label {
-                        Layout.fillWidth: true
-                        wrapMode: Text.WordWrap
-                        font.pixelSize: Theme.caption
-                        color: {
-                            if (section.controller && section.controller.botConnectorTestBusy) return Theme.inkMuted
-                            var res = section.controller ? section.controller.botConnectorTestResult : ({})
-                            return res.ok ? Theme.success : Theme.danger
-                        }
-                        text: {
-                            if (section.controller && section.controller.botConnectorTestBusy) return "正在测试渠道连接..."
-                            var res = section.controller ? section.controller.botConnectorTestResult : ({})
-                            if (!res || Object.keys(res).length === 0) return ""
-                            return (res.ok ? "连接正常" : "连接失败")
-                                + (res.latencyMs !== undefined ? (" (" + res.latencyMs + " ms)") : "")
-                                + (res.detail ? (" · " + res.detail) : "")
-                        }
-                    }
-
-                    ActionButton {
-                        visible: section.controller && !section.controller.botConnectorTestBusy
-                        text: "关闭"
-                        compact: true
-                        pill: true
-                        implicitHeight: 24
-                        font.pixelSize: 11
-                        onClicked: if (section.controller) section.controller.clearBotConnectorTestResult()
-                    }
-                }
+            IconAction {
+                glyph: "close"; text: "关闭"; visible: !section.testing
+                onClicked: { section.testTarget = ""; section.controller.clearBotConnectorTestResult() }
             }
         }
     }
 
+    Card {
+        id: sectionCard
+        width: parent.width
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                Caption { text: "工作渠道"; font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
+                Caption { objectName: "connectorCount"; text: section.enabledCount + "/" + section.connectors.length }
+                Item { Layout.fillWidth: true }
+                IconAction {
+                    objectName: "addConnector"; glyph: "add"; text: "添加渠道"
+                    enabled: section.controlsEnabled
+                    onClicked: section.openAddDialog("feishu")
+                }
+            }
+            GridLayout {
+                Layout.fillWidth: true
+                visible: section.connectors.length === 0
+                columns: width >= 720 ? 6 : width >= 360 ? 3 : 2
+                uniformCellWidths: true; columnSpacing: 8; rowSpacing: 8
+                Repeater {
+                    model: editorPopup.kindOptions
+                    AbstractButton {
+                        id: quick
+                        required property var modelData
+                        objectName: "quickAddConnector_" + modelData.id
+                        Layout.fillWidth: true; Layout.minimumWidth: 0
+                        implicitHeight: 48
+                        enabled: section.controlsEnabled
+                        Accessible.name: "接入 " + modelData.label
+                        onClicked: section.openAddDialog(modelData.id)
+                        background: Surface { anchors.fill: parent; anchors.margins: -12; margin: 12; inset: quick.down; cornerRadius: Theme.radiusSm; focused: quick.activeFocus; hovered: quick.hovered }
+                        contentItem: RowLayout {
+                            spacing: 6
+                            Item { Layout.fillWidth: true }
+                            Brand { kind: quick.modelData.id }
+                            Caption { text: quick.modelData.label; color: Theme.ink; maximumLineCount: 1; elide: Text.ElideRight }
+                            Item { Layout.fillWidth: true }
+                        }
+                    }
+                }
+            }
+            Repeater {
+                model: section.connectors
+                FlatPanel {
+                    id: entry
+                    required property var modelData
+                    readonly property var cfg: modelData.config || ({})
+                    readonly property string status: modelData.enabled ? modelData.status : "disabled"
+                    readonly property bool narrow: width < 540
+                    objectName: "connectorRow_" + modelData.id
+                    ColumnLayout {
+                        width: parent.width; spacing: 8
+                        GridLayout {
+                            Layout.fillWidth: true; columns: entry.narrow ? 1 : 2
+                            columnSpacing: 12; rowSpacing: 8
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 12
+                                Brand { kind: entry.modelData.kind }
+                                ColumnLayout {
+                                    Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
+                                    Caption {
+                                        objectName: "connectorName_" + entry.modelData.id
+                                        Layout.fillWidth: true; Layout.minimumWidth: 0; maximumLineCount: 1; elide: Text.ElideRight
+                                        text: entry.modelData.label; font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink
+                                    }
+                                    Caption {
+                                        objectName: "connectorAccount_" + entry.modelData.id
+                                        Layout.fillWidth: true; Layout.minimumWidth: 0; maximumLineCount: 1; elide: Text.ElideMiddle
+                                        text: entry.cfg.address || entry.cfg.appId || entry.cfg.botId || entry.cfg.clientId
+                                            || entry.cfg.botUserId || entry.cfg.hookTokenId || section.kindTitle(entry.modelData.kind)
+                                        ToolTip.visible: accountHover.hovered; ToolTip.text: text
+                                        HoverHandler { id: accountHover }
+                                    }
+                                }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: entry.narrow; spacing: 12
+                                ColumnLayout {
+                                    spacing: 4
+                                    RowLayout {
+                                        spacing: 4
+                                        StatusDot {
+                                            color: section.statusColor(entry.status)
+                                            syncing: entry.status === "connecting"
+                                            idle: entry.status === "idle" || entry.status === "disabled"
+                                        }
+                                        Caption { text: section.statusTitle(entry.status); color: section.statusColor(entry.status) }
+                                    }
+                                    Caption {
+                                        text: section.safetyBadgeText(entry.modelData)
+                                        color: section.isWarningBadge(entry.modelData) ? Theme.warning : Theme.inkMuted
+                                    }
+                                }
+                                Item { visible: entry.narrow; Layout.fillWidth: true }
+                                ConnectorLatch {
+                                    objectName: "toggleConnector_" + entry.modelData.id
+                                    powered: entry.modelData.enabled; enabled: section.controlsEnabled
+                                    Accessible.name: entry.modelData.label
+                                    onClicked: section.controller.upsertBotConnector({connectorId: entry.modelData.id,
+                                        config: entry.cfg, access: entry.modelData.access, enabled: !powered})
+                                }
+                                SmallButton {
+                                    objectName: "testConnector_" + entry.modelData.id
+                                    text: "测试"; enabled: section.controlsEnabled && !section.testing
+                                    onClicked: {
+                                        section.testedId = entry.modelData.id
+                                        section.testTarget = entry.modelData.label
+                                        section.controller.testBotConnector({connectorId: entry.modelData.id})
+                                    }
+                                }
+                                IconAction {
+                                    objectName: "editConnector_" + entry.modelData.id
+                                    glyph: "edit"; text: "编辑"; enabled: section.controlsEnabled
+                                    onClicked: section.openEditDialog(entry.modelData)
+                                }
+                            }
+                        }
+                        Caption {
+                            visible: entry.status === "error" && text !== ""; Layout.fillWidth: true
+                            text: entry.modelData.statusMessage || ""; color: Theme.danger
+                        }
+                    }
+                }
+            }
+            Feedback {
+                objectName: "connectorListFeedback"
+                visible: !editorPopup.visible && hasResult && section.connectors.some(c => c.id === section.testedId)
+            }
+        }
+    }
+
+    component Field: ColumnLayout {
+        id: field
+        required property string title
+        required property string key
+        property string secret: ""
+        Layout.fillWidth: true; spacing: 4
+        Caption { text: field.title }
+        TextField {
+            id: input
+            objectName: "connectorField_" + field.key
+            Layout.fillWidth: true; Layout.minimumWidth: 0; implicitHeight: 56
+            leftPadding: 16; rightPadding: 16; selectByMouse: true
+            color: Theme.ink; font.pixelSize: Theme.body; font.features: ({ "tnum": 1 })
+            Accessible.name: field.title
+            echoMode: field.secret ? TextInput.Password : TextInput.Normal
+            placeholderText: field.secret && section.hasSecretKey(editorPopup.editingItem, field.secret) ? "已保存，留空不变" : ""
+            placeholderTextColor: Theme.inkMuted
+            text: editorPopup[field.key] || ""
+            onTextEdited: editorPopup[field.key] = text
+            background: Surface { anchors.fill: parent; anchors.margins: -12; margin: 12; inset: true; focused: input.activeFocus; cornerRadius: Theme.radiusMd }
+        }
+    }
+    component Choice: GridLayout {
+        id: choice
+        required property var options
+        required property string key
+        columns: Math.min(options.length, 3); uniformCellWidths: true
+        Layout.fillWidth: true; columnSpacing: 8; rowSpacing: 8
+        Repeater {
+            model: choice.options
+            AbstractButton {
+                id: option
+                required property var modelData
+                readonly property bool selected: editorPopup[choice.key] === modelData.id
+                objectName: "connectorChoice_" + choice.key + "_" + modelData.id
+                Layout.fillWidth: true; Layout.minimumWidth: 48; implicitHeight: 48
+                text: modelData.label; Accessible.checked: selected; Accessible.checkable: true
+                onClicked: {
+                    editorPopup[choice.key] = modelData.id
+                    editorPopup.validationError = ""
+                    section.testTarget = ""
+                    if (choice.key === "emailPreset" && modelData.id === "custom") editorPopup.showAdvanced = true
+                }
+                background: Surface { anchors.fill: parent; anchors.margins: -12; anchors.topMargin: -8; anchors.bottomMargin: -8; margin: 12; inset: option.selected || option.down; cornerRadius: Theme.radiusSm; focused: option.activeFocus }
+                contentItem: Caption {
+                    text: option.text; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                    color: option.selected ? Theme.accent : Theme.ink; font.weight: option.selected ? Font.DemiBold : Font.Normal
+                }
+            }
+        }
+    }
+    component Setting: ColumnLayout {
+        id: setting
+        required property string title
+        property string key: ""
+        property string hint: ""
+        property bool expanded: false
+        Layout.fillWidth: true; spacing: 4
+        RowLayout {
+            spacing: 8; Layout.fillWidth: true
+            Caption { text: setting.title; color: Theme.ink; Layout.fillWidth: true }
+            IconAction { visible: !!setting.hint; glyph: "info"; text: "说明"; onClicked: setting.expanded = !setting.expanded }
+            ConnectorLatch {
+                objectName: "connectorSetting_" + setting.key
+                visible: !!setting.key; powered: !!editorPopup[setting.key]; Accessible.name: setting.title
+                onClicked: editorPopup[setting.key] = !powered
+            }
+        }
+        Caption { visible: setting.expanded && !!setting.hint; text: setting.hint; Layout.fillWidth: true }
+        Connections { target: editorPopup; function onClosed() { setting.expanded = false } }
+    }
     Popup {
         id: editorPopup
         objectName: "botConnectorEditorPopup"
         parent: Overlay.overlay
         x: parent ? Math.round((parent.width - width) / 2) : 0
         y: parent ? Math.round((parent.height - height) / 2) : 0
-        width: parent ? Math.min(parent.width - 72, 540) : 540
-        padding: 22
+        width: parent ? Math.min(parent.width - 32, 560) : 560
+        padding: 24
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.36) }
 
+        readonly property bool oauth: kind === "email" && editingItem?.config?.authMethod === "xoauth2"
+        property bool saving: false
+        property int draftRevision: -1
         property bool isEditing: false
         property string connectorId: ""
         property string kind: "feishu"
@@ -536,12 +590,14 @@ Item {
         ]
 
         function loadDraft(item, initialKind) {
+            draftRevision = section.loadedRevision
             validationError = ""
             showAdvanced = false
             showAccessPolicy = false
             confirmDelete = false
             rotateSecretFlag = false
-            if (section.controller) section.controller.clearBotConnectorTestResult()
+            section.testTarget = ""
+            editorFlick.contentY = 0
 
             feishuAppSecret = ""; wecomBotSecret = ""; dingtalkClientSecret = ""
             emailPassword = ""; slackAppToken = ""; slackBotToken = ""
@@ -622,6 +678,13 @@ Item {
         function buildPayload(forTest) {
             validationError = ""
             var cfg = { kind: kind }
+            // Preserve public options not surfaced by the editor, e.g. TLS and OAuth settings.
+            if (editingItem) {
+                for (const key of ["apiBaseUrl", "botOpenId", "botUserId", "replayWindowSeconds", "displayName",
+                                    "imapTls", "smtpTls", "authMethod", "useIdle"]) {
+                    if (editingItem.config[key] !== undefined) cfg[key] = editingItem.config[key]
+                }
+            }
             var secrets = {}
 
             if (kind === "feishu") {
@@ -647,7 +710,7 @@ Item {
                 if (dingtalkClientSecret.trim()) secrets.clientSecret = dingtalkClientSecret.trim()
                 else if (!isEditing) { validationError = "请填写 Client Secret"; return null }
             } else if (kind === "email") {
-                if (!emailAddress.trim() || emailAddress.indexOf("@") < 1) { validationError = "请填写有效的邮箱地址"; return null }
+                if (emailAddress.trim().length > 256 || !/^[^@\s]+@[^@\s]+$/.test(emailAddress.trim())) { validationError = "请填写有效的邮箱地址"; return null }
                 cfg.preset = emailPreset
                 cfg.address = emailAddress.trim()
                 cfg.triggerOnUnread = emailTriggerUnread
@@ -662,7 +725,7 @@ Item {
                 if (parseInt(emailPollMinutes, 10) > 0) cfg.pollIntervalMinutes = parseInt(emailPollMinutes, 10)
                 var senders = section.parseCsvList(emailAllowedSenders)
                 if (senders.length > 0) cfg.allowedSenders = senders
-                if (emailPassword.trim()) secrets.password = emailPassword.trim()
+                if (emailPassword.trim()) secrets[oauth ? "oauthAccessToken" : "password"] = emailPassword.trim()
                 else if (!isEditing) { validationError = "请填写授权码或密码"; return null }
             } else if (kind === "slack") {
                 cfg.requireChannelMention = slackMention
@@ -679,6 +742,34 @@ Item {
                 if (webhookSummaryHint.trim()) cfg.eventSummaryHint = webhookSummaryHint.trim()
             }
 
+            if (kind === "email" && [[emailImapPort, 65535], [emailSmtpPort, 65535], [emailPollMinutes, 1440]].some(
+                    pair => pair[0] && (!/^\d+$/.test(pair[0]) || Number(pair[0]) < 1 || Number(pair[0]) > pair[1]))) {
+                validationError = "请检查端口与轮询间隔"; return null
+            }
+            var access = { nonOwnerDecisionMode: accessDecisionMode }
+            var owners = section.parseCsvList(accessOwnerIds)
+            var askers = section.parseCsvList(accessWhoCanAsk)
+            var chats = section.parseCsvList(accessAllowedChats)
+            if (labelText.trim().length > 128) { validationError = "渠道名称最多 128 个字符"; return null }
+            if (owners.length > 32 || askers.length > 256 || chats.length > 128 ||
+                    owners.concat(askers, chats).some(id => id.length > 160)) {
+                validationError = "权限列表超限，请检查数量与 ID 长度"; return null
+            }
+            if (cfg.allowedSenders && (cfg.allowedSenders.length > 128 || cfg.allowedSenders.some(id => id.length > 256))) {
+                validationError = "发件人白名单超限"; return null
+            }
+            const limits = { appId: 128, botId: 128, clientId: 128, botOpenId: 128, robotCode: 128,
+                hookTokenId: 128, signatureHeader: 128, displayName: 128, mailbox: 128, draftsMailbox: 128,
+                username: 256, imapHost: 256, smtpHost: 256, botUserId: 64, apiBaseUrl: 512,
+                wsUrl: 512, eventSummaryHint: 512, welcomeText: 1024 }
+            if (Object.keys(limits).some(key => cfg[key] && cfg[key].length > limits[key]) ||
+                    (cfg.replayWindowSeconds !== undefined && (!Number.isInteger(cfg.replayWindowSeconds) ||
+                    cfg.replayWindowSeconds < 10 || cfg.replayWindowSeconds > 86400))) {
+                validationError = "渠道配置超出限制"; return null
+            }
+            if (Object.keys(secrets).some(key => secrets[key].length > (key === "oauthAccessToken" ? 4096 : 512))) {
+                validationError = "凭证过长"; return null
+            }
             if (forTest) {
                 var testPayload = { config: cfg }
                 if (isEditing && connectorId) testPayload.connectorId = connectorId
@@ -686,15 +777,12 @@ Item {
                 return testPayload
             }
 
-            var access = { nonOwnerDecisionMode: accessDecisionMode }
-            var owners = section.parseCsvList(accessOwnerIds)
-            var askers = section.parseCsvList(accessWhoCanAsk)
-            var chats = section.parseCsvList(accessAllowedChats)
             if (owners.length > 0) access.ownerIds = owners
             if (askers.length > 0) access.whoCanAsk = askers
             if (chats.length > 0) access.allowedChatIds = chats
 
             var payload = {
+                expectedRevision: draftRevision,
                 enabled: enabledVal,
                 config: cfg,
                 access: access
@@ -706,689 +794,176 @@ Item {
             return payload
         }
 
+        onClosed: {
+            saving = false
+            feishuAppSecret = ""; wecomBotSecret = ""; dingtalkClientSecret = ""
+            emailPassword = ""; slackAppToken = ""; slackBotToken = ""
+            section.testTarget = ""
+        }
         background: Surface {
             anchors.fill: parent; anchors.margins: -16; margin: 16
-            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
+            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true; outlined: false
         }
-
         contentItem: ColumnLayout {
-            spacing: 14
-
+            enabled: !editorPopup.saving
+            readonly property int orbisSurfaceLevel: 0
+            spacing: 12
             RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
-                Image {
-                    Layout.preferredWidth: 20
-                    Layout.preferredHeight: 20
-                    sourceSize.width: Math.max(1, Math.ceil(20 * Screen.devicePixelRatio))
-                    sourceSize.height: Math.max(1, Math.ceil(20 * Screen.devicePixelRatio))
-                    fillMode: Image.PreserveAspectFit
-                    smooth: true
-                    source: section.connectorIconSource(editorPopup.kind)
-                }
-                Label {
+                spacing: 8
+                Brand { kind: editorPopup.kind }
+                Caption {
                     Layout.fillWidth: true
-                    text: editorPopup.isEditing ? ("编辑渠道 · " + section.kindTitle(editorPopup.kind)) : "接入工作渠道"
-                    color: Theme.ink
-                    font.pixelSize: Theme.title
-                    font.weight: Font.DemiBold
+                    text: editorPopup.isEditing ? "编辑渠道" : "添加渠道"
+                    font.pixelSize: Theme.title; font.weight: Font.DemiBold; color: Theme.ink
                 }
-                Switch {
-                    text: "启用"
-                    checked: editorPopup.enabledVal
-                    onToggled: editorPopup.enabledVal = checked
-                }
+                Caption { text: "启用" }
+                ConnectorLatch { objectName: "connectorEnabled"; powered: editorPopup.enabledVal; Accessible.name: "启用"; onClicked: editorPopup.enabledVal = !powered }
             }
-
             Flickable {
                 id: editorFlick
+                Layout.bottomMargin: 8
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(
-                    editorCol.implicitHeight,
-                    editorPopup.parent ? Math.max(280, editorPopup.parent.height - 230) : 480
-                )
-                contentWidth: width
-                contentHeight: editorCol.implicitHeight
-                clip: true
-                boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-
+                Layout.preferredHeight: Math.min(contentHeight, Math.max(160, editorPopup.parent.height - 352))
+                contentWidth: width; contentHeight: editorCol.implicitHeight + 12
+                clip: true; boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar {}
                 ColumnLayout {
                     id: editorCol
-                    width: editorFlick.width
-                    spacing: 12
-
-                    Flow {
-                        visible: !editorPopup.isEditing
-                        Layout.fillWidth: true
-                        spacing: 8
-
-                        Repeater {
-                            model: editorPopup.kindOptions
-                            AbstractButton {
-                                id: editorKindChip
-                                required property var modelData
-                                readonly property bool selected: editorPopup.kind === modelData.id
-                                implicitHeight: 32
-                                leftPadding: 10
-                                rightPadding: 12
-                                hoverEnabled: true
-                                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                onClicked: {
-                                    editorPopup.kind = modelData.id
-                                    editorPopup.validationError = ""
-                                    if (modelData.id === "email" && editorPopup.emailPreset === "custom") {
-                                        editorPopup.showAdvanced = true
-                                    }
-                                }
-                                background: Rectangle {
-                                    radius: 16
-                                    color: editorKindChip.selected
-                                        ? Qt.alpha(section.connectorAccent(editorKindChip.modelData.id), Theme.dark ? 0.24 : 0.14)
-                                        : (editorKindChip.hovered ? Theme.surfaceTop : Theme.surfaceLift)
-                                    border.width: 1
-                                    border.color: editorKindChip.selected
-                                        ? Qt.alpha(section.connectorAccent(editorKindChip.modelData.id), 0.65)
-                                        : Theme.hairline
-                                }
-                                contentItem: Row {
-                                    spacing: 6
-                                    Image {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        width: 15
-                                        height: 15
-                                        sourceSize.width: Math.max(1, Math.ceil(15 * Screen.devicePixelRatio))
-                                        sourceSize.height: Math.max(1, Math.ceil(15 * Screen.devicePixelRatio))
-                                        fillMode: Image.PreserveAspectFit
-                                        smooth: true
-                                        source: section.connectorIconSource(editorKindChip.modelData.id)
-                                    }
-                                    Label {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: editorKindChip.modelData.label
-                                        color: Theme.ink
-                                        font.pixelSize: Theme.caption
-                                        font.weight: editorKindChip.selected ? Font.DemiBold : Font.Normal
-                                    }
-                                }
-                            }
-                        }
-                    }
-
+                    width: editorFlick.width - 12; spacing: 12
+                    Choice { visible: !editorPopup.isEditing; key: "kind"; options: editorPopup.kindOptions }
+                    Field { title: "显示名称（可选）"; key: "labelText" }
                     ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 4
-                        Label { text: "显示名称（可选）"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                        TextField {
-                            Layout.fillWidth: true
-                            placeholderText: "例如：研发群飞书 / 工作 QQ 邮箱"
-                            text: editorPopup.labelText
-                            onTextChanged: editorPopup.labelText = text
-                        }
+                        visible: editorPopup.kind === "feishu"; spacing: 12; Layout.fillWidth: true
+                        Choice { key: "feishuDomain"; options: [{id: "feishu", label: "飞书"}, {id: "lark", label: "Lark"}] }
+                        Field { title: "App ID"; key: "feishuAppId" }
+                        Field { title: "App Secret"; key: "feishuAppSecret"; secret: "appSecret" }
+                        Setting { title: "群聊仅 @Bot 触发"; key: "feishuMention" }
                     }
-
                     ColumnLayout {
-                        visible: editorPopup.kind === "feishu"
-                        Layout.fillWidth: true
-                        spacing: 10
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 8
-                            Label { text: "服务区域"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            ComboBox {
-                                Layout.fillWidth: true
-                                model: ["飞书中国 (feishu)", "Lark 国际 (lark)"]
-                                currentIndex: editorPopup.feishuDomain === "lark" ? 1 : 0
-                                onActivated: editorPopup.feishuDomain = (currentIndex === 1 ? "lark" : "feishu")
-                            }
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "App ID"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                placeholderText: "cli_xxxxxxxxxxxxxxxx"
-                                text: editorPopup.feishuAppId
-                                onTextChanged: editorPopup.feishuAppId = text
-                            }
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "App Secret"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                echoMode: TextInput.Password
-                                placeholderText: (editorPopup.isEditing && section.hasSecretKey(editorPopup.editingItem, "appSecret"))
-                                    ? "已保存（留空保持不变）" : "填写飞书开放平台 App Secret"
-                                text: editorPopup.feishuAppSecret
-                                onTextChanged: editorPopup.feishuAppSecret = text
-                            }
-                        }
-
-                        CheckBox {
-                            text: "群聊中仅在 @Bot 时触发回复"
-                            checked: editorPopup.feishuMention
-                            onToggled: editorPopup.feishuMention = checked
-                        }
+                        visible: editorPopup.kind === "wecom"; spacing: 12; Layout.fillWidth: true
+                        Setting { title: "企微智能机器人"; hint: "使用官方微信插件可在个人微信中互通。" }
+                        Field { title: "Bot ID"; key: "wecomBotId" }
+                        Field { title: "Bot Secret"; key: "wecomBotSecret"; secret: "botSecret" }
+                        Setting { title: "群聊仅 @Bot 触发"; key: "wecomMention" }
                     }
-
                     ColumnLayout {
-                        visible: editorPopup.kind === "wecom"
-                        Layout.fillWidth: true
-                        spacing: 10
-
-                        Rectangle {
-                            Layout.fillWidth: true
-                            implicitHeight: wecomHintLbl.implicitHeight + 14
-                            radius: Theme.radiusXs
-                            color: Theme.accentSoft
-                            Label {
-                                id: wecomHintLbl
-                                anchors.fill: parent; anchors.margins: 7
-                                wrapMode: Text.WordWrap
-                                color: Theme.accent
-                                font.pixelSize: Theme.caption
-                                text: "基于企业微信官方智能机器人长连接（无需公网域名），支持通过官方「微信插件」在个人微信中与 Bot 对话。"
-                            }
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "Bot ID"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                placeholderText: "企业微信智能机器人 Bot ID"
-                                text: editorPopup.wecomBotId
-                                onTextChanged: editorPopup.wecomBotId = text
-                            }
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "Bot Secret"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                echoMode: TextInput.Password
-                                placeholderText: (editorPopup.isEditing && section.hasSecretKey(editorPopup.editingItem, "botSecret"))
-                                    ? "已保存（留空保持不变）" : "填写企业微信 Bot Secret"
-                                text: editorPopup.wecomBotSecret
-                                onTextChanged: editorPopup.wecomBotSecret = text
-                            }
-                        }
-
-                        CheckBox {
-                            text: "群聊中仅在 @Bot 时触发回复"
-                            checked: editorPopup.wecomMention
-                            onToggled: editorPopup.wecomMention = checked
-                        }
+                        visible: editorPopup.kind === "dingtalk"; spacing: 12; Layout.fillWidth: true
+                        Field { title: "Client ID (AppKey)"; key: "dingtalkClientId" }
+                        Field { title: "Client Secret"; key: "dingtalkClientSecret"; secret: "clientSecret" }
+                        Field { title: "Robot Code"; key: "dingtalkRobotCode" }
+                        Setting { title: "群聊仅 @Bot 触发"; key: "dingtalkMention" }
                     }
-
                     ColumnLayout {
-                        visible: editorPopup.kind === "dingtalk"
-                        Layout.fillWidth: true
-                        spacing: 10
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "Client ID (AppKey)"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                placeholderText: "dingxxxxxxxxxxxxxxxx"
-                                text: editorPopup.dingtalkClientId
-                                onTextChanged: editorPopup.dingtalkClientId = text
-                            }
+                        visible: editorPopup.kind === "email"; spacing: 12; Layout.fillWidth: true
+                        Choice { key: "emailPreset"; options: editorPopup.emailPresets }
+                        Field { title: "邮箱地址"; key: "emailAddress" }
+                        Setting { visible: !editorPopup.oauth && section.isDomesticEmailPreset(editorPopup.emailPreset); title: "如何获取授权码"; hint: "在邮箱网页端开启 IMAP/SMTP 并生成授权码，不要使用登录密码。" }
+                        Field {
+                            title: editorPopup.oauth ? "OAuth 访问令牌" : "授权码或应用专用密码"
+                            key: "emailPassword"; secret: editorPopup.oauth ? "oauthAccessToken" : "password"
                         }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "Client Secret (AppSecret)"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                echoMode: TextInput.Password
-                                placeholderText: (editorPopup.isEditing && section.hasSecretKey(editorPopup.editingItem, "clientSecret"))
-                                    ? "已保存（留空保持不变）" : "填写钉钉开放平台 Client Secret"
-                                text: editorPopup.dingtalkClientSecret
-                                onTextChanged: editorPopup.dingtalkClientSecret = text
-                            }
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "Robot Code（可选）"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                placeholderText: "留空默认复用 Client ID"
-                                text: editorPopup.dingtalkRobotCode
-                                onTextChanged: editorPopup.dingtalkRobotCode = text
-                            }
-                        }
-
-                        CheckBox {
-                            text: "群聊中仅在 @Bot 时触发回复"
-                            checked: editorPopup.dingtalkMention
-                            onToggled: editorPopup.dingtalkMention = checked
-                        }
+                        Setting { title: "未读邮件触发"; key: "emailTriggerUnread" }
+                        Setting { title: "允许直发"; key: "emailAllowDirectSend"; hint: "开启后 Bot 可直接发信，关闭时只创建草稿。" }
                     }
-
                     ColumnLayout {
-                        visible: editorPopup.kind === "email"
-                        Layout.fillWidth: true
-                        spacing: 10
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 8
-                            Label { text: "邮箱服务商"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            ComboBox {
-                                Layout.fillWidth: true
-                                textRole: "label"
-                                model: editorPopup.emailPresets
-                                currentIndex: {
-                                    for (var i = 0; i < editorPopup.emailPresets.length; ++i) {
-                                        if (editorPopup.emailPresets[i].id === editorPopup.emailPreset) return i
-                                    }
-                                    return 0
-                                }
-                                onActivated: {
-                                    editorPopup.emailPreset = editorPopup.emailPresets[currentIndex].id
-                                    if (editorPopup.emailPreset === "custom") editorPopup.showAdvanced = true
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            visible: section.isDomesticEmailPreset(editorPopup.emailPreset)
-                            Layout.fillWidth: true
-                            implicitHeight: domesticMailHint.implicitHeight + 14
-                            radius: Theme.radiusXs
-                            color: Theme.accentSoft
-                            Label {
-                                id: domesticMailHint
-                                anchors.fill: parent; anchors.margins: 7
-                                wrapMode: Text.WordWrap
-                                color: Theme.accent
-                                font.pixelSize: Theme.caption
-                                text: "国内邮箱请在网页版邮箱设置中开启 IMAP/SMTP 服务，并填写生成的「授权码」（而非登录密码）。"
-                            }
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "邮箱地址"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                placeholderText: "name@example.com"
-                                text: editorPopup.emailAddress
-                                onTextChanged: editorPopup.emailAddress = text
-                            }
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "授权码 / 密码"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                echoMode: TextInput.Password
-                                placeholderText: (editorPopup.isEditing && section.hasSecretKey(editorPopup.editingItem, "password"))
-                                    ? "已保存（留空保持不变）" : "填写邮箱授权码或应用专用密码"
-                                text: editorPopup.emailPassword
-                                onTextChanged: editorPopup.emailPassword = text
-                            }
-                        }
-
-                        CheckBox {
-                            text: "自动检查未读邮件并汇报"
-                            checked: editorPopup.emailTriggerUnread
-                            onToggled: editorPopup.emailTriggerUnread = checked
-                        }
-
-                        Rectangle {
-                            Layout.fillWidth: true
-                            implicitHeight: directSendCol.implicitHeight + 16
-                            radius: Theme.radiusXs
-                            color: editorPopup.emailAllowDirectSend ? Qt.alpha(Theme.warning, 0.14) : Theme.surfaceLift
-                            border.width: 1
-                            border.color: editorPopup.emailAllowDirectSend ? Qt.alpha(Theme.warning, 0.45) : Theme.hairline
-
-                            ColumnLayout {
-                                id: directSendCol
-                                anchors.fill: parent; anchors.margins: 8; spacing: 4
-                                CheckBox {
-                                    text: "允许直接发送邮件"
-                                    checked: editorPopup.emailAllowDirectSend
-                                    onToggled: editorPopup.emailAllowDirectSend = checked
-                                }
-                                Label {
-                                    Layout.fillWidth: true
-                                    wrapMode: Text.WordWrap
-                                    font.pixelSize: Theme.caption
-                                    color: editorPopup.emailAllowDirectSend ? Theme.warning : Theme.inkMuted
-                                    text: editorPopup.emailAllowDirectSend
-                                        ? "已开启直发：Bot 在你明确指令下可直接通过 SMTP 发送邮件（非主人回合仍被禁止）。"
-                                        : "默认关闭（安全模式）：Bot 只能保存邮件到草稿箱，由你人工复核后发送。"
-                                }
-                            }
-                        }
+                        visible: editorPopup.kind === "slack"; spacing: 12; Layout.fillWidth: true
+                        Field { title: "App Token (xapp-)"; key: "slackAppToken"; secret: "appToken" }
+                        Field { title: "Bot Token (xoxb-)"; key: "slackBotToken"; secret: "botToken" }
+                        Setting { title: "频道仅 @Bot 触发"; key: "slackMention" }
                     }
-
                     ColumnLayout {
-                        visible: editorPopup.kind === "slack"
-                        Layout.fillWidth: true
-                        spacing: 10
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "App-Level Token (xapp-...)"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                echoMode: TextInput.Password
-                                placeholderText: (editorPopup.isEditing && section.hasSecretKey(editorPopup.editingItem, "appToken"))
-                                    ? "已保存（留空保持不变）" : "xapp-1-..."
-                                text: editorPopup.slackAppToken
-                                onTextChanged: editorPopup.slackAppToken = text
-                            }
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "Bot Token (xoxb-...)"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                echoMode: TextInput.Password
-                                placeholderText: (editorPopup.isEditing && section.hasSecretKey(editorPopup.editingItem, "botToken"))
-                                    ? "已保存（留空保持不变）" : "xoxb-..."
-                                text: editorPopup.slackBotToken
-                                onTextChanged: editorPopup.slackBotToken = text
-                            }
-                        }
-
-                        CheckBox {
-                            text: "频道中仅在 @Bot 时触发回复"
-                            checked: editorPopup.slackMention
-                            onToggled: editorPopup.slackMention = checked
-                        }
+                        visible: editorPopup.kind === "webhook"; spacing: 12; Layout.fillWidth: true
+                        Field { title: "Hook Token ID"; key: "webhookTokenId" }
+                        Field { title: "签名请求头"; key: "webhookSigHeader" }
+                        Field { title: "事件摘要提示"; key: "webhookSummaryHint" }
+                        Setting { title: "要求签名"; key: "webhookRequireSig" }
+                        Setting { visible: editorPopup.isEditing; title: "轮换签名密钥"; key: "rotateSecretFlag"; hint: "保存后旧密钥失效。" }
                     }
-
-                    ColumnLayout {
-                        visible: editorPopup.kind === "webhook"
-                        Layout.fillWidth: true
-                        spacing: 10
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "路径 Token 标识（可选）"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                placeholderText: "用于 /v1/bot/webhook/:botId/:connectorId/:hookTokenId"
-                                text: editorPopup.webhookTokenId
-                                onTextChanged: editorPopup.webhookTokenId = text
-                            }
-                        }
-
-                        CheckBox {
-                            text: "强制校验 HMAC-SHA256 签名（推荐开启）"
-                            checked: editorPopup.webhookRequireSig
-                            onToggled: editorPopup.webhookRequireSig = checked
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "签名请求头"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                text: editorPopup.webhookSigHeader
-                                onTextChanged: editorPopup.webhookSigHeader = text
-                            }
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true; spacing: 4
-                            Label { text: "事件处理提示（可选）"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                            TextField {
-                                Layout.fillWidth: true
-                                placeholderText: "例如：CI 失败时自动排查并汇报根因"
-                                text: editorPopup.webhookSummaryHint
-                                onTextChanged: editorPopup.webhookSummaryHint = text
-                            }
-                        }
-
-                        CheckBox {
-                            visible: editorPopup.isEditing
-                            text: "保存时轮换签名密钥（将生成新密钥并仅展示一次）"
-                            checked: editorPopup.rotateSecretFlag
-                            onToggled: editorPopup.rotateSecretFlag = checked
-                        }
-                    }
-
-                    ColumnLayout {
+                    SmallButton {
                         visible: editorPopup.kind === "email" || editorPopup.kind === "wecom"
-                        Layout.fillWidth: true
-                        spacing: 8
-
-                        ActionButton {
-                            text: editorPopup.showAdvanced ? "收起高级参数 ▴" : "展开高级参数 ▾"
-                            compact: true
-                            pill: true
-                            implicitHeight: 28
-                            font.pixelSize: Theme.caption
-                            onClicked: editorPopup.showAdvanced = !editorPopup.showAdvanced
-                        }
-
-                        ColumnLayout {
-                            visible: editorPopup.showAdvanced && editorPopup.kind === "email"
-                            Layout.fillWidth: true
-                            spacing: 8
-
-                            RowLayout {
-                                Layout.fillWidth: true; spacing: 8
-                                TextField { Layout.fillWidth: true; placeholderText: "IMAP 主机"; text: editorPopup.emailImapHost; onTextChanged: editorPopup.emailImapHost = text }
-                                TextField { Layout.preferredWidth: 90; placeholderText: "IMAP 端口"; text: editorPopup.emailImapPort; onTextChanged: editorPopup.emailImapPort = text }
-                            }
-                            RowLayout {
-                                Layout.fillWidth: true; spacing: 8
-                                TextField { Layout.fillWidth: true; placeholderText: "SMTP 主机"; text: editorPopup.emailSmtpHost; onTextChanged: editorPopup.emailSmtpHost = text }
-                                TextField { Layout.preferredWidth: 90; placeholderText: "SMTP 端口"; text: editorPopup.emailSmtpPort; onTextChanged: editorPopup.emailSmtpPort = text }
-                            }
-                            RowLayout {
-                                Layout.fillWidth: true; spacing: 8
-                                TextField { Layout.fillWidth: true; placeholderText: "登录用户名（留空同邮箱）"; text: editorPopup.emailUsername; onTextChanged: editorPopup.emailUsername = text }
-                                TextField { Layout.preferredWidth: 110; placeholderText: "轮询分钟数"; text: editorPopup.emailPollMinutes; onTextChanged: editorPopup.emailPollMinutes = text }
-                            }
-                            RowLayout {
-                                Layout.fillWidth: true; spacing: 8
-                                TextField { Layout.fillWidth: true; placeholderText: "收件箱名 (INBOX)"; text: editorPopup.emailMailbox; onTextChanged: editorPopup.emailMailbox = text }
-                                TextField { Layout.fillWidth: true; placeholderText: "草稿箱名 (Drafts)"; text: editorPopup.emailDraftsMailbox; onTextChanged: editorPopup.emailDraftsMailbox = text }
-                            }
-                            TextField {
-                                Layout.fillWidth: true
-                                placeholderText: "允许触发的发件人白名单（逗号分隔，留空不限）"
-                                text: editorPopup.emailAllowedSenders
-                                onTextChanged: editorPopup.emailAllowedSenders = text
-                            }
-                        }
-
-                        ColumnLayout {
-                            visible: editorPopup.showAdvanced && editorPopup.kind === "wecom"
-                            Layout.fillWidth: true
-                            spacing: 8
-                            TextField { Layout.fillWidth: true; placeholderText: "自定义 WebSocket 地址（可选）"; text: editorPopup.wecomWsUrl; onTextChanged: editorPopup.wecomWsUrl = text }
-                            TextField { Layout.fillWidth: true; placeholderText: "进群欢迎语（可选）"; text: editorPopup.wecomWelcomeText; onTextChanged: editorPopup.wecomWelcomeText = text }
-                        }
+                        text: "高级参数"; symbol: editorPopup.showAdvanced ? "keyboard_arrow_down" : "chevron_right"
+                        onClicked: editorPopup.showAdvanced = !editorPopup.showAdvanced
                     }
-
                     ColumnLayout {
-                        visible: editorPopup.kind !== "email"
-                        Layout.fillWidth: true
-                        spacing: 8
-
-                        ActionButton {
-                            text: editorPopup.showAccessPolicy ? "收起权限与访问控制 (Who can ask) ▴" : "权限与访问控制 (Who can ask) ▾"
-                            compact: true
-                            pill: true
-                            implicitHeight: 28
-                            font.pixelSize: Theme.caption
-                            onClicked: editorPopup.showAccessPolicy = !editorPopup.showAccessPolicy
-                        }
-
-                        ColumnLayout {
-                            visible: editorPopup.showAccessPolicy
-                            Layout.fillWidth: true
+                        visible: editorPopup.showAdvanced && editorPopup.kind === "email"; spacing: 12; Layout.fillWidth: true
+                        RowLayout {
                             spacing: 8
-
-                            ColumnLayout {
-                                Layout.fillWidth: true; spacing: 4
-                                Label { text: "Bot 主人 ID（逗号分隔，拥有高权限与审批权）"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                                TextField { Layout.fillWidth: true; placeholderText: "例如：ou_xxx 或 user_id"; text: editorPopup.accessOwnerIds; onTextChanged: editorPopup.accessOwnerIds = text }
-                            }
-
-                            ColumnLayout {
-                                Layout.fillWidth: true; spacing: 4
-                                Label { text: "允许提问成员 Who can ask（留空仅限主人；填 * 允许群内全员）"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                                TextField { Layout.fillWidth: true; placeholderText: "留空仅限主人，或填 *"; text: editorPopup.accessWhoCanAsk; onTextChanged: editorPopup.accessWhoCanAsk = text }
-                            }
-
-                            ColumnLayout {
-                                Layout.fillWidth: true; spacing: 4
-                                Label { text: "允许的群聊/频道 ID（可选，逗号分隔）"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                                TextField { Layout.fillWidth: true; placeholderText: "留空允许所有已加入的会话"; text: editorPopup.accessAllowedChats; onTextChanged: editorPopup.accessAllowedChats = text }
-                            }
-
-                            RowLayout {
-                                Layout.fillWidth: true; spacing: 8
-                                Label { text: "非主人审批策略"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                                ComboBox {
-                                    Layout.fillWidth: true
-                                    model: ["全部操作需主人审批 (manual)", "仅高危操作需主人审批 (smart)"]
-                                    currentIndex: editorPopup.accessDecisionMode === "smart" ? 1 : 0
-                                    onActivated: editorPopup.accessDecisionMode = (currentIndex === 1 ? "smart" : "manual")
-                                }
-                            }
+                            Field { title: "IMAP 主机"; key: "emailImapHost" }
+                            Field { title: "端口"; key: "emailImapPort"; Layout.maximumWidth: 100 }
                         }
+                        RowLayout {
+                            spacing: 8
+                            Field { title: "SMTP 主机"; key: "emailSmtpHost" }
+                            Field { title: "端口"; key: "emailSmtpPort"; Layout.maximumWidth: 100 }
+                        }
+                        Field { title: "登录用户名"; key: "emailUsername" }
+                        Field { title: "轮询间隔（分钟）"; key: "emailPollMinutes" }
+                        Field { title: "收件箱"; key: "emailMailbox" }
+                        Field { title: "草稿箱"; key: "emailDraftsMailbox" }
+                        Field { title: "允许触发的发件人（逗号分隔）"; key: "emailAllowedSenders" }
                     }
-
-                    Label {
-                        visible: editorPopup.validationError.length > 0
-                        Layout.fillWidth: true
-                        wrapMode: Text.WordWrap
-                        text: editorPopup.validationError
-                        color: Theme.danger
-                        font.pixelSize: Theme.caption
+                    ColumnLayout {
+                        visible: editorPopup.showAdvanced && editorPopup.kind === "wecom"; spacing: 12; Layout.fillWidth: true
+                        Field { title: "WebSocket 地址"; key: "wecomWsUrl" }
+                        Field { title: "进群欢迎语"; key: "wecomWelcomeText" }
                     }
-
-                    Rectangle {
-                        visible: section.controller !== null && (section.controller.botConnectorTestBusy || Object.keys(section.controller.botConnectorTestResult || {}).length > 0)
-                        Layout.fillWidth: true
-                        implicitHeight: editorTestLbl.implicitHeight + 14
-                        radius: Theme.radiusXs
-                        color: {
-                            if (section.controller && section.controller.botConnectorTestBusy) return Theme.surfaceLift
-                            var res = section.controller ? section.controller.botConnectorTestResult : ({})
-                            return res.ok ? Qt.alpha(Theme.success, 0.14) : Qt.alpha(Theme.danger, 0.14)
-                        }
-                        Label {
-                            id: editorTestLbl
-                            anchors.fill: parent; anchors.margins: 7
-                            wrapMode: Text.WordWrap
-                            font.pixelSize: Theme.caption
-                            color: {
-                                if (section.controller && section.controller.botConnectorTestBusy) return Theme.inkMuted
-                                var res = section.controller ? section.controller.botConnectorTestResult : ({})
-                                return res.ok ? Theme.success : Theme.danger
-                            }
-                            text: {
-                                if (section.controller && section.controller.botConnectorTestBusy) return "正在测试连接..."
-                                var res = section.controller ? section.controller.botConnectorTestResult : ({})
-                                if (!res || Object.keys(res).length === 0) return ""
-                                return (res.ok ? "测试通过" : "测试失败")
-                                    + (res.latencyMs !== undefined ? (" (" + res.latencyMs + " ms)") : "")
-                                    + (res.detail ? (" · " + res.detail) : "")
-                            }
-                        }
+                    SmallButton {
+                        text: "访问权限"; symbol: editorPopup.showAccessPolicy ? "keyboard_arrow_down" : "chevron_right"
+                        onClicked: editorPopup.showAccessPolicy = !editorPopup.showAccessPolicy
+                    }
+                    ColumnLayout {
+                        visible: editorPopup.showAccessPolicy; spacing: 12; Layout.fillWidth: true
+                        Field { title: "主人 ID"; key: "accessOwnerIds" }
+                        Field { title: "允许提问的成员 ID"; key: "accessWhoCanAsk" }
+                        Field { title: "群聊或频道 ID"; key: "accessAllowedChats" }
+                        Setting { title: "非主人审批策略"; hint: "多个 ID 用逗号分隔。成员留空仅限主人，填 * 允许全员提问。" }
+                        Choice { key: "accessDecisionMode"; options: [{id: "manual", label: "手动"}, {id: "smart", label: "智能"}] }
                     }
                 }
             }
-
+            Caption { visible: !!text; Layout.fillWidth: true; text: editorPopup.validationError; color: Theme.danger }
+            Feedback { visible: editorPopup.visible && hasResult }
             RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
-
-                ActionButton {
-                    text: (section.controller && section.controller.botConnectorTestBusy) ? "测试中..." : "测试连接"
-                    compact: true
-                    pill: true
-                    implicitHeight: 36
-                    font.pixelSize: Theme.label
-                    enabled: section.controlsEnabled && !(section.controller && section.controller.botConnectorTestBusy)
+                visible: !editorPopup.confirmDelete; spacing: 8
+                SmallButton {
+                    objectName: "testConnectorDraft"
+                    text: section.testing ? "测试中…" : "测试连接"; enabled: section.controlsEnabled && !section.testing
                     onClicked: {
-                        var p = editorPopup.buildPayload(true)
-                        if (p && section.controller) section.controller.testBotConnector(p)
+                        const p = editorPopup.buildPayload(true)
+                        if (p) {
+                            section.testTarget = editorPopup.labelText || section.kindTitle(editorPopup.kind)
+                            section.controller.testBotConnector(p)
+                        }
                     }
                 }
-
-                ActionButton {
-                    visible: editorPopup.isEditing && !editorPopup.confirmDelete
-                    text: "删除"
-                    danger: true
-                    compact: true
-                    pill: true
-                    implicitHeight: 36
-                    font.pixelSize: Theme.label
-                    enabled: section.controlsEnabled
+                SmallButton {
+                    objectName: "deleteConnector"; visible: editorPopup.isEditing; text: "删除"; danger: true
                     onClicked: editorPopup.confirmDelete = true
                 }
-
-                ActionButton {
-                    visible: editorPopup.isEditing && editorPopup.confirmDelete
-                    text: "确认删除"
-                    danger: true
-                    compact: true
-                    pill: true
-                    implicitHeight: 36
-                    font.pixelSize: Theme.label
-                    enabled: section.controlsEnabled
+                Item { Layout.fillWidth: true }
+                SmallButton { text: "取消"; onClicked: editorPopup.close() }
+                SmallButton {
+                    objectName: "saveConnector"; text: "保存"; primary: true; enabled: section.controlsEnabled
                     onClicked: {
-                        editorPopup.confirmDelete = false
-                        if (section.controller && editorPopup.connectorId) {
-                            section.controller.removeBotConnector(editorPopup.connectorId)
-                        }
-                        editorPopup.close()
+                        const p = editorPopup.buildPayload(false)
+                        if (p) { editorPopup.saving = true; section.controller.upsertBotConnector(p) }
                     }
                 }
-
-                Item { Layout.fillWidth: true }
-
-                ActionButton {
-                    text: "取消"
-                    compact: true
-                    pill: true
-                    implicitHeight: 36
-                    font.pixelSize: Theme.label
-                    onClicked: editorPopup.close()
-                }
-
-                ActionButton {
-                    text: "保存"
-                    primary: true
-                    compact: true
-                    pill: true
-                    implicitHeight: 36
-                    font.pixelSize: Theme.label
-                    enabled: section.controlsEnabled
-                    onClicked: {
-                        var p = editorPopup.buildPayload(false)
-                        if (p && section.controller) {
-                            section.controller.upsertBotConnector(p)
-                            editorPopup.close()
-                        }
+            }
+            FlatPanel {
+                visible: editorPopup.confirmDelete
+                RowLayout {
+                    width: parent.width; spacing: 8
+                    Caption { text: "删除“" + (editorPopup.editingItem?.label || "") + "”？"; Layout.fillWidth: true; maximumLineCount: 2; elide: Text.ElideRight }
+                    SmallButton { text: "取消"; onClicked: editorPopup.confirmDelete = false }
+                    SmallButton {
+                        objectName: "confirmDeleteConnector"; text: "确认删除"; danger: true; enabled: section.controlsEnabled
+                        onClicked: { section.controller.removeBotConnector(editorPopup.connectorId); editorPopup.close() }
                     }
                 }
             }
         }
     }
-
     Popup {
         id: webhookSecretPopup
         objectName: "botWebhookSecretPopup"
@@ -1396,7 +971,7 @@ Item {
         x: parent ? Math.round((parent.width - width) / 2) : 0
         y: parent ? Math.round((parent.height - height) / 2) : 0
         width: parent ? Math.min(parent.width - 80, 460) : 460
-        padding: 22
+        padding: 24
         modal: true
         closePolicy: Popup.CloseOnEscape
         Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.42) }
@@ -1409,10 +984,11 @@ Item {
 
         background: Surface {
             anchors.fill: parent; anchors.margins: -16; margin: 16
-            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
+            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true; outlined: false
         }
 
         contentItem: ColumnLayout {
+            readonly property int orbisSurfaceLevel: 0
             spacing: 12
 
             Label {
@@ -1425,23 +1001,21 @@ Item {
             Label {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
-                text: "请立即复制并妥善保存以下 HMAC-SHA256 签名密钥。关闭弹窗后将无法再次查看，如需更换请在编辑中执行轮换。"
+                text: "关闭后无法再次查看。"
                 color: Theme.warning
                 font.pixelSize: Theme.caption
             }
 
             Rectangle {
                 Layout.fillWidth: true
-                implicitHeight: secretText.implicitHeight + 18
+                implicitHeight: secretText.implicitHeight + 24
                 radius: Theme.radiusSm
                 color: Theme.surfaceLift
-                border.width: 1
-                border.color: Theme.hairline
 
                 TextEdit {
                     id: secretText
                     anchors.fill: parent
-                    anchors.margins: 9
+                    anchors.margins: 12
                     readOnly: true
                     selectByMouse: true
                     wrapMode: TextEdit.WrapAnywhere
@@ -1454,15 +1028,13 @@ Item {
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 10
+                spacing: 8
 
-                ActionButton {
+                SmallButton {
+                    objectName: "copyConnectorSecret"
                     text: webhookSecretPopup.copied ? "已复制" : "复制密钥"
                     primary: true
-                    compact: true
                     pill: true
-                    implicitHeight: 36
-                    font.pixelSize: Theme.label
                     onClicked: {
                         if (section.controller) {
                             section.controller.copyText(section.controller.lastGeneratedWebhookSecret)
@@ -1473,12 +1045,10 @@ Item {
 
                 Item { Layout.fillWidth: true }
 
-                ActionButton {
+                SmallButton {
+                    objectName: "closeConnectorSecret"
                     text: "我已保存，关闭"
-                    compact: true
                     pill: true
-                    implicitHeight: 36
-                    font.pixelSize: Theme.label
                     onClicked: webhookSecretPopup.close()
                 }
             }

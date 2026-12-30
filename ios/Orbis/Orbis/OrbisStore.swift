@@ -1046,6 +1046,12 @@ final class HostConnection: ObservableObject {
         didSet { if oldValue != supportsHostBot { markHomeMetadataChanged() } }
     }
     @Published private(set) var supportsHostBotConnectors = false
+    struct ConnectorSaveResult: Equatable {
+        let requestId: String
+        let error: String?
+    }
+    @Published private(set) var connectorSaveResult: ConnectorSaveResult?
+    private var connectorTestRequestId: String?
     @Published private(set) var connectorTestBusy = false
     @Published private(set) var connectorTestResult: BotConnectorTestResultUi? = nil
     @Published private(set) var generatedWebhookSecret: String? = nil
@@ -1269,6 +1275,10 @@ final class HostConnection: ObservableObject {
         cancelInitialBotRead()
         supportsHostBot = false
         supportsHostBotConnectors = false
+        if let id = botPendingRequestId, id.hasPrefix("host-bot-conn-upsert:") {
+            connectorSaveResult = ConnectorSaveResult(requestId: id, error: L10n.tr("操作未完成，请稍后重试"))
+        }
+        connectorTestRequestId = nil
         connectorTestBusy = false
         connectorTestResult = nil
         generatedWebhookSecret = nil
@@ -4897,7 +4907,8 @@ final class HostConnection: ObservableObject {
             return true
         }
         if let requestId, (requestId == botPendingRequestId || requestId.hasPrefix("host-bot")) {
-            if requestId.hasPrefix("host-bot-open:") && requestId != botPendingRequestId { return true }
+            if (requestId.hasPrefix("host-bot-open:") || requestId.hasPrefix("host-bot-conn-upsert:")),
+               requestId != botPendingRequestId { return true }
             if requestId == botPendingRequestId {
                 botRequestTimeout?.cancel()
                 botRequestTimeout = nil
@@ -4909,12 +4920,16 @@ final class HostConnection: ObservableObject {
             if !requestId.hasPrefix("host-bot:") && !requestId.hasPrefix("host-bot-dis:") {
                 let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let isConfigMutation = requestId.hasPrefix("host-bot-cfg:")
+                    || requestId.hasPrefix("host-bot-conn-upsert:")
                     || requestId.hasPrefix("host-bot-create:")
                     || requestId.hasPrefix("host-bot-del:")
                     || requestId.hasPrefix("host-bot-rst:")
                     || requestId.hasPrefix("host-bot-sched:")
                 let fallback = isConfigMutation ? L10n.tr("保存 Bot 设置失败") : L10n.tr("唤醒 Bot 失败，请重试")
                 botError = (trimmed?.isEmpty == false ? trimmed : nil) ?? fallback
+                if requestId.hasPrefix("host-bot-conn-upsert:") {
+                    connectorSaveResult = ConnectorSaveResult(requestId: requestId, error: botError ?? fallback)
+                }
                 if requestId.hasPrefix("host-bot-sched:") {
                     botLastResultStatus = "error"
                     botResultSequence &+= 1
@@ -5551,6 +5566,8 @@ final class HostConnection: ObservableObject {
                 return
             }
             if reqId.hasPrefix("host-bot-conn-test:") {
+                guard connectorTestRequestId == reqId else { return }
+                connectorTestRequestId = nil
                 connectorTestBusy = false
                 if let testRes = parseBotConnectorTestResult(message["connectorTest"] as? [String: Any]) {
                     connectorTestResult = testRes
@@ -5565,6 +5582,8 @@ final class HostConnection: ObservableObject {
                 }
                 return
             }
+            let isConnectorSave = reqId.hasPrefix("host-bot-conn-upsert:")
+            if isConnectorSave && reqId != botPendingRequestId { return }
             let isOpen = reqId.hasPrefix("host-bot-open:")
             if isOpen {
                 // Late results must not reselect a Bot, clear a new draft, or end a newer request.
@@ -5622,6 +5641,10 @@ final class HostConnection: ObservableObject {
                    !genSecret.isEmpty {
                     generatedWebhookSecret = genSecret
                 }
+            }
+            if isConnectorSave {
+                let saved = status == "applied" || status == "unchanged"
+                connectorSaveResult = ConnectorSaveResult(requestId: reqId, error: saved ? nil : (botError ?? L10n.tr("保存 Bot 设置失败")))
             }
             botLastResultStatus = status
             botResultSequence &+= 1
@@ -7903,8 +7926,11 @@ final class HostConnection: ObservableObject {
     }
 
     private func scheduleBotRequestTimeout(_ reqId: String, nanoseconds: UInt64, timeoutMessage: String?) {
-        if let prev = botPendingRequestId, prev != reqId, let staleCb = botOpenCallbacks.removeValue(forKey: prev) {
-            staleCb(nil)
+        if let prev = botPendingRequestId, prev != reqId {
+            if prev.hasPrefix("host-bot-conn-upsert:") {
+                connectorSaveResult = ConnectorSaveResult(requestId: prev, error: L10n.tr("操作未完成，请稍后重试"))
+            }
+            botOpenCallbacks.removeValue(forKey: prev)?(nil)
         }
         botPendingRequestId = reqId
         botRequestTimeout?.cancel()
@@ -7916,6 +7942,9 @@ final class HostConnection: ObservableObject {
             self.botRequestTimeout = nil
             self.botBusy = false
             if let timeoutMessage { self.botError = timeoutMessage }
+            if reqId.hasPrefix("host-bot-conn-upsert:") {
+                self.connectorSaveResult = ConnectorSaveResult(requestId: reqId, error: timeoutMessage ?? L10n.tr("操作未完成，请稍后重试"))
+            }
             if let cb = self.botOpenCallbacks.removeValue(forKey: reqId) {
                 cb(nil)
             }
@@ -7954,32 +7983,39 @@ final class HostConnection: ObservableObject {
         scheduleBotRequestTimeout(reqId, nanoseconds: botControlTimeoutNanoseconds, timeoutMessage: L10n.tr("操作未完成，请稍后重试"))
     }
 
-    func upsertBotConnector(_ connector: [String: Any]) {
-        guard connection == .secured, supportsHostBot, supportsHostBotConnectors else { return }
+    @discardableResult
+    func upsertBotConnector(_ connector: [String: Any]) -> String? {
+        guard connection == .secured, supportsHostBot, supportsHostBotConnectors, !botBusy,
+              let snapshot = botSnapshot, snapshot.botId == selectedBotId else { return nil }
         botBusy = true
         botError = nil
         let reqId = "host-bot-conn-upsert:" + UUID().uuidString
         let payload = buildHostBotConnectorUpsertMessage(
             protocolVersion: orbisProtocolVersion,
             requestId: reqId,
+            expectedRevision: connector["expectedRevision"] as? Int ?? snapshot.revision,
             botId: selectedBotId,
             connector: connector
         )
         if !transport.send(payload) {
             botBusy = false
-            return
+            botError = L10n.tr("发送渠道配置失败")
+            return nil
         }
         scheduleBotRequestTimeout(reqId, nanoseconds: botControlTimeoutNanoseconds, timeoutMessage: L10n.tr("操作未完成，请稍后重试"))
+        return reqId
     }
 
     func removeBotConnector(_ connectorId: String) {
-        guard connection == .secured, supportsHostBot, supportsHostBotConnectors else { return }
+        guard connection == .secured, supportsHostBot, supportsHostBotConnectors, !botBusy,
+              let snapshot = botSnapshot, snapshot.botId == selectedBotId else { return }
         botBusy = true
         botError = nil
         let reqId = "host-bot-conn-remove:" + UUID().uuidString
         let payload = buildHostBotConnectorRemoveMessage(
             protocolVersion: orbisProtocolVersion,
             requestId: reqId,
+            expectedRevision: snapshot.revision,
             connectorId: connectorId,
             botId: selectedBotId
         )
@@ -7992,9 +8028,11 @@ final class HostConnection: ObservableObject {
 
     func testBotConnector(connectorId: String? = nil, connector: [String: Any]? = nil) {
         guard connection == .secured, supportsHostBot, supportsHostBotConnectors else { return }
+        guard !connectorTestBusy, botSnapshot?.botId == selectedBotId else { return }
         connectorTestBusy = true
         connectorTestResult = nil
         let reqId = "host-bot-conn-test:" + UUID().uuidString
+        connectorTestRequestId = reqId
         let payload = buildHostBotConnectorTestMessage(
             protocolVersion: orbisProtocolVersion,
             requestId: reqId,
@@ -8003,12 +8041,15 @@ final class HostConnection: ObservableObject {
             connector: connector
         )
         if !transport.send(payload) {
+            connectorTestRequestId = nil
             connectorTestBusy = false
+            connectorTestResult = BotConnectorTestResultUi(ok: false, detail: L10n.tr("连接测试失败"), latencyMs: nil)
             return
         }
         Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
-            guard let self, self.connectorTestBusy else { return }
+            guard let self, self.connectorTestRequestId == reqId else { return }
+            self.connectorTestRequestId = nil
             self.connectorTestBusy = false
             self.connectorTestResult = BotConnectorTestResultUi(ok: false, detail: L10n.tr("连接测试超时，请稍后重试"), latencyMs: nil)
         }

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.serialization.json.*
 import java.util.UUID
 
@@ -1254,7 +1255,14 @@ private fun String.isTrackedBotRequest() = startsWith(BOT_OPEN_PREFIX) || starts
 internal fun JsonObject.isTrackedBotError(): Boolean {
     if ((this["type"] as? JsonPrimitive)?.contentOrNull != "protocol.error") return false
     val reqId = (this["requestId"] as? JsonPrimitive)?.contentOrNull ?: return false
-    return reqId.isTrackedBotRequest() || reqId.startsWith(BOT_SCHEDULE_REQUEST_PREFIX)
+    return reqId.isTrackedBotRequest() || reqId.startsWith(BOT_SCHEDULE_REQUEST_PREFIX) || reqId.startsWith(BOT_CONNECTOR_TEST_PREFIX)
+}
+
+// One receipt per submission. A null failure is reserved for a matching positive acknowledgement.
+class BotConnectorSave internal constructor(val requestId: String) {
+    private val failure = CompletableDeferred<String?>()
+    internal suspend fun awaitFailure(): String? = failure.await()
+    internal fun settle(error: String?) { failure.complete(error) }
 }
 
 // Mutate only inside HostConnection.updateState, alongside the corresponding busy/error change.
@@ -1262,6 +1270,7 @@ internal class HostBotRequests {
     var pendingId: String? = null
         private set
     private var opening: BotOpening? = null
+    private var connectorSave: BotConnectorSave? = null
     // A read cannot take ownership of an open/configuration request or its busy flag.
     private var initialReadId: String? = null
 
@@ -1279,7 +1288,14 @@ internal class HostBotRequests {
         return if (state.botSnapshot == null) state.copy(botError = error) else state
     }
 
+    fun beginConnectorSave(state: RemoteState, save: BotConnectorSave): RemoteState {
+        val next = begin(state, save.requestId)
+        connectorSave = save
+        return next
+    }
+
     fun begin(state: RemoteState, id: String, wake: BotOpening? = null): RemoteState {
+        clearOperation()
         pendingId = id
         opening = wake
         return state.copy(botBusy = true, botError = null)
@@ -1290,14 +1306,16 @@ internal class HostBotRequests {
         clearOperation()
     }
 
-    private fun clearOperation() {
+    private fun clearOperation(error: String? = null) {
+        connectorSave?.settle(error ?: L10n.tr("操作未完成，请稍后重试"))
+        connectorSave = null
         pendingId = null
         opening = null
     }
 
     fun finish(state: RemoteState, id: String, error: String? = null): RemoteState {
         if (id != pendingId) return state
-        clearOperation()
+        clearOperation(error)
         return state.copy(botBusy = false, botError = error)
     }
 
@@ -1327,6 +1345,14 @@ internal class HostBotRequests {
             return step.copy(nextState = finish(step.nextState, wake.requestId), nextPendingReqId = null)
         }
         if (pendingId != null && step.nextPendingReqId == null) {
+            val save = connectorSave
+            if (save != null && message["requestId"]?.jsonPrimitive?.contentOrNull == save.requestId) {
+                val status = message["status"]?.jsonPrimitive?.contentOrNull
+                val saved = message["type"]?.jsonPrimitive?.contentOrNull == "host.bot.result" &&
+                    (status == "applied" || status == "unchanged")
+                save.settle(if (saved) null else step.nextState.botError ?: L10n.tr("保存 Bot 设置失败"))
+                connectorSave = null
+            }
             clearOperation()
             if (wake != null && wake.botId == selectedBotId && !message.isTrackedBotError()) onOpenResult(wake)
         }
@@ -1679,6 +1705,14 @@ internal fun buildHostBotControlPayload(
         }
     }
 }
+
+internal fun RemoteState.clearConnectorTest() = copy(connectorTestRequestId = null, connectorTestResult = null)
+
+internal fun RemoteState.failConnectorTest(id: String, detail: String): RemoteState =
+    if (connectorTestRequestId != id) this else copy(
+        connectorTestRequestId = null,
+        connectorTestResult = BotConnectorTestResultUi(kind = "unknown", ok = false, latencyMs = 0, detail = detail),
+    )
 
 internal const val BOT_CONNECTOR_TEST_PREFIX = "host-bot-conn-test:"
 
@@ -2165,6 +2199,10 @@ internal fun reduceHostBotWireMessage(
             if (!incomingMessage.isTrackedBotError()) return null
             val id = incomingMessage.getValue("requestId").jsonPrimitive.content
             val detail = (incomingMessage["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            if (id.startsWith(BOT_CONNECTOR_TEST_PREFIX)) {
+                val failure = detail?.takeIf(String::isNotBlank) ?: L10n.tr("连接测试失败")
+                return HostBotWireReduction(current.failConnectorTest(id, failure), pendingReqId, null, false, selectedBotId)
+            }
             if (id.startsWith(BOT_SCHEDULE_REQUEST_PREFIX)) {
                 return HostBotWireReduction(
                     current.copy(
@@ -2215,6 +2253,7 @@ internal fun reduceHostBotWireMessage(
                 )
             }
             if (reqId.startsWith(BOT_CONNECTOR_TEST_PREFIX)) {
+                if (reqId != current.connectorTestRequestId) return ignore()
                 val parsedTest = parseBotConnectorTestResult(incomingMessage["connectorTest"] as? JsonObject)
                     ?: BotConnectorTestResultUi(
                         kind = "unknown",
@@ -2222,14 +2261,18 @@ internal fun reduceHostBotWireMessage(
                         latencyMs = 0,
                         detail = errMessage.orEmpty(),
                     )
-                val updatedCache = if (b != null) current.botSnapshotsById + (b.botId to b) else current.botSnapshotsById
-                val nextSnap = if (b != null && b.botId == selectedBotId) b else current.botSnapshot
+                // A successful probe can race a save or a newer push. Check both projections.
+                val fresh = b?.takeIf { snap ->
+                    val cached = current.botSnapshotsById[snap.botId]
+                    val visible = current.botSnapshot?.takeIf { it.botId == snap.botId }
+                    snap.revision >= maxOf(cached?.revision ?: -1, visible?.revision ?: -1)
+                }
                 return HostBotWireReduction(
                     nextState = current.copy(
-                        connectorTestBusy = false,
+                        connectorTestRequestId = null,
                         connectorTestResult = parsedTest,
-                        botSnapshot = nextSnap,
-                        botSnapshotsById = updatedCache,
+                        botSnapshot = fresh?.takeIf { it.botId == selectedBotId } ?: current.botSnapshot,
+                        botSnapshotsById = if (fresh == null) current.botSnapshotsById else current.botSnapshotsById + (fresh.botId to fresh),
                     ),
                     nextPendingReqId = pendingReqId,
                     selectRuntimeId = null,

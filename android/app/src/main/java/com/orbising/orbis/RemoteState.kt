@@ -797,7 +797,7 @@ data class RemoteState(
     val e2eReady: Boolean = false,
     val supportsHostBot: Boolean = false,
     val supportsHostBotConnectors: Boolean = false,
-    val connectorTestBusy: Boolean = false,
+    val connectorTestRequestId: String? = null,
     val connectorTestResult: BotConnectorTestResultUi? = null,
     val generatedWebhookSecret: String? = null,
     val supportsHostBotSchedules: Boolean = false,
@@ -855,6 +855,7 @@ data class RemoteState(
     val sessionOperationErrors: Map<String, String> = emptyMap(),
     val menuOptionErrors: Map<String, String> = emptyMap(),
 ) {
+    val connectorTestBusy: Boolean get() = connectorTestRequestId != null
     /** Only F4 reaches the shared error channel. Writers must declare a feedback level. */
     val error: String? get() = feedback.banner?.message
     val errorNeedsAction: Boolean get() = feedback.banner != null
@@ -2354,6 +2355,8 @@ internal fun RemoteState.markReconnecting(): RemoteState {
         // Keep a visible Bot chat, but revisions are scoped to one connection.
         botSnapshotsById = emptyMap(),
         botError = null,
+        connectorTestRequestId = null,
+        connectorTestResult = null,
         supportsHostBot = false,
         supportsHostBotSchedules = false,
         homeDirectoryReceived = false,
@@ -2951,6 +2954,8 @@ class RelayReducer(
                     supportsDesktopNotifications = false,
                     desktopCapabilitiesConfirmed = false,
                     botSnapshotsById = emptyMap(),
+                    connectorTestRequestId = null,
+                    connectorTestResult = null,
                     botError = null,
                     supportsHostBot = false,
                     supportsHostBotSchedules = false,

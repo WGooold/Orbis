@@ -130,26 +130,141 @@ struct BotConnectorSummaryUi: Equatable, Identifiable {
     let status: String
     let lastError: String?
     let updatedAt: Int64
-    let whoCanAsk: String
+    let config: [String: AnyHashable]
+    let whoCanAsk: [String]
     let ownerIds: [String]
     let allowedChatIds: [String]
     let nonOwnerDecisionMode: String
     let howToAsk: String?
-    let emailPreset: String?
-    let emailAddress: String?
-    let allowDirectSend: Bool
-    let imapHost: String?
-    let imapPort: Int?
-    let smtpHost: String?
-    let smtpPort: Int?
-    let appId: String?
-    let corpId: String?
-    let agentId: String?
-    let botIdField: String?
-    let webhookUrl: String?
-    let inboundPath: String?
+    let configuredSecretKeys: [String]
     let hasSecret: Bool
-    let hasWebhookSecret: Bool
+
+    var emailCredentialKey: String { config["authMethod"] as? String == "xoauth2" ? "oauthAccessToken" : "password" }
+    var emailPreset: String? { config["preset"] as? String }
+    var emailAddress: String? { config["address"] as? String }
+    var allowDirectSend: Bool { config["allowDirectSend"] as? Bool ?? false }
+    var account: String? {
+        ["address", "appId", "botId", "clientId", "botUserId", "hookTokenId"]
+            .compactMap { config[$0] as? String }.first { !$0.isEmpty }
+    }
+    var access: [String: Any] {
+        ["ownerIds": ownerIds, "whoCanAsk": whoCanAsk, "allowedChatIds": allowedChatIds,
+         "nonOwnerDecisionMode": nonOwnerDecisionMode]
+    }
+}
+
+// Both editor actions validate the same draft before projecting a test or upsert message.
+struct BotConnectorDraft {
+    let existing: BotConnectorSummaryUi?
+    let kind: String
+    let draftRevision: Int
+    let label: String
+    let enabled: Bool
+    let values: [String: String]
+    let flags: [String: Bool]
+    let secrets: [String: String]
+
+    private func ids(_ key: String) -> [String] {
+        var seen = Set<String>()
+        return (values[key] ?? "").components(separatedBy: CharacterSet(charactersIn: ",，\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    func buildPayload(error: inout String?) -> [String: Any]? {
+        error = nil
+        // Retain advanced public options (e.g. TLS / OAuth); never copy secrets from a snapshot.
+        var config: [String: Any] = existing?.config.mapValues { $0.base } ?? [:]
+        config["kind"] = kind
+        var patch: [String: String] = [:]
+        func strings(_ keys: String...) {
+            for key in keys {
+                let text = (values[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                config[key] = text.isEmpty ? nil : text
+            }
+        }
+        func secret(_ key: String) -> Bool {
+            let text = (secrets[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { patch[key] = text }
+            return !text.isEmpty || existing != nil
+        }
+        switch kind {
+        case "feishu":
+            strings("appId", "domain")
+            guard config["appId"] != nil else { error = L10n.tr("App ID 不能为空"); return nil }
+            guard secret("appSecret") else { error = L10n.tr("App Secret 不能为空"); return nil }
+            config["requireGroupMention"] = flags["requireGroupMention"]
+        case "wecom":
+            strings("botId", "wsUrl", "welcomeText")
+            guard config["botId"] != nil else { error = L10n.tr("Bot ID 不能为空"); return nil }
+            guard secret("botSecret") else { error = L10n.tr("Bot Secret 不能为空"); return nil }
+            config["requireGroupMention"] = flags["requireGroupMention"]
+        case "dingtalk":
+            strings("clientId", "robotCode")
+            guard config["clientId"] != nil else { error = L10n.tr("Client ID 不能为空"); return nil }
+            guard secret("clientSecret") else { error = L10n.tr("Client Secret 不能为空"); return nil }
+            config["requireGroupMention"] = flags["requireGroupMention"]
+        case "email":
+            strings("address", "preset", "username", "imapHost", "smtpHost", "mailbox", "draftsMailbox")
+            guard let address = config["address"] as? String, (3...256).contains(address.utf16.count),
+                  !address.contains(where: { $0.isWhitespace }),
+                  address.components(separatedBy: "@").count == 2, !address.hasPrefix("@"), !address.hasSuffix("@") else {
+                error = L10n.tr("请填写有效邮箱地址"); return nil
+            }
+            guard secret(existing?.emailCredentialKey ?? "password") else { error = L10n.tr("请填写授权码或密码"); return nil }
+            for key in ["imapPort", "smtpPort", "pollIntervalMinutes"] {
+                guard let raw = values[key], !raw.isEmpty else { config[key] = nil; continue }
+                guard let number = Int(raw), (1...(key == "pollIntervalMinutes" ? 1440 : 65535)).contains(number) else {
+                    error = L10n.tr("请检查端口与轮询间隔"); return nil
+                }
+                config[key] = number
+            }
+            let senders = ids("allowedSenders")
+            guard senders.count <= 128, senders.allSatisfy({ $0.utf16.count <= 256 }) else {
+                error = L10n.tr("发件人白名单超限"); return nil
+            }
+            config["allowedSenders"] = senders
+            config["allowDirectSend"] = flags["allowDirectSend"]
+            config["triggerOnUnread"] = flags["triggerOnUnread"]
+        case "slack":
+            guard secret("appToken"), secret("botToken") else { error = L10n.tr("请填写 App Token 与 Bot Token"); return nil }
+            config["requireChannelMention"] = flags["requireChannelMention"]
+        case "webhook":
+            strings("hookTokenId", "signatureHeader", "eventSummaryHint")
+            config["requireSignature"] = flags["requireSignature"]
+            if flags["rotateSigningSecret"] != true { _ = secret("signingSecret") }
+        default: return nil
+        }
+        // Zod string limits are UTF-16 code units, not extended grapheme clusters.
+        let limits = ["appId": 128, "botId": 128, "clientId": 128, "botOpenId": 128, "robotCode": 128,
+                      "hookTokenId": 128, "signatureHeader": 128, "displayName": 128, "mailbox": 128, "draftsMailbox": 128,
+                      "username": 256, "imapHost": 256, "smtpHost": 256, "botUserId": 64, "apiBaseUrl": 512,
+                      "wsUrl": 512, "eventSummaryHint": 512, "welcomeText": 1024]
+        for (key, limit) in limits where ((config[key] as? String)?.utf16.count ?? 0) > limit {
+            error = L10n.tr("渠道配置超出限制"); return nil
+        }
+        if let window = config["replayWindowSeconds"] as? Int, !(10...86400).contains(window) {
+            error = L10n.tr("渠道配置超出限制"); return nil
+        }
+        for (key, value) in patch where value.utf16.count > (key == "oauthAccessToken" ? 4096 : 512) {
+            error = L10n.tr("凭证过长"); return nil
+        }
+        var access: [String: Any] = ["nonOwnerDecisionMode": values["nonOwnerDecisionMode"] ?? "manual"]
+        for (key, limit) in [("ownerIds", 32), ("whoCanAsk", 256), ("allowedChatIds", 128)] {
+            let entries = ids(key)
+            guard entries.count <= limit, entries.allSatisfy({ $0.utf16.count <= 160 }) else {
+                error = L10n.tr("权限列表超限，请检查数量与 ID 长度"); return nil
+            }
+            access[key] = entries
+        }
+        var payload: [String: Any] = ["expectedRevision": draftRevision, "enabled": enabled, "config": config, "access": access]
+        if let existing { payload["connectorId"] = existing.id }
+        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard name.utf16.count <= 128 else { error = L10n.tr("渠道名称最多 128 个字符"); return nil }
+        if !name.isEmpty { payload["label"] = name }
+        if !patch.isEmpty { payload["secrets"] = patch }
+        if existing != nil, kind == "webhook", flags["rotateSigningSecret"] == true { payload["rotateSigningSecret"] = true }
+        return payload
+    }
 }
 
 struct BotConnectorTestResultUi: Equatable {
@@ -1633,9 +1748,9 @@ func parseBotConnectors(_ raw: [[String: Any]]?) -> [BotConnectorSummaryUi] {
     return raw.compactMap { row in
         guard let id = row["id"] as? String, !id.isEmpty,
               let kind = row["kind"] as? String, !kind.isEmpty else { return nil }
-        let publicCfg = row["publicConfig"] as? [String: Any] ?? [:]
+        let config = row["config"] as? [String: AnyHashable] ?? [:]
         let access = row["access"] as? [String: Any] ?? [:]
-        let secrets = row["secretStatus"] as? [String: Any] ?? [:]
+        let keys = row["configuredSecretKeys"] as? [String] ?? []
         func nonEmpty(_ v: Any?) -> String? {
             guard let s = v as? String else { return nil }
             let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1647,28 +1762,16 @@ func parseBotConnectors(_ raw: [[String: Any]]?) -> [BotConnectorSummaryUi] {
             label: nonEmpty(row["label"]) ?? kind,
             enabled: row["enabled"] as? Bool ?? true,
             status: nonEmpty(row["status"]) ?? "disabled",
-            lastError: nonEmpty(row["lastError"]),
+            lastError: nonEmpty(row["statusMessage"]),
             updatedAt: asInt64Bot(row["updatedAt"]) ?? 0,
-            whoCanAsk: nonEmpty(access["whoCanAsk"]) ?? "owner_only",
+            config: config,
+            whoCanAsk: access["whoCanAsk"] as? [String] ?? [],
             ownerIds: (access["ownerIds"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
             allowedChatIds: (access["allowedChatIds"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
             nonOwnerDecisionMode: nonEmpty(access["nonOwnerDecisionMode"]) ?? "manual",
             howToAsk: nonEmpty(row["howToAsk"]),
-            emailPreset: nonEmpty(publicCfg["preset"]),
-            emailAddress: nonEmpty(publicCfg["email"]),
-            allowDirectSend: publicCfg["allowDirectSend"] as? Bool ?? false,
-            imapHost: nonEmpty(publicCfg["imapHost"]),
-            imapPort: asInt64Bot(publicCfg["imapPort"]).map(Int.init),
-            smtpHost: nonEmpty(publicCfg["smtpHost"]),
-            smtpPort: asInt64Bot(publicCfg["smtpPort"]).map(Int.init),
-            appId: nonEmpty(publicCfg["appId"]),
-            corpId: nonEmpty(publicCfg["corpId"]),
-            agentId: nonEmpty(publicCfg["agentId"]),
-            botIdField: nonEmpty(publicCfg["botId"]),
-            webhookUrl: nonEmpty(publicCfg["outboundUrl"]) ?? nonEmpty(publicCfg["webhookUrl"]),
-            inboundPath: nonEmpty(publicCfg["inboundPath"]),
-            hasSecret: secrets.values.contains { ($0 as? Bool) == true },
-            hasWebhookSecret: (secrets["signingSecret"] as? Bool) == true
+            configuredSecretKeys: keys,
+            hasSecret: row["hasSecrets"] as? Bool ?? !keys.isEmpty
         )
     }
 }
@@ -2057,6 +2160,7 @@ func buildHostBotControlMessage(
 func buildHostBotConnectorUpsertMessage(
     protocolVersion: Int,
     requestId: String,
+    expectedRevision: Int,
     botId: String? = nil,
     connector: [String: Any]
 ) -> [String: Any] {
@@ -2064,15 +2168,19 @@ func buildHostBotConnectorUpsertMessage(
         "type": "host.bot.connector.upsert",
         "protocolVersion": protocolVersion,
         "requestId": requestId,
-        "connector": connector,
+        "expectedRevision": expectedRevision,
     ]
     if let botId, !botId.isEmpty { m["botId"] = botId }
+    for key in ["connectorId", "config", "access", "label", "enabled", "secrets", "rotateSigningSecret"] {
+        m[key] = connector[key]
+    }
     return m
 }
 
 func buildHostBotConnectorRemoveMessage(
     protocolVersion: Int,
     requestId: String,
+    expectedRevision: Int,
     connectorId: String,
     botId: String? = nil
 ) -> [String: Any] {
@@ -2081,6 +2189,7 @@ func buildHostBotConnectorRemoveMessage(
         "protocolVersion": protocolVersion,
         "requestId": requestId,
         "connectorId": connectorId,
+        "expectedRevision": expectedRevision,
     ]
     if let botId, !botId.isEmpty { m["botId"] = botId }
     return m
@@ -2100,7 +2209,11 @@ func buildHostBotConnectorTestMessage(
     ]
     if let botId, !botId.isEmpty { m["botId"] = botId }
     if let connectorId, !connectorId.isEmpty { m["connectorId"] = connectorId }
-    if let connector { m["connector"] = connector }
+    // Tests accept only the identity, public settings and write-only patch, never mutation fields.
+    if let connector {
+        m["config"] = connector["config"]
+        m["secrets"] = connector["secrets"]
+    }
     return m
 }
 

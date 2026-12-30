@@ -5430,6 +5430,10 @@ internal fun OrbisBotSettingsSheet(
                     )
                 }
 
+                if (snap != null) {
+                    BotConnectorsSection(state = state, model = model, snap = snap)
+                }
+
                 if (!state.botError.isNullOrBlank()) {
                     Text(
                         state.botError,
@@ -5496,10 +5500,6 @@ internal fun OrbisBotSettingsSheet(
                         TextButton(onClick = { confirmDeleteTopic = null }) { Text(L10n.tr("取消")) }
                     },
                 )
-            }
-
-            if (snap != null) {
-                BotConnectorsSection(state = state, model = model, snap = snap)
             }
 
             if (snap != null && !snap.isDefault) {
