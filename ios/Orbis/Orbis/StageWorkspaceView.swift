@@ -250,7 +250,10 @@ struct StageWorkspaceView: View {
     @State private var menuSheetOpen = false
     @State private var canvasViewportSize: CGSize = .zero
     @State private var canvasBottomChromeInset: CGFloat = 0
-    @State private var armedMouseButton: String? = nil
+    @State private var mouseCapsuleOffset: CGSize = .zero
+    @State private var mouseCapsuleDragBase: CGSize = .zero
+    @State private var radialDwellTask: Task<Void, Never>? = nil
+    @State private var radialDwellLatched = false
     @State private var localActionToast: String? = nil
     @State private var localActionToastTask: Task<Void, Never>? = nil
     @State private var hostingWindowBox = StageHostingWindowWeakBox()
@@ -341,7 +344,26 @@ struct StageWorkspaceView: View {
         }
     }
 
-    private func triggerRadialFanAction(_ action: StageRadialFanAction) {
+    private func scheduleRadialLatchDwell(for action: StageRadialFanAction?) {
+        radialDwellTask?.cancel()
+        radialDwellTask = nil
+        radialDwellLatched = false
+        guard let action, action.mouseSwitchButton != nil else { return }
+        radialDwellTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(Int(stageRadialLatchDwellSec * 1000)))
+            guard !Task.isCancelled, radialFanOpen, radialHit.action == action else { return }
+            radialDwellLatched = true
+            OrbisHaptics.commit()
+        }
+    }
+
+    private func cancelRadialLatchDwell() {
+        radialDwellTask?.cancel()
+        radialDwellTask = nil
+        radialDwellLatched = false
+    }
+
+    private func triggerRadialFanAction(_ action: StageRadialFanAction, latchByDwell: Bool = false) {
         guard desktop.controlEnabled else { return }
         let primaryMod = desktop.primaryShortcutModifier
         switch action {
@@ -359,21 +381,19 @@ struct StageWorkspaceView: View {
         case .pasteFromPhone:
             OrbisHaptics.commit()
             _ = desktop.writeHostClipboardFromSystemAndPaste()
-        case .rightClick:
-            OrbisHaptics.selectionChanged()
-            if desktop.pointerMode == .trackpad {
-                desktop.sendTrackpadClick(button: "right")
-                showLocalStageToast(L10n.tr("已发送右键"))
+        case .rightClick, .middleClick:
+            let button: RemoteDesktopMouseButton = (action == .middleClick) ? .middle : .right
+            if latchByDwell {
+                OrbisHaptics.commit()
+                desktop.openStageMouseCapsule(arming: button, latching: true)
+                showLocalStageToast(L10n.tr(button == .middle ? "中键已锁定" : "右键已锁定"))
+            } else if desktop.pointerMode == .trackpad {
+                OrbisHaptics.selectionChanged()
+                desktop.sendTrackpadClick(button: button.wireName)
+                showLocalStageToast(L10n.tr(button == .middle ? "已发送中键" : "已发送右键"))
             } else {
-                armedMouseButton = (armedMouseButton == "right") ? nil : "right"
-            }
-        case .middleClick:
-            OrbisHaptics.selectionChanged()
-            if desktop.pointerMode == .trackpad {
-                desktop.sendTrackpadClick(button: "middle")
-                showLocalStageToast(L10n.tr("已发送中键"))
-            } else {
-                armedMouseButton = (armedMouseButton == "middle") ? nil : "middle"
+                OrbisHaptics.selectionChanged()
+                desktop.openStageMouseCapsule(arming: button, latching: false)
             }
         }
     }
@@ -529,7 +549,9 @@ struct StageWorkspaceView: View {
                             ),
                             resetToken: desktop.stageTextResetToken,
                             isSecureTextTarget: desktop.stageTextFocus.secure,
-                            hasActiveCommandModifiers: desktop.stickyModifiers.hasNonShiftArmed,
+                            shouldInterceptCommandModifiers: {
+                                desktop.stickyModifiers.hasNonShiftArmed
+                            },
                             onCommitDelta: { delta in
                                 desktop.sendStageTextCommit(text: delta.text, backspacesBefore: delta.backspacesBefore)
                             },
@@ -695,7 +717,7 @@ struct StageWorkspaceView: View {
                                 stageFramedCanvasBed(
                                     p: p,
                                     bedCorner: bedCorner,
-                                    forceShowCursor: false
+                                    forceShowCursor: desktop.mouseSwitchState.capsuleVisible
                                 )
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .padding(.leading, canvasLeadPad)
@@ -785,38 +807,33 @@ struct StageWorkspaceView: View {
                         let overlayCenterX = layout.primaryOverlayFrame.midX
                         let overlayShiftX = overlayCenterX - geo.size.width * 0.5
 
-                        // Single-shot armed Right / Middle click banner (DirectTouch precision override)
-                        if let armed = armedMouseButton, desktop.controlEnabled, launcherState == .closed {
-                            let bannerText = armed == "middle"
-                                ? L10n.tr("点画面任意处触发中键")
-                                : L10n.tr("点画面任意处触发右键")
+                        // Draggable Tactile Porcelain Mouse Microswitch & Wheel Capsule (`[左键 | 中键↕ | 右键 | 滚轮 | ✕]`)
+                        if desktop.mouseSwitchState.capsuleVisible, desktop.controlEnabled, launcherState == .closed {
+                            let maxDx = max(24, layout.primaryOverlayFrame.width * 0.5 - 140)
+                            let maxDy = max(24, layout.primaryOverlayFrame.height - canvasTopPad - 96)
+                            let clampedDx = min(maxDx, max(-maxDx, mouseCapsuleOffset.width))
+                            let clampedDy = min(maxDy, max(0, mouseCapsuleOffset.height))
                             VStack {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "computermouse.fill")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(p.accent)
-                                    Text(bannerText)
-                                        .font(.orbisLabel(.semibold))
-                                        .foregroundStyle(p.text)
-                                        .lineLimit(1)
-                                    Button {
-                                        OrbisHaptics.selectionChanged()
-                                        armedMouseButton = nil
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 10.5, weight: .bold))
-                                            .foregroundStyle(p.secondary)
-                                            .frame(width: 24, height: 24)
+                                StageMouseMicroswitchCapsule(
+                                    palette: p,
+                                    desktop: desktop,
+                                    isMacHost: isMacHost,
+                                    onDragChanged: { translation in
+                                        mouseCapsuleOffset = CGSize(
+                                            width: mouseCapsuleDragBase.width + translation.width,
+                                            height: mouseCapsuleDragBase.height + translation.height
+                                        )
+                                    },
+                                    onDragEnded: {
+                                        mouseCapsuleOffset = CGSize(width: clampedDx, height: clampedDy)
+                                        mouseCapsuleDragBase = mouseCapsuleOffset
+                                    },
+                                    onShowToast: { msg in
+                                        showLocalStageToast(msg)
                                     }
-                                    .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, intensity: 0.36))
-                                    .accessibilityLabel(L10n.tr("取消"))
-                                }
-                                .padding(.leading, 13)
-                                .padding(.trailing, 6)
-                                .padding(.vertical, 6)
-                                .stageFrostedCapsule(palette: p, shadowScale: 0.72)
+                                )
                                 .padding(.top, canvasTopPad + 10)
-                                .offset(x: overlayShiftX)
+                                .offset(x: overlayShiftX + clampedDx, y: clampedDy)
                                 Spacer()
                             }
                             .accessibilityIdentifier("stage-armed-mouse-pill")
@@ -891,6 +908,7 @@ struct StageWorkspaceView: View {
                                 viewportSize: geo.size,
                                 hit: radialHit,
                                 everEngaged: radialEverEngaged,
+                                dwellLatched: radialDwellLatched,
                                 isLandscape: radialIsHorizontalRail,
                                 railEdge: radialRailEdge,
                                 isMacHost: isMacHost
@@ -1109,14 +1127,15 @@ struct StageWorkspaceView: View {
                         if !enabled {
                             manualKeyboardOpen = false
                             keyboardFocused = false
-                            armedMouseButton = nil
+                            cancelRadialLatchDwell()
                             radialFanOpen = false
                             radialEverEngaged = false
                         }
                     }
                     .onChange(of: isForegroundVisible) { _, visible in
                         if !visible {
-                            armedMouseButton = nil
+                            desktop.releaseAllMouseButtons(sendWireEvents: true)
+                            cancelRadialLatchDwell()
                             radialFanOpen = false
                             radialEverEngaged = false
                         }
@@ -1305,6 +1324,7 @@ struct StageWorkspaceView: View {
             desktop.setStageLauncherOpen(launcherState != .closed || isPullingBottomBar)
         }
         .onDisappear {
+            desktop.releaseAllMouseButtons(sendWireEvents: true)
             desktop.setStageLauncherOpen(false)
         }
         .onChange(of: hostIdentityKey) { _, nextHostId in
@@ -1456,7 +1476,7 @@ struct StageWorkspaceView: View {
             RemoteDesktopCanvasRepresentable(
                 desktop: desktop,
                 isMacHost: isMacHost,
-                wheelModeLocked: false,
+                wheelModeLocked: desktop.mouseSwitchState.wheelLocked,
                 zoomScale: $zoomScale,
                 resetZoomToken: resetZoomToken,
                 toggleOverviewToken: toggleOverviewToken,
@@ -1483,10 +1503,6 @@ struct StageWorkspaceView: View {
                     } else {
                         widePillVisible = false
                     }
-                },
-                armedMouseButton: armedMouseButton,
-                onConsumeArmedMouseButton: {
-                    armedMouseButton = nil
                 }
             )
 
@@ -1745,7 +1761,10 @@ struct StageWorkspaceView: View {
                         symbol: desktop.pointerMode == .direct ? "hand.tap" : "rectangle.and.hand.point.up.left",
                         label: desktop.pointerMode == .direct ? L10n.tr("直点触控") : L10n.tr("玻璃触控板"),
                         size: discSize,
-                        active: desktop.pointerMode == .trackpad
+                        active: desktop.pointerMode == .trackpad,
+                        onLongPress: {
+                            desktop.toggleStageMouseCapsule()
+                        }
                     ) {
                         OrbisHaptics.selectionChanged()
                         desktop.setPointerMode(desktop.pointerMode == .direct ? .trackpad : .direct)
@@ -1861,17 +1880,22 @@ struct StageWorkspaceView: View {
         active: Bool,
         tint: Color? = nil,
         disabled: Bool = false,
+        onLongPress: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 14.5, weight: .semibold))
-                .foregroundStyle(disabled ? p.faint : (active ? (tint ?? p.accent) : p.secondary))
-                .frame(width: size, height: size)
-        }
-        .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: active, intensity: 0.4))
-        .disabled(disabled)
-        .accessibilityLabel(label)
+        StagePorcelainCircleActionButton(
+            palette: p,
+            symbol: symbol,
+            fontSize: 14.5,
+            label: label,
+            size: size,
+            active: active,
+            tint: tint,
+            disabled: disabled,
+            hapticOnTap: false,
+            onLongPress: onLongPress,
+            action: action
+        )
     }
 
     private func stageVoiceHoldButton(anchor: RemoteDesktopVoiceAnchor, size: CGFloat) -> some View {
@@ -1943,6 +1967,7 @@ struct StageWorkspaceView: View {
                 radialEverEngaged = initialHit.action != nil || !initialHit.inDeadZone
                 radialHit = initialHit
                 radialFanOpen = true
+                scheduleRadialLatchDwell(for: initialHit.action)
                 if initialHit.action == .pasteFromPhone {
                     OrbisHaptics.commit()
                 } else {
@@ -1961,6 +1986,7 @@ struct StageWorkspaceView: View {
                     radialEverEngaged = true
                 }
                 if nextHit.action != radialHit.action {
+                    scheduleRadialLatchDwell(for: nextHit.action)
                     if nextHit.action == .pasteFromPhone {
                         OrbisHaptics.commit()
                     } else {
@@ -1977,13 +2003,16 @@ struct StageWorkspaceView: View {
                     isLandscape: radialIsHorizontalRail,
                     railEdge: radialRailEdge
                 )
+                let latched = radialDwellLatched && (finalHit.action == radialHit.action)
+                cancelRadialLatchDwell()
                 radialFanOpen = false
                 radialEverEngaged = false
                 if let action = finalHit.action {
-                    triggerRadialFanAction(action)
+                    triggerRadialFanAction(action, latchByDwell: latched)
                 }
             },
             onFanCancel: {
+                cancelRadialLatchDwell()
                 radialFanOpen = false
                 radialEverEngaged = false
             }
@@ -2095,7 +2124,10 @@ struct StageWorkspaceView: View {
                     symbol: desktop.pointerMode == .direct ? "hand.tap" : "rectangle.and.hand.point.up.left",
                     label: desktop.pointerMode == .direct ? L10n.tr("直点触控") : L10n.tr("玻璃触控板"),
                     size: btnSize,
-                    active: desktop.pointerMode == .trackpad
+                    active: desktop.pointerMode == .trackpad,
+                    onLongPress: {
+                        desktop.toggleStageMouseCapsule()
+                    }
                 ) {
                     desktop.setPointerMode(desktop.pointerMode == .direct ? .trackpad : .direct)
                 }
@@ -2175,20 +2207,22 @@ struct StageWorkspaceView: View {
         size: CGFloat = 34,
         active: Bool = false,
         disabled: Bool = false,
+        onLongPress: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
-        Button {
-            OrbisHaptics.selectionChanged()
-            action()
-        } label: {
-            Image(systemName: symbol)
-                .font(.system(size: size <= 30 ? 12.5 : 13.5, weight: .semibold))
-                .foregroundStyle(disabled ? p.faint : (active ? p.accent : p.secondary))
-                .frame(width: size, height: size)
-        }
-        .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: active, intensity: 0.4))
-        .disabled(disabled)
-        .accessibilityLabel(label)
+        StagePorcelainCircleActionButton(
+            palette: p,
+            symbol: symbol,
+            fontSize: size <= 30 ? 12.5 : 13.5,
+            label: label,
+            size: size,
+            active: active,
+            tint: nil,
+            disabled: disabled,
+            hapticOnTap: true,
+            onLongPress: onLongPress,
+            action: action
+        )
     }
 
     // MARK: - Single-Row Porcelain Keycap Modifier & Arrow Bar
@@ -4585,6 +4619,7 @@ private struct StageKeyboardRadialFanOverlay: View {
     let viewportSize: CGSize
     let hit: StageRadialFanHit
     let everEngaged: Bool
+    var dwellLatched: Bool = false
     let isLandscape: Bool
     var railEdge: StageRailHorizontalEdge = .trailing
     let isMacHost: Bool
@@ -4743,11 +4778,13 @@ private struct StageKeyboardRadialFanOverlay: View {
                     )
                 }
 
-                // 4. Center recessed porcelain hub well (⌨ at rest, danger-ink ✕ on cancel)
+                // 4. Center recessed porcelain hub well (⌨ at rest, lock on dwell latch, danger-ink ✕ on cancel)
                 let showCancel = everEngaged && hit.action == nil
-                Image(systemName: showCancel ? "xmark" : "keyboard")
+                let hubSymbol = showCancel ? "xmark" : (dwellLatched ? "lock.fill" : "keyboard")
+                let hubTint = showCancel ? palette.error : (dwellLatched ? palette.accent : palette.secondary)
+                Image(systemName: hubSymbol)
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(showCancel ? palette.error : palette.secondary)
+                    .foregroundStyle(hubTint)
                     .frame(width: 48, height: 48)
                     .stagePorcelainSurface(Circle(), palette: palette, inset: true, intensity: 0.48)
                     .position(center)
@@ -4811,6 +4848,11 @@ private struct StageKeyboardRadialFanOverlay: View {
                             .font(.system(size: 11, weight: selected ? .bold : .semibold))
                             .foregroundStyle(selected ? palette.accent : palette.text)
                             .lineLimit(1)
+                        if selected && dwellLatched && spec.action.mouseSwitchButton != nil {
+                            Capsule()
+                                .fill(palette.accent)
+                                .frame(width: 14, height: 2.5)
+                        }
                     }
                     .position(
                         x: center.x + CGFloat(cos(midRad)) * labelR,
@@ -5311,23 +5353,75 @@ private struct StageFoldableInnerToolbarContent27<Content: View>: View {
 
 // MARK: - Tactile Porcelain Tabletop Mini-Laptop Control Deck (iPhone Duo Partially Open)
 
+private final class StageTrackpadTouchView: UIView {
+    var onTouchActivityChanged: ((Bool, Bool) -> Void)?
+    private var activeTouches = NSHashTable<UITouch>.weakObjects()
+
+    func syncActivity(beganNewTouch: Bool = false) {
+        let recognizerActive = (gestureRecognizers ?? []).contains {
+            $0.state == .began || $0.state == .changed
+        }
+        let active = !activeTouches.allObjects.isEmpty || recognizerActive
+        onTouchActivityChanged?(active, beganNewTouch)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for t in touches {
+            activeTouches.add(t)
+        }
+        syncActivity(beganNewTouch: true)
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for t in touches {
+            activeTouches.remove(t)
+        }
+        syncActivity(beganNewTouch: false)
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for t in touches {
+            activeTouches.remove(t)
+        }
+        syncActivity(beganNewTouch: false)
+        super.touchesCancelled(touches, with: event)
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if newWindow == nil && !activeTouches.allObjects.isEmpty {
+            activeTouches.removeAllObjects()
+            onTouchActivityChanged?(false, false)
+        }
+        super.willMove(toWindow: newWindow)
+    }
+}
+
 private struct StageTabletopTrackpadSurface: UIViewRepresentable {
     let isEnabled: Bool
+    let onTouchActivity: (Bool, Bool) -> Void
     let onMove: (CGSize) -> Void
-    let onClick: (String, Bool) -> Void
+    let onLeftTap: (Bool) -> Void
+    let onRightTap: () -> Void
     let onScroll: (Double, Double, StageScrollPhase) -> Void
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: StageTabletopTrackpadSurface
         var lastOneFingerPt: CGPoint = .zero
         var lastTwoFingerPt: CGPoint = .zero
-        var lastSingleTapTime: TimeInterval = 0
+        var lastSingleTapUptime: TimeInterval = 0
 
         init(_ parent: StageTabletopTrackpadSurface) {
             self.parent = parent
         }
 
         @objc func handleOneFingerPan(_ gr: UIPanGestureRecognizer) {
+            defer {
+                if gr.state != .changed {
+                    (gr.view as? StageTrackpadTouchView)?.syncActivity()
+                }
+            }
             guard parent.isEnabled, let view = gr.view else { return }
             let pt = gr.location(in: view)
             switch gr.state {
@@ -5344,6 +5438,11 @@ private struct StageTabletopTrackpadSurface: UIViewRepresentable {
         }
 
         @objc func handleTwoFingerPan(_ gr: UIPanGestureRecognizer) {
+            defer {
+                if gr.state != .changed {
+                    (gr.view as? StageTrackpadTouchView)?.syncActivity()
+                }
+            }
             guard parent.isEnabled, let view = gr.view else { return }
             let pt = gr.location(in: view)
             switch gr.state {
@@ -5351,8 +5450,8 @@ private struct StageTabletopTrackpadSurface: UIViewRepresentable {
                 lastTwoFingerPt = pt
                 parent.onScroll(0, 0, .began)
             case .changed:
-                let dx = Double(pt.x - lastTwoFingerPt.x) * 1.35
-                let dy = Double(pt.y - lastTwoFingerPt.y) * 1.35
+                let dx = Double(pt.x - lastTwoFingerPt.x)
+                let dy = Double(pt.y - lastTwoFingerPt.y)
                 lastTwoFingerPt = pt
                 parent.onScroll(dx, dy, .changed)
             case .ended:
@@ -5366,17 +5465,17 @@ private struct StageTabletopTrackpadSurface: UIViewRepresentable {
 
         @objc func handleSingleTap(_ gr: UITapGestureRecognizer) {
             guard parent.isEnabled, gr.state == .ended else { return }
-            let now = ProcessInfo.processInfo.systemUptime
-            let isDouble = (now - lastSingleTapTime) < 0.28
-            lastSingleTapTime = isDouble ? 0 : now
             OrbisHaptics.selectionChanged()
-            parent.onClick("left", isDouble)
+            let now = ProcessInfo.processInfo.systemUptime
+            let isDouble = (now - lastSingleTapUptime) <= 0.30
+            lastSingleTapUptime = isDouble ? 0 : now
+            parent.onLeftTap(isDouble)
         }
 
         @objc func handleTwoFingerTap(_ gr: UITapGestureRecognizer) {
             guard parent.isEnabled, gr.state == .ended else { return }
             OrbisHaptics.commit()
-            parent.onClick("right", false)
+            parent.onRightTap()
         }
 
         func gestureRecognizer(
@@ -5391,10 +5490,13 @@ private struct StageTabletopTrackpadSurface: UIViewRepresentable {
         Coordinator(self)
     }
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: .zero)
+    func makeUIView(context: Context) -> StageTrackpadTouchView {
+        let view = StageTrackpadTouchView(frame: .zero)
         view.backgroundColor = .clear
         view.isMultipleTouchEnabled = true
+        view.onTouchActivityChanged = { active, beganNewTouch in
+            context.coordinator.parent.onTouchActivity(active, beganNewTouch)
+        }
 
         let onePan = UIPanGestureRecognizer(
             target: context.coordinator,
@@ -5402,6 +5504,7 @@ private struct StageTabletopTrackpadSurface: UIViewRepresentable {
         )
         onePan.minimumNumberOfTouches = 1
         onePan.maximumNumberOfTouches = 1
+        onePan.cancelsTouchesInView = false
         onePan.delegate = context.coordinator
         view.addGestureRecognizer(onePan)
 
@@ -5411,6 +5514,7 @@ private struct StageTabletopTrackpadSurface: UIViewRepresentable {
         )
         twoPan.minimumNumberOfTouches = 2
         twoPan.maximumNumberOfTouches = 2
+        twoPan.cancelsTouchesInView = false
         twoPan.delegate = context.coordinator
         view.addGestureRecognizer(twoPan)
 
@@ -5420,6 +5524,7 @@ private struct StageTabletopTrackpadSurface: UIViewRepresentable {
         )
         oneTap.numberOfTouchesRequired = 1
         oneTap.numberOfTapsRequired = 1
+        oneTap.cancelsTouchesInView = false
         view.addGestureRecognizer(oneTap)
 
         let twoTap = UITapGestureRecognizer(
@@ -5428,14 +5533,20 @@ private struct StageTabletopTrackpadSurface: UIViewRepresentable {
         )
         twoTap.numberOfTouchesRequired = 2
         twoTap.numberOfTapsRequired = 1
+        twoTap.cancelsTouchesInView = false
         view.addGestureRecognizer(twoTap)
 
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: StageTrackpadTouchView, context: Context) {
         context.coordinator.parent = self
         uiView.isUserInteractionEnabled = isEnabled
+    }
+
+    static func dismantleUIView(_ uiView: StageTrackpadTouchView, coordinator: Coordinator) {
+        uiView.onTouchActivityChanged = nil
+        coordinator.parent.onTouchActivity(false, false)
     }
 }
 
@@ -5592,17 +5703,31 @@ private struct StageTabletopControlDeckView<
                     ZStack {
                         StageTabletopTrackpadSurface(
                             isEnabled: desktop.controlEnabled,
+                            onTouchActivity: { active, beganNewTouch in
+                                desktop.noteCanvasTouch(
+                                    active: active,
+                                    surface: .deckTrackpad,
+                                    beganNewTouch: beganNewTouch
+                                )
+                            },
                             onMove: { delta in
                                 desktop.sendTrackpadMove(
                                     viewDelta: delta,
                                     videoRectSize: effectiveCanvasSize
                                 )
                             },
-                            onClick: { button, isDouble in
-                                desktop.sendTrackpadClick(button: button, doubleClick: isDouble)
+                            onLeftTap: { isDouble in
+                                desktop.sendTrackpadClick(button: "left", doubleClick: isDouble)
+                            },
+                            onRightTap: {
+                                desktop.sendTrackpadClick(button: "right")
                             },
                             onScroll: { dx, dy, phase in
-                                desktop.sendTrackpadScroll(deltaX: dx, deltaY: dy, scrollPhase: phase)
+                                desktop.sendTrackpadScroll(
+                                    deltaX: dx * stageMouseWheelGainX(isMacHost: isMacHost),
+                                    deltaY: dy * stageMouseWheelGainY(isMacHost: isMacHost),
+                                    scrollPhase: phase
+                                )
                             }
                         )
 
@@ -5622,15 +5747,9 @@ private struct StageTabletopControlDeckView<
                     .stagePorcelainSurface(padShape, palette: p, inset: true, intensity: 0.56)
 
                     HStack(spacing: 8) {
-                        deckClickBarButton(p: p, shape: btnShape, title: L10n.tr("左键")) {
-                            desktop.sendTrackpadClick(button: "left")
-                        }
-                        deckClickBarButton(p: p, shape: btnShape, title: L10n.tr("中键"), maxWidth: 88) {
-                            desktop.sendTrackpadClick(button: "middle")
-                        }
-                        deckClickBarButton(p: p, shape: btnShape, title: L10n.tr("右键")) {
-                            desktop.sendTrackpadClick(button: "right")
-                        }
+                        deckMouseSwitchBarButton(p: p, shape: btnShape, button: .left, title: L10n.tr("左键"))
+                        deckMouseSwitchBarButton(p: p, shape: btnShape, button: .middle, title: L10n.tr("中键"), maxWidth: 88)
+                        deckMouseSwitchBarButton(p: p, shape: btnShape, button: .right, title: L10n.tr("右键"))
                     }
                     .padding(.horizontal, 10)
                     .padding(.bottom, 8)
@@ -5691,25 +5810,22 @@ private struct StageTabletopControlDeckView<
         .accessibilityLabel(label)
     }
 
-    private func deckClickBarButton(
+    private func deckMouseSwitchBarButton(
         p: OrbisPalette,
         shape: RoundedRectangle,
+        button: RemoteDesktopMouseButton,
         title: String,
-        maxWidth: CGFloat = .infinity,
-        action: @escaping () -> Void
+        maxWidth: CGFloat = .infinity
     ) -> some View {
-        Button {
-            OrbisHaptics.selectionChanged()
-            action()
-        } label: {
-            Text(title)
-                .font(.orbisCaption(.semibold))
-                .foregroundStyle(p.text)
-                .frame(maxWidth: maxWidth)
-                .frame(height: 28)
-        }
-        .buttonStyle(StagePorcelainButtonStyle(shape: shape, palette: p, selected: false, intensity: 0.44))
-        .disabled(!desktop.controlEnabled)
+        StageDeckMouseSwitchBarButton(
+            palette: p,
+            shape: shape,
+            desktop: desktop,
+            isMacHost: isMacHost,
+            button: button,
+            title: title,
+            maxWidth: maxWidth
+        )
     }
 
     private func deckKeycap(p: OrbisPalette, title: String, action: @escaping () -> Void) -> some View {
@@ -5838,6 +5954,14 @@ private struct StagePorcelainKeyboardDeckView: View {
                                 if case .toggleSystemIme = spec.action { return keyboardActive }
                                 return false
                             }()
+                            let mouseBtn: RemoteDesktopMouseButton? = {
+                                if case .mouseClick(let raw) = spec.action {
+                                    return RemoteDesktopMouseButton(rawValue: raw)
+                                }
+                                return nil
+                            }()
+                            let mouseDepressed = mouseBtn.map { desktop.mouseSwitchState.isDepressed($0) } ?? false
+                            let mouseLatched = mouseBtn.map { desktop.mouseSwitchState.isLatched($0) } ?? false
                             StagePorcelainKeyCapView(
                                 palette: p,
                                 spec: spec,
@@ -5845,14 +5969,19 @@ private struct StagePorcelainKeyboardDeckView: View {
                                 height: mainRowH,
                                 compact: compactCaps,
                                 shiftActive: shiftActive,
-                                isArmed: modState.armed || imeSelected,
-                                isLocked: modState.locked,
+                                isArmed: modState.armed || imeSelected || mouseDepressed,
+                                isLocked: modState.locked || mouseLatched,
                                 isEnabled: desktop.controlEnabled,
                                 onTrigger: { triggerKeySpec(spec) },
                                 onLongPressModifier: modState.modifier.map { mod in
                                     {
                                         OrbisHaptics.commit()
                                         desktop.toggleLockModifier(mod)
+                                    }
+                                },
+                                onMomentaryMouseChange: mouseBtn.map { btn in
+                                    { pressed in
+                                        desktop.setMouseButtonMomentary(btn, source: .deckKeycap, pressed: pressed)
                                     }
                                 }
                             )
@@ -5913,6 +6042,7 @@ private struct StagePorcelainKeyCapView: View {
     let isEnabled: Bool
     let onTrigger: () -> Void
     let onLongPressModifier: (() -> Void)?
+    var onMomentaryMouseChange: ((Bool) -> Void)? = nil
 
     @State private var isPressed = false
     @State private var repeatTask: Task<Void, Never>? = nil
@@ -6000,7 +6130,10 @@ private struct StagePorcelainKeyCapView: View {
                     guard !isPressed else { return }
                     isPressed = true
                     didLongPressLock = false
-                    if spec.repeatable {
+                    if let mouseHoldFn = onMomentaryMouseChange {
+                        OrbisHaptics.selectionChanged()
+                        mouseHoldFn(true)
+                    } else if spec.repeatable {
                         OrbisHaptics.selectionChanged()
                         onTrigger()
                         repeatTask?.cancel()
@@ -6027,7 +6160,7 @@ private struct StagePorcelainKeyCapView: View {
                 .onEnded { _ in
                     defer { cancelPress() }
                     guard isEnabled, isPressed else { return }
-                    if onLongPressModifier != nil && !didLongPressLock {
+                    if onMomentaryMouseChange == nil && onLongPressModifier != nil && !didLongPressLock {
                         OrbisHaptics.selectionChanged()
                         onTrigger()
                     }
@@ -6043,10 +6176,993 @@ private struct StagePorcelainKeyCapView: View {
     }
 
     private func cancelPress() {
+        let wasPressed = isPressed
         isPressed = false
         didLongPressLock = false
         repeatTask?.cancel()
         repeatTask = nil
+        if wasPressed {
+            onMomentaryMouseChange?(false)
+        }
+    }
+}
+
+// MARK: - Draggable Tactile Porcelain Mouse Microswitch & Scroll-Wheel Capsule (ADR-0156)
+
+private struct StagePorcelainCircleActionButton: View {
+    let palette: OrbisPalette
+    let symbol: String
+    let fontSize: CGFloat
+    let label: String
+    let size: CGFloat
+    let active: Bool
+    let tint: Color?
+    let disabled: Bool
+    let hapticOnTap: Bool
+    let onLongPress: (() -> Void)?
+    let action: () -> Void
+
+    @State private var didLongPress = false
+
+    var body: some View {
+        Button {
+            if didLongPress {
+                didLongPress = false
+                return
+            }
+            if hapticOnTap {
+                OrbisHaptics.selectionChanged()
+            }
+            action()
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: fontSize, weight: .semibold))
+                .foregroundStyle(disabled ? palette.faint : (active ? (tint ?? palette.accent) : palette.secondary))
+                .frame(width: size, height: size)
+        }
+        .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: palette, selected: active, intensity: 0.4))
+        .disabled(disabled)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.36)
+                .onEnded { _ in
+                    guard !disabled, let onLongPress else { return }
+                    didLongPress = true
+                    OrbisHaptics.commit()
+                    onLongPress()
+                }
+        )
+        .accessibilityLabel(label)
+    }
+}
+
+@MainActor
+private final class StageMiddleWheelScrubDriver {
+    private static let notchSpanPt: Double = 14.0
+    private static let minEmitIntervalSec: TimeInterval = 0.016
+    private static let minHapticIntervalSec: TimeInterval = 0.028
+
+    private(set) var isScrubbing = false
+    private var axis: RemoteDesktopInputGeometry.StageSingleFingerAxis = .undecided
+    private var pendingX: Double = 0
+    private var pendingY: Double = 0
+    private var notchProgressPt: CGFloat = 0
+    private var lastNotchHapticUptime: TimeInterval = 0
+    private var sentBegan = false
+    private var momentumOpen = false
+    private var lastEmitUptime: TimeInterval = 0
+    private var flingTask: Task<Void, Never>?
+
+    var isFlinging: Bool {
+        flingTask != nil || momentumOpen
+    }
+
+    func stopFling(desktop: RemoteDesktopController?) {
+        guard isFlinging else { return }
+        flingTask?.cancel()
+        flingTask = nil
+        if momentumOpen {
+            momentumOpen = false
+            if desktop?.controlEnabled == true {
+                desktop?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .ended)
+            }
+        }
+    }
+
+    func resetForTouchDown(desktop: RemoteDesktopController) {
+        flingTask?.cancel()
+        flingTask = nil
+        if isScrubbing {
+            desktop.noteCanvasTouch(active: false, surface: .wheelScrub)
+        }
+        if momentumOpen {
+            momentumOpen = false
+            if desktop.controlEnabled {
+                desktop.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .ended)
+            }
+        }
+        isScrubbing = false
+        axis = .undecided
+        pendingX = 0
+        pendingY = 0
+        notchProgressPt = 0
+        sentBegan = false
+        lastEmitUptime = 0
+    }
+
+    func handlePanMove(
+        total: CGPoint,
+        step: CGPoint,
+        canActivate: Bool,
+        isMacHost: Bool,
+        desktop: RemoteDesktopController
+    ) -> Bool {
+        guard desktop.controlEnabled else { return false }
+        var effectiveStep = step
+        if !isScrubbing {
+            guard canActivate,
+                  shouldActivateMiddleButtonWheelScrub(
+                      totalDx: Double(total.x),
+                      totalDy: Double(total.y)
+                  ) else {
+                return false
+            }
+            isScrubbing = true
+            axis = abs(total.y) >= abs(total.x) * 0.85 ? .vertical : .horizontal
+            effectiveStep = total
+            desktop.noteCanvasTouch(active: true, surface: .wheelScrub, beganNewTouch: true)
+            OrbisHaptics.selectionChanged()
+            lastNotchHapticUptime = ProcessInfo.processInfo.systemUptime
+        }
+
+        let lockedDx: CGFloat = axis == .vertical ? 0 : effectiveStep.x
+        let lockedDy: CGFloat = axis == .horizontal ? 0 : effectiveStep.y
+        let activeStep = axis == .horizontal ? lockedDx : lockedDy
+        notchProgressPt += activeStep
+        let span = CGFloat(Self.notchSpanPt)
+        let now = ProcessInfo.processInfo.systemUptime
+        if abs(notchProgressPt) >= span {
+            let notches = (notchProgressPt / span).rounded(.towardZero)
+            notchProgressPt -= notches * span
+            if (now - lastNotchHapticUptime) >= Self.minHapticIntervalSec {
+                lastNotchHapticUptime = now
+                OrbisHaptics.selectionChanged()
+            }
+        }
+
+        let gainY = stageMouseWheelGainY(isMacHost: isMacHost, notchSpan: Self.notchSpanPt)
+        let gainX = stageMouseWheelGainX(isMacHost: isMacHost, notchSpan: Self.notchSpanPt, horizontalBoost: 1.8)
+        pendingX += Double(lockedDx) * gainX
+        pendingY += Double(lockedDy) * gainY
+
+        if !sentBegan || (now - lastEmitUptime) >= Self.minEmitIntervalSec {
+            let sx = Int(pendingX.rounded())
+            let sy = Int(pendingY.rounded())
+            if sx != 0 || sy != 0 {
+                pendingX -= Double(sx)
+                pendingY -= Double(sy)
+                lastEmitUptime = now
+                let phase: StageScrollPhase = sentBegan ? .changed : .began
+                sentBegan = true
+                desktop.sendTrackpadScroll(
+                    deltaX: Double(sx),
+                    deltaY: Double(sy),
+                    scrollPhase: phase
+                )
+            }
+        }
+        return true
+    }
+
+    func finishTouch(
+        cancelled: Bool,
+        velocityPtsPerSec: CGPoint,
+        isMacHost: Bool,
+        desktop: RemoteDesktopController
+    ) {
+        guard isScrubbing else { return }
+        isScrubbing = false
+        desktop.noteCanvasTouch(active: false, surface: .wheelScrub)
+        let sx = Int(pendingX.rounded())
+        let sy = Int(pendingY.rounded())
+        pendingX = 0
+        pendingY = 0
+
+        if cancelled {
+            if sentBegan {
+                sentBegan = false
+                desktop.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .cancelled)
+            }
+            return
+        }
+
+        let lockedVx: CGFloat = axis == .vertical ? 0 : velocityPtsPerSec.x
+        let lockedVy: CGFloat = axis == .horizontal ? 0 : velocityPtsPerSec.y
+        let speed = hypot(lockedVx, lockedVy)
+        let willStartInertia = desktop.controlEnabled && speed >= 220
+
+        if sx != 0 || sy != 0 {
+            let phase: StageScrollPhase = !sentBegan ? .began : (willStartInertia ? .changed : .ended)
+            sentBegan = true
+            desktop.sendTrackpadScroll(deltaX: Double(sx), deltaY: Double(sy), scrollPhase: phase)
+        } else if sentBegan && !willStartInertia {
+            desktop.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .ended)
+        }
+        let hadSentBegan = sentBegan
+        sentBegan = false
+
+        guard willStartInertia else { return }
+        let gainY = stageMouseWheelGainY(isMacHost: isMacHost, notchSpan: Self.notchSpanPt)
+        let gainX = stageMouseWheelGainX(isMacHost: isMacHost, notchSpan: Self.notchSpanPt, horizontalBoost: 1.8)
+        flingTask?.cancel()
+        flingTask = Task { @MainActor [weak self, weak desktop] in
+            var vx = Double(lockedVx) * 0.016
+            var vy = Double(lockedVy) * 0.016
+            var remX = 0.0
+            var remY = 0.0
+            var sentMomentum = false
+            while !Task.isCancelled, let desktop, desktop.controlEnabled, hypot(vx, vy) >= 0.9 {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled else { break }
+                remX += vx * gainX
+                remY += vy * gainY
+                let mx = Int(remX.rounded())
+                let my = Int(remY.rounded())
+                if mx != 0 || my != 0 {
+                    remX -= Double(mx)
+                    remY -= Double(my)
+                    sentMomentum = true
+                    self?.momentumOpen = true
+                    desktop.sendTrackpadScroll(
+                        deltaX: Double(mx),
+                        deltaY: Double(my),
+                        scrollPhase: .momentum
+                    )
+                }
+                vx *= 0.88
+                vy *= 0.88
+            }
+            if !Task.isCancelled, (sentMomentum || hadSentBegan), let desktop {
+                self?.momentumOpen = false
+                if desktop.controlEnabled {
+                    desktop.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .ended)
+                }
+            }
+            self?.flingTask = nil
+        }
+    }
+
+    func cancelImmediate(desktop: RemoteDesktopController?) {
+        flingTask?.cancel()
+        flingTask = nil
+        let wasScrubbing = isScrubbing
+        let shouldSendCancel = isScrubbing && sentBegan
+        let shouldEndMomentum = !shouldSendCancel && momentumOpen
+        isScrubbing = false
+        sentBegan = false
+        momentumOpen = false
+        pendingX = 0
+        pendingY = 0
+        if wasScrubbing {
+            desktop?.noteCanvasTouch(active: false, surface: .wheelScrub)
+        }
+        if shouldSendCancel {
+            desktop?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .cancelled)
+        } else if shouldEndMomentum, desktop?.controlEnabled == true {
+            desktop?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .ended)
+        }
+    }
+}
+
+private final class StageNonExclusivePressUIView: UIView {
+    var isEnabled = true
+    var wasLatchedProvider: (() -> Bool)?
+    var onPressBegan: ((Bool) -> Void)?
+    var onPanMove: ((CGPoint, CGPoint) -> Bool)?
+    var onPressEnded: ((Bool, Bool, TimeInterval, Bool, CGPoint) -> Bool)?
+
+    private var activeTouchId: ObjectIdentifier?
+    private var downUptime: TimeInterval = 0
+    private var lastQualifiedShortTapUptime: TimeInterval = 0
+    private var wasLatchedAtDown = false
+    private var latchedDuringPress = false
+    private var startPoint: CGPoint = .zero
+    private var lastPoint: CGPoint = .zero
+    private var lastSampleUptime: TimeInterval = 0
+    private var velX: CGFloat = 0
+    private var velY: CGFloat = 0
+    private var unboundedDragActive = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isExclusiveTouch = false
+        isMultipleTouchEnabled = false
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard isEnabled, activeTouchId == nil, let touch = touches.first else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let isDouble = lastQualifiedShortTapUptime > 0 && (now - lastQualifiedShortTapUptime) <= 0.30
+        if isDouble {
+            lastQualifiedShortTapUptime = 0
+        }
+        let pt = touch.location(in: self)
+        activeTouchId = ObjectIdentifier(touch)
+        downUptime = now
+        startPoint = pt
+        lastPoint = pt
+        lastSampleUptime = now
+        velX = 0
+        velY = 0
+        unboundedDragActive = false
+        wasLatchedAtDown = wasLatchedProvider?() ?? false
+        latchedDuringPress = isDouble && !wasLatchedAtDown
+        onPressBegan?(isDouble)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let activeId = activeTouchId,
+              let touch = touches.first(where: { ObjectIdentifier($0) == activeId }) else {
+            return
+        }
+        let pt = touch.location(in: self)
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = max(0.001, min(0.08, now - lastSampleUptime))
+        lastSampleUptime = now
+        let step = CGPoint(x: pt.x - lastPoint.x, y: pt.y - lastPoint.y)
+        let total = CGPoint(x: pt.x - startPoint.x, y: pt.y - startPoint.y)
+        lastPoint = pt
+        let instVx = step.x / CGFloat(dt)
+        let instVy = step.y / CGFloat(dt)
+        velX = velX == 0 ? instVx : (velX * 0.45 + instVx * 0.55)
+        velY = velY == 0 ? instVy : (velY * 0.45 + instVy * 0.55)
+
+        if onPanMove?(total, step) == true {
+            unboundedDragActive = true
+        }
+        if !unboundedDragActive && !bounds.insetBy(dx: -14, dy: -14).contains(pt) {
+            let dur = max(0, now - downUptime)
+            activeTouchId = nil
+            lastQualifiedShortTapUptime = 0
+            _ = onPressEnded?(wasLatchedAtDown, latchedDuringPress, dur, true, .zero)
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let activeId = activeTouchId,
+              touches.contains(where: { ObjectIdentifier($0) == activeId }) else {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let dur = max(0, now - downUptime)
+        let liftVel = (now - lastSampleUptime) <= 0.065 ? CGPoint(x: velX, y: velY) : .zero
+        activeTouchId = nil
+        unboundedDragActive = false
+        let qualifiedShortTap = onPressEnded?(wasLatchedAtDown, latchedDuringPress, dur, false, liftVel) ?? false
+        lastQualifiedShortTapUptime = qualifiedShortTap ? now : 0
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let activeId = activeTouchId,
+              touches.contains(where: { ObjectIdentifier($0) == activeId }) else {
+            return
+        }
+        let dur = max(0, ProcessInfo.processInfo.systemUptime - downUptime)
+        activeTouchId = nil
+        unboundedDragActive = false
+        lastQualifiedShortTapUptime = 0
+        _ = onPressEnded?(wasLatchedAtDown, latchedDuringPress, dur, true, .zero)
+    }
+}
+
+private struct StageNonExclusivePressOverlay: UIViewRepresentable {
+    let isEnabled: Bool
+    var wasLatched: Bool = false
+    let onPressBegan: (Bool) -> Void
+    var onPanMove: ((CGPoint, CGPoint) -> Bool)? = nil
+    let onPressEnded: (Bool, Bool, TimeInterval, Bool, CGPoint) -> Bool
+
+    func makeUIView(context: Context) -> StageNonExclusivePressUIView {
+        let view = StageNonExclusivePressUIView()
+        view.isEnabled = isEnabled
+        view.wasLatchedProvider = { wasLatched }
+        view.onPressBegan = onPressBegan
+        view.onPanMove = onPanMove
+        view.onPressEnded = onPressEnded
+        return view
+    }
+
+    func updateUIView(_ uiView: StageNonExclusivePressUIView, context: Context) {
+        uiView.isEnabled = isEnabled
+        uiView.wasLatchedProvider = { wasLatched }
+        uiView.onPressBegan = onPressBegan
+        uiView.onPanMove = onPanMove
+        uiView.onPressEnded = onPressEnded
+    }
+}
+
+private struct StageDeckMouseSwitchBarButton: View {
+    let palette: OrbisPalette
+    let shape: RoundedRectangle
+    @ObservedObject var desktop: RemoteDesktopController
+    let isMacHost: Bool
+    let button: RemoteDesktopMouseButton
+    let title: String
+    let maxWidth: CGFloat
+
+    @State private var wheelScrub = StageMiddleWheelScrubDriver()
+    @State private var momentaryTask: Task<Void, Never>? = nil
+    @State private var isTouchDown = false
+    @State private var engagedMomentary = false
+    @State private var latchedDuringPress = false
+    @State private var pendingDoubleTapLatch = false
+
+    var body: some View {
+        let p = palette
+        let state = desktop.mouseSwitchState
+        let depressed = state.isDepressed(button)
+        let latched = state.isLatched(button)
+
+        ZStack(alignment: .bottom) {
+            HStack(spacing: 3) {
+                Text(title)
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(depressed ? p.accent : p.text)
+                if button == .middle {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(depressed ? p.accent : p.secondary.opacity(0.75))
+                }
+            }
+            .frame(maxWidth: maxWidth)
+            .frame(height: 28)
+            .stagePorcelainSurface(
+                shape,
+                palette: p,
+                inset: depressed,
+                intensity: latched ? 0.65 : 0.44
+            )
+
+            if latched {
+                Capsule()
+                    .fill(p.accent)
+                    .frame(width: 16, height: 2.5)
+                    .padding(.bottom, 2.5)
+            }
+
+            StageNonExclusivePressOverlay(
+                isEnabled: desktop.controlEnabled,
+                wasLatched: latched,
+                onPressBegan: { isDoubleTap in
+                    guard desktop.controlEnabled else { return }
+                    momentaryTask?.cancel()
+                    momentaryTask = nil
+                    wheelScrub.resetForTouchDown(desktop: desktop)
+                    isTouchDown = true
+                    engagedMomentary = false
+                    latchedDuringPress = false
+                    pendingDoubleTapLatch = false
+
+                    if isDoubleTap && !desktop.mouseSwitchState.isLatched(button) {
+                        if button != .middle {
+                            latchedDuringPress = true
+                            OrbisHaptics.commit()
+                            desktop.setMouseButtonLatched(button, locked: true, source: .deckBar, openCapsule: false)
+                            engagedMomentary = true
+                            desktop.setMouseButtonMomentary(button, source: .deckBar, pressed: true)
+                            return
+                        }
+                        pendingDoubleTapLatch = true
+                    }
+
+                    if button != .middle {
+                        OrbisHaptics.selectionChanged()
+                        engagedMomentary = true
+                        desktop.setMouseButtonMomentary(button, source: .deckBar, pressed: true)
+                    } else if !desktop.mouseSwitchState.isLatched(.middle) {
+                        momentaryTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(90))
+                            guard !Task.isCancelled, isTouchDown, !wheelScrub.isScrubbing else { return }
+                            if pendingDoubleTapLatch {
+                                pendingDoubleTapLatch = false
+                                latchedDuringPress = true
+                                OrbisHaptics.commit()
+                                desktop.setMouseButtonLatched(.middle, locked: true, source: .deckBar, openCapsule: false)
+                            } else {
+                                OrbisHaptics.selectionChanged()
+                            }
+                            engagedMomentary = true
+                            desktop.setMouseButtonMomentary(.middle, source: .deckBar, pressed: true)
+                        }
+                    }
+                },
+                onPanMove: button == .middle ? { total, step in
+                    let active = wheelScrub.handlePanMove(
+                        total: total,
+                        step: step,
+                        canActivate: !engagedMomentary && !latchedDuringPress,
+                        isMacHost: isMacHost,
+                        desktop: desktop
+                    )
+                    if active {
+                        pendingDoubleTapLatch = false
+                        momentaryTask?.cancel()
+                        momentaryTask = nil
+                    }
+                    return active
+                } : nil,
+                onPressEnded: { wasLatchedAtDown, _, durationSec, cancelled, liftVel in
+                    isTouchDown = false
+                    momentaryTask?.cancel()
+                    momentaryTask = nil
+                    let wasLatchedInPress = latchedDuringPress
+                    let shouldCommitDoubleTap = pendingDoubleTapLatch
+                    latchedDuringPress = false
+                    pendingDoubleTapLatch = false
+
+                    if button == .middle && wheelScrub.isScrubbing {
+                        wheelScrub.finishTouch(
+                            cancelled: cancelled,
+                            velocityPtsPerSec: liftVel,
+                            isMacHost: isMacHost,
+                            desktop: desktop
+                        )
+                        return false
+                    }
+
+                    let hadMomentary = engagedMomentary
+                    engagedMomentary = false
+                    if hadMomentary {
+                        desktop.setMouseButtonMomentary(button, source: .deckBar, pressed: false)
+                    }
+
+                    if button == .middle && !cancelled && shouldCommitDoubleTap && !desktop.mouseSwitchState.isLatched(.middle) {
+                        OrbisHaptics.commit()
+                        desktop.setMouseButtonLatched(.middle, locked: true, source: .deckBar, openCapsule: false)
+                        return false
+                    }
+
+                    if !cancelled && wasLatchedAtDown && !wasLatchedInPress && durationSec < 0.24 {
+                        OrbisHaptics.selectionChanged()
+                        desktop.setMouseButtonLatched(button, locked: false, openCapsule: false)
+                        return false
+                    }
+                    if button == .middle && !cancelled && !wasLatchedAtDown && !wasLatchedInPress && !hadMomentary && durationSec < 0.24 {
+                        OrbisHaptics.selectionChanged()
+                        desktop.sendTrackpadClick(button: "middle")
+                        return true
+                    }
+                    return !cancelled && !wasLatchedAtDown && !wasLatchedInPress && durationSec < 0.20
+                }
+            )
+        }
+        .frame(maxWidth: maxWidth)
+        .frame(height: 28)
+        .onChange(of: desktop.mouseSwitchState.canvasTouchSources) { _, sources in
+            if button == .middle && sources.contains(.deckTrackpad) && isTouchDown && !engagedMomentary && !wheelScrub.isScrubbing && !desktop.mouseSwitchState.isLatched(.middle) {
+                momentaryTask?.cancel()
+                momentaryTask = nil
+                engagedMomentary = true
+                OrbisHaptics.selectionChanged()
+                desktop.setMouseButtonMomentary(.middle, source: .deckBar, pressed: true)
+            }
+        }
+        .onChange(of: desktop.mouseSwitchState.canvasTouchGeneration) { _, _ in
+            if button == .middle && !isTouchDown && wheelScrub.isFlinging {
+                wheelScrub.stopFling(desktop: desktop)
+            }
+        }
+        .onChange(of: desktop.mouseSwitchState.wheelLocked) { _, locked in
+            if button == .middle && !locked && wheelScrub.isFlinging {
+                wheelScrub.stopFling(desktop: desktop)
+            }
+        }
+        .onDisappear {
+            isTouchDown = false
+            momentaryTask?.cancel()
+            momentaryTask = nil
+            wheelScrub.cancelImmediate(desktop: desktop)
+            if engagedMomentary {
+                engagedMomentary = false
+                desktop.setMouseButtonMomentary(button, source: .deckBar, pressed: false)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAddTraits(depressed ? .isSelected : [])
+    }
+}
+
+private struct StageMouseMicroswitchCapsule: View {
+    let palette: OrbisPalette
+    @ObservedObject var desktop: RemoteDesktopController
+    let isMacHost: Bool
+    let onDragChanged: (CGSize) -> Void
+    let onDragEnded: () -> Void
+    let onShowToast: (String) -> Void
+
+    var body: some View {
+        let p = palette
+        let state = desktop.mouseSwitchState
+        HStack(spacing: 5) {
+            HStack(spacing: 3) {
+                Image(systemName: "computermouse.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle((state.heldButtons.isEmpty && !state.wheelLocked) ? p.secondary : p.accent)
+            }
+            .frame(width: 22, height: 28)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 2)
+                    .onChanged { value in onDragChanged(value.translation) }
+                    .onEnded { _ in onDragEnded() }
+            )
+
+            StageCapsuleMicroswitchKey(
+                palette: p,
+                desktop: desktop,
+                isMacHost: isMacHost,
+                button: .left,
+                title: L10n.tr("左键"),
+                onShowToast: onShowToast
+            )
+            StageCapsuleMicroswitchKey(
+                palette: p,
+                desktop: desktop,
+                isMacHost: isMacHost,
+                button: .middle,
+                title: L10n.tr("中键"),
+                onShowToast: onShowToast
+            )
+            StageCapsuleMicroswitchKey(
+                palette: p,
+                desktop: desktop,
+                isMacHost: isMacHost,
+                button: .right,
+                title: L10n.tr("右键"),
+                onShowToast: onShowToast
+            )
+            StageCapsuleWheelToggleKey(
+                palette: p,
+                desktop: desktop,
+                onShowToast: onShowToast
+            )
+
+            Button {
+                OrbisHaptics.selectionChanged()
+                desktop.closeStageMouseCapsule()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(p.secondary)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, intensity: 0.36))
+            .accessibilityLabel(L10n.tr("取消"))
+        }
+        .padding(.leading, 7)
+        .padding(.trailing, 5)
+        .padding(.vertical, 5)
+        .stageFrostedCapsule(palette: p, shadowScale: 0.72)
+    }
+}
+
+private struct StageCapsuleWheelToggleKey: View {
+    let palette: OrbisPalette
+    @ObservedObject var desktop: RemoteDesktopController
+    let onShowToast: (String) -> Void
+
+    var body: some View {
+        let p = palette
+        let active = desktop.mouseSwitchState.wheelLocked
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+
+        Button {
+            guard desktop.controlEnabled else { return }
+            OrbisHaptics.selectionChanged()
+            let locked = desktop.toggleStageWheelLocked()
+            onShowToast(L10n.tr(locked ? "已开启单指滚轮" : "已关闭单指滚轮"))
+        } label: {
+            ZStack(alignment: .bottom) {
+                HStack(spacing: 3) {
+                    if active {
+                        Circle()
+                            .fill(p.accent)
+                            .frame(width: 5, height: 5)
+                    }
+                    Text(L10n.tr("滚轮"))
+                        .font(.orbisCaption(active ? .semibold : .medium))
+                        .foregroundStyle(active ? p.accent : p.text)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .frame(minWidth: 42, minHeight: 28)
+                .stagePorcelainSurface(
+                    shape,
+                    palette: p,
+                    inset: active,
+                    intensity: active ? 0.66 : 0.44
+                )
+
+                if active {
+                    Capsule()
+                        .fill(p.accent)
+                        .frame(width: 14, height: 2.5)
+                        .padding(.bottom, 2.5)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(!desktop.controlEnabled)
+        .accessibilityLabel(L10n.tr("滚轮"))
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+private struct StageCapsuleMicroswitchKey: View {
+    let palette: OrbisPalette
+    @ObservedObject var desktop: RemoteDesktopController
+    let isMacHost: Bool
+    let button: RemoteDesktopMouseButton
+    let title: String
+    let onShowToast: (String) -> Void
+
+    @State private var wheelScrub = StageMiddleWheelScrubDriver()
+    @State private var momentaryTask: Task<Void, Never>? = nil
+    @State private var latchTask: Task<Void, Never>? = nil
+    @State private var engagedMomentary = false
+    @State private var pendingLatchOnLift = false
+    @State private var handledDoubleTapAtBegan = false
+    @State private var pendingDoubleTapLatch = false
+    @State private var sawConcurrentCanvasStroke = false
+    @State private var pressStartCanvasGeneration: Int = 0
+
+    private var lockedToastText: String {
+        switch button {
+        case .left: return L10n.tr("左键已锁定")
+        case .middle: return L10n.tr("中键已锁定")
+        case .right: return L10n.tr("右键已锁定")
+        }
+    }
+
+    var body: some View {
+        let p = palette
+        let state = desktop.mouseSwitchState
+        let armed = state.isArmed(button)
+        let depressed = state.isDepressed(button)
+        let latched = state.isLatched(button) || pendingLatchOnLift
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+
+        ZStack(alignment: .bottom) {
+            HStack(spacing: 3) {
+                if depressed || armed {
+                    Circle()
+                        .fill(p.accent)
+                        .opacity(depressed ? 1.0 : 0.45)
+                        .frame(width: 5, height: 5)
+                }
+                Text(title)
+                    .font(.orbisCaption((depressed || armed) ? .semibold : .medium))
+                    .foregroundStyle((depressed || armed) ? p.accent : p.text)
+                    .lineLimit(1)
+                if button == .middle {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle((depressed || armed) ? p.accent : p.secondary.opacity(0.75))
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(minWidth: 42, minHeight: 28)
+            .stagePorcelainSurface(
+                shape,
+                palette: p,
+                inset: depressed || armed,
+                intensity: latched ? 0.66 : 0.44
+            )
+
+            if latched {
+                Capsule()
+                    .fill(p.accent)
+                    .frame(width: 14, height: 2.5)
+                    .padding(.bottom, 2.5)
+            }
+
+            StageNonExclusivePressOverlay(
+                isEnabled: desktop.controlEnabled,
+                wasLatched: state.isLatched(button),
+                onPressBegan: { isDoubleTap in
+                    momentaryTask?.cancel()
+                    latchTask?.cancel()
+                    wheelScrub.resetForTouchDown(desktop: desktop)
+                    engagedMomentary = false
+                    pendingLatchOnLift = false
+                    handledDoubleTapAtBegan = false
+                    pendingDoubleTapLatch = false
+                    let snap = desktop.mouseSwitchState
+                    pressStartCanvasGeneration = snap.canvasTouchGeneration
+                    sawConcurrentCanvasStroke = snap.canvasTouchActive || !snap.canvasHeld.isEmpty
+                    if !snap.isLatched(button) && isDoubleTap {
+                        if button != .middle {
+                            handledDoubleTapAtBegan = true
+                            OrbisHaptics.commit()
+                            desktop.setMouseButtonLatched(button, locked: true, source: .capsule, openCapsule: true)
+                            onShowToast(lockedToastText)
+                            return
+                        }
+                        pendingDoubleTapLatch = true
+                    }
+
+                    guard !snap.isLatched(button) else { return }
+
+                    momentaryTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(110))
+                        guard !Task.isCancelled, !wheelScrub.isScrubbing else { return }
+                        if pendingDoubleTapLatch {
+                            pendingDoubleTapLatch = false
+                            handledDoubleTapAtBegan = true
+                            OrbisHaptics.commit()
+                            desktop.setMouseButtonLatched(button, locked: true, source: .capsule, openCapsule: true)
+                            onShowToast(lockedToastText)
+                            return
+                        }
+                        engagedMomentary = true
+                        OrbisHaptics.selectionChanged()
+                        desktop.setMouseButtonMomentary(button, source: .capsule, pressed: true)
+                    }
+                    latchTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(360))
+                        guard !Task.isCancelled, !wheelScrub.isScrubbing, !handledDoubleTapAtBegan else { return }
+                        let cur = desktop.mouseSwitchState
+                        let concurrent = sawConcurrentCanvasStroke
+                            || cur.canvasTouchActive
+                            || cur.canvasTouchGeneration != pressStartCanvasGeneration
+                            || !cur.canvasHeld.isEmpty
+                        if !concurrent && !cur.isLatched(button) {
+                            pendingLatchOnLift = true
+                            OrbisHaptics.commit()
+                        }
+                    }
+                },
+                onPanMove: button == .middle ? { total, step in
+                    let active = wheelScrub.handlePanMove(
+                        total: total,
+                        step: step,
+                        canActivate: !engagedMomentary && !handledDoubleTapAtBegan,
+                        isMacHost: isMacHost,
+                        desktop: desktop
+                    )
+                    if active {
+                        pendingDoubleTapLatch = false
+                        momentaryTask?.cancel()
+                        momentaryTask = nil
+                        latchTask?.cancel()
+                        latchTask = nil
+                        pendingLatchOnLift = false
+                    }
+                    return active
+                } : nil,
+                onPressEnded: { wasLatchedAtDown, _, durationSec, cancelled, liftVel in
+                    momentaryTask?.cancel()
+                    momentaryTask = nil
+                    latchTask?.cancel()
+                    latchTask = nil
+                    let wasHandledDoubleTap = handledDoubleTapAtBegan
+                    let shouldCommitDoubleTap = pendingDoubleTapLatch
+                    handledDoubleTapAtBegan = false
+                    pendingDoubleTapLatch = false
+                    let cur = desktop.mouseSwitchState
+                    let concurrent = sawConcurrentCanvasStroke
+                        || cur.canvasTouchActive
+                        || cur.canvasTouchGeneration != pressStartCanvasGeneration
+                        || !cur.canvasHeld.isEmpty
+                    let shouldLatch = !cancelled && pendingLatchOnLift && !concurrent
+                    let hadMomentary = engagedMomentary
+                    engagedMomentary = false
+                    pendingLatchOnLift = false
+                    sawConcurrentCanvasStroke = false
+
+                    if button == .middle && wheelScrub.isScrubbing {
+                        wheelScrub.finishTouch(
+                            cancelled: cancelled,
+                            velocityPtsPerSec: liftVel,
+                            isMacHost: isMacHost,
+                            desktop: desktop
+                        )
+                        return false
+                    }
+                    if button == .middle && !cancelled && shouldCommitDoubleTap && !cur.isLatched(.middle) {
+                        OrbisHaptics.commit()
+                        desktop.setMouseButtonLatched(.middle, locked: true, source: .capsule, openCapsule: true)
+                        onShowToast(lockedToastText)
+                        return false
+                    }
+                    if wasHandledDoubleTap {
+                        if hadMomentary {
+                            desktop.setMouseButtonMomentary(button, source: .capsule, pressed: false)
+                        }
+                        return false
+                    }
+                    if shouldLatch {
+                        desktop.setMouseButtonLatched(button, locked: true, source: .capsule, openCapsule: true)
+                        if hadMomentary {
+                            desktop.setMouseButtonMomentary(button, source: .capsule, pressed: false)
+                        }
+                        onShowToast(lockedToastText)
+                        return false
+                    }
+                    if hadMomentary {
+                        desktop.setMouseButtonMomentary(button, source: .capsule, pressed: false)
+                    }
+                    if !cancelled && durationSec < 0.28 {
+                        if wasLatchedAtDown {
+                            OrbisHaptics.selectionChanged()
+                            desktop.setMouseButtonLatched(button, locked: false, source: .capsule, openCapsule: true)
+                            onShowToast(L10n.tr("已解除鼠键锁定"))
+                            return false
+                        }
+                        if !hadMomentary {
+                            OrbisHaptics.selectionChanged()
+                            desktop.tapStageMouseCapsuleButton(button)
+                            return true
+                        }
+                    }
+                    return false
+                }
+            )
+        }
+        .onChange(of: desktop.mouseSwitchState.canvasTouchActive) { _, active in
+            if active {
+                sawConcurrentCanvasStroke = true
+                if pendingLatchOnLift {
+                    pendingLatchOnLift = false
+                }
+            }
+        }
+        .onChange(of: desktop.mouseSwitchState.canvasTouchGeneration) { _, gen in
+            if gen != pressStartCanvasGeneration {
+                sawConcurrentCanvasStroke = true
+                if pendingLatchOnLift {
+                    pendingLatchOnLift = false
+                }
+            }
+            if button == .middle && !wheelScrub.isScrubbing && wheelScrub.isFlinging {
+                wheelScrub.stopFling(desktop: desktop)
+            }
+        }
+        .onChange(of: desktop.mouseSwitchState.wheelLocked) { _, locked in
+            if button == .middle && !locked && wheelScrub.isFlinging {
+                wheelScrub.stopFling(desktop: desktop)
+            }
+        }
+        .onChange(of: desktop.mouseSwitchState.canvasHeld) { _, canvasHeld in
+            if !canvasHeld.isEmpty {
+                sawConcurrentCanvasStroke = true
+                if pendingLatchOnLift {
+                    pendingLatchOnLift = false
+                }
+            }
+        }
+        .onDisappear {
+            momentaryTask?.cancel()
+            momentaryTask = nil
+            latchTask?.cancel()
+            latchTask = nil
+            wheelScrub.cancelImmediate(desktop: desktop)
+            if engagedMomentary {
+                engagedMomentary = false
+                desktop.setMouseButtonMomentary(button, source: .capsule, pressed: false)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAddTraits((depressed || armed) ? .isSelected : [])
     }
 }
 #endif

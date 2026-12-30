@@ -5894,21 +5894,126 @@ constexpr uint8_t kHeldMouseLeft = 0x01;
 constexpr uint8_t kHeldMouseRight = 0x02;
 constexpr uint8_t kHeldMouseMiddle = 0x04;
 static std::mutex gHeldKeysMu;
-static std::vector<std::pair<WORD, bool>> gHeldVirtualKeys;
+static std::vector<std::pair<WORD, bool>> gHeldNonModKeys;
+static std::vector<std::pair<WORD, bool>> gHeldKeyModifiers;
+static std::vector<std::pair<WORD, std::vector<std::pair<WORD, bool>>>> gHeldKeyChordModifiers;
+static std::vector<std::pair<WORD, bool>> gHeldMouseModifiers;
+static std::vector<std::pair<WORD, bool>> gSystemModifiers;
 
-void trackHeldKeyDown(WORD vk, bool extended) {
-    std::lock_guard<std::mutex> lock(gHeldKeysMu);
-    for (const auto& p : gHeldVirtualKeys) {
-        if (p.first == vk) return;
+bool isWinModifierVk(WORD vk) {
+    switch (vk) {
+        case VK_SHIFT:
+        case VK_LSHIFT:
+        case VK_RSHIFT:
+        case VK_CONTROL:
+        case VK_LCONTROL:
+        case VK_RCONTROL:
+        case VK_MENU:
+        case VK_LMENU:
+        case VK_RMENU:
+        case VK_LWIN:
+        case VK_RWIN:
+            return true;
+        default:
+            return false;
     }
-    gHeldVirtualKeys.emplace_back(vk, extended);
 }
 
-void trackHeldKeyUp(WORD vk) {
+bool containsVkPair(const std::vector<std::pair<WORD, bool>>& vec, WORD vk) {
+    for (const auto& p : vec) {
+        if (p.first == vk) return true;
+    }
+    return false;
+}
+
+void appendUniqueVkPairs(
+    std::vector<std::pair<WORD, bool>>& dst,
+    const std::vector<std::pair<WORD, bool>>& src) {
+    for (const auto& p : src) {
+        if (!containsVkPair(dst, p.first)) {
+            dst.push_back(p);
+        }
+    }
+}
+
+std::vector<std::pair<WORD, bool>> computeBaseSystemModifiersLocked() {
+    std::vector<std::pair<WORD, bool>> out;
+    appendUniqueVkPairs(out, gHeldMouseModifiers);
+    appendUniqueVkPairs(out, gHeldKeyModifiers);
+    for (const auto& entry : gHeldKeyChordModifiers) {
+        appendUniqueVkPairs(out, entry.second);
+    }
+    return out;
+}
+
+void reconcileSystemModifiersLocked(
+    const std::vector<std::pair<WORD, bool>>& rawDesired,
+    std::vector<INPUT>& batch) {
+    std::vector<std::pair<WORD, bool>> desired;
+    desired.reserve(rawDesired.size());
+    appendUniqueVkPairs(desired, rawDesired);
+
+    for (auto it = gSystemModifiers.rbegin(); it != gSystemModifiers.rend(); ++it) {
+        if (!containsVkPair(desired, it->first)) {
+            appendVkInput(batch, it->first, it->second, true);
+        }
+    }
+    for (const auto& next : desired) {
+        if (!containsVkPair(gSystemModifiers, next.first)) {
+            appendVkInput(batch, next.first, next.second, false);
+        }
+    }
+    gSystemModifiers.swap(desired);
+}
+
+void prepareMouseModifierTransition(
+    const std::string& action,
+    uint8_t priorMask,
+    uint8_t buttonBit,
+    bool hasExplicitMods,
+    const std::vector<std::pair<WORD, bool>>& explicitMods,
+    std::vector<INPUT>& preBatch) {
     std::lock_guard<std::mutex> lock(gHeldKeysMu);
-    gHeldVirtualKeys.erase(
-        std::remove_if(gHeldVirtualKeys.begin(), gHeldVirtualKeys.end(), [&](const auto& p) { return p.first == vk; }),
-        gHeldVirtualKeys.end());
+    std::vector<std::pair<WORD, bool>> upCarry;
+    if (action == "down") {
+        if (hasExplicitMods) {
+            gHeldMouseModifiers.clear();
+            appendUniqueVkPairs(gHeldMouseModifiers, explicitMods);
+        } else if (priorMask == 0) {
+            gHeldMouseModifiers.clear();
+        }
+    } else if (action == "move") {
+        if (priorMask != 0 && hasExplicitMods) {
+            gHeldMouseModifiers.clear();
+            appendUniqueVkPairs(gHeldMouseModifiers, explicitMods);
+        }
+    } else if (action == "up") {
+        upCarry = hasExplicitMods ? explicitMods : gHeldMouseModifiers;
+        const uint8_t nextMask = static_cast<uint8_t>(priorMask & static_cast<uint8_t>(~buttonBit));
+        if (nextMask == 0) {
+            gHeldMouseModifiers.clear();
+        } else if (hasExplicitMods) {
+            gHeldMouseModifiers.clear();
+            appendUniqueVkPairs(gHeldMouseModifiers, explicitMods);
+        }
+    } else if (action == "click" || action == "double_click" || action == "drag") {
+        const uint8_t nextMask = static_cast<uint8_t>(priorMask & static_cast<uint8_t>(~buttonBit));
+        if (nextMask == 0) {
+            gHeldMouseModifiers.clear();
+        }
+    }
+    std::vector<std::pair<WORD, bool>> peak = computeBaseSystemModifiersLocked();
+    if (action == "up") {
+        appendUniqueVkPairs(peak, upCarry);
+    } else {
+        appendUniqueVkPairs(peak, explicitMods);
+    }
+    reconcileSystemModifiersLocked(peak, preBatch);
+}
+
+void finishToBaseSystemModifiers(std::vector<INPUT>& postBatch) {
+    std::lock_guard<std::mutex> lock(gHeldKeysMu);
+    reconcileSystemModifiersLocked(computeBaseSystemModifiersLocked(), postBatch);
 }
 
 void sendInputWithDesktopRetry(std::vector<INPUT>& batch) {
@@ -5924,12 +6029,17 @@ void sendInputWithDesktopRetry(std::vector<INPUT>& batch) {
 
 void releaseHeldMouseButtons() {
     const uint8_t held = gHeldMouseButtonsMask.exchange(0);
-    std::vector<std::pair<WORD, bool>> heldKeys;
+    std::vector<std::pair<WORD, bool>> heldNonMod;
+    std::vector<INPUT> modReleaseBatch;
     {
         std::lock_guard<std::mutex> lock(gHeldKeysMu);
-        heldKeys.swap(gHeldVirtualKeys);
+        heldNonMod.swap(gHeldNonModKeys);
+        gHeldKeyModifiers.clear();
+        gHeldKeyChordModifiers.clear();
+        gHeldMouseModifiers.clear();
+        reconcileSystemModifiersLocked({}, modReleaseBatch);
     }
-    if (held == 0 && heldKeys.empty()) return;
+    if (held == 0 && heldNonMod.empty() && modReleaseBatch.empty()) return;
     if (!syncThreadInputDesktop(false)) {
         syncThreadInputDesktop(true);
     }
@@ -5944,9 +6054,10 @@ void releaseHeldMouseButtons() {
     if (held & kHeldMouseLeft) pushRelease(MOUSEEVENTF_LEFTUP);
     if (held & kHeldMouseRight) pushRelease(MOUSEEVENTF_RIGHTUP);
     if (held & kHeldMouseMiddle) pushRelease(MOUSEEVENTF_MIDDLEUP);
-    for (auto it = heldKeys.rbegin(); it != heldKeys.rend(); ++it) {
+    for (auto it = heldNonMod.rbegin(); it != heldNonMod.rend(); ++it) {
         appendVkInput(batch, it->first, it->second, true);
     }
+    batch.insert(batch.end(), modReleaseBatch.begin(), modReleaseBatch.end());
     sendInputWithDesktopRetry(batch);
 }
 
@@ -6358,9 +6469,17 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 outError = "uipi_permission_denied";
                 return false;
             }
-            const auto mods = parseModifiers(ev.find("modifiers"));
+            if (action != "move" && action != "down" && action != "up" &&
+                action != "click" && action != "double_click" &&
+                action != "drag" && action != "scroll") {
+                continue;
+            }
+            const auto* modNode = ev.find("modifiers");
+            const bool hasExplicitMods = (modNode != nullptr);
+            const auto mods = parseModifiers(modNode);
+            const uint8_t priorMask = gHeldMouseButtonsMask.load();
             std::vector<INPUT> batch;
-            for (const auto& [vk, ext] : mods) appendVkInput(batch, vk, ext, false);
+            prepareMouseModifierTransition(action, priorMask, buttonBit, hasExplicitMods, mods, batch);
 
             auto pushMouseAt = [&](LONG mx, LONG my, DWORD flags, DWORD mouseData = 0) {
                 INPUT m{};
@@ -6467,9 +6586,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 continue;
             }
 
-            for (auto it = mods.rbegin(); it != mods.rend(); ++it) {
-                appendVkInput(batch, it->first, it->second, true);
-            }
+            finishToBaseSystemModifiers(batch);
             bool preservePhysCursor = false;
             if (targetsStageDisplay && (action == "click" || action == "double_click")) {
                 orbis_stage_win::StageCoordinatorWin::instance().noteRemoteInteraction();
@@ -6595,41 +6712,107 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                     }
                     if (!hasShift) mods.emplace_back(VK_LSHIFT, false);
                 }
+                const bool selfIsMod = isWinModifierVk(mapped->vk);
                 std::vector<INPUT> batch;
                 if (action == "down") {
-                    for (const auto& [vk, ext] : mods) {
-                        appendVkInput(batch, vk, ext, false);
-                        trackHeldKeyDown(vk, ext);
+                    {
+                        std::lock_guard<std::mutex> lock(gHeldKeysMu);
+                        if (selfIsMod) {
+                            appendUniqueVkPairs(gHeldKeyModifiers, {{mapped->vk, mapped->extended}});
+                            appendUniqueVkPairs(gHeldKeyModifiers, mods);
+                        } else {
+                            if (!containsVkPair(gHeldNonModKeys, mapped->vk)) {
+                                gHeldNonModKeys.emplace_back(mapped->vk, mapped->extended);
+                            }
+                            gHeldKeyChordModifiers.erase(
+                                std::remove_if(
+                                    gHeldKeyChordModifiers.begin(),
+                                    gHeldKeyChordModifiers.end(),
+                                    [&](const auto& e) { return e.first == mapped->vk; }),
+                                gHeldKeyChordModifiers.end());
+                            if (!mods.empty()) {
+                                gHeldKeyChordModifiers.emplace_back(mapped->vk, mods);
+                            }
+                        }
+                        reconcileSystemModifiersLocked(computeBaseSystemModifiersLocked(), batch);
                     }
-                    appendVkInput(batch, mapped->vk, mapped->extended, false);
-                    trackHeldKeyDown(mapped->vk, mapped->extended);
+                    if (!selfIsMod) {
+                        appendVkInput(batch, mapped->vk, mapped->extended, false);
+                    }
                     sendInputWithDesktopRetry(batch);
                 } else if (action == "up") {
-                    appendVkInput(batch, mapped->vk, mapped->extended, true);
-                    trackHeldKeyUp(mapped->vk);
-                    for (auto it = mods.rbegin(); it != mods.rend(); ++it) {
-                        appendVkInput(batch, it->first, it->second, true);
-                        trackHeldKeyUp(it->first);
+                    std::vector<std::pair<WORD, bool>> releasedChordMods;
+                    {
+                        std::lock_guard<std::mutex> lock(gHeldKeysMu);
+                        if (!selfIsMod) {
+                            for (const auto& e : gHeldKeyChordModifiers) {
+                                if (e.first == mapped->vk) {
+                                    releasedChordMods = e.second;
+                                    break;
+                                }
+                            }
+                            std::vector<std::pair<WORD, bool>> upPeak = computeBaseSystemModifiersLocked();
+                            appendUniqueVkPairs(upPeak, releasedChordMods);
+                            appendUniqueVkPairs(upPeak, mods);
+                            reconcileSystemModifiersLocked(upPeak, batch);
+                        }
+                    }
+                    if (!selfIsMod) {
+                        appendVkInput(batch, mapped->vk, mapped->extended, true);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(gHeldKeysMu);
+                        if (selfIsMod) {
+                            gHeldKeyModifiers.erase(
+                                std::remove_if(
+                                    gHeldKeyModifiers.begin(),
+                                    gHeldKeyModifiers.end(),
+                                    [&](const auto& p) { return p.first == mapped->vk; }),
+                                gHeldKeyModifiers.end());
+                        } else {
+                            gHeldNonModKeys.erase(
+                                std::remove_if(
+                                    gHeldNonModKeys.begin(),
+                                    gHeldNonModKeys.end(),
+                                    [&](const auto& p) { return p.first == mapped->vk; }),
+                                gHeldNonModKeys.end());
+                            gHeldKeyChordModifiers.erase(
+                                std::remove_if(
+                                    gHeldKeyChordModifiers.begin(),
+                                    gHeldKeyChordModifiers.end(),
+                                    [&](const auto& e) { return e.first == mapped->vk; }),
+                                gHeldKeyChordModifiers.end());
+                        }
+                        reconcileSystemModifiersLocked(computeBaseSystemModifiersLocked(), batch);
                     }
                     sendInputWithDesktopRetry(batch);
                 } else if (action == "press") {
                     const bool splitDownUp =
-                        hadExplicitMods ||
-                        mapped->vk == VK_ESCAPE ||
-                        mapped->vk == VK_RETURN ||
-                        mapped->vk == VK_TAB ||
-                        (mapped->vk >= VK_F1 && mapped->vk <= VK_F24);
-                    for (const auto& [vk, ext] : mods) appendVkInput(batch, vk, ext, false);
-                    appendVkInput(batch, mapped->vk, mapped->extended, false);
-                    if (splitDownUp) {
-                        sendInputWithDesktopRetry(batch);
-                        batch.clear();
-                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        !selfIsMod && (
+                            hadExplicitMods ||
+                            mapped->vk == VK_ESCAPE ||
+                            mapped->vk == VK_RETURN ||
+                            mapped->vk == VK_TAB ||
+                            (mapped->vk >= VK_F1 && mapped->vk <= VK_F24));
+                    {
+                        std::lock_guard<std::mutex> lock(gHeldKeysMu);
+                        std::vector<std::pair<WORD, bool>> peak = computeBaseSystemModifiersLocked();
+                        appendUniqueVkPairs(peak, mods);
+                        if (selfIsMod) {
+                            appendUniqueVkPairs(peak, {{mapped->vk, mapped->extended}});
+                        }
+                        reconcileSystemModifiersLocked(peak, batch);
                     }
-                    appendVkInput(batch, mapped->vk, mapped->extended, true);
-                    for (auto it = mods.rbegin(); it != mods.rend(); ++it) {
-                        appendVkInput(batch, it->first, it->second, true);
+                    if (!selfIsMod) {
+                        appendVkInput(batch, mapped->vk, mapped->extended, false);
+                        if (splitDownUp) {
+                            sendInputWithDesktopRetry(batch);
+                            batch.clear();
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        }
+                        appendVkInput(batch, mapped->vk, mapped->extended, true);
                     }
+                    finishToBaseSystemModifiers(batch);
                     sendInputWithDesktopRetry(batch);
                 } else {
                     continue;

@@ -327,6 +327,7 @@ final class StageInput: @unchecked Sendable {
         flags: CGEventFlags,
         source: CGEventSource?,
         isStageActive: Bool,
+        hasHeldMouseButtons: Bool = false,
         targetPid: pid_t?
     ) -> Bool {
         let phase = (ev["scrollPhase"] as? String)?.lowercased()
@@ -334,7 +335,7 @@ final class StageInput: @unchecked Sendable {
             ? (phase == nil || phase == "began")
             : (ev["normX"] != nil && ev["normY"] != nil)
 
-        if targetPid == nil && moveFirst {
+        if targetPid == nil && moveFirst && !hasHeldMouseButtons {
             if let moveEv = CGEvent(
                 mouseEventSource: source,
                 mouseType: .mouseMoved,

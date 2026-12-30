@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import CoreGraphics
 import Testing
 @testable import OrbisCore
@@ -2311,5 +2312,576 @@ struct StageCoreTests {
         verifyKeptB.setHostId("host-mac-B")
         verifyKeptB.flushForTesting()
         #expect(verifyKeptB.knownAppIds() == ["com.apple.Terminal"])
+    }
+
+    @Test("ADR-0156 independent 3-switch mouse model supports one-shot hold/drag, latched MMB + LMB chording, 0ms instant left click, 5s reliable lease keepalive, and background/target release")
+    @MainActor
+    func adr0156IndependentThreeSwitchMouseHoldAndChording() throws {
+        var sent: [[String: Any]] = []
+        var fakeUptime: TimeInterval = 100.0
+        let desktop = RemoteDesktopController()
+        desktop.monotonicUptime = { fakeUptime }
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "activeSessionId": sid,
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "1", "name": "Stage", "width": 1440, "height": 900, "isPrimary": true]],
+            "stage": [
+                "mode": "stage",
+                "backend": "cg_virtual_display",
+                "activeWindowId": "w-blender-1",
+                "activeAppName": "Blender",
+            ],
+        ])
+
+        func mouseEvents() -> [[String: Any]] {
+            sent.filter { ($0["type"] as? String) == "host.desktop.input" }
+                .flatMap { ($0["events"] as? [[String: Any]]) ?? [] }
+                .filter { ($0["kind"] as? String) == "mouse" }
+        }
+
+        // 1. One-shot armed Middle hold/drag auto-closes capsule once stroke finishes
+        sent.removeAll()
+        desktop.openStageMouseCapsule(arming: .middle, latching: false)
+        #expect(desktop.mouseSwitchState.capsuleVisible)
+        #expect(desktop.mouseSwitchState.armedOneShot == .middle)
+        #expect(!desktop.mouseSwitchState.hasHeldNonLeftButton)
+        #expect(mouseEvents().isEmpty)
+
+        let consumed = desktop.consumeArmedOneShotButton()
+        #expect(consumed == .middle)
+        desktop.setCanvasHeldButton(.middle, pressed: true, normX: 400, normY: 500)
+        desktop.sendMouseDragMove(button: "middle", normX: 460, normY: 520)
+        desktop.setCanvasHeldButton(.middle, pressed: false, normX: 460, normY: 520)
+        desktop.completeOneShotMouseGestureIfIdle()
+        #expect(!desktop.mouseSwitchState.capsuleVisible)
+        let stroke1 = mouseEvents()
+        #expect(stroke1.map { "\($0["action"] ?? ""):\($0["button"] ?? "move")" } == ["down:middle", "move:middle", "up:middle"])
+
+        // 2. Blender / CAD chording: Latch Middle DOWN stationary -> drag Left (LMB down -> relative move -> LMB up) while Middle stays DOWN
+        sent.removeAll()
+        desktop.toggleModifier(.shift)
+        desktop.openStageMouseCapsule(arming: .middle, latching: true)
+        #expect(desktop.mouseSwitchState.capsuleVisible)
+        #expect(desktop.mouseSwitchState.isLatched(.middle))
+        #expect(desktop.mouseSwitchState.hasHeldNonLeftButton)
+        #expect(desktop.mouseSwitchState.heldButtons == [.middle])
+
+        // Overlap safety: momentary press + release while already latched emits zero duplicate down/up
+        desktop.setMouseButtonMomentary(.middle, pressed: true)
+        desktop.setMouseButtonMomentary(.middle, pressed: false)
+        #expect(mouseEvents().count == 1)
+        #expect(mouseEvents().first?["action"] as? String == "down")
+        #expect(mouseEvents().first?["button"] as? String == "middle")
+        #expect(mouseEvents().first?["modifiers"] as? [String] == ["shift"])
+
+        // Now drag Left button while Middle stays latched DOWN
+        desktop.setCanvasHeldButton(.left, pressed: true)
+        #expect(desktop.mouseSwitchState.heldButtons == [.middle, .left])
+        desktop.sendTrackpadMove(viewDelta: CGSize(width: 24, height: -16), videoRectSize: CGSize(width: 720, height: 450))
+        desktop.setCanvasHeldButton(.left, pressed: false)
+        #expect(desktop.mouseSwitchState.heldButtons == [.middle])
+        let chordEvents = mouseEvents()
+        #expect(chordEvents.contains { ($0["action"] as? String) == "down" && ($0["button"] as? String) == "left" })
+        #expect(chordEvents.contains { ($0["action"] as? String) == "move" && (($0["modifiers"] as? [String]) == ["shift"]) })
+        #expect(chordEvents.contains { ($0["action"] as? String) == "up" && ($0["button"] as? String) == "left" })
+        #expect(!chordEvents.contains { ($0["action"] as? String) == "up" && ($0["button"] as? String) == "middle" })
+        // Sticky Shift stays alive until the final held button (Middle) releases!
+        #expect(desktop.stickyModifiers.isArmed(.shift))
+
+        desktop.closeStageMouseCapsule()
+        #expect(desktop.mouseSwitchState.heldButtons.isEmpty)
+        #expect(!desktop.stickyModifiers.isArmed(.shift))
+        #expect(mouseEvents().last?["action"] as? String == "up")
+        #expect(mouseEvents().last?["button"] as? String == "middle")
+
+        // 3. Reverse Blender chord: Left drag in progress -> mid-drag momentary Middle press & release -> Left release
+        sent.removeAll()
+        desktop.setCanvasHeldButton(.left, pressed: true, normX: 300, normY: 300)
+        desktop.setMouseButtonMomentary(.middle, pressed: true)
+        #expect(desktop.mouseSwitchState.heldButtons == [.left, .middle])
+        desktop.setMouseButtonMomentary(.middle, pressed: false)
+        #expect(desktop.mouseSwitchState.heldButtons == [.left])
+        desktop.setCanvasHeldButton(.left, pressed: false, normX: 350, normY: 300)
+        #expect(desktop.mouseSwitchState.heldButtons.isEmpty)
+        #expect(mouseEvents().map { "\($0["action"] ?? ""):\($0["button"] ?? "")" } == [
+            "down:left", "down:middle", "up:middle", "up:left"
+        ])
+
+        // 4. Per-source momentary ownership, multi-surface canvasTouch tracking, mid-hold modifier live clear, discrete click unlatch, and Left latch close
+        sent.removeAll()
+        desktop.noteCanvasTouch(active: true, surface: .canvas, beganNewTouch: true)
+        let gen1 = desktop.mouseSwitchState.canvasTouchGeneration
+        #expect(desktop.mouseSwitchState.canvasTouchActive)
+        desktop.noteCanvasTouch(active: true, surface: .deckTrackpad, beganNewTouch: true)
+        #expect(desktop.mouseSwitchState.canvasTouchGeneration > gen1)
+        desktop.noteCanvasTouch(active: false, surface: .canvas)
+        #expect(desktop.mouseSwitchState.canvasTouchActive)
+        desktop.noteCanvasTouch(active: false, surface: .deckTrackpad)
+        #expect(!desktop.mouseSwitchState.canvasTouchActive)
+
+        desktop.setMouseButtonMomentary(.right, source: .capsule, pressed: true)
+        desktop.setMouseButtonMomentary(.right, source: .deckBar, pressed: true)
+        desktop.setMouseButtonMomentary(.right, source: .capsule, pressed: false)
+        #expect(desktop.mouseSwitchState.heldButtons == [.right])
+        desktop.setMouseButtonMomentary(.right, source: .deckBar, pressed: false)
+        #expect(desktop.mouseSwitchState.heldButtons.isEmpty)
+
+        // Mid-hold modifier toggle OFF emits explicit empty `modifiers: []` so Helpers unlatch live
+        sent.removeAll()
+        desktop.toggleLockModifier(.shift)
+        desktop.setMouseButtonLatched(.middle, locked: true)
+        desktop.toggleLockModifier(.shift)
+        let clearModEv = try #require(mouseEvents().last)
+        #expect(clearModEv["action"] as? String == "move")
+        #expect((clearModEv["modifiers"] as? [String]) == [])
+
+        // Discrete click on already-latched Middle unlatches cleanly via `up` instead of desyncing Host `heldMouseButtons`
+        sent.removeAll()
+        desktop.sendTrackpadClick(button: "middle")
+        #expect(!desktop.mouseSwitchState.isLatched(.middle))
+        #expect(mouseEvents().map { "\($0["action"] ?? ""):\($0["button"] ?? "")" } == ["up:middle"])
+
+        // Closing capsule releases latched Left (`dragLocked`) too
+        desktop.setMouseButtonLatched(.left, locked: true, openCapsule: true)
+        #expect(desktop.dragLocked)
+        desktop.closeStageMouseCapsule()
+        #expect(!desktop.dragLocked)
+        #expect(desktop.mouseSwitchState.heldButtons.isEmpty)
+
+        // 5. Zero-delay (0ms) Left click chording while Shift + Middle is held:
+        //    Hold Shift + Middle -> tap Capsule [左键] -> immediately emits click:left(shift) with zero timer lag,
+        //    preserving Shift until Middle is released (`up:middle(shift)`).
+        sent.removeAll()
+        desktop.toggleModifier(.shift)
+        desktop.setMouseButtonMomentary(.middle, source: .capsule, pressed: true)
+        desktop.tapStageMouseCapsuleButton(.left)
+        #expect(desktop.stickyModifiers.isArmed(.shift))
+        desktop.setMouseButtonMomentary(.middle, source: .capsule, pressed: false)
+        #expect(!desktop.stickyModifiers.isArmed(.shift))
+        let causalChord = mouseEvents()
+        #expect(causalChord.map { "\($0["action"] ?? ""):\($0["button"] ?? "")" } == [
+            "down:middle", "click:left", "up:middle"
+        ])
+        #expect(causalChord[0]["modifiers"] as? [String] == ["shift"])
+        #expect(causalChord[1]["modifiers"] as? [String] == ["shift"])
+        #expect(causalChord[2]["modifiers"] as? [String] == ["shift"])
+
+        // 6. Direct & trackpad clicks emit immediately (0ms), and tapping an already-latched Left button unlatches cleanly:
+        sent.removeAll()
+        desktop.sendDirectTap(normX: 250, normY: 350, button: "left")
+        desktop.sendDirectTap(normX: 252, normY: 351, button: "left", doubleClick: true)
+        #expect(mouseEvents().map { "\($0["action"] ?? ""):\($0["button"] ?? "")" } == [
+            "click:left", "double_click:left"
+        ])
+
+        sent.removeAll()
+        desktop.setMouseButtonLatched(.left, locked: true, openCapsule: true)
+        #expect(desktop.dragLocked)
+        desktop.tapStageMouseCapsuleButton(.left)
+        #expect(!desktop.dragLocked)
+        #expect(mouseEvents().map { "\($0["action"] ?? ""):\($0["button"] ?? "")" } == ["down:left", "up:left"])
+
+        // 7. Reliable 5s hold-lease renewal survives local stationary touches & unreliable moves well within 15s (P1-04):
+        sent.removeAll()
+        fakeUptime = 200.0
+        desktop.setMouseButtonLatched(.right, locked: true, normX: 500, normY: 500)
+        #expect(!desktop.sendHeldMouseLeaseKeepaliveIfDue(nowUptime: 203.0))
+        // Stationary overlap touch & unreliable trackpad move at t=203s must NOT postpone the t=205s reliable renewal!
+        fakeUptime = 203.0
+        desktop.setCanvasHeldButton(.right, pressed: true, normX: 500, normY: 500)
+        desktop.sendTrackpadMove(viewDelta: CGSize(width: 10, height: 6), videoRectSize: CGSize(width: 720, height: 450))
+        desktop.setCanvasHeldButton(.right, pressed: false)
+        sent.removeAll()
+        fakeUptime = 205.0
+        #expect(desktop.sendHeldMouseLeaseKeepaliveIfDue(nowUptime: 205.0))
+        #expect(mouseEvents().count == 1)
+        #expect(mouseEvents().first?["action"] as? String == "move")
+        #expect(!desktop.sendHeldMouseLeaseKeepaliveIfDue(nowUptime: 208.0))
+        #expect(desktop.sendHeldMouseLeaseKeepaliveIfDue(nowUptime: 210.0))
+        desktop.setMouseButtonLatched(.right, locked: false)
+
+        // 8. Source-owned latches, momentary Left background hold detection, atomic pointer-mode release, modifier hygiene, and Stage/Desktop mode transitions
+        sent.removeAll()
+        desktop.setMouseButtonMomentary(.left, source: .capsule, pressed: true)
+        #expect(desktop.mouseSwitchState.hasBackgroundHeldLeftButton)
+        desktop.setMouseButtonMomentary(.left, source: .capsule, pressed: false)
+        #expect(!desktop.mouseSwitchState.hasBackgroundHeldLeftButton)
+        // C-Deck `.deckBar` latch MUST survive closing floating Capsule `[✕]`, while `.capsule` latch releases
+        desktop.setMouseButtonLatched(.middle, locked: true, source: .deckBar, openCapsule: false)
+        desktop.setMouseButtonLatched(.right, locked: true, source: .capsule, openCapsule: true)
+        #expect(desktop.mouseSwitchState.heldButtons == [.middle, .right])
+        sent.removeAll()
+        desktop.closeStageMouseCapsule()
+        #expect(desktop.mouseSwitchState.heldButtons == [.middle])
+        #expect(mouseEvents().map { "\($0["action"] ?? ""):\($0["button"] ?? "")" } == ["up:right"])
+        desktop.setMouseButtonLatched(.middle, locked: false, source: .deckBar, openCapsule: false)
+        #expect(desktop.mouseSwitchState.heldButtons.isEmpty)
+
+        // Switching pointerMode releases all held buttons (latched Left/Middle/Right, momentary, and canvasHeld) atomically
+        desktop.setPointerMode(.direct)
+        desktop.setDragLocked(true)
+        desktop.setMouseButtonLatched(.middle, locked: true, source: .deckBar, openCapsule: false)
+        desktop.setCanvasHeldButton(.right, pressed: true, normX: 500, normY: 500)
+        #expect(desktop.mouseSwitchState.heldButtons == [.left, .middle, .right])
+        sent.removeAll()
+        desktop.setPointerMode(.trackpad)
+        #expect(!desktop.dragLocked)
+        #expect(desktop.mouseSwitchState.heldButtons.isEmpty)
+        #expect(mouseEvents().map { "\($0["action"] ?? ""):\($0["button"] ?? "")" } == ["up:left", "up:right", "up:middle"])
+        desktop.setPointerMode(.direct)
+
+        // One-shot Ctrl + immediate Left click followed by Tab applies Ctrl ONLY to click:left, not Tab
+        sent.removeAll()
+        desktop.toggleModifier(.ctrl)
+        desktop.sendDirectTap(normX: 300, normY: 300, button: "left")
+        desktop.sendKeyPress("Tab")
+        let inputEventsAfterTab = sent.filter { ($0["type"] as? String) == "host.desktop.input" }
+            .flatMap { ($0["events"] as? [[String: Any]]) ?? [] }
+        #expect(inputEventsAfterTab.count == 2)
+        #expect(inputEventsAfterTab[0]["action"] as? String == "click")
+        #expect(inputEventsAfterTab[0]["modifiers"] as? [String] == ["ctrl"])
+        #expect(inputEventsAfterTab[1]["key"] as? String == "Tab")
+        #expect((inputEventsAfterTab[1]["modifiers"] as? [String] ?? []).isEmpty)
+
+        // Committing Stage text while Shift + Middle is held preserves Shift
+        desktop.toggleModifier(.shift)
+        desktop.setMouseButtonLatched(.middle, locked: true, openCapsule: true)
+        desktop.sendStageTextCommit(text: "hello")
+        #expect(desktop.stickyModifiers.isArmed(.shift))
+
+        // Passive `focus_changed` to another window (`w-blender-1 -> w-terminal-2`) releases latched Middle
+        sent.removeAll()
+        desktop.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid,
+            "eventKind": "focus_changed",
+            "windowId": "w-terminal-2",
+            "pid": 902,
+            "appName": "Terminal",
+        ])
+        #expect(desktop.mouseSwitchState.heldButtons.isEmpty)
+        #expect(mouseEvents().map { "\($0["action"] ?? ""):\($0["button"] ?? "")" } == ["up:middle"])
+
+        // Passive `window_closed` of the active window releases held buttons cleanly
+        desktop.setMouseButtonLatched(.right, locked: true, openCapsule: true)
+        sent.removeAll()
+        desktop.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid,
+            "eventKind": "window_closed",
+            "windowId": "w-terminal-2",
+        ])
+        #expect(desktop.mouseSwitchState.heldButtons.isEmpty)
+        #expect(mouseEvents().map { "\($0["action"] ?? ""):\($0["button"] ?? "")" } == ["up:right"])
+
+        // Periodic Desktop Mode `host.desktop.state` (`desktop -> desktop`) MUST NOT release an active drag, whereas `stage -> desktop` DOES release
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "platform": "darwin",
+            "activeSessionId": sid,
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "1", "name": "Main", "width": 1440, "height": 900, "scaleFactor": 2.0, "isPrimary": true]],
+            "stage": ["mode": "desktop", "backend": "desktop"],
+        ])
+        desktop.setDragLocked(true)
+        sent.removeAll()
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "platform": "darwin",
+            "activeSessionId": sid,
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "1", "name": "Main", "width": 1440, "height": 900, "scaleFactor": 2.0, "isPrimary": true]],
+            "stage": ["mode": "desktop", "backend": "desktop"],
+        ])
+        #expect(desktop.dragLocked)
+        #expect(mouseEvents().isEmpty)
+        desktop.setDragLocked(false)
+
+        // 8b. Stage Scroll Wheel (`wheelLocked`), Middle-Wheel Scrub kinematics & Sticky Modifier preservation across wheel ticks:
+        #expect(abs(stageMouseWheelGainY(isMacHost: true, notchSpan: 18.0) - 2.0) < 0.001)
+        #expect(abs(stageMouseWheelGainY(isMacHost: false, notchSpan: 15.0) - 8.0) < 0.001)
+        #expect(stageMouseWheelGainX(isMacHost: true, notchSpan: 18.0) > 0)
+        #expect(stageMouseWheelGainX(isMacHost: false, notchSpan: 18.0) < 0)
+        #expect(!shouldActivateMiddleButtonWheelScrub(totalDx: 4.0, totalDy: 5.5))
+        #expect(shouldActivateMiddleButtonWheelScrub(totalDx: 1.0, totalDy: 7.5))
+        #expect(shouldActivateMiddleButtonWheelScrub(totalDx: -10.5, totalDy: 2.0))
+        let preScrubGen = desktop.mouseSwitchState.canvasTouchGeneration
+        desktop.noteCanvasTouch(active: true, surface: .wheelScrub, beganNewTouch: true)
+        #expect(desktop.mouseSwitchState.canvasTouchActive)
+        #expect(desktop.mouseSwitchState.canvasTouchGeneration == preScrubGen + 1)
+        desktop.noteCanvasTouch(active: false, surface: .wheelScrub)
+        #expect(!desktop.mouseSwitchState.canvasTouchActive)
+
+        // Arming a one-shot button and enabling `wheelLocked` mutually clear `armedOneShot` <-> `wheelLocked`,
+        // while preserving latched/momentary held buttons (`RMB + Wheel`) and keeping capsule open on idle check
+        desktop.openStageMouseCapsule(arming: .right, latching: false)
+        #expect(desktop.mouseSwitchState.armedOneShot == .right)
+        #expect(!desktop.mouseSwitchState.wheelLocked)
+        desktop.setMouseButtonLatched(.right, locked: true, source: .capsule, openCapsule: true)
+        #expect(desktop.toggleStageWheelLocked())
+        #expect(desktop.mouseSwitchState.wheelLocked)
+        #expect(desktop.mouseSwitchState.armedOneShot == nil)
+        #expect(desktop.mouseSwitchState.isLatched(.right))
+        desktop.setMouseButtonLatched(.right, locked: false, source: .capsule, openCapsule: true)
+        desktop.completeOneShotMouseGestureIfIdle()
+        #expect(desktop.mouseSwitchState.capsuleVisible)
+        #expect(desktop.mouseSwitchState.wheelLocked)
+
+        // Arming Middle one-shot clears `wheelLocked` so next 1-finger canvas touch fires Middle instead of scrolling
+        desktop.tapStageMouseCapsuleButton(.middle)
+        #expect(desktop.mouseSwitchState.armedOneShot == .middle)
+        #expect(!desktop.mouseSwitchState.wheelLocked)
+        _ = desktop.consumeArmedOneShotButton()
+        #expect(desktop.setStageWheelLocked(true))
+        desktop.toggleStageMouseCapsule()
+        #expect(!desktop.mouseSwitchState.capsuleVisible)
+        #expect(!desktop.mouseSwitchState.wheelLocked)
+
+        // Sticky `Ctrl` stays attached across consecutive scroll wheel ticks (`began -> changed -> ended`) without premature consumption
+        sent.removeAll()
+        for mod in RemoteDesktopModifier.allCases {
+            if desktop.stickyModifiers.isLocked(mod) {
+                desktop.toggleLockModifier(mod)
+            } else if desktop.stickyModifiers.isArmed(mod) {
+                desktop.toggleModifier(mod)
+            }
+        }
+        desktop.toggleModifier(.ctrl)
+        desktop.sendTrackpadScroll(deltaX: 0, deltaY: 36, scrollPhase: .began, normX: 420, normY: 580)
+        desktop.sendTrackpadScroll(deltaX: 0, deltaY: 72, scrollPhase: .changed)
+        desktop.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .ended)
+        let scrollEvs = mouseEvents()
+        #expect(scrollEvs.count == 3)
+        #expect(scrollEvs.allSatisfy { ($0["action"] as? String) == "scroll" && ($0["modifiers"] as? [String]) == ["ctrl"] })
+        #expect(desktop.stickyModifiers.isArmed(.ctrl))
+        desktop.toggleModifier(.ctrl)
+
+        // 9. Background grace releases all concurrently held buttons in deterministic order [.left, .right, .middle]
+        desktop.setStageWheelLocked(true)
+        desktop.setMouseButtonLatched(.middle, locked: true)
+        desktop.setMouseButtonMomentary(.right, source: .deckKeycap, pressed: true)
+        desktop.setCanvasHeldButton(.left, pressed: true)
+        sent.removeAll()
+        desktop.enterBackgroundGrace(graceSeconds: 30)
+        #expect(desktop.mouseSwitchState.heldButtons.isEmpty)
+        #expect(!desktop.mouseSwitchState.wheelLocked)
+        #expect(!desktop.dragLocked)
+        #expect(mouseEvents().map { "\($0["action"] ?? ""):\($0["button"] ?? "")" } == [
+            "up:left", "up:right", "up:middle"
+        ])
+    }
+
+    @Test("ADR-0156 1-in-flight stop-and-wait UDP reliable control queue preserves causal down->up FIFO across packet loss and fallback")
+    func adr0156UdpReliableControlStopAndWaitFifoAndFallback() async throws {
+        let hostSock = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        #expect(hostSock >= 0)
+        defer { Darwin.close(hostSock) }
+
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        _ = withUnsafePointer(to: &tv) { ptr in
+            Darwin.setsockopt(hostSock, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(hostSock, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        #expect(bindRes == 0)
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(hostSock, saPtr, &boundLen)
+            }
+        }
+        let hostPort = Int(UInt16(bigEndian: boundAddr.sin_port))
+
+        let rawKey = Data((0..<32).map { UInt8(($0 + 17) & 0xff) })
+        let key = SymmetricKey(data: rawKey)
+        let keyB64 = Base64URL.encode(rawKey)
+        let token = "orbis-udp-fifo-tok-0156"
+        let tokenBytes = Data(token.utf8)
+
+        final class EventLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ item: String) { lock.withLock { items.append(item) } }
+            func snapshot() -> [String] { lock.withLock { items } }
+        }
+        let ackLog = EventLog()
+        let fallbackLog = EventLog()
+
+        let client = RemoteDesktopUdpClient()
+        defer { client.stop() }
+        client.steadyKeepaliveTickInterval = 50
+        client.connect(offer: RemoteDesktopUdpOffer(
+            sessionKey: keyB64,
+            token: token,
+            candidates: [RemoteDesktopUdpCandidate(address: "127.0.0.1", port: hostPort, family: "ipv4")],
+            supportsDirectControl: true
+        ))
+
+        // Activate UDP client via loopback PING -> PONG
+        var peerStorage = sockaddr_storage()
+        var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        var buf = [UInt8](repeating: 0, count: 1500)
+        let probeBytes = withUnsafeMutablePointer(to: &peerStorage) { sPtr in
+            sPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.recvfrom(hostSock, &buf, buf.count, 0, saPtr, &peerLen)
+            }
+        }
+        #expect(probeBytes > 0)
+        let probeData = Data(bytes: buf, count: probeBytes)
+        let probe = try #require(try? RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
+            probeData,
+            expectedType: RemoteDesktopUdpPacket.pingType,
+            key: key,
+            expectedToken: token
+        ))
+        let pong = try RemoteDesktopUdpPacket.encodePing(
+            token: token,
+            key: key,
+            clientSeq: probe.clientSeq,
+            packetType: RemoteDesktopUdpPacket.pongType
+        )
+        withUnsafePointer(to: &peerStorage) { sPtr in
+            sPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                pong.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        _ = Darwin.sendto(hostSock, base, raw.count, 0, saPtr, peerLen)
+                    }
+                }
+            }
+        }
+        try await Task.sleep(for: .milliseconds(35))
+
+        func decodeDirectControlPacket(_ data: Data) -> (seq: UInt32, label: String)? {
+            guard data.count > 8 + 12 + tokenBytes.count + 4 + 16,
+                  data[4] == RemoteDesktopUdpPacket.controlType else {
+                return nil
+            }
+            let header = data.subdata(in: 0..<8)
+            guard let nonce = try? AES.GCM.Nonce(data: data.subdata(in: 8..<20)),
+                  let box = try? AES.GCM.SealedBox(
+                      nonce: nonce,
+                      ciphertext: data.subdata(in: 20..<(data.count - 16)),
+                      tag: data.subdata(in: (data.count - 16)..<data.count)
+                  ),
+                  let plain = try? AES.GCM.open(box, using: key, authenticating: header),
+                  plain.starts(with: tokenBytes) else {
+                return nil
+            }
+            let seqStart = tokenBytes.count
+            var seqBE: UInt32 = 0
+            _ = withUnsafeMutableBytes(of: &seqBE) { dst in
+                plain.copyBytes(to: dst, from: seqStart..<(seqStart + 4))
+            }
+            let jsonSlice = plain.subdata(in: (seqStart + 4)..<plain.count)
+            let obj = (try? JSONSerialization.jsonObject(with: jsonSlice)) as? [String: Any]
+            return (UInt32(bigEndian: seqBE), (obj?["op"] as? String) ?? "")
+        }
+
+        func receiveNextDirectControl() -> (seq: UInt32, label: String)? {
+            for _ in 0..<8 {
+                let n = Darwin.recv(hostSock, &buf, buf.count, 0)
+                guard n > 0 else { return nil }
+                let pkt = Data(bytes: buf, count: n)
+                if let dec = decodeDirectControlPacket(pkt) {
+                    return dec
+                }
+            }
+            return nil
+        }
+
+        func sendControlAck(seq: UInt32) throws {
+            let ack = try RemoteDesktopUdpPacket.encodePing(
+                token: token,
+                key: key,
+                clientSeq: seq,
+                packetType: RemoteDesktopUdpPacket.controlAckType
+            )
+            withUnsafePointer(to: &peerStorage) { sPtr in
+                sPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    ack.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            _ = Darwin.sendto(hostSock, base, raw.count, 0, saPtr, peerLen)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. Enqueue `down` and `up` back-to-back, DROP the initial `down` datagram (no ACK):
+        //    Host MUST receive `down` retransmission (same seq!) BEFORE `up` is ever transmitted!
+        let downData = try JSONSerialization.data(withJSONObject: ["op": "down:middle"])
+        let upData = try JSONSerialization.data(withJSONObject: ["op": "up:middle"])
+        client.sendDirectControl(
+            jsonData: downData,
+            requiresAck: true,
+            onAcked: { ackLog.append("down") },
+            onFallback: { fallbackLog.append("down") }
+        )
+        client.sendDirectControl(
+            jsonData: upData,
+            requiresAck: true,
+            onAcked: { ackLog.append("up") },
+            onFallback: { fallbackLog.append("up") }
+        )
+
+        let firstAttempt = try #require(receiveNextDirectControl())
+        #expect(firstAttempt.label == "down:middle")
+        #expect(ackLog.snapshot().isEmpty)
+
+        // Do NOT ACK `firstAttempt` -> next packet on socket MUST be retransmission of `down:middle`, NEVER `up:middle`!
+        let secondAttempt = try #require(receiveNextDirectControl())
+        #expect(secondAttempt.label == "down:middle")
+        #expect(secondAttempt.seq == firstAttempt.seq)
+
+        // Now ACK `down:middle` -> `up:middle` immediately transmits next!
+        try sendControlAck(seq: secondAttempt.seq)
+        let upAttempt = try #require(receiveNextDirectControl())
+        #expect(upAttempt.label == "up:middle")
+        #expect(upAttempt.seq != secondAttempt.seq)
+        try sendControlAck(seq: upAttempt.seq)
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(ackLog.snapshot() == ["down", "up"])
+        #expect(fallbackLog.snapshot().isEmpty)
+
+        // 2. Total UDP blackhole (0 ACKs across all 3 retries):
+        //    MUST drain `[blackhole:down, blackhole:up]` to `onFallback` in strict FIFO order and enter cooldown!
+        let bhDown = try JSONSerialization.data(withJSONObject: ["op": "bh:down"])
+        let bhUp = try JSONSerialization.data(withJSONObject: ["op": "bh:up"])
+        let bhPost = try JSONSerialization.data(withJSONObject: ["op": "bh:post"])
+        client.sendDirectControl(jsonData: bhDown, requiresAck: true, onFallback: { fallbackLog.append("bh:down") })
+        client.sendDirectControl(jsonData: bhUp, requiresAck: true, onFallback: { fallbackLog.append("bh:up") })
+
+        try await Task.sleep(for: .milliseconds(220))
+        #expect(fallbackLog.snapshot() == ["bh:down", "bh:up"])
+
+        // During the 2s post-timeout cooldown, new reliable packets route straight to fallback in causal order
+        client.sendDirectControl(jsonData: bhPost, requiresAck: true, onFallback: { fallbackLog.append("bh:post") })
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(fallbackLog.snapshot() == ["bh:down", "bh:up", "bh:post"])
     }
 }

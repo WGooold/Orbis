@@ -3133,7 +3133,7 @@ private final class InputInjector: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private var heldButtons: Set<String> = []
     private var heldKeys: Set<CGKeyCode> = []
-    private var heldButtonModifiers: [String: CGEventFlags] = [:]
+    private var heldMouseModifiers: CGEventFlags = []
     private var heldKeyModifiers: [CGKeyCode: CGEventFlags] = [:]
     private var lastPointerLocation: CGPoint? = nil
     private var lastInjectedAtMs: UInt64 = 0
@@ -3144,14 +3144,11 @@ private final class InputInjector: @unchecked Sendable {
     /// Single authoritative projection of all currently held synthetic modifier flags
     /// across held modifier keys, held mouse buttons, and held chorded keys.
     private func activeModifierFlagsLocked() -> CGEventFlags {
-        var out: CGEventFlags = []
+        var out: CGEventFlags = heldMouseModifiers
         for code in heldKeys {
             if let flag = orbisModifierFlag(forKeyCode: code) {
                 out.insert(flag)
             }
-        }
-        for (_, flags) in heldButtonModifiers {
-            out.formUnion(flags)
         }
         for (_, flags) in heldKeyModifiers {
             out.formUnion(flags)
@@ -3162,7 +3159,7 @@ private final class InputInjector: @unchecked Sendable {
     private func hasHeldInputLocked() -> Bool {
         !heldButtons.isEmpty ||
             !heldKeys.isEmpty ||
-            !heldButtonModifiers.isEmpty ||
+            !heldMouseModifiers.isEmpty ||
             !heldKeyModifiers.isEmpty
     }
 
@@ -3463,6 +3460,9 @@ private final class InputInjector: @unchecked Sendable {
             return
         }
         event.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+        if button == .center {
+            event.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+        }
         event.flags = flags
         if clickState > 0 {
             event.setIntegerValueField(.mouseEventClickState, value: clickState)
@@ -3483,11 +3483,65 @@ private final class InputInjector: @unchecked Sendable {
         }
     }
 
+    private func activeMoveEventSpec(
+        held: Set<String>? = nil,
+        fallbackButton: CGMouseButton
+    ) -> (type: CGEventType, button: CGMouseButton, clickState: Int64) {
+        let activeHeld = held ?? heldButtons
+        if activeHeld.contains("left") {
+            return (.leftMouseDragged, .left, 1)
+        } else if activeHeld.contains("right") {
+            return (.rightMouseDragged, .right, 1)
+        } else if activeHeld.contains("middle") {
+            return (.otherMouseDragged, .center, 1)
+        }
+        return (.mouseMoved, fallbackButton, 0)
+    }
+
+    private func postPreActionPointerMoveIfNeeded(
+        source: CGEventSource?,
+        point: CGPoint,
+        flags: CGEventFlags,
+        priorHeldButtons: Set<String>,
+        warpStageCursor: Bool
+    ) {
+        if priorHeldButtons.isEmpty {
+            if warpStageCursor {
+                StageRuntime.shared.recordPhysicalCursorIfOnPhysicalDisplay()
+                StageRuntime.shared.recordStageVirtualCursorWarp()
+                CGWarpMouseCursorPosition(point)
+                CGAssociateMouseAndMouseCursorPosition(1)
+                lastPointerLocation = point
+            }
+            postMouseEvent(source: source, type: .mouseMoved, point: point, button: .left, clickState: 0, flags: flags)
+            if warpStageCursor {
+                usleep(4_000)
+            }
+            return
+        }
+        if let prev = lastPointerLocation, hypot(point.x - prev.x, point.y - prev.y) <= 0.5 {
+            return
+        }
+        if warpStageCursor {
+            StageRuntime.shared.recordStageVirtualCursorWarp()
+        }
+        let spec = activeMoveEventSpec(held: priorHeldButtons, fallbackButton: .left)
+        postMouseEvent(
+            source: source,
+            type: spec.type,
+            point: point,
+            button: spec.button,
+            clickState: spec.clickState,
+            flags: flags
+        )
+    }
+
     private func applyMouse(_ ev: [String: Any], displays: [DisplayInfo], source: CGEventSource?) -> Result<Bool, HelperError> {
         guard let action = ev["action"] as? String else { return .success(false) }
         let btnName = (ev["button"] as? String) ?? "left"
         let btnKey = btnName.lowercased()
         let (btn, downType, upType, dragType) = buttonTypes(btnName)
+        let hasExplicitModifiers = (ev["modifiers"] != nil)
         let explicitFlags = modifierFlags(from: ev["modifiers"])
         let isBackground = (ev["background"] as? Bool) ?? false
         let stageTarget: StageCaptureTarget? = {
@@ -3545,24 +3599,42 @@ private final class InputInjector: @unchecked Sendable {
             }
         }
 
+        let priorHeldButtons = isBackground ? Set<String>() : heldButtons
         let priorFlags = isBackground ? CGEventFlags() : activeModifierFlagsLocked()
-        var releasedBtnMods: CGEventFlags = []
+        var upCarryFlags: CGEventFlags = []
         if !isBackground {
-            if action == "down" {
+            switch action {
+            case "down":
                 heldButtons.insert(btnKey)
-                if !explicitFlags.isEmpty {
-                    heldButtonModifiers[btnKey] = explicitFlags
-                } else {
-                    heldButtonModifiers.removeValue(forKey: btnKey)
+                if hasExplicitModifiers {
+                    heldMouseModifiers = explicitFlags
+                } else if priorHeldButtons.isEmpty {
+                    heldMouseModifiers = []
                 }
-            } else if action == "up" {
-                releasedBtnMods = heldButtonModifiers.removeValue(forKey: btnKey) ?? []
+            case "move":
+                if !heldButtons.isEmpty && hasExplicitModifiers {
+                    heldMouseModifiers = explicitFlags
+                }
+            case "up":
+                upCarryFlags = hasExplicitModifiers ? explicitFlags : heldMouseModifiers
                 heldButtons.remove(btnKey)
+                if heldButtons.isEmpty {
+                    heldMouseModifiers = []
+                } else if hasExplicitModifiers {
+                    heldMouseModifiers = explicitFlags
+                }
+            case "click", "double_click", "drag":
+                heldButtons.remove(btnKey)
+                if heldButtons.isEmpty {
+                    heldMouseModifiers = []
+                }
+            default:
+                break
             }
         }
         let nextBaseFlags = isBackground ? CGEventFlags() : activeModifierFlagsLocked()
         let flags = (action == "up" && !isBackground)
-            ? priorFlags.union(releasedBtnMods).union(explicitFlags)
+            ? nextBaseFlags.union(upCarryFlags)
             : nextBaseFlags.union(explicitFlags)
         orbisPostModifierFlagsTransition(source: source, from: priorFlags, to: flags, targetPid: bgPid)
         defer {
@@ -3579,42 +3651,39 @@ private final class InputInjector: @unchecked Sendable {
             // then fast-activate target app if not frontmost.
             let isDiscretePointerStart = (action == "down" || action == "click" || action == "double_click" || action == "drag")
             if isDiscretePointerStart {
-                StageRuntime.shared.recordPhysicalCursorIfOnPhysicalDisplay()
-                StageRuntime.shared.recordStageVirtualCursorWarp()
-                CGWarpMouseCursorPosition(pt)
-                CGAssociateMouseAndMouseCursorPosition(1)
-                lastPointerLocation = pt
-                postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
-                usleep(4_000)
+                postPreActionPointerMoveIfNeeded(
+                    source: source,
+                    point: pt,
+                    flags: flags,
+                    priorHeldButtons: priorHeldButtons,
+                    warpStageCursor: true
+                )
                 StageInput.shared.ensureTargetActiveFastIfNeeded(target: stageTarget)
             }
         }
 
         switch action {
         case "move":
-            let moveType: CGEventType
-            let moveBtn: CGMouseButton
-            let moveClickState: Int64
-            if heldButtons.contains("left") {
-                moveType = .leftMouseDragged
-                moveBtn = .left
-                moveClickState = 1
-            } else if heldButtons.contains("right") {
-                moveType = .rightMouseDragged
-                moveBtn = .right
-                moveClickState = 1
-            } else if heldButtons.contains("middle") {
-                moveType = .otherMouseDragged
-                moveBtn = .center
-                moveClickState = 1
-            } else {
-                moveType = .mouseMoved
-                moveBtn = btn
-                moveClickState = 0
-            }
-            postMouseEvent(source: source, type: moveType, point: pt, button: moveBtn, clickState: moveClickState, flags: flags)
+            let spec = activeMoveEventSpec(fallbackButton: btn)
+            postMouseEvent(
+                source: source,
+                type: spec.type,
+                point: pt,
+                button: spec.button,
+                clickState: spec.clickState,
+                flags: flags
+            )
             return .success(true)
         case "down":
+            if !isBackground && stageTarget == nil {
+                postPreActionPointerMoveIfNeeded(
+                    source: source,
+                    point: pt,
+                    flags: flags,
+                    priorHeldButtons: priorHeldButtons,
+                    warpStageCursor: false
+                )
+            }
             postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
             return .success(true)
         case "up":
@@ -3626,13 +3695,27 @@ private final class InputInjector: @unchecked Sendable {
                 postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: pid)
                 return .success(true)
             }
-            postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
+            if stageTarget == nil {
+                postPreActionPointerMoveIfNeeded(
+                    source: source,
+                    point: pt,
+                    flags: flags,
+                    priorHeldButtons: priorHeldButtons,
+                    warpStageCursor: false
+                )
+            }
             postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags)
             postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags)
             return .success(true)
         case "double_click":
-            if !isBackground {
-                postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
+            if !isBackground && stageTarget == nil {
+                postPreActionPointerMoveIfNeeded(
+                    source: source,
+                    point: pt,
+                    flags: flags,
+                    priorHeldButtons: priorHeldButtons,
+                    warpStageCursor: false
+                )
             }
             postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
             postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
@@ -3661,8 +3744,14 @@ private final class InputInjector: @unchecked Sendable {
             let steps = max(4, min(48, (ev["steps"] as? NSNumber)?.intValue ?? max(6, durationMs / 16)))
             let stepSleepUs = useconds_t(max(2_000, (durationMs * 1000) / steps))
 
-            if !isBackground {
-                postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
+            if !isBackground && stageTarget == nil {
+                postPreActionPointerMoveIfNeeded(
+                    source: source,
+                    point: pt,
+                    flags: flags,
+                    priorHeldButtons: priorHeldButtons,
+                    warpStageCursor: false
+                )
             }
             postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
             usleep(12_000)
@@ -3688,6 +3777,7 @@ private final class InputInjector: @unchecked Sendable {
                 flags: flags,
                 source: source,
                 isStageActive: stageTarget != nil,
+                hasHeldMouseButtons: !priorHeldButtons.isEmpty,
                 targetPid: bgPid
             )
             return .success(ok)
@@ -3858,7 +3948,7 @@ private final class InputInjector: @unchecked Sendable {
         StageInput.shared.endActiveScroll(source: source)
         guard hasHeldInputLocked() else { return }
         let prevModifierFlags = activeModifierFlagsLocked()
-        heldButtonModifiers.removeAll()
+        heldMouseModifiers = []
         heldKeyModifiers.removeAll()
         let pt = CGEvent(source: nil)?.location ?? .zero
         let buttons = heldButtons

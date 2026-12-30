@@ -1188,6 +1188,179 @@ internal const val STAGE_RADIAL_INNER_MAX_DP = 122f
 internal const val STAGE_RADIAL_OUTER_MIN_DP = 126f
 internal const val STAGE_RADIAL_OUTER_MAX_DP = 174f
 internal const val STAGE_RADIAL_OUTER_CONE_HALF_DEG = 35f
+internal const val STAGE_RADIAL_LATCH_DWELL_MS = 350L
+
+enum class RemoteDesktopMouseButton(val wireName: String) {
+    Left("left"),
+    Middle("middle"),
+    Right("right"),
+    ;
+
+    companion object {
+        val pressOrder: List<RemoteDesktopMouseButton> = listOf(Middle, Right, Left)
+        val releaseOrder: List<RemoteDesktopMouseButton> = listOf(Left, Right, Middle)
+
+        fun fromWireName(raw: String): RemoteDesktopMouseButton? = when (raw.lowercase()) {
+            "left" -> Left
+            "middle" -> Middle
+            "right" -> Right
+            else -> null
+        }
+    }
+}
+
+enum class StageMousePressSource {
+    Capsule,
+    DeckBar,
+    DeckKeycap,
+}
+
+enum class StagePointerTouchSurface {
+    Canvas,
+    DeckTrackpad,
+    WheelScrub,
+}
+
+data class StageMouseSwitchState(
+    val capsuleVisible: Boolean = false,
+    val wheelLocked: Boolean = false,
+    val armedOneShot: RemoteDesktopMouseButton? = null,
+    val latchedSources: Map<RemoteDesktopMouseButton, Set<StageMousePressSource>> = emptyMap(),
+    val momentarySources: Map<RemoteDesktopMouseButton, Set<StageMousePressSource>> = emptyMap(),
+    val canvasHeld: Set<RemoteDesktopMouseButton> = emptySet(),
+    val canvasTouchSources: Set<StagePointerTouchSurface> = emptySet(),
+    val canvasTouchGeneration: Int = 0,
+) {
+    val canvasTouchActive: Boolean
+        get() = canvasTouchSources.isNotEmpty()
+
+    val latched: Set<RemoteDesktopMouseButton>
+        get() = latchedSources.entries
+            .mapNotNull { (btn, sources) -> btn.takeIf { sources.isNotEmpty() } }
+            .toSet()
+
+    val momentary: Set<RemoteDesktopMouseButton>
+        get() = momentarySources.entries
+            .mapNotNull { (btn, sources) -> btn.takeIf { sources.isNotEmpty() } }
+            .toSet()
+
+    val heldButtons: Set<RemoteDesktopMouseButton>
+        get() = latched + momentary + canvasHeld
+
+    val backgroundHeldButtons: Set<RemoteDesktopMouseButton>
+        get() = latched + momentary
+
+    val hasBackgroundHeldLeftButton: Boolean
+        get() = RemoteDesktopMouseButton.Left in backgroundHeldButtons
+
+    val hasHeldNonLeftButton: Boolean
+        get() {
+            val bg = backgroundHeldButtons
+            return RemoteDesktopMouseButton.Middle in bg || RemoteDesktopMouseButton.Right in bg
+        }
+
+    val dragLocked: Boolean
+        get() = isLatched(RemoteDesktopMouseButton.Left)
+
+    fun isLatched(button: RemoteDesktopMouseButton): Boolean =
+        latchedSources[button]?.isNotEmpty() == true
+
+    fun isMomentary(button: RemoteDesktopMouseButton): Boolean =
+        momentarySources[button]?.isNotEmpty() == true
+
+    fun isDepressed(button: RemoteDesktopMouseButton): Boolean = button in heldButtons
+
+    fun isArmed(button: RemoteDesktopMouseButton): Boolean =
+        armedOneShot == button && !isDepressed(button)
+
+    fun withLatched(
+        button: RemoteDesktopMouseButton,
+        locked: Boolean,
+        source: StageMousePressSource = StageMousePressSource.Capsule,
+    ): StageMouseSwitchState {
+        return if (locked) {
+            val nextSet = latchedSources[button].orEmpty() + source
+            copy(
+                latchedSources = latchedSources + (button to nextSet),
+                armedOneShot = if (armedOneShot == button) null else armedOneShot,
+            )
+        } else {
+            if (button !in latchedSources) this else copy(latchedSources = latchedSources - button)
+        }
+    }
+
+    fun withoutLatchedSource(source: StageMousePressSource): StageMouseSwitchState {
+        if (latchedSources.isEmpty()) return this
+        val nextMap = buildMap<RemoteDesktopMouseButton, Set<StageMousePressSource>> {
+            for ((btn, set) in latchedSources) {
+                val pruned = set - source
+                if (pruned.isNotEmpty()) {
+                    put(btn, pruned)
+                }
+            }
+        }
+        return if (nextMap == latchedSources) this else copy(latchedSources = nextMap)
+    }
+
+    fun withMomentary(
+        button: RemoteDesktopMouseButton,
+        source: StageMousePressSource,
+        pressed: Boolean,
+    ): StageMouseSwitchState {
+        val prevSet = momentarySources[button].orEmpty()
+        val nextSet = if (pressed) prevSet + source else prevSet - source
+        val nextMap = if (nextSet.isEmpty()) {
+            momentarySources - button
+        } else {
+            momentarySources + (button to nextSet)
+        }
+        return copy(
+            momentarySources = nextMap,
+            armedOneShot = if (pressed && armedOneShot == button) null else armedOneShot,
+        )
+    }
+
+    fun withoutMomentarySource(source: StageMousePressSource): StageMouseSwitchState {
+        if (momentarySources.isEmpty()) return this
+        val nextMap = buildMap<RemoteDesktopMouseButton, Set<StageMousePressSource>> {
+            for ((btn, set) in momentarySources) {
+                val pruned = set - source
+                if (pruned.isNotEmpty()) {
+                    put(btn, pruned)
+                }
+            }
+        }
+        return if (nextMap == momentarySources) this else copy(momentarySources = nextMap)
+    }
+}
+
+internal fun stageMouseWheelNotchUnits(isMacHost: Boolean): Double =
+    if (isMacHost) 36.0 else 120.0
+
+internal fun stageMouseWheelGainY(
+    isMacHost: Boolean,
+    notchSpan: Double = 18.0,
+): Double = stageMouseWheelNotchUnits(isMacHost) / notchSpan.coerceAtLeast(1.0)
+
+internal fun stageMouseWheelGainX(
+    isMacHost: Boolean,
+    notchSpan: Double = 18.0,
+    horizontalBoost: Double = 2.5,
+): Double {
+    val base = if (isMacHost) 36.0 else -120.0
+    return (base * horizontalBoost) / notchSpan.coerceAtLeast(1.0)
+}
+
+internal fun shouldActivateMiddleButtonWheelScrub(
+    totalDx: Float,
+    totalDy: Float,
+    activateX: Float = 10f,
+    activateY: Float = 7f,
+): Boolean {
+    if (!totalDx.isFinite() || !totalDy.isFinite()) return false
+    return kotlin.math.abs(totalDy) >= activateY.coerceAtLeast(1f) ||
+        kotlin.math.abs(totalDx) >= activateX.coerceAtLeast(1f)
+}
 
 internal enum class StageRadialFanAction {
     Undo,
@@ -1196,6 +1369,14 @@ internal enum class StageRadialFanAction {
     PasteFromPhone,
     RightClick,
     MiddleClick,
+    ;
+
+    val mouseSwitchButton: RemoteDesktopMouseButton?
+        get() = when (this) {
+            RightClick -> RemoteDesktopMouseButton.Right
+            MiddleClick -> RemoteDesktopMouseButton.Middle
+            else -> null
+        }
 }
 
 internal data class StageRadialSectorSpec(

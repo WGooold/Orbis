@@ -1,6 +1,7 @@
 #if canImport(UIKit)
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import AVFoundation
 import PhotosUI
 import UniformTypeIdentifiers
@@ -685,7 +686,9 @@ private struct RemoteDesktopSessionContent: View {
                                 }
                             }
                         ),
-                        hasActiveCommandModifiers: desktop.stickyModifiers.hasNonShiftArmed,
+                        shouldInterceptCommandModifiers: {
+                            desktop.stickyModifiers.hasNonShiftArmed
+                        },
                         onCommitText: { text in desktop.sendText(text) },
                         onBackspace: { desktop.sendKeyPress("Backspace") },
                         onPressKey: { key in desktop.sendKeyPress(key) },
@@ -5052,7 +5055,7 @@ private final class RemoteDesktopDirectUITextField: UITextField {
 
 private struct RemoteDesktopDirectImeProxy: UIViewRepresentable {
     @Binding var isFocused: Bool
-    let hasActiveCommandModifiers: Bool
+    let shouldInterceptCommandModifiers: () -> Bool
     let onCommitText: (String) -> Void
     let onBackspace: () -> Void
     let onPressKey: (String) -> Void
@@ -5069,10 +5072,10 @@ private struct RemoteDesktopDirectImeProxy: UIViewRepresentable {
         @objc func editingChanged(_ field: RemoteDesktopDirectUITextField) {
             if let markedRange = field.markedTextRange {
                 let marked = field.text(in: markedRange) ?? ""
-                if parent.hasActiveCommandModifiers,
-                   marked.count == 1,
+                if marked.count == 1,
                    let scalar = marked.unicodeScalars.first,
-                   scalar.value >= 0x21, scalar.value <= 0x7e {
+                   scalar.value >= 0x21, scalar.value <= 0x7e,
+                   parent.shouldInterceptCommandModifiers() {
                     field.unmarkText()
                     field.text = ""
                     parent.onComposingChanged("")
@@ -5206,8 +5209,6 @@ struct RemoteDesktopCanvasRepresentable: View {
     var forceShowCursor: Bool = false
     var onStageDirectTapNormY: ((Double) -> Void)? = nil
     var onWideViewportChanged: ((RemoteDesktopInputGeometry.StageWideViewportIndicator?) -> Void)? = nil
-    var armedMouseButton: String? = nil
-    var onConsumeArmedMouseButton: (() -> Void)? = nil
 
     var body: some View {
         RemoteDesktopCanvasHostRepresentable(
@@ -5221,9 +5222,7 @@ struct RemoteDesktopCanvasRepresentable: View {
             isStageMode: isStageMode,
             forceShowCursor: forceShowCursor,
             onStageDirectTapNormY: onStageDirectTapNormY,
-            onWideViewportChanged: onWideViewportChanged,
-            armedMouseButton: armedMouseButton,
-            onConsumeArmedMouseButton: onConsumeArmedMouseButton
+            onWideViewportChanged: onWideViewportChanged
         )
         .orbisContentOwnsHorizontalDrag()
     }
@@ -5241,8 +5240,6 @@ private struct RemoteDesktopCanvasHostRepresentable: UIViewRepresentable {
     var forceShowCursor: Bool = false
     var onStageDirectTapNormY: ((Double) -> Void)? = nil
     var onWideViewportChanged: ((RemoteDesktopInputGeometry.StageWideViewportIndicator?) -> Void)? = nil
-    var armedMouseButton: String? = nil
-    var onConsumeArmedMouseButton: (() -> Void)? = nil
 
     final class Coordinator {
         var parent: RemoteDesktopCanvasHostRepresentable
@@ -5296,8 +5293,7 @@ private struct RemoteDesktopCanvasHostRepresentable: UIViewRepresentable {
             stageState: desktop.stageState,
             onStageDirectTapNormY: onStageDirectTapNormY,
             onWideViewportChanged: onWideViewportChanged,
-            armedMouseButton: armedMouseButton,
-            onConsumeArmedMouseButton: onConsumeArmedMouseButton
+            mouseSwitchState: desktop.mouseSwitchState
         )
     }
 
@@ -5342,14 +5338,15 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var wasBaseHorizontallyPannable = false
     private var onStageDirectTapNormY: ((Double) -> Void)?
     private var onWideViewportChanged: ((RemoteDesktopInputGeometry.StageWideViewportIndicator?) -> Void)?
-    private var armedMouseButton: String?
-    private var onConsumeArmedMouseButton: (() -> Void)?
+    private var mouseSwitchState = StageMouseSwitchState()
     private var scrollSentBegan = false
+    private var scrollMomentumOpen = false
     private var pinchAnchorInContent: CGPoint = .zero
     private var isPinching = false
 
     private var panStartPoint: CGPoint = .zero
     private var lastPanPoint: CGPoint = .zero
+    private var panUsesWheelMode = false
     private var oneFingerAxis: RemoteDesktopInputGeometry.StageSingleFingerAxis = .undecided
     private var cameraPanMovedInStroke = false
     private var cameraFlingTask: Task<Void, Never>?
@@ -5357,11 +5354,51 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var lastSingleTapTime: TimeInterval = 0
     private var lastSingleTapLocation: CGPoint = .zero
     private var isDragging = false
+    private var panOwnsCanvasLeft = false
     private var dragMode: RemoteDesktopPointerMode?
 
     private var longPressStartPoint: CGPoint = .zero
     private var longPressLastPoint: CGPoint = .zero
     private var longPressDragging = false
+    private var longPressOwnsCanvasLeft = false
+    private var longPressDragUsesRelativeChord = false
+
+    private final class ArmedOneShotTouchStroke {
+        let touchKey: ObjectIdentifier
+        let button: RemoteDesktopMouseButton
+        let startLoc: CGPoint
+        var lastLoc: CGPoint
+        let normX0: Double
+        let normY0: Double
+        var downSent = false
+        var dragBrokenOut = false
+        var armTask: Task<Void, Never>?
+
+        init(
+            touchKey: ObjectIdentifier,
+            button: RemoteDesktopMouseButton,
+            startLoc: CGPoint,
+            normX0: Double,
+            normY0: Double
+        ) {
+            self.touchKey = touchKey
+            self.button = button
+            self.startLoc = startLoc
+            self.lastLoc = startLoc
+            self.normX0 = normX0
+            self.normY0 = normY0
+        }
+    }
+
+    private var armedStroke: ArmedOneShotTouchStroke?
+    private weak var singleTapRecognizer: UITapGestureRecognizer?
+    private weak var oneFingerPanRecognizer: UIPanGestureRecognizer?
+    private weak var oneFingerLongPressRecognizer: UILongPressGestureRecognizer?
+    private weak var twoFingerHoldRecognizer: StageMultiFingerHoldGestureRecognizer?
+    private weak var threeFingerHoldRecognizer: StageMultiFingerHoldGestureRecognizer?
+    private var multiHoldButton: RemoteDesktopMouseButton?
+    private var multiHoldDragBrokenOut = false
+    private var multiHoldUsesRelative = false
 
     private var pendingScrollX: Double = 0
     private var pendingScrollY: Double = 0
@@ -5374,10 +5411,13 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var scrollFlingTask: Task<Void, Never>?
     private var directDragEdgeTask: Task<Void, Never>?
     private var activeDirectDragPoint: CGPoint?
+    private var activeDirectDragButton: RemoteDesktopMouseButton = .left
     private var activeNativeTouchSlots: [ObjectIdentifier: Int] = [:]
+    private var activeRawCanvasTouches: Set<ObjectIdentifier> = []
     private let cursorFollowMargin: CGFloat = 48.0
     private let directEdgeZone: CGFloat = 42.0
     private let directEdgeMaxStep: CGFloat = 11.0
+    private static let stationaryHoldMoveSlopPt: CGFloat = 8.0
 
     private var canForwardNativeStylusStream: Bool {
         controlEnabled
@@ -5385,7 +5425,8 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             && pointerMode == .direct
             && !wheelModeLocked
             && !dragLocked
-            && armedMouseButton == nil
+            && mouseSwitchState.armedOneShot == nil
+            && !mouseSwitchState.hasHeldNonLeftButton
             && scale <= 1.01
             && (controller?.supportsNativeStageTouch == true)
     }
@@ -5478,7 +5519,21 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    private func syncCanvasTouchActivity(beganNewTouch: Bool = false) {
+        let recognizerActive = (gestureRecognizers ?? []).contains {
+            $0.state == .began || $0.state == .changed
+        }
+        let active = !activeRawCanvasTouches.isEmpty
+            || recognizerActive
+            || armedStroke != nil
+            || multiHoldButton != nil
+            || isDragging
+            || longPressDragging
+        controller?.noteCanvasTouch(active: active, beganNewTouch: beganNewTouch)
+    }
+
     private func cancelInFlightGesturesOnDeactivate() {
+        activeRawCanvasTouches.removeAll()
         scrollFlingTask?.cancel()
         scrollFlingTask = nil
         cameraFlingTask?.cancel()
@@ -5487,10 +5542,29 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         scrollCoalesceTask = nil
         lastScrollEmitUptime = 0
         stopDirectEdgeAutoPan()
+        if let stroke = armedStroke {
+            stroke.armTask?.cancel()
+            armedStroke = nil
+            if stroke.downSent {
+                controller?.setCanvasHeldButton(stroke.button, pressed: false)
+                controller?.completeOneShotMouseGestureIfIdle()
+            }
+        }
+        if let heldMulti = multiHoldButton {
+            multiHoldButton = nil
+            multiHoldDragBrokenOut = false
+            controller?.setCanvasHeldButton(heldMulti, pressed: false)
+        }
+        if panOwnsCanvasLeft || longPressOwnsCanvasLeft {
+            panOwnsCanvasLeft = false
+            longPressOwnsCanvasLeft = false
+            controller?.setCanvasHeldButton(.left, pressed: false)
+        }
         isPinching = false
         isDragging = false
         dragMode = nil
         longPressDragging = false
+        longPressDragUsesRelativeChord = false
         isOneFingerStageScrolling = false
         oneFingerAxis = .undecided
         cameraPanMovedInStroke = false
@@ -5498,6 +5572,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         scrollAnchorNormY = nil
         pendingScrollX = 0
         pendingScrollY = 0
+        controller?.noteCanvasTouch(active: false)
         if !activeNativeTouchSlots.isEmpty {
             let cancelPoints = activeNativeTouchSlots.values.sorted().map { slot in
                 RemoteDesktopTouchPoint(id: slot, normX: cursorNormX, normY: cursorNormY)
@@ -5505,7 +5580,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             activeNativeTouchSlots.removeAll()
             controller?.sendTouchInput(action: "cancel", touches: cancelPoints)
         }
-        cursorView.dragging = dragLocked
+        syncCursorOverlayVisuals()
         for recognizer in gestureRecognizers ?? [] {
             if recognizer.state == .began || recognizer.state == .changed {
                 recognizer.isEnabled = false
@@ -5591,13 +5666,27 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     func unbind() {
-        scrollFlingTask?.cancel()
-        scrollFlingTask = nil
+        activeRawCanvasTouches.removeAll()
+        cancelActiveScrollInertia(sendEndedIfOpen: true)
         cameraFlingTask?.cancel()
         cameraFlingTask = nil
         scrollCoalesceTask?.cancel()
         scrollCoalesceTask = nil
         stopDirectEdgeAutoPan()
+        if let stroke = armedStroke {
+            stroke.armTask?.cancel()
+            armedStroke = nil
+        }
+        multiHoldButton = nil
+        multiHoldDragBrokenOut = false
+        panOwnsCanvasLeft = false
+        longPressOwnsCanvasLeft = false
+        controller?.noteCanvasTouch(active: false, surface: .canvas)
+        if isStageMode {
+            controller?.releaseCanvasHeldButtons()
+        } else {
+            controller?.releaseAllMouseButtons(sendWireEvents: true)
+        }
         if let token = frameObserverToken {
             controller?.removeFrameRenderObserver(token)
             frameObserverToken = nil
@@ -5660,11 +5749,11 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if scrollFlingTask != nil {
-            scrollFlingTask?.cancel()
-            scrollFlingTask = nil
-            controller?.sendTrackpadScroll(deltaX: 0, deltaY: 0, scrollPhase: .cancelled)
+        for touch in touches {
+            activeRawCanvasTouches.insert(ObjectIdentifier(touch))
         }
+        syncCanvasTouchActivity(beganNewTouch: true)
+        cancelActiveScrollInertia(sendEndedIfOpen: true)
         let stylusTouches = touches.filter(Self.isStylusTouch)
         if (canForwardNativeStylusStream && !stylusTouches.isEmpty) || !activeNativeTouchSlots.isEmpty {
             var pts: [RemoteDesktopTouchPoint] = []
@@ -5682,10 +5771,121 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 return
             }
         }
+
+        let liveFingerCount = event?.allTouches?.filter {
+            $0.phase != .ended && $0.phase != .cancelled
+        }.count ?? touches.count
+
+        if let stroke = armedStroke, liveFingerCount >= 2, !stroke.downSent {
+            // 2nd finger landed within 40ms disambiguation window (e.g. pinch-zoom): abort before sending `down`.
+            stroke.armTask?.cancel()
+            armedStroke = nil
+            super.touchesBegan(touches, with: event)
+            return
+        }
+
+        if armedStroke == nil,
+           liveFingerCount == 1,
+           let touch = touches.first,
+           controlEnabled,
+           !wheelModeLocked,
+           let ctrl = controller,
+           ctrl.mouseSwitchState.backgroundHeldButtons.isEmpty,
+           let armedBtn = ctrl.mouseSwitchState.armedOneShot {
+            let loc = touch.location(in: self)
+            let resolvedNorm: (normX: Double, normY: Double)? = {
+                switch pointerMode {
+                case .trackpad:
+                    return (cursorNormX, cursorNormY)
+                case .direct:
+                    let cp = viewPointToContentPoint(loc)
+                    return RemoteDesktopInputGeometry.normalizePoint(cp, in: fittedRect)
+                }
+            }()
+            if let norm = resolvedNorm {
+                let touchKey = ObjectIdentifier(touch)
+                let stroke = ArmedOneShotTouchStroke(
+                    touchKey: touchKey,
+                    button: armedBtn,
+                    startLoc: loc,
+                    normX0: norm.normX,
+                    normY0: norm.normY
+                )
+                stroke.armTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(40))
+                    guard !Task.isCancelled,
+                          let self,
+                          let active = self.armedStroke,
+                          active.touchKey == touchKey,
+                          !active.downSent else {
+                        return
+                    }
+                    self.engageArmedStrokeDown(active)
+                }
+                armedStroke = stroke
+            }
+        }
         super.touchesBegan(touches, with: event)
     }
 
+    private func engageArmedStrokeDown(_ stroke: ArmedOneShotTouchStroke) {
+        guard !stroke.downSent, let ctrl = controller, controlEnabled else { return }
+        _ = ctrl.consumeArmedOneShotButton()
+        stroke.downSent = true
+        lastSingleTapTime = 0
+        cursorNormX = stroke.normX0
+        cursorNormY = stroke.normY0
+        OrbisHaptics.commit()
+        onStageDirectTapNormY?(stroke.normY0)
+        ctrl.setCanvasHeldButton(stroke.button, pressed: true, normX: stroke.normX0, normY: stroke.normY0)
+        mouseSwitchState = ctrl.mouseSwitchState
+        syncCursorOverlayVisuals()
+        updateCursorOverlayPosition()
+    }
+
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let stroke = armedStroke,
+           let touch = touches.first(where: { ObjectIdentifier($0) == stroke.touchKey }) {
+            let loc = touch.location(in: self)
+            let dist = hypot(loc.x - stroke.startLoc.x, loc.y - stroke.startLoc.y)
+            if dist >= Self.stationaryHoldMoveSlopPt {
+                if !stroke.downSent {
+                    stroke.armTask?.cancel()
+                    engageArmedStrokeDown(stroke)
+                }
+                stroke.dragBrokenOut = true
+            }
+            if stroke.downSent && stroke.dragBrokenOut {
+                let dx = loc.x - stroke.lastLoc.x
+                let dy = loc.y - stroke.lastLoc.y
+                switch pointerMode {
+                case .trackpad:
+                    let adjustedDelta = CGSize(width: dx / max(0.25, scale), height: dy / max(0.25, scale))
+                    controller?.sendTrackpadMove(viewDelta: adjustedDelta, videoRectSize: fittedRect.size)
+                    if let ctrl = controller {
+                        cursorNormX = ctrl.localCursorNormX
+                        cursorNormY = ctrl.localCursorNormY
+                        followCursorIfZoomed()
+                        updateCursorOverlayPosition()
+                    }
+                case .direct:
+                    updateDirectEdgeAutoPan(touchPoint: loc, button: stroke.button)
+                    let cp = viewPointToContentPoint(loc)
+                    if let norm = RemoteDesktopInputGeometry.normalizePoint(cp, in: fittedRect) {
+                        cursorNormX = norm.normX
+                        cursorNormY = norm.normY
+                        controller?.sendMouseDragMove(
+                            button: stroke.button.wireName,
+                            normX: norm.normX,
+                            normY: norm.normY
+                        )
+                        updateCursorOverlayPosition()
+                    }
+                }
+            }
+            stroke.lastLoc = loc
+            return
+        }
         if !activeNativeTouchSlots.isEmpty {
             let movedStylus = touches.contains { activeNativeTouchSlots[ObjectIdentifier($0)] != nil }
             if movedStylus {
@@ -5706,6 +5906,49 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            activeRawCanvasTouches.remove(ObjectIdentifier(touch))
+        }
+        defer { syncCanvasTouchActivity() }
+        if let stroke = armedStroke,
+           let touch = touches.first(where: { ObjectIdentifier($0) == stroke.touchKey }) {
+            stroke.armTask?.cancel()
+            stopDirectEdgeAutoPan()
+            armedStroke = nil
+            let loc = touch.location(in: self)
+            if let ctrl = controller {
+                if !stroke.downSent {
+                    _ = ctrl.consumeArmedOneShotButton()
+                    lastSingleTapTime = 0
+                    OrbisHaptics.selectionChanged()
+                    onStageDirectTapNormY?(stroke.normY0)
+                    switch pointerMode {
+                    case .trackpad:
+                        ctrl.sendTrackpadClick(button: stroke.button.wireName)
+                    case .direct:
+                        ctrl.sendDirectTap(normX: stroke.normX0, normY: stroke.normY0, button: stroke.button.wireName)
+                    }
+                    ctrl.completeOneShotMouseGestureIfIdle()
+                } else {
+                    if stroke.dragBrokenOut,
+                       pointerMode == .direct,
+                       let norm = RemoteDesktopInputGeometry.normalizePoint(viewPointToContentPoint(loc), in: fittedRect) {
+                        cursorNormX = norm.normX
+                        cursorNormY = norm.normY
+                        ctrl.setCanvasHeldButton(stroke.button, pressed: false, normX: norm.normX, normY: norm.normY)
+                    } else {
+                        cursorNormX = ctrl.localCursorNormX
+                        cursorNormY = ctrl.localCursorNormY
+                        ctrl.setCanvasHeldButton(stroke.button, pressed: false)
+                    }
+                    ctrl.completeOneShotMouseGestureIfIdle()
+                }
+                mouseSwitchState = ctrl.mouseSwitchState
+            }
+            syncCursorOverlayVisuals()
+            updateCursorOverlayPosition()
+            return
+        }
         if !activeNativeTouchSlots.isEmpty {
             var pts: [RemoteDesktopTouchPoint] = []
             for touch in touches {
@@ -5726,6 +5969,26 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            activeRawCanvasTouches.remove(ObjectIdentifier(touch))
+        }
+        defer { syncCanvasTouchActivity() }
+        if let stroke = armedStroke,
+           touches.contains(where: { ObjectIdentifier($0) == stroke.touchKey }) {
+            stroke.armTask?.cancel()
+            stopDirectEdgeAutoPan()
+            armedStroke = nil
+            if let ctrl = controller {
+                if stroke.downSent {
+                    ctrl.setCanvasHeldButton(stroke.button, pressed: false)
+                    ctrl.completeOneShotMouseGestureIfIdle()
+                }
+                mouseSwitchState = ctrl.mouseSwitchState
+            }
+            syncCursorOverlayVisuals()
+            updateCursorOverlayPosition()
+            return
+        }
         if !activeNativeTouchSlots.isEmpty {
             var pts: [RemoteDesktopTouchPoint] = []
             for touch in touches {
@@ -5748,6 +6011,29 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if !activeNativeTouchSlots.isEmpty {
             return false
+        }
+        if multiHoldButton != nil
+            || twoFingerHoldRecognizer?.state == .began
+            || twoFingerHoldRecognizer?.state == .changed
+            || threeFingerHoldRecognizer?.state == .began
+            || threeFingerHoldRecognizer?.state == .changed {
+            if gestureRecognizer !== twoFingerHoldRecognizer && gestureRecognizer !== threeFingerHoldRecognizer {
+                return false
+            }
+        }
+        if armedStroke != nil {
+            if gestureRecognizer === singleTapRecognizer
+                || gestureRecognizer === oneFingerPanRecognizer
+                || gestureRecognizer === oneFingerLongPressRecognizer {
+                return false
+            }
+        }
+        if wheelModeLocked && controlEnabled {
+            if gestureRecognizer === oneFingerLongPressRecognizer
+                || gestureRecognizer === twoFingerHoldRecognizer
+                || gestureRecognizer === threeFingerHoldRecognizer {
+                return false
+            }
         }
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
@@ -5779,8 +6065,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         stageState: RemoteDesktopStageState? = nil,
         onStageDirectTapNormY: ((Double) -> Void)? = nil,
         onWideViewportChanged: ((RemoteDesktopInputGeometry.StageWideViewportIndicator?) -> Void)? = nil,
-        armedMouseButton: String? = nil,
-        onConsumeArmedMouseButton: (() -> Void)? = nil
+        mouseSwitchState: StageMouseSwitchState = StageMouseSwitchState()
     ) {
         if self.controller !== controller
             || frameObserverToken == nil
@@ -5801,10 +6086,14 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             }
             CATransaction.commit()
         }
+        let wasWheelModeLocked = self.wheelModeLocked
         self.controlEnabled = controlEnabled
         self.isMacHost = isMacHost
         self.dragLocked = dragLocked
         self.wheelModeLocked = wheelModeLocked
+        if (wasWheelModeLocked && !wheelModeLocked) || !controlEnabled {
+            cancelActiveScrollInertia(sendEndedIfOpen: controlEnabled)
+        }
         self.pointerMode = pointerMode
         self.forceShowCursor = forceShowCursor
         self.cursorNormX = cursorNormX
@@ -5815,8 +6104,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         self.stageState = stageState
         self.onStageDirectTapNormY = onStageDirectTapNormY
         self.onWideViewportChanged = onWideViewportChanged
-        self.armedMouseButton = armedMouseButton
-        self.onConsumeArmedMouseButton = onConsumeArmedMouseButton
+        self.mouseSwitchState = mouseSwitchState
         if stageChanged {
             setNeedsLayout()
         }
@@ -5851,8 +6139,14 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         }
 
         cursorView.shape = cursorShape ?? .arrow
-        cursorView.dragging = dragLocked || isDragging || longPressDragging
+        syncCursorOverlayVisuals()
         updateCursorOverlayPosition()
+    }
+
+    private func syncCursorOverlayVisuals() {
+        let held = controller?.mouseSwitchState.heldButtons ?? mouseSwitchState.heldButtons
+        cursorView.nonLeftHeld = held.contains(.middle) || held.contains(.right)
+        cursorView.dragging = dragLocked || isDragging || longPressDragging || !held.isEmpty
     }
 
     private func renderDecodedFrame(_ decoded: RemoteDesktopVideoDecoder.DecodedDesktopFrame) {
@@ -5949,8 +6243,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func updateCursorOverlayPosition() {
-        // Always render the crisp local Trackpad pointer in control mode, even when Windows clears CURSOR_SHOWING while typing (SPI_GETMOUSEVANISH).
-        let showCursor = controlEnabled && (pointerMode == .trackpad || forceShowCursor) && bounds.width > 0 && bounds.height > 0
+        // Always render the crisp local Trackpad pointer in control mode, or whenever any mouse button is actively held/latched in DirectTouch chording.
+        let held = controller?.mouseSwitchState.heldButtons ?? mouseSwitchState.heldButtons
+        let showCursor = controlEnabled
+            && (pointerMode == .trackpad || forceShowCursor || !held.isEmpty)
+            && bounds.width > 0
+            && bounds.height > 0
         cursorView.isHidden = !showCursor
         guard showCursor else { return }
         let rect = fittedRect
@@ -6035,8 +6333,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    private func updateDirectEdgeAutoPan(touchPoint: CGPoint?) {
+    private func updateDirectEdgeAutoPan(
+        touchPoint: CGPoint?,
+        button: RemoteDesktopMouseButton = .left
+    ) {
         activeDirectDragPoint = touchPoint
+        activeDirectDragButton = button
         let fitted = fittedRect
         let canEdgePan = scale > 1.02 || fitted.width * scale > bounds.width + 2.0 || fitted.height * scale > bounds.height + 2.0
         guard touchPoint != nil, controlEnabled, pointerMode == .direct, canEdgePan else {
@@ -6065,7 +6367,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                     self.applyViewportTransform()
                     self.cursorNormX = step.normX
                     self.cursorNormY = step.normY
-                    self.controller?.sendMouseDragEvent(action: "move", button: "left", normX: step.normX, normY: step.normY)
+                    self.controller?.sendMouseDragMove(
+                        button: self.activeDirectDragButton.wireName,
+                        normX: step.normX,
+                        normY: step.normY
+                    )
+                    self.updateCursorOverlayPosition()
                 }
                 try? await Task.sleep(for: .milliseconds(16))
             }
@@ -6139,6 +6446,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         oneFingerPan.maximumNumberOfTouches = 1
         oneFingerPan.delegate = self
         addGestureRecognizer(oneFingerPan)
+        oneFingerPanRecognizer = oneFingerPan
 
         let twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
         twoFingerPan.minimumNumberOfTouches = 2
@@ -6151,6 +6459,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         singleTap.numberOfTapsRequired = 1
         singleTap.delegate = self
         addGestureRecognizer(singleTap)
+        singleTapRecognizer = singleTap
 
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap(_:)))
         twoFingerTap.numberOfTouchesRequired = 2
@@ -6170,14 +6479,40 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         longPress.numberOfTouchesRequired = 1
         longPress.delegate = self
         addGestureRecognizer(longPress)
+        oneFingerLongPressRecognizer = longPress
+
+        let twoFingerHold = StageMultiFingerHoldGestureRecognizer(
+            target: self,
+            action: #selector(handleMultiFingerHold(_:)),
+            requiredTouches: 2
+        )
+        twoFingerHold.holdDuration = 0.26
+        twoFingerHold.allowableMovement = 12
+        twoFingerHold.delegate = self
+        addGestureRecognizer(twoFingerHold)
+        twoFingerHoldRecognizer = twoFingerHold
+
+        let threeFingerHold = StageMultiFingerHoldGestureRecognizer(
+            target: self,
+            action: #selector(handleMultiFingerHold(_:)),
+            requiredTouches: 3
+        )
+        threeFingerHold.holdDuration = 0.26
+        threeFingerHold.allowableMovement = 14
+        threeFingerHold.delegate = self
+        addGestureRecognizer(threeFingerHold)
+        threeFingerHoldRecognizer = threeFingerHold
+
+        twoFingerTap.require(toFail: twoFingerHold)
+        threeFingerTap.require(toFail: threeFingerHold)
     }
 
     private var wheelGainY: Double {
-        (isMacHost ? 36.0 : 120.0) / 18.0
+        stageMouseWheelGainY(isMacHost: isMacHost)
     }
 
     private var wheelGainX: Double {
-        ((isMacHost ? 36.0 : -120.0) * 2.5) / 18.0
+        stageMouseWheelGainX(isMacHost: isMacHost)
     }
 
     private func startCameraHorizontalInertia(velocityX: CGFloat) {
@@ -6270,8 +6605,25 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    private func startScrollInertia(velocityPtsPerSec: CGPoint) {
+    private func cancelActiveScrollInertia(sendEndedIfOpen: Bool) {
         scrollFlingTask?.cancel()
+        scrollFlingTask = nil
+        if scrollMomentumOpen {
+            scrollMomentumOpen = false
+            if sendEndedIfOpen && controlEnabled {
+                controller?.sendTrackpadScroll(
+                    deltaX: 0,
+                    deltaY: 0,
+                    scrollPhase: .ended,
+                    normX: scrollAnchorNormX,
+                    normY: scrollAnchorNormY
+                )
+            }
+        }
+    }
+
+    private func startScrollInertia(velocityPtsPerSec: CGPoint) {
+        cancelActiveScrollInertia(sendEndedIfOpen: true)
         let speed = hypot(velocityPtsPerSec.x, velocityPtsPerSec.y)
         guard controlEnabled, speed >= 240 else { return }
         let gainX = wheelGainX
@@ -6295,6 +6647,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                     remX -= Double(sx)
                     remY -= Double(sy)
                     sentMomentum = true
+                    self.scrollMomentumOpen = true
                     self.controller?.sendTrackpadScroll(
                         deltaX: Double(sx),
                         deltaY: Double(sy),
@@ -6306,14 +6659,17 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 vx *= 0.88
                 vy *= 0.88
             }
-            if !Task.isCancelled, sentMomentum, let self, self.controlEnabled {
-                self.controller?.sendTrackpadScroll(
-                    deltaX: 0,
-                    deltaY: 0,
-                    scrollPhase: .ended,
-                    normX: anchorX,
-                    normY: anchorY
-                )
+            if !Task.isCancelled, sentMomentum, let self {
+                self.scrollMomentumOpen = false
+                if self.controlEnabled {
+                    self.controller?.sendTrackpadScroll(
+                        deltaX: 0,
+                        deltaY: 0,
+                        scrollPhase: .ended,
+                        normX: anchorX,
+                        normY: anchorY
+                    )
+                }
             }
             self?.scrollFlingTask = nil
         }
@@ -6360,6 +6716,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             onZoomChanged?(scale)
         case .ended, .cancelled, .failed:
             isPinching = false
+            defer { syncCanvasTouchActivity() }
             if !scale.isFinite {
                 resetZoom(animated: true)
             } else {
@@ -6380,12 +6737,19 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleOneFingerPan(_ recognizer: UIPanGestureRecognizer) {
+        defer {
+            if recognizer.state != .changed {
+                syncCanvasTouchActivity()
+            }
+        }
         let loc = recognizer.location(in: self)
-        if wheelModeLocked && controlEnabled {
+        if recognizer.state == .began {
+            panUsesWheelMode = wheelModeLocked && controlEnabled
+        }
+        if panUsesWheelMode {
             switch recognizer.state {
             case .began:
-                scrollFlingTask?.cancel()
-                scrollFlingTask = nil
+                cancelActiveScrollInertia(sendEndedIfOpen: true)
                 cameraFlingTask?.cancel()
                 cameraFlingTask = nil
                 scrollCoalesceTask?.cancel()
@@ -6396,7 +6760,9 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 pendingScrollY = 0
                 oneFingerAxis = .undecided
                 panStartPoint = loc
+                let anyHeldAtStart = !(controller?.mouseSwitchState ?? mouseSwitchState).heldButtons.isEmpty
                 if pointerMode == .direct,
+                   !anyHeldAtStart,
                    let norm = RemoteDesktopInputGeometry.normalizePoint(viewPointToContentPoint(loc), in: fittedRect) {
                     scrollAnchorNormX = norm.normX
                     scrollAnchorNormY = norm.normY
@@ -6406,6 +6772,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 }
                 lastPanPoint = loc
             case .changed:
+                guard controlEnabled else { return }
                 let dx = loc.x - lastPanPoint.x
                 let dy = loc.y - lastPanPoint.y
                 lastPanPoint = loc
@@ -6418,6 +6785,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 let lockedDy: CGFloat = oneFingerAxis == .horizontal ? 0 : dy
                 emitAccumulatedScroll(dxPts: lockedDx, dyPts: lockedDy)
             case .ended:
+                panUsesWheelMode = false
                 emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .ended, flushRemainder: true)
                 scrollSentBegan = false
                 let rawVel = recognizer.velocity(in: self)
@@ -6428,6 +6796,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 oneFingerAxis = .undecided
                 startScrollInertia(velocityPtsPerSec: lockedVel)
             case .cancelled, .failed:
+                panUsesWheelMode = false
                 emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .cancelled, flushRemainder: true)
                 scrollSentBegan = false
                 oneFingerAxis = .undecided
@@ -6448,20 +6817,35 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             oneFingerAxis = .undecided
             cameraPanMovedInStroke = false
             isOneFingerStageScrolling = false
-            if controlEnabled && !dragLocked {
+            panOwnsCanvasLeft = false
+            let activeSwitchState = controller?.mouseSwitchState ?? mouseSwitchState
+            let switchHeldLeft = dragLocked || activeSwitchState.hasBackgroundHeldLeftButton
+            if controlEnabled && !switchHeldLeft {
+                let chordHeld = activeSwitchState.hasHeldNonLeftButton
                 switch pointerMode {
                 case .trackpad:
                     let now = ProcessInfo.processInfo.systemUptime
                     let dist = hypot(loc.x - lastSingleTapLocation.x, loc.y - lastSingleTapLocation.y)
                     if (now - lastSingleTapTime) <= 0.38 && dist <= 36 {
                         isDragging = true
+                        panOwnsCanvasLeft = true
                         dragMode = .trackpad
                         lastSingleTapTime = 0
-                        cursorView.dragging = true
-                        controller?.sendMouseDragEvent(action: "down", button: "left")
+                        controller?.setCanvasHeldButton(.left, pressed: true)
+                        syncCursorOverlayVisuals()
                     }
                 case .direct:
-                    if scale <= 1.02 {
+                    if chordHeld {
+                        // Non-left button (Middle/Right) is already held: relative Left-Button chord drag without teleporting cursor.
+                        lastSingleTapTime = 0
+                        isDragging = true
+                        panOwnsCanvasLeft = true
+                        dragMode = .trackpad
+                        onStageDirectTapNormY?(cursorNormY)
+                        controller?.setCanvasHeldButton(.left, pressed: true)
+                        syncCursorOverlayVisuals()
+                        updateCursorOverlayPosition()
+                    } else if scale <= 1.02 {
                         let now = ProcessInfo.processInfo.systemUptime
                         let dist = hypot(loc.x - lastSingleTapLocation.x, loc.y - lastSingleTapLocation.y)
                         let isDoubleTapDrag = (now - lastSingleTapTime) <= 0.38 && dist <= 36
@@ -6489,9 +6873,12 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                         } else if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
                             lastSingleTapTime = 0
                             isDragging = true
+                            panOwnsCanvasLeft = true
                             dragMode = .direct
-                            cursorView.dragging = true
-                            controller?.sendMouseDragEvent(action: "down", button: "left", normX: norm.normX, normY: norm.normY)
+                            cursorNormX = norm.normX
+                            cursorNormY = norm.normY
+                            controller?.setCanvasHeldButton(.left, pressed: true, normX: norm.normX, normY: norm.normY)
+                            syncCursorOverlayVisuals()
                         }
                     }
                 }
@@ -6548,19 +6935,33 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                         emitAccumulatedScroll(dxPts: 0, dyPts: dy)
                     }
                 }
-            } else if controlEnabled && pointerMode == .direct && (isDragging || dragLocked) {
-                updateDirectEdgeAutoPan(touchPoint: loc)
-                let contentPoint = viewPointToContentPoint(loc)
-                if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
-                    controller?.sendMouseDragEvent(action: "move", button: "left", normX: norm.normX, normY: norm.normY)
-                }
-            } else if controlEnabled && pointerMode == .trackpad {
+            } else if controlEnabled && isDragging && dragMode == .trackpad {
                 let adjustedDelta = CGSize(width: dx / max(0.25, scale), height: dy / max(0.25, scale))
                 controller?.sendTrackpadMove(viewDelta: adjustedDelta, videoRectSize: fittedRect.size)
                 if let ctrl = controller {
                     cursorNormX = ctrl.localCursorNormX
                     cursorNormY = ctrl.localCursorNormY
                     followCursorIfZoomed()
+                    updateCursorOverlayPosition()
+                }
+            } else if controlEnabled
+                && (pointerMode == .trackpad || (controller?.mouseSwitchState ?? mouseSwitchState).hasHeldNonLeftButton)
+                && (pointerMode == .trackpad || dragLocked || (controller?.mouseSwitchState ?? mouseSwitchState).hasBackgroundHeldLeftButton) {
+                let adjustedDelta = CGSize(width: dx / max(0.25, scale), height: dy / max(0.25, scale))
+                controller?.sendTrackpadMove(viewDelta: adjustedDelta, videoRectSize: fittedRect.size)
+                if let ctrl = controller {
+                    cursorNormX = ctrl.localCursorNormX
+                    cursorNormY = ctrl.localCursorNormY
+                    followCursorIfZoomed()
+                    updateCursorOverlayPosition()
+                }
+            } else if controlEnabled && pointerMode == .direct && (isDragging || dragLocked || (controller?.mouseSwitchState ?? mouseSwitchState).hasBackgroundHeldLeftButton) {
+                updateDirectEdgeAutoPan(touchPoint: loc, button: .left)
+                let contentPoint = viewPointToContentPoint(loc)
+                if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                    cursorNormX = norm.normX
+                    cursorNormY = norm.normY
+                    controller?.sendMouseDragMove(button: "left", normX: norm.normX, normY: norm.normY)
                     updateCursorOverlayPosition()
                 }
             } else if scale > 1.01 || fittedRect.width * scale > bounds.width + 1.0 {
@@ -6596,21 +6997,24 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                     pendingScrollX = 0
                     pendingScrollY = 0
                 }
-            } else if isDragging {
+            } else if isDragging || panOwnsCanvasLeft {
                 let mode = dragMode
+                let releaseCanvasLeft = panOwnsCanvasLeft
                 isDragging = false
+                panOwnsCanvasLeft = false
                 dragMode = nil
-                cursorView.dragging = dragLocked
-                if mode == .direct {
-                    let contentPoint = viewPointToContentPoint(loc)
-                    if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
-                        controller?.sendMouseDragEvent(action: "up", button: "left", normX: norm.normX, normY: norm.normY)
+                if releaseCanvasLeft {
+                    if mode == .direct,
+                       let norm = RemoteDesktopInputGeometry.normalizePoint(viewPointToContentPoint(loc), in: fittedRect) {
+                        cursorNormX = norm.normX
+                        cursorNormY = norm.normY
+                        controller?.setCanvasHeldButton(.left, pressed: false, normX: norm.normX, normY: norm.normY)
                     } else {
-                        controller?.sendMouseDragEvent(action: "up", button: "left")
+                        controller?.setCanvasHeldButton(.left, pressed: false)
                     }
-                } else {
-                    controller?.sendMouseDragEvent(action: "up", button: "left")
                 }
+                syncCursorOverlayVisuals()
+                updateCursorOverlayPosition()
             }
         default:
             break
@@ -6618,18 +7022,24 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
+        defer {
+            if recognizer.state != .changed {
+                syncCanvasTouchActivity()
+            }
+        }
         let loc = recognizer.location(in: self)
         switch recognizer.state {
         case .began:
-            scrollFlingTask?.cancel()
-            scrollFlingTask = nil
+            cancelActiveScrollInertia(sendEndedIfOpen: true)
             scrollCoalesceTask?.cancel()
             scrollCoalesceTask = nil
             lastScrollEmitUptime = 0
             scrollSentBegan = false
             pendingScrollX = 0
             pendingScrollY = 0
+            let anyHeldAtStart = !(controller?.mouseSwitchState ?? mouseSwitchState).heldButtons.isEmpty
             if pointerMode == .direct,
+               !anyHeldAtStart,
                let norm = RemoteDesktopInputGeometry.normalizePoint(viewPointToContentPoint(loc), in: fittedRect) {
                 scrollAnchorNormX = norm.normX
                 scrollAnchorNormY = norm.normY
@@ -6643,10 +7053,15 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             let dy = loc.y - lastTwoFingerPoint.y
             lastTwoFingerPoint = loc
             guard !isPinching else { return }
+            let anyHeldNow = !(controller?.mouseSwitchState ?? mouseSwitchState).heldButtons.isEmpty
             if pointerMode == .direct,
+               !anyHeldNow,
                let norm = RemoteDesktopInputGeometry.normalizePoint(viewPointToContentPoint(loc), in: fittedRect) {
                 scrollAnchorNormX = norm.normX
                 scrollAnchorNormY = norm.normY
+            } else if anyHeldNow {
+                scrollAnchorNormX = nil
+                scrollAnchorNormY = nil
             }
             if controlEnabled {
                 emitAccumulatedScroll(dxPts: dx, dyPts: dy)
@@ -6679,6 +7094,11 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, controlEnabled else { return }
+        if wheelModeLocked {
+            cancelActiveScrollInertia(sendEndedIfOpen: true)
+            lastSingleTapTime = 0
+            return
+        }
         if dragLocked {
             OrbisHaptics.selectionChanged()
             lastSingleTapTime = 0
@@ -6686,20 +7106,22 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             return
         }
         let loc = recognizer.location(in: self)
-        if let armed = armedMouseButton {
-            onConsumeArmedMouseButton?()
+        let activeState = controller?.mouseSwitchState ?? mouseSwitchState
+        if let armed = activeState.armedOneShot, activeState.backgroundHeldButtons.isEmpty {
+            _ = controller?.consumeArmedOneShotButton()
             lastSingleTapTime = 0
             OrbisHaptics.selectionChanged()
             switch pointerMode {
             case .trackpad:
                 onStageDirectTapNormY?(cursorNormY)
-                controller?.sendTrackpadClick(button: armed)
+                controller?.sendTrackpadClick(button: armed.wireName)
             case .direct:
                 let contentPoint = viewPointToContentPoint(loc)
                 guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
                 onStageDirectTapNormY?(norm.normY)
-                controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: armed)
+                controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: armed.wireName)
             }
+            controller?.completeOneShotMouseGestureIfIdle()
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
@@ -6708,25 +7130,28 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
         lastSingleTapTime = isDouble ? 0 : now
         lastSingleTapLocation = loc
 
-        switch pointerMode {
-        case .trackpad:
+        if activeState.hasHeldNonLeftButton || pointerMode == .trackpad {
             onStageDirectTapNormY?(cursorNormY)
             controller?.sendTrackpadClick(button: "left", doubleClick: isDouble)
-        case .direct:
-            let contentPoint = viewPointToContentPoint(loc)
-            guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
-            onStageDirectTapNormY?(norm.normY)
-            controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: "left", doubleClick: isDouble)
+            return
         }
+
+        let contentPoint = viewPointToContentPoint(loc)
+        guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
+        cursorNormX = norm.normX
+        cursorNormY = norm.normY
+        onStageDirectTapNormY?(norm.normY)
+        controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: "left", doubleClick: isDouble)
+        updateCursorOverlayPosition()
     }
 
     @objc private func handleTwoFingerTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, controlEnabled else { return }
         OrbisHaptics.selectionChanged()
-        switch pointerMode {
-        case .trackpad:
+        let chordHeld = (controller?.mouseSwitchState ?? mouseSwitchState).hasHeldNonLeftButton
+        if pointerMode == .trackpad || chordHeld {
             controller?.sendTrackpadClick(button: "right")
-        case .direct:
+        } else {
             let contentPoint = viewPointToContentPoint(recognizer.location(in: self))
             guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
             controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: "right")
@@ -6736,51 +7161,161 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     @objc private func handleThreeFingerTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, controlEnabled else { return }
         OrbisHaptics.selectionChanged()
-        switch pointerMode {
-        case .trackpad:
+        let chordHeld = (controller?.mouseSwitchState ?? mouseSwitchState).hasHeldNonLeftButton
+        if pointerMode == .trackpad || chordHeld {
             controller?.sendTrackpadClick(button: "middle")
-        case .direct:
+        } else {
             let contentPoint = viewPointToContentPoint(recognizer.location(in: self))
             guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
             controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: "middle")
         }
     }
 
+    @objc private func handleMultiFingerHold(_ recognizer: StageMultiFingerHoldGestureRecognizer) {
+        defer {
+            if recognizer.state != .changed {
+                syncCanvasTouchActivity()
+            }
+        }
+        let btn: RemoteDesktopMouseButton = recognizer.requiredTouches >= 3 ? .middle : .right
+        if recognizer.state == .began {
+            guard controlEnabled, !wheelModeLocked else { return }
+        } else if multiHoldButton != btn {
+            return
+        }
+        switch recognizer.state {
+        case .began:
+            let anyHeld = !(controller?.mouseSwitchState ?? mouseSwitchState).heldButtons.isEmpty
+            let useRelative = (pointerMode == .trackpad) || anyHeld
+            multiHoldButton = btn
+            multiHoldDragBrokenOut = false
+            multiHoldUsesRelative = useRelative
+            var downNormX: Double? = nil
+            var downNormY: Double? = nil
+            if !useRelative,
+               let norm = RemoteDesktopInputGeometry.normalizePoint(viewPointToContentPoint(recognizer.virtualLocation), in: fittedRect) {
+                downNormX = norm.normX
+                downNormY = norm.normY
+                cursorNormX = norm.normX
+                cursorNormY = norm.normY
+            } else if let ctrl = controller {
+                cursorNormX = ctrl.localCursorNormX
+                cursorNormY = ctrl.localCursorNormY
+            }
+            lastSingleTapTime = 0
+            OrbisHaptics.commit()
+            onStageDirectTapNormY?(cursorNormY)
+            controller?.setCanvasHeldButton(btn, pressed: true, normX: downNormX, normY: downNormY)
+            syncCursorOverlayVisuals()
+            updateCursorOverlayPosition()
+        case .changed:
+            guard multiHoldButton == btn else { return }
+            let delta = recognizer.latestFrameDelta
+            guard delta != .zero else { return }
+            if !multiHoldDragBrokenOut
+                && hypot(recognizer.accumulatedMovement.x, recognizer.accumulatedMovement.y) >= Self.stationaryHoldMoveSlopPt {
+                multiHoldDragBrokenOut = true
+                OrbisHaptics.selectionChanged()
+            }
+            if multiHoldDragBrokenOut {
+                if multiHoldUsesRelative {
+                    let adjustedDelta = CGSize(width: delta.x / max(0.25, scale), height: delta.y / max(0.25, scale))
+                    controller?.sendTrackpadMove(viewDelta: adjustedDelta, videoRectSize: fittedRect.size)
+                    if let ctrl = controller {
+                        cursorNormX = ctrl.localCursorNormX
+                        cursorNormY = ctrl.localCursorNormY
+                        followCursorIfZoomed()
+                        updateCursorOverlayPosition()
+                    }
+                } else {
+                    let vLoc = recognizer.virtualLocation
+                    updateDirectEdgeAutoPan(touchPoint: vLoc, button: btn)
+                    let cp = viewPointToContentPoint(vLoc)
+                    if let norm = RemoteDesktopInputGeometry.normalizePoint(cp, in: fittedRect) {
+                        cursorNormX = norm.normX
+                        cursorNormY = norm.normY
+                        controller?.sendMouseDragMove(
+                            button: btn.wireName,
+                            normX: norm.normX,
+                            normY: norm.normY
+                        )
+                        updateCursorOverlayPosition()
+                    }
+                }
+            }
+        case .ended, .cancelled, .failed:
+            stopDirectEdgeAutoPan()
+            guard multiHoldButton == btn else { return }
+            multiHoldButton = nil
+            multiHoldDragBrokenOut = false
+            controller?.setCanvasHeldButton(btn, pressed: false)
+            if let ctrl = controller {
+                cursorNormX = ctrl.localCursorNormX
+                cursorNormY = ctrl.localCursorNormY
+            }
+            syncCursorOverlayVisuals()
+            updateCursorOverlayPosition()
+        default:
+            break
+        }
+    }
+
     @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
-        guard controlEnabled, !wheelModeLocked else { return }
+        defer {
+            if recognizer.state != .changed {
+                syncCanvasTouchActivity()
+            }
+        }
+        let ownsActiveLongPress = longPressDragging || longPressOwnsCanvasLeft
+        if recognizer.state == .began {
+            guard controlEnabled, !wheelModeLocked else { return }
+        } else if !ownsActiveLongPress {
+            guard controlEnabled, !wheelModeLocked else { return }
+        }
         let loc = recognizer.location(in: self)
         switch recognizer.state {
         case .began:
             longPressStartPoint = loc
             longPressLastPoint = loc
             longPressDragging = false
+            longPressOwnsCanvasLeft = false
+            longPressDragUsesRelativeChord = (controller?.mouseSwitchState ?? mouseSwitchState).hasHeldNonLeftButton
             OrbisHaptics.commit()
         case .changed:
+            let liveHasHeldNonLeft = (controller?.mouseSwitchState ?? mouseSwitchState).hasHeldNonLeftButton
             let totalMove = hypot(loc.x - longPressStartPoint.x, loc.y - longPressStartPoint.y)
             if !longPressDragging && totalMove >= 12.0 {
                 longPressDragging = true
-                cursorView.dragging = true
+                longPressDragUsesRelativeChord = longPressDragUsesRelativeChord || liveHasHeldNonLeft
                 OrbisHaptics.selectionChanged()
-                if !dragLocked {
-                    switch pointerMode {
-                    case .trackpad:
+                let switchHeldLeft = dragLocked || (controller?.mouseSwitchState ?? mouseSwitchState).hasBackgroundHeldLeftButton
+                if !switchHeldLeft {
+                    if pointerMode == .trackpad || longPressDragUsesRelativeChord {
+                        longPressOwnsCanvasLeft = true
                         onStageDirectTapNormY?(cursorNormY)
-                        controller?.sendMouseDragEvent(action: "down", button: "left")
-                    case .direct:
+                        controller?.setCanvasHeldButton(.left, pressed: true)
+                    } else {
                         let contentPoint = viewPointToContentPoint(longPressStartPoint)
                         if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                            longPressOwnsCanvasLeft = true
+                            cursorNormX = norm.normX
+                            cursorNormY = norm.normY
                             onStageDirectTapNormY?(norm.normY)
-                            controller?.sendMouseDragEvent(action: "down", button: "left", normX: norm.normX, normY: norm.normY)
+                            controller?.setCanvasHeldButton(.left, pressed: true, normX: norm.normX, normY: norm.normY)
                         }
                     }
                 }
+                syncCursorOverlayVisuals()
+                updateCursorOverlayPosition()
             }
             if longPressDragging {
+                if liveHasHeldNonLeft {
+                    longPressDragUsesRelativeChord = true
+                }
                 let dx = loc.x - longPressLastPoint.x
                 let dy = loc.y - longPressLastPoint.y
                 longPressLastPoint = loc
-                switch pointerMode {
-                case .trackpad:
+                if pointerMode == .trackpad || longPressDragUsesRelativeChord {
                     let adjustedDelta = CGSize(width: dx / max(1.0, scale), height: dy / max(1.0, scale))
                     controller?.sendTrackpadMove(viewDelta: adjustedDelta, videoRectSize: fittedRect.size)
                     if let ctrl = controller {
@@ -6789,31 +7324,37 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                         followCursorIfZoomed()
                         updateCursorOverlayPosition()
                     }
-                case .direct:
-                    updateDirectEdgeAutoPan(touchPoint: loc)
+                } else {
+                    updateDirectEdgeAutoPan(touchPoint: loc, button: .left)
                     let contentPoint = viewPointToContentPoint(loc)
                     if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
-                        controller?.sendMouseDragEvent(action: "move", button: "left", normX: norm.normX, normY: norm.normY)
+                        cursorNormX = norm.normX
+                        cursorNormY = norm.normY
+                        controller?.sendMouseDragMove(button: "left", normX: norm.normX, normY: norm.normY)
+                        updateCursorOverlayPosition()
                     }
                 }
             }
         case .ended, .cancelled, .failed:
             stopDirectEdgeAutoPan()
-            if longPressDragging {
+            if longPressDragging || longPressOwnsCanvasLeft {
+                let wasRelative = pointerMode == .trackpad || longPressDragUsesRelativeChord
+                let releaseCanvasLeft = longPressOwnsCanvasLeft
                 longPressDragging = false
-                cursorView.dragging = dragLocked
-                if !dragLocked {
-                    if pointerMode == .direct {
-                        let contentPoint = viewPointToContentPoint(loc)
-                        if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
-                            controller?.sendMouseDragEvent(action: "up", button: "left", normX: norm.normX, normY: norm.normY)
-                        } else {
-                            controller?.sendMouseDragEvent(action: "up", button: "left")
-                        }
+                longPressOwnsCanvasLeft = false
+                longPressDragUsesRelativeChord = false
+                if releaseCanvasLeft {
+                    if !wasRelative,
+                       let norm = RemoteDesktopInputGeometry.normalizePoint(viewPointToContentPoint(loc), in: fittedRect) {
+                        cursorNormX = norm.normX
+                        cursorNormY = norm.normY
+                        controller?.setCanvasHeldButton(.left, pressed: false, normX: norm.normX, normY: norm.normY)
                     } else {
-                        controller?.sendMouseDragEvent(action: "up", button: "left")
+                        controller?.setCanvasHeldButton(.left, pressed: false)
                     }
                 }
+                syncCursorOverlayVisuals()
+                updateCursorOverlayPosition()
             } else if recognizer.state == .ended {
                 if dragLocked {
                     OrbisHaptics.selectionChanged()
@@ -6821,27 +7362,192 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                     controller?.setDragLocked(false)
                     return
                 }
-                let button: String
-                if let armed = armedMouseButton {
-                    onConsumeArmedMouseButton?()
-                    button = armed
-                } else {
-                    button = "right"
-                }
                 lastSingleTapTime = 0
-                switch pointerMode {
-                case .trackpad:
+                if pointerMode == .trackpad || longPressDragUsesRelativeChord {
                     onStageDirectTapNormY?(cursorNormY)
-                    controller?.sendTrackpadClick(button: button)
-                case .direct:
+                    controller?.sendTrackpadClick(button: "right")
+                } else {
                     let contentPoint = viewPointToContentPoint(longPressStartPoint)
                     guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
                     onStageDirectTapNormY?(norm.normY)
-                    controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: button)
+                    controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: "right")
                 }
+                longPressDragUsesRelativeChord = false
             }
         default:
             break
+        }
+    }
+}
+
+/// Multi-finger stationary hold recognizer (2-finger Right, 3-finger Middle) whose physical button ownership
+/// survives staggered finger lifts until the LAST finger leaves, integrating motion solely across continuing touches.
+private final class StageMultiFingerHoldGestureRecognizer: UIGestureRecognizer {
+    let requiredTouches: Int
+    var holdDuration: TimeInterval = 0.26
+    var allowableMovement: CGFloat = 12.0
+
+    private(set) var virtualLocation: CGPoint = .zero
+    private(set) var accumulatedMovement: CGPoint = .zero
+    private(set) var latestFrameDelta: CGPoint = .zero
+
+    private var activeTouchesRef = NSHashTable<UITouch>.weakObjects()
+    private var activePoints: [ObjectIdentifier: CGPoint] = [:]
+    private var initialPoints: [ObjectIdentifier: CGPoint] = [:]
+    private var holdWorkItem: DispatchWorkItem?
+
+    init(target: Any?, action: Selector?, requiredTouches: Int) {
+        self.requiredTouches = max(2, requiredTouches)
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+    }
+
+    override func reset() {
+        super.reset()
+        holdWorkItem?.cancel()
+        holdWorkItem = nil
+        activeTouchesRef.removeAllObjects()
+        activePoints.removeAll()
+        initialPoints.removeAll()
+        virtualLocation = .zero
+        accumulatedMovement = .zero
+        latestFrameDelta = .zero
+    }
+
+    private func scheduleHoldTimer() {
+        holdWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.state == .possible,
+                  self.activePoints.count == self.requiredTouches else {
+                return
+            }
+            var sx: CGFloat = 0
+            var sy: CGFloat = 0
+            for pt in self.activePoints.values {
+                sx += pt.x
+                sy += pt.y
+            }
+            let count = CGFloat(self.activePoints.count)
+            let centroid = CGPoint(x: sx / count, y: sy / count)
+            self.virtualLocation = centroid
+            self.accumulatedMovement = .zero
+            self.latestFrameDelta = .zero
+            self.state = .began
+        }
+        holdWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + holdDuration, execute: work)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard let hostView = view else { return }
+        for t in touches {
+            let key = ObjectIdentifier(t)
+            let pt = t.location(in: hostView)
+            activeTouchesRef.add(t)
+            activePoints[key] = pt
+            if state == .possible {
+                initialPoints[key] = pt
+            }
+        }
+        if state == .possible {
+            if activePoints.count == requiredTouches {
+                initialPoints = activePoints
+                scheduleHoldTimer()
+            } else if activePoints.count > requiredTouches {
+                holdWorkItem?.cancel()
+                holdWorkItem = nil
+                state = .failed
+            }
+        } else if state == .began || state == .changed {
+            latestFrameDelta = .zero
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard let hostView = view else { return }
+        if state == .possible {
+            for t in touches {
+                let key = ObjectIdentifier(t)
+                guard activePoints[key] != nil else { continue }
+                let pt = t.location(in: hostView)
+                activePoints[key] = pt
+                if let p0 = initialPoints[key],
+                   hypot(pt.x - p0.x, pt.y - p0.y) > allowableMovement {
+                    holdWorkItem?.cancel()
+                    holdWorkItem = nil
+                    state = .failed
+                    return
+                }
+            }
+        } else if state == .began || state == .changed {
+            var sumDx: CGFloat = 0
+            var sumDy: CGFloat = 0
+            var continuingCount: Int = 0
+            let liveTouches = activeTouchesRef.allObjects.filter {
+                $0.phase != .ended && $0.phase != .cancelled
+            }
+            for t in liveTouches {
+                let key = ObjectIdentifier(t)
+                let cur = t.location(in: hostView)
+                if let prev = activePoints[key] {
+                    sumDx += (cur.x - prev.x)
+                    sumDy += (cur.y - prev.y)
+                    continuingCount += 1
+                }
+                activePoints[key] = cur
+            }
+            let delta = continuingCount > 0
+                ? CGPoint(x: sumDx / CGFloat(continuingCount), y: sumDy / CGFloat(continuingCount))
+                : .zero
+            latestFrameDelta = delta
+            if delta != .zero {
+                virtualLocation.x += delta.x
+                virtualLocation.y += delta.y
+                accumulatedMovement.x += delta.x
+                accumulatedMovement.y += delta.y
+                state = .changed
+            }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        for t in touches {
+            let key = ObjectIdentifier(t)
+            activeTouchesRef.remove(t)
+            activePoints.removeValue(forKey: key)
+            initialPoints.removeValue(forKey: key)
+        }
+        latestFrameDelta = .zero
+        if state == .possible {
+            holdWorkItem?.cancel()
+            holdWorkItem = nil
+            state = .failed
+        } else if state == .began || state == .changed {
+            if activePoints.isEmpty {
+                state = .ended
+            }
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        for t in touches {
+            let key = ObjectIdentifier(t)
+            activeTouchesRef.remove(t)
+            activePoints.removeValue(forKey: key)
+            initialPoints.removeValue(forKey: key)
+        }
+        latestFrameDelta = .zero
+        holdWorkItem?.cancel()
+        holdWorkItem = nil
+        if state == .possible {
+            state = .failed
+        } else if (state == .began || state == .changed) && activePoints.isEmpty {
+            state = .cancelled
         }
     }
 }
@@ -6860,6 +7566,14 @@ private final class RemoteDesktopCursorOverlayUIView: UIView {
     var dragging: Bool = false {
         didSet {
             if oldValue != dragging {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    var nonLeftHeld: Bool = false {
+        didSet {
+            if oldValue != nonLeftHeld {
                 setNeedsDisplay()
             }
         }
@@ -6885,9 +7599,15 @@ private final class RemoteDesktopCursorOverlayUIView: UIView {
         let hotspot = CGPoint(x: 12, y: 12)
         if dragging {
             let dragRing = UIBezierPath(ovalIn: CGRect(x: hotspot.x - 9, y: hotspot.y - 8, width: 22, height: 22))
-            UIColor(red: 0.23, green: 0.51, blue: 0.96, alpha: 0.34).setFill()
-            dragRing.fill()
-            UIColor(red: 0.38, green: 0.65, blue: 0.98, alpha: 0.85).setStroke()
+            if nonLeftHeld {
+                UIColor(red: 0.96, green: 0.62, blue: 0.07, alpha: 0.36).setFill()
+                dragRing.fill()
+                UIColor(red: 0.98, green: 0.75, blue: 0.18, alpha: 0.92).setStroke()
+            } else {
+                UIColor(red: 0.23, green: 0.51, blue: 0.96, alpha: 0.34).setFill()
+                dragRing.fill()
+                UIColor(red: 0.38, green: 0.65, blue: 0.98, alpha: 0.85).setStroke()
+            }
             dragRing.lineWidth = 1.4
             dragRing.stroke()
         }

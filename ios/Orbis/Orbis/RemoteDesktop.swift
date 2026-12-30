@@ -409,7 +409,8 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
         scrollX: Double? = nil,
         scrollY: Double? = nil,
         scrollPhase: StageScrollPhase? = nil,
-        modifiers: [RemoteDesktopModifier] = []
+        modifiers: [RemoteDesktopModifier] = [],
+        includeEmptyModifiers: Bool = false
     )
     case key(
         action: String,
@@ -431,7 +432,20 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
 
     func toWireObject() -> [String: Any] {
         switch self {
-        case let .mouse(action, button, displayId, normX, normY, deltaX, deltaY, scrollX, scrollY, scrollPhase, modifiers):
+        case let .mouse(
+            action,
+            button,
+            displayId,
+            normX,
+            normY,
+            deltaX,
+            deltaY,
+            scrollX,
+            scrollY,
+            scrollPhase,
+            modifiers,
+            includeEmptyModifiers
+        ):
             var out: [String: Any] = [
                 "kind": "mouse",
                 "action": action,
@@ -446,7 +460,7 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
             if let scrollY { out["scrollY"] = RemoteDesktopInputGeometry.clampDelta(scrollY) }
             if let scrollPhase { out["scrollPhase"] = scrollPhase.rawValue }
             let mods = Self.orderedModifiers(modifiers)
-            if !mods.isEmpty { out["modifiers"] = mods }
+            if !mods.isEmpty || includeEmptyModifiers { out["modifiers"] = mods }
             return out
 
         case let .key(action, key, modifiers):
@@ -3603,11 +3617,26 @@ final class RemoteDesktopUdpClient {
     private var initialCandidateWaiters: [([RemoteDesktopUdpCandidate], String, Int?) -> Void] = []
     private var detectedNatKind: String = "unknown"
     private var detectedPortDelta: Int?
+    private struct QueuedReliableControl {
+        let jsonData: Data
+        let onAcked: (() -> Void)?
+        let onFallback: (() -> Void)?
+    }
+
+    private struct InFlightReliableControl {
+        let seq: UInt32
+        let packet: Data
+        let onAcked: (() -> Void)?
+        let onFallback: (() -> Void)?
+    }
+
     private var pingCount = 0
     private var nextPingSeq: UInt32 = 1
     private var pingSentAtNs: [UInt32: UInt64] = [:]
     private var nextControlSeq: UInt32 = 1
-    private var pendingControlAcks: Set<UInt32> = []
+    private var inFlightReliableControl: InFlightReliableControl?
+    private var reliableControlQueue: [QueuedReliableControl] = []
+    private var reliableControlCooldownUntilNs: UInt64 = 0
     private var peerActivatedAtNs: UInt64 = 0
     private var lastInboundAtNs: UInt64 = 0
     private var lastMediaInboundAtNs: UInt64 = 0
@@ -3694,6 +3723,7 @@ final class RemoteDesktopUdpClient {
                 self.peerActivatedAtNs = 0
                 self.lastInboundAtNs = 0
                 self.lastMediaInboundAtNs = 0
+                self.failAllReliableControlsToFallbackOnQueue(applyCooldown: false)
                 self.flushAllHeldFrames()
                 self.reassembler.reset()
                 if wasActive {
@@ -3819,9 +3849,73 @@ final class RemoteDesktopUdpClient {
         }
     }
 
+    private func failAllReliableControlsToFallbackOnQueue(applyCooldown: Bool) {
+        if applyCooldown {
+            reliableControlCooldownUntilNs = DispatchTime.now().uptimeNanoseconds &+ 2_000_000_000
+        }
+        var fallbacks: [() -> Void] = []
+        if let active = inFlightReliableControl {
+            inFlightReliableControl = nil
+            if let fb = active.onFallback {
+                fallbacks.append(fb)
+            }
+        }
+        if !reliableControlQueue.isEmpty {
+            let queued = reliableControlQueue
+            reliableControlQueue.removeAll()
+            for item in queued {
+                if let fb = item.onFallback {
+                    fallbacks.append(fb)
+                }
+            }
+        }
+        for fb in fallbacks {
+            fb()
+        }
+    }
+
+    private func pumpReliableControlQueueOnQueue() {
+        guard inFlightReliableControl == nil, !reliableControlQueue.isEmpty else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        guard !stopped,
+              markedActive,
+              nowNs >= reliableControlCooldownUntilNs,
+              let peer = verifiedPeer,
+              let offer = activeOffer,
+              offer.supportsDirectControl,
+              let key = symmetricKey else {
+            failAllReliableControlsToFallbackOnQueue(applyCooldown: false)
+            return
+        }
+        let next = reliableControlQueue.removeFirst()
+        let seq = nextControlSeq
+        nextControlSeq &+= 1
+        if nextControlSeq == 0 { nextControlSeq = 1 }
+        guard let packet = try? RemoteDesktopUdpPacket.encodeDirectControl(
+            token: offer.token,
+            controlSeq: seq,
+            jsonData: next.jsonData,
+            requiresAck: true,
+            key: key
+        ) else {
+            next.onFallback?()
+            pumpReliableControlQueueOnQueue()
+            return
+        }
+        inFlightReliableControl = InFlightReliableControl(
+            seq: seq,
+            packet: packet,
+            onAcked: next.onAcked,
+            onFallback: next.onFallback
+        )
+        sendRaw(packet, to: peer, isProbing: false)
+        scheduleDirectControlRetry(seq: seq, attempt: 1)
+    }
+
     func sendDirectControl(
         jsonData: Data,
         requiresAck: Bool,
+        onAcked: (() -> Void)? = nil,
         onFallback: (() -> Void)? = nil
     ) {
         queue.async { [weak self] in
@@ -3829,55 +3923,78 @@ final class RemoteDesktopUdpClient {
                 onFallback?()
                 return
             }
-            guard !self.stopped,
-                  self.markedActive,
-                  let peer = self.verifiedPeer,
-                  let offer = self.activeOffer,
-                  offer.supportsDirectControl,
-                  let key = self.symmetricKey else {
-                onFallback?()
+            if !requiresAck {
+                guard !self.stopped,
+                      self.markedActive,
+                      let peer = self.verifiedPeer,
+                      let offer = self.activeOffer,
+                      offer.supportsDirectControl,
+                      let key = self.symmetricKey else {
+                    onFallback?()
+                    return
+                }
+                let seq = self.nextControlSeq
+                self.nextControlSeq &+= 1
+                if self.nextControlSeq == 0 { self.nextControlSeq = 1 }
+                guard let packet = try? RemoteDesktopUdpPacket.encodeDirectControl(
+                    token: offer.token,
+                    controlSeq: seq,
+                    jsonData: jsonData,
+                    requiresAck: false,
+                    key: key
+                ) else {
+                    onFallback?()
+                    return
+                }
+                self.sendRaw(packet, to: peer, isProbing: false)
                 return
             }
-            let seq = self.nextControlSeq
-            self.nextControlSeq &+= 1
-            if self.nextControlSeq == 0 { self.nextControlSeq = 1 }
-            guard let packet = try? RemoteDesktopUdpPacket.encodeDirectControl(
-                token: offer.token,
-                controlSeq: seq,
-                jsonData: jsonData,
-                requiresAck: requiresAck,
-                key: key
-            ) else {
-                onFallback?()
-                return
-            }
-            self.sendRaw(packet, to: peer, isProbing: false)
-            guard requiresAck else { return }
 
-            self.pendingControlAcks.insert(seq)
-            self.scheduleDirectControlRetry(seq: seq, attempt: 1, packet: packet, onFallback: onFallback)
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if self.inFlightReliableControl == nil && self.reliableControlQueue.isEmpty {
+                guard !self.stopped,
+                      self.markedActive,
+                      nowNs >= self.reliableControlCooldownUntilNs,
+                      self.verifiedPeer != nil,
+                      let offer = self.activeOffer,
+                      offer.supportsDirectControl,
+                      self.symmetricKey != nil else {
+                    onFallback?()
+                    return
+                }
+            }
+            self.reliableControlQueue.append(
+                QueuedReliableControl(
+                    jsonData: jsonData,
+                    onAcked: onAcked,
+                    onFallback: onFallback
+                )
+            )
+            self.pumpReliableControlQueueOnQueue()
         }
     }
 
     private func scheduleDirectControlRetry(
         seq: UInt32,
-        attempt: Int,
-        packet: Data,
-        onFallback: (() -> Void)?
+        attempt: Int
     ) {
         let delayMs: Int = attempt == 1 ? 28 : (attempt == 2 ? 42 : 65)
         queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
-            guard let self, !self.stopped, self.pendingControlAcks.contains(seq) else { return }
+            guard let self,
+                  !self.stopped,
+                  let active = self.inFlightReliableControl,
+                  active.seq == seq else {
+                return
+            }
             guard self.markedActive, let peer = self.verifiedPeer else {
-                self.pendingControlAcks.remove(seq)
-                onFallback?()
+                self.failAllReliableControlsToFallbackOnQueue(applyCooldown: false)
                 return
             }
             if attempt <= 2 {
-                self.sendRaw(packet, to: peer, isProbing: false)
-                self.scheduleDirectControlRetry(seq: seq, attempt: attempt + 1, packet: packet, onFallback: onFallback)
+                self.sendRaw(active.packet, to: peer, isProbing: false)
+                self.scheduleDirectControlRetry(seq: seq, attempt: attempt + 1)
             } else {
-                self.pendingControlAcks.remove(seq)
+                self.failAllReliableControlsToFallbackOnQueue(applyCooldown: true)
             }
         }
     }
@@ -4927,6 +5044,7 @@ final class RemoteDesktopUdpClient {
         }
         verifiedPeer = nil
         verifiedSockFd = -1
+        failAllReliableControlsToFallbackOnQueue(applyCooldown: false)
         pingCount = 0
         exhaustedBirthdaySignature = ""
         advertisedLocalSignature = nil
@@ -5009,6 +5127,7 @@ final class RemoteDesktopUdpClient {
                 self.markedActive = false
                 self.verifiedPeer = nil
                 self.verifiedSockFd = -1
+                self.failAllReliableControlsToFallbackOnQueue(applyCooldown: false)
                 self.exhaustedBirthdaySignature = ""
                 self.teardownBirthdayStateOnQueue(keepFd: -1)
                 self.peerActivatedAtNs = 0
@@ -5259,8 +5378,12 @@ final class RemoteDesktopUdpClient {
                 key: key,
                 expectedToken: offer.token
             ), decoded.token == offer.token, let ackSeq = decoded.clientSeq {
-                pendingControlAcks.remove(ackSeq)
                 noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
+                if let active = inFlightReliableControl, active.seq == ackSeq {
+                    inFlightReliableControl = nil
+                    active.onAcked?()
+                    pumpReliableControlQueueOnQueue()
+                }
             }
             return
         }
@@ -5459,7 +5582,9 @@ final class RemoteDesktopUdpClient {
         lastMediaInboundAtNs = 0
         advertisedLocalSignature = nil
         pendingStunTx.removeAll()
-        pendingControlAcks.removeAll()
+        inFlightReliableControl = nil
+        reliableControlQueue.removeAll()
+        reliableControlCooldownUntilNs = 0
         srflxSamples.removeAll()
         reprobeWorkItem?.cancel()
         reprobeWorkItem = nil
@@ -6811,6 +6936,7 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var cameraFacing: RemoteDesktopCameraFacing = .front
     @Published private(set) var clipboardSyncEnabled = true
     @Published private(set) var dragLocked = false
+    @Published private(set) var mouseSwitchState = StageMouseSwitchState()
     @Published private(set) var quality: RemoteDesktopQualityPreset = .auto
     @Published private(set) var selectedMaxDimension: Int?
     @Published private(set) var selectedMaxFps: Int?
@@ -7210,27 +7336,46 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     private func dispatchRealtimeControl(_ payload: [String: Any], reliable: Bool) {
+        let isInputPayload = (payload["type"] as? String) == "host.desktop.input"
         if canUseDirectUdpControl,
            let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []),
            jsonData.count <= 1080 {
+            let onAcked: (() -> Void)?
             let fallback: (() -> Void)?
             if reliable {
+                onAcked = isInputPayload ? { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let self, !self.mouseSwitchState.heldButtons.isEmpty else { return }
+                        self.lastReliableHeldInputUptime = self.monotonicUptime()
+                    }
+                } : nil
                 fallback = { [weak self] in
                     DispatchQueue.main.async {
                         guard let self,
                               let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
                             return
                         }
-                        _ = self.send?(obj)
+                        if (self.send?(obj) ?? false) && isInputPayload && !self.mouseSwitchState.heldButtons.isEmpty {
+                            self.lastReliableHeldInputUptime = self.monotonicUptime()
+                        }
                     }
                 }
             } else {
+                onAcked = nil
                 fallback = nil
             }
-            udpClient.sendDirectControl(jsonData: jsonData, requiresAck: reliable, onFallback: fallback)
+            udpClient.sendDirectControl(
+                jsonData: jsonData,
+                requiresAck: reliable,
+                onAcked: onAcked,
+                onFallback: fallback
+            )
             return
         }
-        _ = send?(payload)
+        let sentOk = send?(payload) ?? false
+        if sentOk && reliable && isInputPayload && !mouseSwitchState.heldButtons.isEmpty {
+            lastReliableHeldInputUptime = monotonicUptime()
+        }
     }
 
     private lazy var ackCoalescer = RemoteDesktopAckCoalescer { [weak self] sessionId, lastSeq, decodeMs, requestKeyframe in
@@ -7457,17 +7602,7 @@ final class RemoteDesktopController: ObservableObject {
             setScreenMounted(false)
             return
         }
-        if dragLocked, controlEnabled, let sessionId = activeSessionId {
-            let upEv: RemoteDesktopInputEvent = .mouse(
-                action: "up",
-                button: "left",
-                displayId: activeDisplay?.id,
-                normX: localCursorNormX,
-                normY: localCursorNormY
-            )
-            _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [upEv]))
-        }
-        dragLocked = false
+        releaseAllMouseButtons(sendWireEvents: true)
         stickyModifiers.clear()
         if micEnabled {
             setMicEnabled(false)
@@ -7612,7 +7747,7 @@ final class RemoteDesktopController: ObservableObject {
             return
         }
         pendingForegroundResumeSid = sid
-        dragLocked = false
+        releaseAllMouseButtons(sendWireEvents: false)
         stickyModifiers.clear()
         moveFlushTask?.cancel()
         moveFlushTask = nil
@@ -7678,7 +7813,7 @@ final class RemoteDesktopController: ObservableObject {
         healedControlSessionId = nil
         selectedDisplayId = chosenDisplay
         controlEnabled = effectiveControl
-        dragLocked = false
+        releaseAllMouseButtons(sendWireEvents: false)
         stickyModifiers.clear()
         statusError = nil
         endedReason = nil
@@ -7824,17 +7959,7 @@ final class RemoteDesktopController: ObservableObject {
                 decoder.setBackgroundSuspended(false)
             }
         }
-        if dragLocked, controlEnabled, let sessionId = activeSessionId, sendStop {
-            let upEv: RemoteDesktopInputEvent = .mouse(
-                action: "up",
-                button: "left",
-                displayId: activeDisplay?.id,
-                normX: localCursorNormX,
-                normY: localCursorNormY
-            )
-            _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [upEv]))
-        }
-        dragLocked = false
+        releaseAllMouseButtons(sendWireEvents: sendStop)
         moveFlushTask?.cancel()
         moveFlushTask = nil
         ackCoalescer.reset()
@@ -8367,9 +8492,7 @@ final class RemoteDesktopController: ObservableObject {
                 statusError = nil
             }
         } else {
-            if dragLocked {
-                setDragLocked(false)
-            }
+            releaseAllMouseButtons(sendWireEvents: true)
             let wasMicOn = micEnabled
             if wasMicOn {
                 micEnabled = false
@@ -8418,42 +8541,428 @@ final class RemoteDesktopController: ObservableObject {
 
     func setPointerMode(_ mode: RemoteDesktopPointerMode) {
         userPickedPointerMode = true
-        if pointerMode != mode && dragLocked {
-            setDragLocked(false)
+        if pointerMode != mode {
+            releaseMouseButtonsForTargetSwitch()
         }
         pointerMode = mode
     }
 
     func setDragLocked(_ locked: Bool) {
-        if locked {
-            guard controlEnabled, activeSessionId != nil else { return }
-            if dragLocked { return }
-            dragLocked = true
-            sendMouseDragEvent(action: "down", button: "left")
-        } else {
-            guard dragLocked else { return }
-            dragLocked = false
-            if controlEnabled && activeSessionId != nil {
-                flushPendingTrackpadMove()
-                sendMouseDragEvent(action: "up", button: "left")
-            }
-        }
+        setMouseButtonLatched(.left, locked: locked, source: .capsule, openCapsule: false)
     }
 
     func toggleDragLock() {
         setDragLocked(!dragLocked)
     }
 
+    private var heldMouseKeepaliveTask: Task<Void, Never>?
+
+    func openStageMouseCapsule(
+        arming button: RemoteDesktopMouseButton? = nil,
+        latching: Bool = false
+    ) {
+        guard controlEnabled else { return }
+        var next = mouseSwitchState
+        next.capsuleVisible = true
+        if let button {
+            if latching {
+                next.setLatched(button, source: .capsule, locked: true)
+            } else if next.isLatched(button) {
+                next.setLatched(button, locked: false)
+                next.armedOneShot = nil
+            } else {
+                let nextArmed: RemoteDesktopMouseButton? = (next.armedOneShot == button) ? nil : button
+                next.armedOneShot = nextArmed
+                if nextArmed != nil {
+                    next.wheelLocked = false
+                }
+            }
+        }
+        applyMouseSwitchState(next, sendWireEvents: true)
+    }
+
+    func toggleStageMouseCapsule() {
+        if mouseSwitchState.capsuleVisible {
+            closeStageMouseCapsule()
+        } else {
+            openStageMouseCapsule()
+        }
+    }
+
+    @discardableResult
+    func setStageWheelLocked(_ locked: Bool, openCapsule: Bool = true) -> Bool {
+        if locked {
+            guard controlEnabled, activeSessionId != nil else { return false }
+        }
+        var next = mouseSwitchState
+        next.wheelLocked = locked
+        if locked {
+            next.armedOneShot = nil
+            if openCapsule {
+                next.capsuleVisible = true
+            }
+        }
+        applyMouseSwitchState(next, sendWireEvents: false)
+        return next.wheelLocked
+    }
+
+    @discardableResult
+    func toggleStageWheelLocked() -> Bool {
+        setStageWheelLocked(!mouseSwitchState.wheelLocked, openCapsule: true)
+    }
+
+    func closeStageMouseCapsule() {
+        var next = mouseSwitchState
+        next.capsuleVisible = false
+        next.wheelLocked = false
+        next.armedOneShot = nil
+        next.clearLatched(source: .capsule)
+        next.clearMomentary(source: .capsule)
+        applyMouseSwitchState(next, sendWireEvents: true)
+    }
+
+    func tapStageMouseCapsuleButton(_ button: RemoteDesktopMouseButton) {
+        guard controlEnabled else { return }
+        if mouseSwitchState.isLatched(button) {
+            setMouseButtonLatched(button, locked: false, openCapsule: true)
+            return
+        }
+        if button == .left {
+            sendTrackpadClick(button: "left")
+            return
+        }
+        var next = mouseSwitchState
+        next.capsuleVisible = true
+        let nextArmed: RemoteDesktopMouseButton? = (next.armedOneShot == button) ? nil : button
+        next.armedOneShot = nextArmed
+        if nextArmed != nil {
+            next.wheelLocked = false
+        }
+        applyMouseSwitchState(next, sendWireEvents: true)
+    }
+
+    func setMouseButtonLatched(
+        _ button: RemoteDesktopMouseButton,
+        locked: Bool,
+        source: StageMousePressSource = .capsule,
+        openCapsule: Bool = true,
+        normX: Double? = nil,
+        normY: Double? = nil
+    ) {
+        if locked {
+            guard controlEnabled, activeSessionId != nil else { return }
+        }
+        if let normX, let normY {
+            localCursorNormX = RemoteDesktopInputGeometry.clampNorm(normX)
+            localCursorNormY = RemoteDesktopInputGeometry.clampNorm(normY)
+            lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
+        }
+        var next = mouseSwitchState
+        next.setLatched(button, source: source, locked: locked)
+        if locked && openCapsule {
+            next.capsuleVisible = true
+        }
+        applyMouseSwitchState(next, sendWireEvents: true)
+    }
+
+    func setMouseButtonMomentary(
+        _ button: RemoteDesktopMouseButton,
+        source: StageMousePressSource = .capsule,
+        pressed: Bool
+    ) {
+        if pressed {
+            guard controlEnabled, activeSessionId != nil else { return }
+        }
+        var next = mouseSwitchState
+        next.setMomentary(button, source: source, pressed: pressed)
+        if pressed, next.armedOneShot == button {
+            next.armedOneShot = nil
+        }
+        applyMouseSwitchState(next, sendWireEvents: true)
+    }
+
+    func noteCanvasTouch(
+        active: Bool,
+        surface: StagePointerTouchSurface = .canvas,
+        beganNewTouch: Bool = false
+    ) {
+        var next = mouseSwitchState
+        let wasSurfaceActive = next.canvasTouchSources.contains(surface)
+        if active {
+            next.canvasTouchSources.insert(surface)
+        } else {
+            next.canvasTouchSources.remove(surface)
+        }
+        if beganNewTouch || (active && !wasSurfaceActive) {
+            next.canvasTouchGeneration &+= 1
+        }
+        if next != mouseSwitchState {
+            mouseSwitchState = next
+        }
+    }
+
+    func setCanvasHeldButton(
+        _ button: RemoteDesktopMouseButton,
+        pressed: Bool,
+        normX: Double? = nil,
+        normY: Double? = nil
+    ) {
+        if pressed {
+            guard controlEnabled, activeSessionId != nil else { return }
+        }
+        if let normX, let normY {
+            localCursorNormX = RemoteDesktopInputGeometry.clampNorm(normX)
+            localCursorNormY = RemoteDesktopInputGeometry.clampNorm(normY)
+            lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
+        }
+        var next = mouseSwitchState
+        if pressed {
+            next.canvasHeld.insert(button)
+        } else {
+            next.canvasHeld.remove(button)
+        }
+        applyMouseSwitchState(next, sendWireEvents: true)
+    }
+
+    func consumeArmedOneShotButton() -> RemoteDesktopMouseButton? {
+        guard let armed = mouseSwitchState.armedOneShot else { return nil }
+        var next = mouseSwitchState
+        next.armedOneShot = nil
+        applyMouseSwitchState(next, sendWireEvents: false)
+        return armed
+    }
+
+    func completeOneShotMouseGestureIfIdle() {
+        var next = mouseSwitchState
+        if !next.wheelLocked
+            && next.armedOneShot == nil
+            && next.latched.isEmpty
+            && next.momentary.isEmpty
+            && next.canvasHeld.isEmpty {
+            next.capsuleVisible = false
+            applyMouseSwitchState(next, sendWireEvents: false)
+        }
+    }
+
+    func releaseCanvasHeldButtons() {
+        guard !mouseSwitchState.canvasHeld.isEmpty else { return }
+        var next = mouseSwitchState
+        next.canvasHeld.removeAll()
+        applyMouseSwitchState(next, sendWireEvents: true)
+    }
+
+    func releaseMouseButtonsForTargetSwitch() {
+        var next = mouseSwitchState
+        next.wheelLocked = false
+        next.armedOneShot = nil
+        next.clearAllLatched()
+        next.momentarySources.removeAll()
+        next.canvasHeld.removeAll()
+        applyMouseSwitchState(next, sendWireEvents: true)
+    }
+
+    private func reconcileMouseHoldForStageTargetTransition(
+        previousMode: RemoteDesktopStageMode?,
+        previousWindowId: String?,
+        nextWindowId: String?,
+        nextMode: RemoteDesktopStageMode?
+    ) {
+        guard !mouseSwitchState.heldButtons.isEmpty
+            || mouseSwitchState.armedOneShot != nil
+            || mouseSwitchState.wheelLocked else {
+            return
+        }
+        let exitedStage = previousMode == .stage && nextMode == .desktop
+        let switchedStageWindow = nextMode == .stage && previousWindowId != nil && previousWindowId != nextWindowId
+        if exitedStage || switchedStageWindow {
+            releaseMouseButtonsForTargetSwitch()
+        }
+    }
+
+    func releaseAllMouseButtons(sendWireEvents: Bool) {
+        heldMouseKeepaliveTask?.cancel()
+        heldMouseKeepaliveTask = nil
+        applyMouseSwitchState(StageMouseSwitchState(), sendWireEvents: sendWireEvents)
+    }
+
+    private var lastReliableHeldInputUptime: TimeInterval? = nil
+    nonisolated private static let heldMouseLeaseRenewIntervalSec: TimeInterval = 5.0
+
+    private func activeModifiersForDiscreteInput() -> [RemoteDesktopModifier] {
+        if mouseSwitchState.heldButtons.isEmpty {
+            return stickyModifiers.consume()
+        }
+        return stickyModifiers.orderedList
+    }
+
+    private func applyMouseSwitchState(_ next: StageMouseSwitchState, sendWireEvents: Bool) {
+        let prev = mouseSwitchState
+        if prev == next {
+            let expectedLock = next.dragLocked
+            if dragLocked != expectedLock {
+                dragLocked = expectedLock
+            }
+            return
+        }
+        let prevHeld = prev.heldButtons
+        let nextHeld = next.heldButtons
+        let newlyPressed = RemoteDesktopMouseButton.pressOrder.filter { nextHeld.contains($0) && !prevHeld.contains($0) }
+        let newlyReleased = RemoteDesktopMouseButton.releaseOrder.filter { prevHeld.contains($0) && !nextHeld.contains($0) }
+
+        if sendWireEvents, controlEnabled, activeSessionId != nil, (!newlyPressed.isEmpty || !newlyReleased.isEmpty) {
+            flushPendingTrackpadMove()
+        }
+
+        mouseSwitchState = next
+        let nextDragLocked = next.dragLocked
+        if dragLocked != nextDragLocked {
+            dragLocked = nextDragLocked
+        }
+        if nextHeld.isEmpty {
+            lastReliableHeldInputUptime = nil
+        } else if prevHeld.isEmpty && lastReliableHeldInputUptime == nil {
+            lastReliableHeldInputUptime = monotonicUptime()
+        }
+
+        if sendWireEvents, controlEnabled, let sessionId = activeSessionId, (!newlyPressed.isEmpty || !newlyReleased.isEmpty) {
+            var events: [RemoteDesktopInputEvent] = []
+            let downMods = stickyModifiers.orderedList
+            for btn in newlyPressed {
+                events.append(.mouse(
+                    action: "down",
+                    button: btn.wireName,
+                    displayId: activeDisplay?.id,
+                    normX: localCursorNormX,
+                    normY: localCursorNormY,
+                    modifiers: downMods,
+                    includeEmptyModifiers: true
+                ))
+            }
+            let upMods = nextHeld.isEmpty ? stickyModifiers.consume() : stickyModifiers.orderedList
+            for btn in newlyReleased {
+                events.append(.mouse(
+                    action: "up",
+                    button: btn.wireName,
+                    displayId: activeDisplay?.id,
+                    normX: localCursorNormX,
+                    normY: localCursorNormY,
+                    modifiers: upMods,
+                    includeEmptyModifiers: true
+                ))
+            }
+            lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
+            dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: events), reliable: true)
+        }
+
+        syncHeldMouseKeepaliveTask()
+    }
+
+    @discardableResult
+    func sendHeldMouseLeaseKeepaliveIfDue(
+        nowUptime: TimeInterval? = nil,
+        leaseIntervalSec: TimeInterval = RemoteDesktopController.heldMouseLeaseRenewIntervalSec
+    ) -> Bool {
+        guard !mouseSwitchState.heldButtons.isEmpty,
+              controlEnabled,
+              let sessionId = activeSessionId else {
+            return false
+        }
+        let now = nowUptime ?? monotonicUptime()
+        if let last = lastReliableHeldInputUptime, now - last < leaseIntervalSec {
+            return false
+        }
+        let ev: RemoteDesktopInputEvent = .mouse(
+            action: "move",
+            displayId: activeDisplay?.id,
+            normX: localCursorNormX,
+            normY: localCursorNormY,
+            modifiers: stickyModifiers.orderedList,
+            includeEmptyModifiers: true
+        )
+        let payload = buildHostDesktopInputMessage(sessionId: sessionId, events: [ev])
+        let sentOk = send?(payload) ?? false
+        if sentOk {
+            lastReliableHeldInputUptime = now
+        }
+        return sentOk
+    }
+
+    private func syncHeldMouseKeepaliveTask() {
+        if mouseSwitchState.heldButtons.isEmpty || !controlEnabled || activeSessionId == nil {
+            heldMouseKeepaliveTask?.cancel()
+            heldMouseKeepaliveTask = nil
+            return
+        }
+        guard heldMouseKeepaliveTask == nil else { return }
+        heldMouseKeepaliveTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self,
+                      !self.mouseSwitchState.heldButtons.isEmpty,
+                      self.controlEnabled,
+                      self.activeSessionId != nil else {
+                    break
+                }
+                let elapsed: TimeInterval
+                if let last = self.lastReliableHeldInputUptime {
+                    elapsed = max(0, self.monotonicUptime() - last)
+                } else {
+                    elapsed = Self.heldMouseLeaseRenewIntervalSec
+                }
+                let remainingSec = Self.heldMouseLeaseRenewIntervalSec - elapsed
+                if remainingSec > 0.05 {
+                    let sleepMs = max(100, Int((remainingSec * 1000.0).rounded(.up)))
+                    try? await Task.sleep(for: .milliseconds(sleepMs))
+                    guard !Task.isCancelled else { break }
+                }
+                if !self.sendHeldMouseLeaseKeepaliveIfDue() {
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+            }
+            self?.heldMouseKeepaliveTask = nil
+        }
+    }
+
+    private func syncLiveHeldMouseModifiersOnChange() {
+        guard controlEnabled,
+              let sessionId = activeSessionId,
+              !mouseSwitchState.heldButtons.isEmpty else {
+            return
+        }
+        flushPendingTrackpadMove()
+        lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
+        let ev: RemoteDesktopInputEvent = .mouse(
+            action: "move",
+            displayId: activeDisplay?.id,
+            normX: localCursorNormX,
+            normY: localCursorNormY,
+            modifiers: stickyModifiers.orderedList,
+            includeEmptyModifiers: true
+        )
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
+    }
+
     func toggleModifier(_ modifier: RemoteDesktopModifier) {
+        if !mouseSwitchState.heldButtons.isEmpty {
+            flushPendingTrackpadMove()
+        }
         stickyModifiers.toggle(modifier)
+        syncLiveHeldMouseModifiersOnChange()
     }
 
     func toggleLockModifier(_ modifier: RemoteDesktopModifier) {
+        if !mouseSwitchState.heldButtons.isEmpty {
+            flushPendingTrackpadMove()
+        }
         stickyModifiers.toggleLock(modifier)
+        syncLiveHeldMouseModifiersOnChange()
     }
 
     func clearAllModifiers() {
+        if !mouseSwitchState.heldButtons.isEmpty {
+            flushPendingTrackpadMove()
+        }
         stickyModifiers.clear()
+        syncLiveHeldMouseModifiersOnChange()
     }
 
     // MARK: - Input Dispatch
@@ -8507,13 +9016,17 @@ final class RemoteDesktopController: ObservableObject {
         pendingMoveDeltaY = 0
         guard abs(dx) >= 0.05 || abs(dy) >= 0.05 else { return nil }
         lastMoveSentNs = DispatchTime.now().uptimeNanoseconds
+        let hasHeld = !mouseSwitchState.heldButtons.isEmpty
+        let heldMods = hasHeld ? stickyModifiers.orderedList : []
         return .mouse(
             action: "move",
             displayId: activeDisplay?.id,
             normX: localCursorNormX,
             normY: localCursorNormY,
             deltaX: dx,
-            deltaY: dy
+            deltaY: dy,
+            modifiers: heldMods,
+            includeEmptyModifiers: hasHeld
         )
     }
 
@@ -8522,15 +9035,42 @@ final class RemoteDesktopController: ObservableObject {
         dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: false)
     }
 
+    private func resolveDiscreteClickAgainstHeldButtons(
+        button: String,
+        normX: Double? = nil,
+        normY: Double? = nil
+    ) -> Bool {
+        guard let parsed = RemoteDesktopMouseButton(rawValue: button.lowercased()),
+              mouseSwitchState.heldButtons.contains(parsed) else {
+            return false
+        }
+        flushPendingTrackpadMove()
+        if mouseSwitchState.isLatched(parsed),
+           !mouseSwitchState.isMomentary(parsed),
+           !mouseSwitchState.canvasHeld.contains(parsed) {
+            setMouseButtonLatched(
+                parsed,
+                locked: false,
+                openCapsule: mouseSwitchState.capsuleVisible,
+                normX: normX,
+                normY: normY
+            )
+        }
+        return true
+    }
+
     func sendTrackpadClick(button: String = "left", doubleClick: Bool = false) {
         guard controlEnabled, let sessionId = activeSessionId else { return }
+        if resolveDiscreteClickAgainstHeldButtons(button: button) {
+            return
+        }
         // Click embeds authoritative localCursorNormX/Y; clear any pending move so no stale move races it.
         moveFlushTask?.cancel()
         moveFlushTask = nil
         pendingMoveDeltaX = 0
         pendingMoveDeltaY = 0
         lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
-        let mods = stickyModifiers.consume()
+        let mods = activeModifiersForDiscreteInput()
         let clickEv: RemoteDesktopInputEvent = .mouse(
             action: doubleClick ? "double_click" : "click",
             button: button,
@@ -8571,11 +9111,11 @@ final class RemoteDesktopController: ObservableObject {
             scrollPhase: scrollPhase,
             modifiers: stickyModifiers.orderedList
         )
-        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
+        let isBoundaryPhase = scrollPhase == .began || scrollPhase == .ended || scrollPhase == .cancelled
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: isBoundaryPhase)
     }
 
-    func sendMouseDragEvent(
-        action: String,
+    func sendMouseDragMove(
         button: String = "left",
         normX: Double? = nil,
         normY: Double? = nil
@@ -8590,16 +9130,17 @@ final class RemoteDesktopController: ObservableObject {
         localCursorNormX = clampedX
         localCursorNormY = clampedY
         lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
-        let mods = action == "down" ? stickyModifiers.orderedList : (action == "up" ? stickyModifiers.consume() : stickyModifiers.orderedList)
+        let hasHeld = !mouseSwitchState.heldButtons.isEmpty
         let ev: RemoteDesktopInputEvent = .mouse(
-            action: action,
+            action: "move",
             button: button,
             displayId: activeDisplay?.id,
             normX: clampedX,
             normY: clampedY,
-            modifiers: mods
+            modifiers: stickyModifiers.orderedList,
+            includeEmptyModifiers: hasHeld
         )
-        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: action != "move")
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: false)
     }
 
     private var pendingTouchMovePoints: [RemoteDesktopTouchPoint]?
@@ -8610,10 +9151,13 @@ final class RemoteDesktopController: ObservableObject {
         guard controlEnabled, let sessionId = activeSessionId else { return }
         let clampedX = RemoteDesktopInputGeometry.clampNorm(normX)
         let clampedY = RemoteDesktopInputGeometry.clampNorm(normY)
+        if resolveDiscreteClickAgainstHeldButtons(button: button, normX: clampedX, normY: clampedY) {
+            return
+        }
         localCursorNormX = clampedX
         localCursorNormY = clampedY
         lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
-        let mods = stickyModifiers.consume()
+        let mods = activeModifiersForDiscreteInput()
         let ev: RemoteDesktopInputEvent = .mouse(
             action: doubleClick ? "double_click" : "click",
             button: button,
@@ -8677,7 +9221,7 @@ final class RemoteDesktopController: ObservableObject {
 
     func sendKeyPress(_ key: String, explicitModifiers: [RemoteDesktopModifier]? = nil) {
         guard controlEnabled, let sessionId = activeSessionId, !key.isEmpty else { return }
-        let mods = explicitModifiers ?? stickyModifiers.consume()
+        let mods = explicitModifiers ?? activeModifiersForDiscreteInput()
         let ev: RemoteDesktopInputEvent = .key(action: "press", key: key, modifiers: mods)
         dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
     }
@@ -8726,7 +9270,9 @@ final class RemoteDesktopController: ObservableObject {
             sendKeyPress("Enter")
             return
         }
-        _ = stickyModifiers.consume()
+        if mouseSwitchState.heldButtons.isEmpty {
+            _ = stickyModifiers.consume()
+        }
         if normalized.contains("\n") {
             _ = writeHostClipboardAndPaste(normalized)
             return
@@ -9342,12 +9888,19 @@ final class RemoteDesktopController: ObservableObject {
             let privacyCoverLockedByPending = pendingPrivacyCoverRequestId != nil && nowNs < pendingPrivacyCoverDeadlineNs
             let prevStageMode = stageState?.mode
             let prevPid = stageState?.activePid
+            let prevActiveWinId = stageState?.activeWindowId
             if !stageModeLockedByPending {
                 if isAuthoritativeSession || snapshot.stage?.mode == .stage {
                     if let nextStageVal = snapshot.stage {
                         stageState = nextStageVal
                     }
                     if isAuthoritativeSession, let actualMode = snapshot.stage?.mode {
+                        reconcileMouseHoldForStageTargetTransition(
+                            previousMode: prevStageMode,
+                            previousWindowId: prevActiveWinId,
+                            nextWindowId: snapshot.stage?.activeWindowId,
+                            nextMode: actualMode
+                        )
                         desiredStageMode = actualMode
                         if actualMode == .stage {
                             lastStageTargetWindowId = snapshot.stage?.activeWindowId
@@ -9458,7 +10011,7 @@ final class RemoteDesktopController: ObservableObject {
         if !nextControl {
             if controlEnabled {
                 controlEnabled = false
-                dragLocked = false
+                releaseAllMouseButtons(sendWireEvents: false)
                 stickyModifiers.clear()
             }
         } else if !controlEnabled {
@@ -9575,7 +10128,7 @@ final class RemoteDesktopController: ObservableObject {
         latestDisplaySampleBuffer = nil
         latestDecodedFrame = nil
         controlEnabled = desiredControlEnabled
-        dragLocked = false
+        releaseAllMouseButtons(sendWireEvents: false)
         stickyModifiers.clear()
         endedReason = ended.reason
         let isWinHost = stateSnapshot?.platform == "win32"
@@ -9947,6 +10500,9 @@ final class RemoteDesktopController: ObservableObject {
 
     func setStageMode(_ mode: RemoteDesktopStageMode) {
         guard supportsDesktopStage else { return }
+        if desiredStageMode != mode || stageState?.mode != mode {
+            releaseAllMouseButtons(sendWireEvents: true)
+        }
         userPickedStageMode = true
         desiredStageMode = mode
         if !userPickedPointerMode {
@@ -10172,6 +10728,7 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     private func beginStageSwitching(_ target: StageSwitchingTarget) {
+        releaseMouseButtonsForTargetSwitch()
         stageSwitchingTimeoutTask?.cancel()
         stageSwitchingOverlayDelayTask?.cancel()
         stageSwitchingFrameRevealTask?.cancel()
@@ -10347,6 +10904,9 @@ final class RemoteDesktopController: ObservableObject {
     @discardableResult
     func closeStageWindow(_ window: StageLauncherWindow) -> Bool {
         guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
+        if stageState?.activeWindowId == window.windowId {
+            releaseMouseButtonsForTargetSwitch()
+        }
         stageLauncherWindows.removeAll { $0.windowId == window.windowId }
         let reqId = "host-desktop:stage:action:" + UUID().uuidString
         let payload = buildHostDesktopStageWindowActionMessage(
@@ -10375,6 +10935,7 @@ final class RemoteDesktopController: ObservableObject {
             showStageNotice(L10n.tr("系统核心应用不可结束"))
             return false
         }
+        releaseMouseButtonsForTargetSwitch()
         let targetBundleLower = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let targetAppIdLower = appId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let targetPid = (pid ?? 0) > 0 ? pid : nil
@@ -10569,7 +11130,9 @@ final class RemoteDesktopController: ObservableObject {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         if normalized.count > 1, normalized.contains("\n") {
-            _ = stickyModifiers.consume()
+            if mouseSwitchState.heldButtons.isEmpty {
+                _ = stickyModifiers.consume()
+            }
             if safeBackspaces > 0 {
                 if supportsDesktopStage {
                     let bsReqId = "host-desktop:stage:text:" + UUID().uuidString
@@ -10588,7 +11151,9 @@ final class RemoteDesktopController: ObservableObject {
             return
         }
         if supportsDesktopStage {
-            _ = stickyModifiers.consume()
+            if mouseSwitchState.heldButtons.isEmpty {
+                _ = stickyModifiers.consume()
+            }
             let reqId = "host-desktop:stage:text:" + UUID().uuidString
             let payload = buildHostDesktopStageTextCommitMessage(
                 requestId: reqId,
@@ -10723,6 +11288,7 @@ final class RemoteDesktopController: ObservableObject {
                     lastStageTargetWindowId = nil
                 }
                 if stageState?.activeWindowId == closedId {
+                    releaseMouseButtonsForTargetSwitch()
                     let prev = stageState
                     stageState = RemoteDesktopStageState(
                         mode: prev?.mode ?? .stage,
@@ -10760,6 +11326,14 @@ final class RemoteDesktopController: ObservableObject {
             }
         case .focusChanged:
             let prev = stageState
+            let prevWinId = prev?.activeWindowId
+            let nextWinId = event.windowId ?? prevWinId
+            reconcileMouseHoldForStageTargetTransition(
+                previousMode: prev?.mode ?? .stage,
+                previousWindowId: prevWinId,
+                nextWindowId: nextWinId,
+                nextMode: .stage
+            )
             if let newPid = event.pid, newPid != prev?.activePid {
                 stageMenuTopItems = []
                 stageMenuChildrenByPathKey = [:]

@@ -2684,4 +2684,781 @@ class StageCoreTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun adr0156IndependentThreeSwitchMouseHoldAndChording() {
+        var fakeClockMs = 10_000L
+        val sent = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-adr0156-test",
+            sendControl = { payload ->
+                sent.add(payload)
+                true
+            },
+            isReady = { true },
+            isTransportVerified = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+            clockMs = { fakeClockMs },
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+            val startDeadline = System.nanoTime() + 1_500_000_000L
+            while (sent.none { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.start" } && System.nanoTime() < startDeadline) {
+                Thread.sleep(10L)
+            }
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.state",
+                      "platform": "darwin",
+                      "activeSessionId": "$sid",
+                      "policy": { "enabled": true, "allowInput": true },
+                      "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                      "displays": [{ "id": "1", "name": "Stage", "width": 1440, "height": 900, "scaleFactor": 2.0, "isPrimary": true }],
+                      "supportedCodecs": ["h264"],
+                      "stage": {
+                        "mode": "stage",
+                        "backend": "cg_virtual_display",
+                        "activeWindowId": "w-blender-1",
+                        "activeAppName": "Blender"
+                      }
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+
+            fun mouseEvents(): List<JsonObject> = synchronized(sent) {
+                sent.filter { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.input" }
+                    .flatMap { msg ->
+                        (msg["events"] as? kotlinx.serialization.json.JsonArray)
+                            ?.mapNotNull { it as? JsonObject }
+                            .orEmpty()
+                    }
+                    .filter { it["kind"]?.jsonPrimitive?.contentOrNull == "mouse" }
+            }
+
+            // 1. One-shot armed Middle hold/drag auto-closes capsule once stroke completes
+            sent.clear()
+            controller.openStageMouseCapsule(arming = RemoteDesktopMouseButton.Middle, latching = false)
+            assertTrue(controller.uiState.value.mouseSwitchState.capsuleVisible)
+            assertEquals(RemoteDesktopMouseButton.Middle, controller.uiState.value.mouseSwitchState.armedOneShot)
+            assertFalse(controller.uiState.value.mouseSwitchState.hasHeldNonLeftButton)
+            assertTrue(mouseEvents().isEmpty())
+
+            assertEquals(RemoteDesktopMouseButton.Middle, controller.consumeArmedOneShotButton())
+            controller.setCanvasHeldButton(RemoteDesktopMouseButton.Middle, pressed = true, normX = 400f, normY = 500f, displayId = "1")
+            fakeClockMs += 30L
+            controller.queueMouseMove(displayId = "1", normX = 460f, normY = 520f)
+            controller.flushPendingMouseMove()
+            controller.setCanvasHeldButton(RemoteDesktopMouseButton.Middle, pressed = false, normX = 460f, normY = 520f, displayId = "1")
+            controller.completeOneShotMouseGestureIfIdle()
+            assertFalse(controller.uiState.value.mouseSwitchState.capsuleVisible)
+            assertEquals(
+                listOf("down:middle", "move:move", "up:middle"),
+                mouseEvents().map { ev ->
+                    val act = ev["action"]?.jsonPrimitive?.contentOrNull ?: ""
+                    val btn = ev["button"]?.jsonPrimitive?.contentOrNull ?: "move"
+                    "$act:$btn"
+                },
+            )
+
+            // 2. Blender / CAD chording: Latch Middle DOWN stationary -> drag Left while Middle stays DOWN + Shift persists across move
+            sent.clear()
+            controller.toggleStickyModifier(RemoteDesktopModifier.Shift)
+            controller.openStageMouseCapsule(arming = RemoteDesktopMouseButton.Middle, latching = true, displayId = "1")
+            assertTrue(controller.uiState.value.mouseSwitchState.isLatched(RemoteDesktopMouseButton.Middle))
+            assertTrue(controller.uiState.value.mouseSwitchState.hasHeldNonLeftButton)
+
+            // Momentary overlap on an already-latched button emits zero duplicate down or premature up
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Middle, pressed = true, displayId = "1")
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Middle, pressed = false, displayId = "1")
+            assertEquals(1, mouseEvents().size)
+            assertEquals("down", mouseEvents().first()["action"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("middle", mouseEvents().first()["button"]?.jsonPrimitive?.contentOrNull)
+
+            fakeClockMs += 30L
+            controller.setCanvasHeldButton(RemoteDesktopMouseButton.Left, pressed = true, displayId = "1")
+            assertEquals(
+                setOf(RemoteDesktopMouseButton.Middle, RemoteDesktopMouseButton.Left),
+                controller.uiState.value.mouseSwitchState.heldButtons,
+            )
+            fakeClockMs += 30L
+            controller.queueMouseMove(displayId = "1", normX = 515f, normY = 490f, deltaX = 18.0, deltaY = -12.0)
+            controller.flushPendingMouseMove()
+            controller.setCanvasHeldButton(RemoteDesktopMouseButton.Left, pressed = false, displayId = "1")
+            assertEquals(setOf(RemoteDesktopMouseButton.Middle), controller.uiState.value.mouseSwitchState.heldButtons)
+
+            val chordEvs = mouseEvents()
+            assertTrue(chordEvs.any { it["action"]?.jsonPrimitive?.contentOrNull == "down" && it["button"]?.jsonPrimitive?.contentOrNull == "left" })
+            val moveEv = chordEvs.firstOrNull { it["action"]?.jsonPrimitive?.contentOrNull == "move" }
+            assertNotNull(moveEv)
+            val moveMods = (moveEv!!["modifiers"] as? kotlinx.serialization.json.JsonArray)
+                ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            assertEquals(listOf("shift"), moveMods)
+            assertTrue(chordEvs.any { it["action"]?.jsonPrimitive?.contentOrNull == "up" && it["button"]?.jsonPrimitive?.contentOrNull == "left" })
+            assertFalse(chordEvs.any { it["action"]?.jsonPrimitive?.contentOrNull == "up" && it["button"]?.jsonPrimitive?.contentOrNull == "middle" })
+            assertTrue(RemoteDesktopModifier.Shift in controller.uiState.value.stickyModifiers)
+
+            controller.closeStageMouseCapsule(displayId = "1")
+            assertTrue(controller.uiState.value.mouseSwitchState.heldButtons.isEmpty())
+            assertTrue(controller.uiState.value.stickyModifiers.isEmpty())
+            assertEquals("up", mouseEvents().last()["action"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("middle", mouseEvents().last()["button"]?.jsonPrimitive?.contentOrNull)
+
+            // 3. Reverse Blender chord: Left drag in progress -> mid-drag momentary Middle press & release -> Left release
+            sent.clear()
+            controller.setCanvasHeldButton(RemoteDesktopMouseButton.Left, pressed = true, normX = 300f, normY = 300f, displayId = "1")
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Middle, pressed = true, displayId = "1")
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Middle, pressed = false, displayId = "1")
+            controller.setCanvasHeldButton(RemoteDesktopMouseButton.Left, pressed = false, normX = 350f, normY = 300f, displayId = "1")
+            assertEquals(
+                listOf("down:left", "down:middle", "up:middle", "up:left"),
+                mouseEvents().map { "${it["action"]?.jsonPrimitive?.contentOrNull}:${it["button"]?.jsonPrimitive?.contentOrNull}" },
+            )
+
+            // 4. Per-source momentary ownership, multi-surface canvasTouch tracking, mid-hold modifier live clear, discrete click unlatch, and Left latch close
+            sent.clear()
+            controller.noteCanvasTouch(active = true, surface = StagePointerTouchSurface.Canvas, beganNewTouch = true)
+            val gen1 = controller.uiState.value.mouseSwitchState.canvasTouchGeneration
+            assertTrue(controller.uiState.value.mouseSwitchState.canvasTouchActive)
+            controller.noteCanvasTouch(active = true, surface = StagePointerTouchSurface.DeckTrackpad, beganNewTouch = true)
+            assertTrue(controller.uiState.value.mouseSwitchState.canvasTouchGeneration > gen1)
+            controller.noteCanvasTouch(active = false, surface = StagePointerTouchSurface.Canvas)
+            assertTrue(controller.uiState.value.mouseSwitchState.canvasTouchActive)
+            controller.noteCanvasTouch(active = false, surface = StagePointerTouchSurface.DeckTrackpad)
+            assertFalse(controller.uiState.value.mouseSwitchState.canvasTouchActive)
+
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Right, pressed = true, source = StageMousePressSource.Capsule, displayId = "1")
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Right, pressed = true, source = StageMousePressSource.DeckBar, displayId = "1")
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Right, pressed = false, source = StageMousePressSource.Capsule, displayId = "1")
+            assertEquals(setOf(RemoteDesktopMouseButton.Right), controller.uiState.value.mouseSwitchState.heldButtons)
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Right, pressed = false, source = StageMousePressSource.DeckBar, displayId = "1")
+            assertTrue(controller.uiState.value.mouseSwitchState.heldButtons.isEmpty())
+
+            // Mid-hold modifier toggle OFF emits explicit empty `modifiers: []` so Helpers unlatch live
+            sent.clear()
+            controller.toggleLockModifier(RemoteDesktopModifier.Shift)
+            controller.setMouseButtonLatched(RemoteDesktopMouseButton.Middle, locked = true, displayId = "1")
+            controller.toggleLockModifier(RemoteDesktopModifier.Shift)
+            val clearModEv = mouseEvents().last()
+            assertEquals("move", clearModEv["action"]?.jsonPrimitive?.contentOrNull)
+            val clearModArr = clearModEv["modifiers"] as? kotlinx.serialization.json.JsonArray
+            assertNotNull(clearModArr)
+            assertTrue(clearModArr!!.isEmpty())
+
+            // Discrete click on already-latched Middle unlatches cleanly via `up` instead of desyncing Host `heldMouseButtons`
+            sent.clear()
+            controller.sendInputEvents(
+                listOf(
+                    RemoteDesktopInputEvent.Mouse(
+                        action = "click",
+                        button = "middle",
+                        displayId = "1",
+                        normX = 500.0,
+                        normY = 500.0,
+                    ),
+                ),
+            )
+            assertFalse(controller.uiState.value.mouseSwitchState.isLatched(RemoteDesktopMouseButton.Middle))
+            assertEquals(
+                listOf("up:middle"),
+                mouseEvents().map { "${it["action"]?.jsonPrimitive?.contentOrNull}:${it["button"]?.jsonPrimitive?.contentOrNull}" },
+            )
+
+            // Closing capsule releases latched Left (`dragLocked`) too
+            controller.setMouseButtonLatched(RemoteDesktopMouseButton.Left, locked = true, openCapsule = true, displayId = "1")
+            assertTrue(controller.uiState.value.dragLocked)
+            controller.closeStageMouseCapsule(displayId = "1")
+            assertFalse(controller.uiState.value.dragLocked)
+            assertTrue(controller.uiState.value.mouseSwitchState.heldButtons.isEmpty())
+
+            // 5. Zero-delay (0ms) Left click chording while Shift + Middle is held:
+            //    Hold Shift + Middle -> tap Capsule [左键] -> immediately emits click:left(shift) with zero timer lag,
+            //    preserving Shift until Middle is released (`up:middle(shift)`).
+            sent.clear()
+            controller.toggleStickyModifier(RemoteDesktopModifier.Shift)
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Middle, pressed = true, source = StageMousePressSource.Capsule, displayId = "1")
+            controller.tapStageMouseCapsuleButton(RemoteDesktopMouseButton.Left, displayId = "1")
+            assertTrue(RemoteDesktopModifier.Shift in controller.uiState.value.stickyModifiers)
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Middle, pressed = false, source = StageMousePressSource.Capsule, displayId = "1")
+            assertTrue(controller.uiState.value.stickyModifiers.isEmpty())
+            val causalChord = mouseEvents()
+            assertEquals(
+                listOf("down:middle", "click:left", "up:middle"),
+                causalChord.map { "${it["action"]?.jsonPrimitive?.contentOrNull}:${it["button"]?.jsonPrimitive?.contentOrNull}" },
+            )
+            for (ev in causalChord) {
+                val mods = (ev["modifiers"] as? kotlinx.serialization.json.JsonArray)
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                assertEquals(listOf("shift"), mods)
+            }
+
+            // 6. Immediate (0ms) Left click & unlatching an already-latched Left button:
+            sent.clear()
+            controller.setMouseButtonLatched(RemoteDesktopMouseButton.Left, locked = true, openCapsule = true, displayId = "1")
+            assertTrue(controller.uiState.value.dragLocked)
+            controller.tapStageMouseCapsuleButton(RemoteDesktopMouseButton.Left, displayId = "1")
+            assertFalse(controller.uiState.value.dragLocked)
+            assertEquals(
+                listOf("down:left", "up:left"),
+                mouseEvents().map { "${it["action"]?.jsonPrimitive?.contentOrNull}:${it["button"]?.jsonPrimitive?.contentOrNull}" },
+            )
+
+            // 7. Reliable 5s hold-lease renewal survives local stationary touches & unreliable moves well within 15s (P1-04):
+            sent.clear()
+            fakeClockMs = 200_000L
+            controller.setMouseButtonLatched(RemoteDesktopMouseButton.Right, locked = true, normX = 500f, normY = 500f, displayId = "1")
+            assertFalse(controller.sendHeldMouseLeaseKeepaliveIfDue(nowMs = 203_000L))
+            // Stationary overlap touch & unreliable move at t=203s must NOT postpone the t=205s reliable renewal!
+            fakeClockMs = 203_000L
+            controller.setCanvasHeldButton(RemoteDesktopMouseButton.Right, pressed = true, normX = 500f, normY = 500f, displayId = "1")
+            controller.queueMouseMove(displayId = "1", normX = 512f, normY = 504f, deltaX = 12.0, deltaY = 4.0)
+            controller.flushPendingMouseMove()
+            controller.setCanvasHeldButton(RemoteDesktopMouseButton.Right, pressed = false, displayId = "1")
+            sent.clear()
+            fakeClockMs = 205_000L
+            assertTrue(controller.sendHeldMouseLeaseKeepaliveIfDue(nowMs = 205_000L))
+            assertEquals(1, mouseEvents().size)
+            assertEquals("move", mouseEvents().single()["action"]?.jsonPrimitive?.contentOrNull)
+            assertFalse(controller.sendHeldMouseLeaseKeepaliveIfDue(nowMs = 208_000L))
+            fakeClockMs = 210_000L
+            assertTrue(controller.sendHeldMouseLeaseKeepaliveIfDue(nowMs = 210_000L))
+            controller.setMouseButtonLatched(RemoteDesktopMouseButton.Right, locked = false, displayId = "1")
+
+            // 8. Pure pointer centroid & ACTION_CANCEL helpers (P2-05 & P2-07):
+            val p1 = androidx.compose.ui.input.pointer.PointerInputChange(
+                id = androidx.compose.ui.input.pointer.PointerId(1L),
+                uptimeMillis = 100L,
+                position = androidx.compose.ui.geometry.Offset(100f, 200f),
+                pressed = true,
+                pressure = 1f,
+                previousUptimeMillis = 80L,
+                previousPosition = androidx.compose.ui.geometry.Offset(100f, 200f),
+                previousPressed = true,
+                isInitiallyConsumed = false,
+            )
+            val newlyLandedP2 = androidx.compose.ui.input.pointer.PointerInputChange(
+                id = androidx.compose.ui.input.pointer.PointerId(2L),
+                uptimeMillis = 100L,
+                position = androidx.compose.ui.geometry.Offset(300f, 400f),
+                pressed = true,
+                pressure = 1f,
+                previousUptimeMillis = 100L,
+                previousPosition = androidx.compose.ui.geometry.Offset(300f, 400f),
+                previousPressed = false,
+                isInitiallyConsumed = false,
+            )
+            val c = pressedCentroid(listOf(p1, newlyLandedP2))
+            assertEquals(200f, c.x, 0.01f)
+            assertEquals(300f, c.y, 0.01f)
+
+            val normalUp = androidx.compose.ui.input.pointer.PointerInputChange(
+                id = androidx.compose.ui.input.pointer.PointerId(1L),
+                uptimeMillis = 120L,
+                position = androidx.compose.ui.geometry.Offset(100f, 200f),
+                pressed = false,
+                pressure = 0f,
+                previousUptimeMillis = 100L,
+                previousPosition = androidx.compose.ui.geometry.Offset(100f, 200f),
+                previousPressed = true,
+                isInitiallyConsumed = false,
+            )
+            val cancelledUp = androidx.compose.ui.input.pointer.PointerInputChange(
+                id = androidx.compose.ui.input.pointer.PointerId(1L),
+                uptimeMillis = 120L,
+                position = androidx.compose.ui.geometry.Offset(100f, 200f),
+                pressed = false,
+                pressure = 0f,
+                previousUptimeMillis = 100L,
+                previousPosition = androidx.compose.ui.geometry.Offset(100f, 200f),
+                previousPressed = true,
+                isInitiallyConsumed = true,
+            )
+            assertFalse(isPointerEventCancelled(androidx.compose.ui.input.pointer.PointerEvent(listOf(normalUp))))
+            assertTrue(isPointerEventCancelled(androidx.compose.ui.input.pointer.PointerEvent(listOf(cancelledUp))))
+
+            // 9. Source-owned latches, momentary Left background hold detection, atomic pointer-mode release, modifier hygiene, and Stage/Desktop mode transitions
+            sent.clear()
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Left, pressed = true, source = StageMousePressSource.Capsule, displayId = "1")
+            assertTrue(controller.uiState.value.mouseSwitchState.hasBackgroundHeldLeftButton)
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Left, pressed = false, source = StageMousePressSource.Capsule, displayId = "1")
+            assertFalse(controller.uiState.value.mouseSwitchState.hasBackgroundHeldLeftButton)
+            // C-Deck `DeckBar` latch MUST survive closing floating Capsule `[✕]`, while `Capsule` latch releases
+            controller.setMouseButtonLatched(
+                RemoteDesktopMouseButton.Middle,
+                locked = true,
+                source = StageMousePressSource.DeckBar,
+                openCapsule = false,
+                displayId = "1",
+            )
+            controller.setMouseButtonLatched(
+                RemoteDesktopMouseButton.Right,
+                locked = true,
+                source = StageMousePressSource.Capsule,
+                openCapsule = true,
+                displayId = "1",
+            )
+            assertEquals(
+                setOf(RemoteDesktopMouseButton.Middle, RemoteDesktopMouseButton.Right),
+                controller.uiState.value.mouseSwitchState.heldButtons,
+            )
+            sent.clear()
+            controller.closeStageMouseCapsule(displayId = "1")
+            assertEquals(setOf(RemoteDesktopMouseButton.Middle), controller.uiState.value.mouseSwitchState.heldButtons)
+            assertEquals(
+                listOf("up:right"),
+                mouseEvents().map { "${it["action"]?.jsonPrimitive?.contentOrNull}:${it["button"]?.jsonPrimitive?.contentOrNull}" },
+            )
+            controller.setMouseButtonLatched(
+                RemoteDesktopMouseButton.Middle,
+                locked = false,
+                source = StageMousePressSource.DeckBar,
+                openCapsule = false,
+                displayId = "1",
+            )
+            assertTrue(controller.uiState.value.mouseSwitchState.heldButtons.isEmpty())
+
+            // Switching pointerMode releases all held buttons (latched Left/Middle/Right, momentary, and canvasHeld) atomically
+            controller.setPointerMode(RemoteDesktopPointerMode.DirectTouch)
+            controller.setDragLocked(true, displayId = "1")
+            controller.setMouseButtonLatched(
+                RemoteDesktopMouseButton.Middle,
+                locked = true,
+                source = StageMousePressSource.DeckBar,
+                openCapsule = false,
+                displayId = "1",
+            )
+            controller.setCanvasHeldButton(RemoteDesktopMouseButton.Right, pressed = true, normX = 500f, normY = 500f, displayId = "1")
+            assertEquals(
+                setOf(RemoteDesktopMouseButton.Left, RemoteDesktopMouseButton.Middle, RemoteDesktopMouseButton.Right),
+                controller.uiState.value.mouseSwitchState.heldButtons,
+            )
+            sent.clear()
+            controller.setPointerMode(RemoteDesktopPointerMode.Trackpad)
+            assertFalse(controller.uiState.value.dragLocked)
+            assertTrue(controller.uiState.value.mouseSwitchState.heldButtons.isEmpty())
+            assertEquals(
+                listOf("up:left", "up:right", "up:middle"),
+                mouseEvents().map { "${it["action"]?.jsonPrimitive?.contentOrNull}:${it["button"]?.jsonPrimitive?.contentOrNull}" },
+            )
+            controller.setPointerMode(RemoteDesktopPointerMode.DirectTouch)
+
+            // One-shot Ctrl + immediate Left click followed by Tab applies Ctrl ONLY to click:left, not Tab
+            sent.clear()
+            controller.toggleStickyModifier(RemoteDesktopModifier.Ctrl)
+            controller.sendInputEvents(
+                listOf(
+                    RemoteDesktopInputEvent.Mouse(
+                        action = "click",
+                        button = "left",
+                        displayId = "1",
+                        normX = 300.0,
+                        normY = 300.0,
+                        modifiers = controller.activeStickyModifierWireNames(),
+                    ),
+                ),
+                clearStickyAfter = true,
+            )
+            controller.sendKeyPress("Tab")
+            val inputEventsAfterTab = synchronized(sent) {
+                sent.filter { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.input" }
+                    .flatMap { msg ->
+                        (msg["events"] as? kotlinx.serialization.json.JsonArray)
+                            ?.mapNotNull { it as? JsonObject }
+                            .orEmpty()
+                    }
+            }
+            assertEquals(2, inputEventsAfterTab.size)
+            assertEquals("click", inputEventsAfterTab[0]["action"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(
+                listOf("ctrl"),
+                (inputEventsAfterTab[0]["modifiers"] as? kotlinx.serialization.json.JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull },
+            )
+            assertEquals("Tab", inputEventsAfterTab[1]["key"]?.jsonPrimitive?.contentOrNull)
+            assertTrue(
+                (inputEventsAfterTab[1]["modifiers"] as? kotlinx.serialization.json.JsonArray)
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    .orEmpty()
+                    .isEmpty(),
+            )
+
+            // Committing Stage text while Shift + Middle is held preserves Shift
+            controller.toggleStickyModifier(RemoteDesktopModifier.Shift)
+            controller.setMouseButtonLatched(RemoteDesktopMouseButton.Middle, locked = true, openCapsule = true, displayId = "1")
+            controller.commitStageText("hello", backspacesBefore = 0)
+            assertTrue(RemoteDesktopModifier.Shift in controller.uiState.value.stickyModifiers)
+
+            // Passive `focus_changed` to another window (`w-blender-1 -> w-terminal-2`) releases latched Middle
+            sent.clear()
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.stage.event")
+                    put("sessionId", sid!!)
+                    put("eventKind", "focus_changed")
+                    put("windowId", "w-terminal-2")
+                    put("pid", 902)
+                    put("appName", "Terminal")
+                },
+            )
+            assertTrue(controller.uiState.value.mouseSwitchState.heldButtons.isEmpty())
+            assertEquals(
+                listOf("up:middle"),
+                mouseEvents().map { "${it["action"]?.jsonPrimitive?.contentOrNull}:${it["button"]?.jsonPrimitive?.contentOrNull}" },
+            )
+
+            // Passive `window_closed` of the active window releases held buttons cleanly
+            controller.setMouseButtonLatched(RemoteDesktopMouseButton.Right, locked = true, openCapsule = true, displayId = "1")
+            sent.clear()
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.stage.event")
+                    put("sessionId", sid)
+                    put("eventKind", "window_closed")
+                    put("windowId", "w-terminal-2")
+                },
+            )
+            assertTrue(controller.uiState.value.mouseSwitchState.heldButtons.isEmpty())
+            assertEquals(
+                listOf("up:right"),
+                mouseEvents().map { "${it["action"]?.jsonPrimitive?.contentOrNull}:${it["button"]?.jsonPrimitive?.contentOrNull}" },
+            )
+
+            // Periodic Desktop Mode `host.desktop.state` (`desktop -> desktop`) MUST NOT release an active drag
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("platform", "darwin")
+                    put("activeSessionId", sid)
+                    put(
+                        "policy",
+                        buildJsonObject {
+                            put("enabled", true)
+                            put("allowInput", true)
+                        },
+                    )
+                    put(
+                        "permissions",
+                        buildJsonObject {
+                            put("screenRecording", "granted")
+                            put("accessibility", "granted")
+                        },
+                    )
+                    put(
+                        "displays",
+                        kotlinx.serialization.json.buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("id", "1")
+                                    put("name", "Main")
+                                    put("width", 1440)
+                                    put("height", 900)
+                                    put("scaleFactor", 2.0)
+                                    put("isPrimary", true)
+                                },
+                            )
+                        },
+                    )
+                    put(
+                        "stage",
+                        buildJsonObject {
+                            put("mode", "desktop")
+                            put("backend", "desktop")
+                        },
+                    )
+                },
+            )
+            controller.setDragLocked(true, displayId = "1")
+            sent.clear()
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("platform", "darwin")
+                    put("activeSessionId", sid)
+                    put(
+                        "policy",
+                        buildJsonObject {
+                            put("enabled", true)
+                            put("allowInput", true)
+                        },
+                    )
+                    put(
+                        "permissions",
+                        buildJsonObject {
+                            put("screenRecording", "granted")
+                            put("accessibility", "granted")
+                        },
+                    )
+                    put(
+                        "displays",
+                        kotlinx.serialization.json.buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("id", "1")
+                                    put("name", "Main")
+                                    put("width", 1440)
+                                    put("height", 900)
+                                    put("scaleFactor", 2.0)
+                                    put("isPrimary", true)
+                                },
+                            )
+                        },
+                    )
+                    put(
+                        "stage",
+                        buildJsonObject {
+                            put("mode", "desktop")
+                            put("backend", "desktop")
+                        },
+                    )
+                },
+            )
+            assertTrue(controller.uiState.value.dragLocked)
+            assertTrue(mouseEvents().isEmpty())
+            controller.setDragLocked(false, displayId = "1")
+
+            // 9b. Stage Scroll Wheel (`wheelLocked`), Middle-Wheel Scrub kinematics & Sticky Modifier parity on Android `sendWheelScroll`:
+            assertEquals(2.0, stageMouseWheelGainY(isMacHost = true, notchSpan = 18.0), 0.001)
+            assertEquals(8.0, stageMouseWheelGainY(isMacHost = false, notchSpan = 15.0), 0.001)
+            assertTrue(stageMouseWheelGainX(isMacHost = true, notchSpan = 18.0) > 0.0)
+            assertTrue(stageMouseWheelGainX(isMacHost = false, notchSpan = 18.0) < 0.0)
+            assertFalse(shouldActivateMiddleButtonWheelScrub(totalDx = 4f, totalDy = 5.5f))
+            assertTrue(shouldActivateMiddleButtonWheelScrub(totalDx = 1f, totalDy = 7.5f))
+            assertTrue(shouldActivateMiddleButtonWheelScrub(totalDx = -10.5f, totalDy = 2f))
+            val preScrubGen = controller.uiState.value.mouseSwitchState.canvasTouchGeneration
+            controller.noteCanvasTouch(active = true, surface = StagePointerTouchSurface.WheelScrub, beganNewTouch = true)
+            assertTrue(controller.uiState.value.mouseSwitchState.canvasTouchActive)
+            assertEquals(preScrubGen + 1, controller.uiState.value.mouseSwitchState.canvasTouchGeneration)
+            controller.noteCanvasTouch(active = false, surface = StagePointerTouchSurface.WheelScrub)
+            assertFalse(controller.uiState.value.mouseSwitchState.canvasTouchActive)
+
+            controller.openStageMouseCapsule(arming = RemoteDesktopMouseButton.Right, latching = false, displayId = "1")
+            assertEquals(RemoteDesktopMouseButton.Right, controller.uiState.value.mouseSwitchState.armedOneShot)
+            assertFalse(controller.uiState.value.mouseSwitchState.wheelLocked)
+            controller.setMouseButtonLatched(RemoteDesktopMouseButton.Right, locked = true, source = StageMousePressSource.Capsule, openCapsule = true, displayId = "1")
+            assertTrue(controller.toggleStageWheelLocked())
+            assertTrue(controller.uiState.value.mouseSwitchState.wheelLocked)
+            assertEquals(null, controller.uiState.value.mouseSwitchState.armedOneShot)
+            assertTrue(controller.uiState.value.mouseSwitchState.isLatched(RemoteDesktopMouseButton.Right))
+            controller.setMouseButtonLatched(RemoteDesktopMouseButton.Right, locked = false, source = StageMousePressSource.Capsule, openCapsule = true, displayId = "1")
+            controller.completeOneShotMouseGestureIfIdle()
+            assertTrue(controller.uiState.value.mouseSwitchState.capsuleVisible)
+            assertTrue(controller.uiState.value.mouseSwitchState.wheelLocked)
+
+            // Arming Middle one-shot clears `wheelLocked` so next 1-finger canvas touch fires Middle instead of scrolling
+            controller.tapStageMouseCapsuleButton(RemoteDesktopMouseButton.Middle, displayId = "1")
+            assertEquals(RemoteDesktopMouseButton.Middle, controller.uiState.value.mouseSwitchState.armedOneShot)
+            assertFalse(controller.uiState.value.mouseSwitchState.wheelLocked)
+            controller.consumeArmedOneShotButton()
+            assertTrue(controller.setStageWheelLocked(true))
+            controller.toggleStageMouseCapsule(displayId = "1")
+            assertFalse(controller.uiState.value.mouseSwitchState.capsuleVisible)
+            assertFalse(controller.uiState.value.mouseSwitchState.wheelLocked)
+
+            // Sticky `Ctrl` attaches to every Android `sendWheelScroll` tick (`began -> changed -> ended`) without premature consumption
+            sent.clear()
+            while (controller.uiState.value.stickyModifiers.isNotEmpty()) {
+                val mod = controller.uiState.value.stickyModifiers.first()
+                if (mod in controller.uiState.value.lockedModifiers) {
+                    controller.toggleLockModifier(mod)
+                } else {
+                    controller.toggleStickyModifier(mod)
+                }
+            }
+            controller.toggleStickyModifier(RemoteDesktopModifier.Ctrl)
+            controller.sendWheelScroll(deltaX = 0.0, deltaY = 120.0, scrollPhase = "began", normX = 420f, normY = 580f, displayId = "1")
+            controller.sendWheelScroll(deltaX = 0.0, deltaY = 240.0, scrollPhase = "changed", displayId = "1")
+            controller.sendWheelScroll(deltaX = 0.0, deltaY = 0.0, scrollPhase = "ended", displayId = "1")
+            val scrollEvs = mouseEvents()
+            assertEquals(3, scrollEvs.size)
+            for (ev in scrollEvs) {
+                assertEquals("scroll", ev["action"]?.jsonPrimitive?.contentOrNull)
+                val mods = (ev["modifiers"] as? kotlinx.serialization.json.JsonArray)
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                assertEquals(listOf("ctrl"), mods)
+            }
+            assertTrue(RemoteDesktopModifier.Ctrl in controller.uiState.value.stickyModifiers)
+            controller.toggleStickyModifier(RemoteDesktopModifier.Ctrl)
+
+            // 10. Backgrounding releases all concurrently held buttons in deterministic [.left, .right, .middle] order
+            controller.setMouseButtonLatched(RemoteDesktopMouseButton.Middle, locked = true, displayId = "1")
+            controller.setMouseButtonMomentary(RemoteDesktopMouseButton.Right, pressed = true, source = StageMousePressSource.DeckKeycap, displayId = "1")
+            controller.setCanvasHeldButton(RemoteDesktopMouseButton.Left, pressed = true, displayId = "1")
+            sent.clear()
+            controller.onScreenBackgrounded(graceMs = 30_000L)
+            assertTrue(controller.uiState.value.mouseSwitchState.heldButtons.isEmpty())
+            assertFalse(controller.uiState.value.dragLocked)
+            assertEquals(
+                listOf("up:left", "up:right", "up:middle"),
+                mouseEvents().map { "${it["action"]?.jsonPrimitive?.contentOrNull}:${it["button"]?.jsonPrimitive?.contentOrNull}" },
+            )
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun adr0156UdpReliableControlStopAndWaitFifoAndFallback() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val hostSocket = java.net.DatagramSocket(0, java.net.InetAddress.getByName("127.0.0.1"))
+        hostSocket.soTimeout = 1_500
+        val sessionKey = ByteArray(32) { ((it + 23) and 0xFF).toByte() }
+        val token = "orbis-android-udp-fifo-0156"
+        val tokenBytes = token.toByteArray(Charsets.UTF_8)
+        val activeLatch = java.util.concurrent.CountDownLatch(1)
+        val ackLog = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val fallbackLog = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+        val client = RemoteDesktopUdpClient(
+            scope = scope,
+            steadyKeepaliveTicks = 50,
+            onUdpActive = { activeLatch.countDown() },
+            onMediaFrame = {},
+        )
+        try {
+            client.applyOffer(
+                RemoteDesktopUdpOffer(
+                    sessionKey = Crypto.toBase64Url(sessionKey),
+                    token = token,
+                    candidates = listOf(
+                        RemoteDesktopUdpCandidate(
+                            address = "127.0.0.1",
+                            port = hostSocket.localPort,
+                            family = "ipv4",
+                        ),
+                    ),
+                    supportsDirectControl = true,
+                ),
+            )
+
+            val probeBuf = ByteArray(512)
+            val probePkt = java.net.DatagramPacket(probeBuf, probeBuf.size)
+            hostSocket.receive(probePkt)
+            val decodedProbe = decodeOrbuPacket(sessionKey, probePkt.data, probePkt.length) as? OrbuDecodedPacket.Control
+            assertNotNull(decodedProbe)
+            val pong = encodeOrbuControlPacket(ORBU_KIND_PONG, sessionKey, decodedProbe!!.plaintext)
+            hostSocket.send(java.net.DatagramPacket(pong, pong.size, probePkt.socketAddress))
+            assertTrue(activeLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+            fun receiveNextDirectControl(): Triple<Long, String, java.net.SocketAddress>? {
+                for (attempt in 1..8) {
+                    val buf = ByteArray(1500)
+                    val pkt = java.net.DatagramPacket(buf, buf.size)
+                    hostSocket.receive(pkt)
+                    val dec = decodeOrbuPacket(sessionKey, pkt.data, pkt.length)
+                    if (dec is OrbuDecodedPacket.DirectControl &&
+                        dec.plaintext.size > tokenBytes.size + 4 &&
+                        dec.plaintext.copyOfRange(0, tokenBytes.size).contentEquals(tokenBytes)
+                    ) {
+                        val seq = java.nio.ByteBuffer.wrap(dec.plaintext, tokenBytes.size, 4)
+                            .order(java.nio.ByteOrder.BIG_ENDIAN)
+                            .int.toLong() and 0xFFFFFFFFL
+                        val jsonStr = dec.plaintext.copyOfRange(tokenBytes.size + 4, dec.plaintext.size).toString(Charsets.UTF_8)
+                        val op = json.parseToJsonElement(jsonStr).jsonObject["op"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        return Triple(seq, op, pkt.socketAddress)
+                    }
+                }
+                return null
+            }
+
+            fun sendControlAck(seq: Long, dest: java.net.SocketAddress) {
+                val ackBody = ByteArray(tokenBytes.size + 4)
+                System.arraycopy(tokenBytes, 0, ackBody, 0, tokenBytes.size)
+                java.nio.ByteBuffer.wrap(ackBody, tokenBytes.size, 4)
+                    .order(java.nio.ByteOrder.BIG_ENDIAN)
+                    .putInt(seq.toInt())
+                val ackPkt = encodeOrbuControlPacket(ORBU_KIND_CONTROL_ACK, sessionKey, ackBody)
+                hostSocket.send(java.net.DatagramPacket(ackPkt, ackPkt.size, dest))
+            }
+
+            // 1. Enqueue `down:middle` and `up:middle` back-to-back, DROP the initial `down` datagram:
+            //    Host MUST receive `down:middle` retransmission (same seq) BEFORE `up:middle` is ever transmitted!
+            assertTrue(
+                client.sendDirectControl(
+                    payload = buildJsonObject { put("op", "down:middle") },
+                    requiresAck = true,
+                    onAcked = { ackLog.add("down") },
+                    onFallback = { fallbackLog.add("down") },
+                ),
+            )
+            assertTrue(
+                client.sendDirectControl(
+                    payload = buildJsonObject { put("op", "up:middle") },
+                    requiresAck = true,
+                    onAcked = { ackLog.add("up") },
+                    onFallback = { fallbackLog.add("up") },
+                ),
+            )
+
+            val firstAttempt = receiveNextDirectControl()
+            assertNotNull(firstAttempt)
+            assertEquals("down:middle", firstAttempt!!.second)
+            assertTrue(ackLog.isEmpty())
+
+            // Do NOT ACK `firstAttempt` -> next datagram MUST be `down:middle` retry, NEVER `up:middle`!
+            val secondAttempt = receiveNextDirectControl()
+            assertNotNull(secondAttempt)
+            assertEquals("down:middle", secondAttempt!!.second)
+            assertEquals(firstAttempt.first, secondAttempt.first)
+
+            // ACK `down:middle` -> `up:middle` immediately transmits next!
+            sendControlAck(secondAttempt.first, secondAttempt.third)
+            val upAttempt = receiveNextDirectControl()
+            assertNotNull(upAttempt)
+            assertEquals("up:middle", upAttempt!!.second)
+            assertFalse(secondAttempt.first == upAttempt.first)
+            sendControlAck(upAttempt.first, upAttempt.third)
+
+            val ackDeadline = System.currentTimeMillis() + 1_000L
+            while (ackLog.size < 2 && System.currentTimeMillis() < ackDeadline) {
+                Thread.sleep(10L)
+            }
+            assertEquals(listOf("down", "up"), ackLog.toList())
+            assertTrue(fallbackLog.isEmpty())
+
+            // 2. Total UDP blackhole (0 ACKs across all 3 retries):
+            //    MUST drain `[bh:down, bh:up]` to `onFallback` in strict FIFO order and enter 2s cooldown!
+            assertTrue(
+                client.sendDirectControl(
+                    payload = buildJsonObject { put("op", "bh:down") },
+                    requiresAck = true,
+                    onFallback = { fallbackLog.add("bh:down") },
+                ),
+            )
+            assertTrue(
+                client.sendDirectControl(
+                    payload = buildJsonObject { put("op", "bh:up") },
+                    requiresAck = true,
+                    onFallback = { fallbackLog.add("bh:up") },
+                ),
+            )
+            val fbDeadline = System.currentTimeMillis() + 1_000L
+            while (fallbackLog.size < 2 && System.currentTimeMillis() < fbDeadline) {
+                Thread.sleep(15L)
+            }
+            assertEquals(listOf("bh:down", "bh:up"), fallbackLog.toList())
+
+            // During the 2s post-timeout cooldown, `sendDirectControl(requiresAck = true)` returns false immediately
+            // so caller routes straight to WebSocket fallback in causal order.
+            assertFalse(
+                client.sendDirectControl(
+                    payload = buildJsonObject { put("op", "bh:post") },
+                    requiresAck = true,
+                    onFallback = { fallbackLog.add("bh:post") },
+                ),
+            )
+        } finally {
+            client.close()
+            hostSocket.close()
+            scope.cancel()
+        }
+    }
 }

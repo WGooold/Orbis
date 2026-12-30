@@ -195,7 +195,7 @@ struct StageDirectImeProxy: UIViewRepresentable {
     @Binding var isFocused: Bool
     let resetToken: Int
     var isSecureTextTarget: Bool = false
-    let hasActiveCommandModifiers: Bool
+    let shouldInterceptCommandModifiers: () -> Bool
     let onCommitDelta: (StageTextCommitDelta) -> Void
     let onPressCommandChar: (String) -> Void
     let onBackspace: () -> Void
@@ -240,10 +240,10 @@ struct StageDirectImeProxy: UIViewRepresentable {
             guard !syncingFieldText else { return }
             if let markedRange = field.markedTextRange {
                 let marked = field.text(in: markedRange) ?? ""
-                if parent.hasActiveCommandModifiers,
-                   marked.count == 1,
+                if marked.count == 1,
                    let scalar = marked.unicodeScalars.first,
-                   scalar.value >= 0x21, scalar.value <= 0x7e {
+                   scalar.value >= 0x21, scalar.value <= 0x7e,
+                   parent.shouldInterceptCommandModifiers() {
                     resetBuffer(on: field)
                     parent.onPressCommandChar(marked.lowercased())
                     return
@@ -256,12 +256,12 @@ struct StageDirectImeProxy: UIViewRepresentable {
             let currentText = field.text ?? ""
             parent.onComposingChanged("")
 
-            if parent.hasActiveCommandModifiers,
-               currentText.count == composition.committedBuffer.count + 1,
+            if currentText.count == composition.committedBuffer.count + 1,
                currentText.hasPrefix(composition.committedBuffer),
                let lastChar = currentText.last,
                let scalar = String(lastChar).unicodeScalars.first,
-               scalar.value >= 0x21, scalar.value <= 0x7e {
+               scalar.value >= 0x21, scalar.value <= 0x7e,
+               parent.shouldInterceptCommandModifiers() {
                 syncingFieldText = true
                 field.text = composition.committedBuffer
                 syncingFieldText = false

@@ -1369,6 +1369,182 @@ let stageRadialInnerMaxPt: CGFloat = 122
 let stageRadialOuterMinPt: CGFloat = 126
 let stageRadialOuterMaxPt: CGFloat = 174
 let stageRadialOuterConeHalfDeg: CGFloat = 35
+let stageRadialLatchDwellSec: TimeInterval = 0.35
+
+enum RemoteDesktopMouseButton: String, Equatable, Hashable, Sendable, CaseIterable {
+    case left
+    case middle
+    case right
+
+    var wireName: String { rawValue }
+
+    static let pressOrder: [RemoteDesktopMouseButton] = [.middle, .right, .left]
+    static let releaseOrder: [RemoteDesktopMouseButton] = [.left, .right, .middle]
+}
+
+enum StageMousePressSource: String, Equatable, Hashable, Sendable, CaseIterable {
+    case capsule
+    case deckBar
+    case deckKeycap
+}
+
+enum StagePointerTouchSurface: String, Equatable, Hashable, Sendable, CaseIterable {
+    case canvas
+    case deckTrackpad
+    case wheelScrub
+}
+
+struct StageMouseSwitchState: Equatable, Sendable {
+    var capsuleVisible: Bool = false
+    var wheelLocked: Bool = false
+    var armedOneShot: RemoteDesktopMouseButton? = nil
+    var latchedSources: [RemoteDesktopMouseButton: Set<StageMousePressSource>] = [:]
+    var momentarySources: [RemoteDesktopMouseButton: Set<StageMousePressSource>] = [:]
+    var canvasHeld: Set<RemoteDesktopMouseButton> = []
+    var canvasTouchSources: Set<StagePointerTouchSurface> = []
+    var canvasTouchGeneration: Int = 0
+
+    var canvasTouchActive: Bool {
+        !canvasTouchSources.isEmpty
+    }
+
+    var latched: Set<RemoteDesktopMouseButton> {
+        var out: Set<RemoteDesktopMouseButton> = []
+        for (btn, sources) in latchedSources where !sources.isEmpty {
+            out.insert(btn)
+        }
+        return out
+    }
+
+    var momentary: Set<RemoteDesktopMouseButton> {
+        var out: Set<RemoteDesktopMouseButton> = []
+        for (btn, sources) in momentarySources where !sources.isEmpty {
+            out.insert(btn)
+        }
+        return out
+    }
+
+    var heldButtons: Set<RemoteDesktopMouseButton> {
+        latched.union(momentary).union(canvasHeld)
+    }
+
+    var backgroundHeldButtons: Set<RemoteDesktopMouseButton> {
+        latched.union(momentary)
+    }
+
+    var hasBackgroundHeldLeftButton: Bool {
+        backgroundHeldButtons.contains(.left)
+    }
+
+    var hasHeldNonLeftButton: Bool {
+        let bg = backgroundHeldButtons
+        return bg.contains(.middle) || bg.contains(.right)
+    }
+
+    var dragLocked: Bool {
+        latched.contains(.left)
+    }
+
+    func isLatched(_ button: RemoteDesktopMouseButton) -> Bool {
+        !(latchedSources[button]?.isEmpty ?? true)
+    }
+
+    func isMomentary(_ button: RemoteDesktopMouseButton) -> Bool {
+        !(momentarySources[button]?.isEmpty ?? true)
+    }
+
+    func isDepressed(_ button: RemoteDesktopMouseButton) -> Bool {
+        heldButtons.contains(button)
+    }
+
+    func isArmed(_ button: RemoteDesktopMouseButton) -> Bool {
+        armedOneShot == button && !isDepressed(button)
+    }
+
+    mutating func setLatched(
+        _ button: RemoteDesktopMouseButton,
+        source: StageMousePressSource = .capsule,
+        locked: Bool
+    ) {
+        if locked {
+            var set = latchedSources[button] ?? []
+            set.insert(source)
+            latchedSources[button] = set
+            if armedOneShot == button {
+                armedOneShot = nil
+            }
+        } else {
+            latchedSources.removeValue(forKey: button)
+        }
+    }
+
+    mutating func clearLatched(source: StageMousePressSource) {
+        for btn in Array(latchedSources.keys) {
+            guard var set = latchedSources[btn] else { continue }
+            set.remove(source)
+            if set.isEmpty {
+                latchedSources.removeValue(forKey: btn)
+            } else {
+                latchedSources[btn] = set
+            }
+        }
+    }
+
+    mutating func clearAllLatched() {
+        latchedSources.removeAll()
+    }
+
+    mutating func setMomentary(
+        _ button: RemoteDesktopMouseButton,
+        source: StageMousePressSource,
+        pressed: Bool
+    ) {
+        var set = momentarySources[button] ?? []
+        if pressed {
+            set.insert(source)
+        } else {
+            set.remove(source)
+        }
+        if set.isEmpty {
+            momentarySources.removeValue(forKey: button)
+        } else {
+            momentarySources[button] = set
+        }
+    }
+
+    mutating func clearMomentary(source: StageMousePressSource) {
+        for btn in Array(momentarySources.keys) {
+            setMomentary(btn, source: source, pressed: false)
+        }
+    }
+}
+
+func stageMouseWheelNotchUnits(isMacHost: Bool) -> Double {
+    isMacHost ? 36.0 : 120.0
+}
+
+func stageMouseWheelGainY(isMacHost: Bool, notchSpan: Double = 18.0) -> Double {
+    stageMouseWheelNotchUnits(isMacHost: isMacHost) / max(1.0, notchSpan)
+}
+
+func stageMouseWheelGainX(
+    isMacHost: Bool,
+    notchSpan: Double = 18.0,
+    horizontalBoost: Double = 2.5
+) -> Double {
+    let base = isMacHost ? 36.0 : -120.0
+    return (base * horizontalBoost) / max(1.0, notchSpan)
+}
+
+func shouldActivateMiddleButtonWheelScrub(
+    totalDx: Double,
+    totalDy: Double,
+    activateX: Double = 10.0,
+    activateY: Double = 7.0
+) -> Bool {
+    guard totalDx.isFinite, totalDy.isFinite else { return false }
+    return abs(totalDy) >= max(1.0, activateY) || abs(totalDx) >= max(1.0, activateX)
+}
 
 enum StageRadialFanAction: String, Equatable, Sendable, CaseIterable {
     case undo
@@ -1377,6 +1553,14 @@ enum StageRadialFanAction: String, Equatable, Sendable, CaseIterable {
     case pasteFromPhone
     case rightClick
     case middleClick
+
+    var mouseSwitchButton: RemoteDesktopMouseButton? {
+        switch self {
+        case .rightClick: return .right
+        case .middleClick: return .middle
+        default: return nil
+        }
+    }
 }
 
 struct StageRadialSectorSpec: Equatable, Sendable {

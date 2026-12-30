@@ -57,7 +57,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -1083,6 +1082,13 @@ internal fun RemoteDesktopScreen(
     var imeRequested by remember { mutableStateOf(false) }
     var composingPreview by remember { mutableStateOf("") }
     var directImeView by remember { mutableStateOf<RemoteDesktopDirectImeView?>(null) }
+
+    DisposableEffect(controller) {
+        val boundController = controller
+        onDispose {
+            boundController?.releaseAllMouseButtons(sendWireEvents = true)
+        }
+    }
     var inlineBanner by remember { mutableStateOf<String?>(null) }
     var transientModeToast by remember { mutableStateOf<String?>(null) }
     val voiceController = remember(context) { RemoteDesktopVoiceController(context) }
@@ -2260,7 +2266,7 @@ internal fun RemoteDesktopScreen(
                     v.onSpecialKey = { key, extraMods -> currentControllerForIme?.sendKeyPress(key, extraMods, consumeSticky = true) }
                     v.onComposingChanged = { composing -> composingPreview = composing }
                     v.shouldInterceptAsciiShortcut = {
-                        currentUiForIme.stickyModifiers.any { it != RemoteDesktopModifier.Shift }
+                        currentControllerForIme?.uiState?.value?.stickyModifiers?.any { it != RemoteDesktopModifier.Shift } == true
                     }
                     v.onImeDismissRequested = handleImmediateImeDismiss
                     directImeView = v
@@ -2272,7 +2278,7 @@ internal fun RemoteDesktopScreen(
                 v.onSpecialKey = { key, extraMods -> currentControllerForIme?.sendKeyPress(key, extraMods, consumeSticky = true) }
                 v.onComposingChanged = { composing -> composingPreview = composing }
                 v.shouldInterceptAsciiShortcut = {
-                    currentUiForIme.stickyModifiers.any { it != RemoteDesktopModifier.Shift }
+                    currentControllerForIme?.uiState?.value?.stickyModifiers?.any { it != RemoteDesktopModifier.Shift } == true
                 }
                 v.onImeDismissRequested = handleImmediateImeDismiss
                 directImeView = v
@@ -4789,6 +4795,24 @@ private class RemoteDesktopTextureSurfaceSlot(
     var texture: SurfaceTexture? = null,
 )
 
+internal fun pressedCentroid(
+    pressed: List<androidx.compose.ui.input.pointer.PointerInputChange>,
+): Offset {
+    if (pressed.isEmpty()) return Offset.Zero
+    var sx = 0f
+    var sy = 0f
+    for (ch in pressed) {
+        sx += ch.position.x
+        sy += ch.position.y
+    }
+    val n = pressed.size.toFloat()
+    return Offset(sx / n, sy / n)
+}
+
+internal fun isPointerEventCancelled(
+    event: androidx.compose.ui.input.pointer.PointerEvent,
+): Boolean = event.changes.isNotEmpty() && event.changes.any { !it.pressed && it.isConsumed }
+
 @Composable
 internal fun RemoteDesktopViewport(
     ui: RemoteDesktopUiState,
@@ -4815,8 +4839,6 @@ internal fun RemoteDesktopViewport(
     externalCursorSyncEpoch: Int = 0,
     extraPanY: Float = 0f,
     onTapNormPosition: ((Float, Float) -> Unit)? = null,
-    armedMouseButton: String? = null,
-    onConsumeArmedMouseButton: (() -> Unit)? = null,
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -4972,10 +4994,9 @@ internal fun RemoteDesktopViewport(
     val currentOnReleaseWheelMode by rememberUpdatedState(onReleaseWheelMode)
     val currentExtraPanY by rememberUpdatedState(if (extraPanY.isFinite()) extraPanY else 0f)
     val currentOnTapNormPosition by rememberUpdatedState(onTapNormPosition)
-    val currentArmedMouseButton by rememberUpdatedState(armedMouseButton)
-    val currentOnConsumeArmedMouseButton by rememberUpdatedState(onConsumeArmedMouseButton)
     val doubleTapRadiusPx = with(density) { 36.dp.toPx() }
     val trackpadMoveSlopPx = with(density) { 4.5.dp.toPx() }
+    val stationaryHoldMoveSlopPx = with(density) { 8.dp.toPx() }
     val directHoldSlopPx = with(density) { 14.dp.toPx() }
     val longPressDragSlopPx = with(density) { 12.dp.toPx() }
     val pinchSlopPx = with(density) { 14.dp.toPx() }
@@ -4987,10 +5008,51 @@ internal fun RemoteDesktopViewport(
     val edgeDragZonePx = with(density) { 42.dp.toPx() }
     val edgeDragMaxStepPx = with(density) { 11.dp.toPx() }
     var directDragTouchPos by remember { mutableStateOf<Offset?>(null) }
+    var scrollMomentumOpen by remember { mutableStateOf(false) }
+    var scrollMomentumAnchorX by remember { mutableFloatStateOf(500f) }
+    var scrollMomentumAnchorY by remember { mutableFloatStateOf(500f) }
+    var scrollMomentumDisplayId by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(ui.surfaceEpoch, gestureResetEpoch) {
+    val cancelActiveScrollInertia: (Boolean) -> Unit = { sendEndedIfOpen ->
         scrollFlingJob?.cancel()
         scrollFlingJob = null
+        if (scrollMomentumOpen) {
+            scrollMomentumOpen = false
+            if (sendEndedIfOpen && currentUi.stageNegotiated && currentUi.controlEnabled) {
+                currentController?.sendWheelScroll(
+                    deltaX = 0.0,
+                    deltaY = 0.0,
+                    scrollPhase = "ended",
+                    normX = scrollMomentumAnchorX,
+                    normY = scrollMomentumAnchorY,
+                    displayId = scrollMomentumDisplayId,
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(wheelModeLocked, ui.controlEnabled) {
+        if (!wheelModeLocked || !ui.controlEnabled) {
+            cancelActiveScrollInertia(ui.controlEnabled)
+        }
+    }
+
+    DisposableEffect(controller) {
+        val boundController = controller
+        onDispose {
+            cancelActiveScrollInertia(true)
+            cameraFlingJob?.cancel()
+            boundController?.noteCanvasTouch(active = false, surface = StagePointerTouchSurface.Canvas)
+            if (currentStageMode) {
+                boundController?.releaseCanvasHeldButtons()
+            } else {
+                boundController?.releaseAllMouseButtons(sendWireEvents = true)
+            }
+        }
+    }
+
+    LaunchedEffect(ui.surfaceEpoch, gestureResetEpoch) {
+        cancelActiveScrollInertia(false)
         cameraFlingJob?.cancel()
         cameraFlingJob = null
         isGestureDragging = false
@@ -5121,8 +5183,11 @@ internal fun RemoteDesktopViewport(
         gainX: Double,
         gainY: Double,
     ) -> Unit = { displayId, anchorNormX, anchorNormY, velX, velY, gainX, gainY ->
-        scrollFlingJob?.cancel()
+        cancelActiveScrollInertia(true)
         if (hypot(velX, velY) >= minFlingSpeedPxPerMs) {
+            scrollMomentumAnchorX = anchorNormX
+            scrollMomentumAnchorY = anchorNormY
+            scrollMomentumDisplayId = displayId
             scrollFlingJob = viewportScope.launch {
                 var vx = velX
                 var vy = velY
@@ -5137,36 +5202,28 @@ internal fun RemoteDesktopViewport(
                     if (sendX != 0 || sendY != 0) {
                         remX -= sendX
                         remY -= sendY
-                        currentController?.sendInputEvents(
-                            listOf(
-                                RemoteDesktopInputEvent.Mouse(
-                                    action = "scroll",
-                                    displayId = displayId,
-                                    normX = anchorNormX.toDouble(),
-                                    normY = anchorNormY.toDouble(),
-                                    scrollX = sendX.toDouble(),
-                                    scrollY = sendY.toDouble(),
-                                    scrollPhase = if (currentUi.stageNegotiated) "momentum" else null,
-                                ),
-                            ),
+                        scrollMomentumOpen = true
+                        currentController?.sendWheelScroll(
+                            deltaX = sendX.toDouble(),
+                            deltaY = sendY.toDouble(),
+                            scrollPhase = if (currentUi.stageNegotiated) "momentum" else null,
+                            normX = anchorNormX,
+                            normY = anchorNormY,
+                            displayId = displayId,
                         )
                     }
                     vx *= 0.88f
                     vy *= 0.88f
                 }
+                scrollMomentumOpen = false
                 if (currentUi.stageNegotiated && currentUi.controlEnabled) {
-                    currentController?.sendInputEvents(
-                        listOf(
-                            RemoteDesktopInputEvent.Mouse(
-                                action = "scroll",
-                                displayId = displayId,
-                                normX = anchorNormX.toDouble(),
-                                normY = anchorNormY.toDouble(),
-                                scrollX = 0.0,
-                                scrollY = 0.0,
-                                scrollPhase = "ended",
-                            ),
-                        ),
+                    currentController?.sendWheelScroll(
+                        deltaX = 0.0,
+                        deltaY = 0.0,
+                        scrollPhase = "ended",
+                        normX = anchorNormX,
+                        normY = anchorNormY,
+                        displayId = displayId,
                     )
                 }
             }
@@ -5247,23 +5304,29 @@ internal fun RemoteDesktopViewport(
 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    scrollFlingJob?.cancel()
-                    scrollFlingJob = null
+                    currentController?.noteCanvasTouch(
+                        active = true,
+                        surface = StagePointerTouchSurface.Canvas,
+                        beganNewTouch = true,
+                    )
+                    try {
+                    cancelActiveScrollInertia(true)
                     cameraFlingJob?.cancel()
                     cameraFlingJob = null
                     val downTimeMs = SystemClock.uptimeMillis()
                     val startPos = down.position
                     val initialUi = currentUi
+                    val nearLastSingleTap = hypot(startPos.x - lastSingleTapPos.x, startPos.y - lastSingleTapPos.y) <= doubleTapRadiusPx
                     val isSecondTapCandidate = !initialUi.dragLocked &&
                         !currentWheelModeLocked &&
-                        (downTimeMs - lastSingleTapUpMs) <= 380L &&
-                        hypot(startPos.x - lastSingleTapPos.x, startPos.y - lastSingleTapPos.y) <= doubleTapRadiusPx
+                        nearLastSingleTap &&
+                        (downTimeMs - lastSingleTapUpMs) <= 380L
 
                     val touchSlop = viewConfiguration.touchSlop
                     val vw = currentViewportSize.width.toFloat().coerceAtLeast(1f)
                     val vh = currentViewportSize.height.toFloat().coerceAtLeast(1f)
-                    val wheelGainY = (if (currentIsMacHost) 36.0 else 120.0) / oneWheelNotchPx
-                    val wheelGainX = ((if (currentIsMacHost) 36.0 else -120.0) * 2.5) / oneWheelNotchPx
+                    val wheelGainY = stageMouseWheelGainY(currentIsMacHost, oneWheelNotchPx.toDouble())
+                    val wheelGainX = stageMouseWheelGainX(currentIsMacHost, oneWheelNotchPx.toDouble())
 
                     // Native stylus forwarding for Windows Super-Stage (`win_idd_virtual_display` PT_PEN);
                     // finger touches run through the unified Stage gesture recognizer for reliable scroll, drag-select & right-click.
@@ -5277,7 +5340,8 @@ internal fun RemoteDesktopViewport(
                         initialUi.pointerMode == RemoteDesktopPointerMode.DirectTouch &&
                         !currentWheelModeLocked &&
                         !initialUi.dragLocked &&
-                        currentArmedMouseButton == null &&
+                        initialUi.mouseSwitchState.armedOneShot == null &&
+                        !initialUi.mouseSwitchState.hasHeldNonLeftButton &&
                         zoomScale <= 1.01f
                     ) {
                         val activeCtrl = currentController!!
@@ -5353,10 +5417,11 @@ internal fun RemoteDesktopViewport(
                                     }
                                 }
                                 if (ptThreeFingerIntercepted) {
+                                    val cancelled = isPointerEventCancelled(event)
                                     event.changes.forEach { it.consume() }
                                     if (activePressed.isEmpty()) {
-                                        completedCleanly = true
-                                        if (!ptExceededSlop && SystemClock.uptimeMillis() - downTimeMs <= 320L) {
+                                        completedCleanly = !cancelled
+                                        if (!cancelled && !ptExceededSlop && SystemClock.uptimeMillis() - downTimeMs <= 320L) {
                                             val (mx, my) = mapViewportPointToNormalized(
                                                 ptThreeFingerCentroid.x,
                                                 ptThreeFingerCentroid.y,
@@ -5369,7 +5434,7 @@ internal fun RemoteDesktopViewport(
                                             )
                                             updateLocalPointer(mx, my)
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            val stickyMods = currentUi.stickyModifiers.sortedBy { it.ordinal }.map { it.wireName }
+                                            val stickyMods = activeCtrl.activeStickyModifierWireNames()
                                             activeCtrl.sendInputEvents(
                                                 listOf(
                                                     RemoteDesktopInputEvent.Mouse(
@@ -5443,13 +5508,20 @@ internal fun RemoteDesktopViewport(
 
                     // Dedicated 1-finger Wheel Scroll mode ("滚轮" toggle) for effortless one-handed scrolling
                     if (currentWheelModeLocked && initialUi.controlEnabled && currentController != null) {
+                        cancelActiveScrollInertia(true)
+                        cameraFlingJob?.cancel()
+                        cameraFlingJob = null
                         lastSingleTapUpMs = 0L
                         val activeCtrl = currentController!!
                         val displayId = initialUi.activeDisplay?.id
-                        val (anchorX, anchorY) = if (initialUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
+                        val anyHeldAtStart = activeCtrl.uiState.value.mouseSwitchState.heldButtons.isNotEmpty()
+                        val (anchorX, anchorY) = if (
+                            initialUi.pointerMode == RemoteDesktopPointerMode.DirectTouch &&
+                            !anyHeldAtStart
+                        ) {
                             mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, currentFitRect, zoomScale, panX, panY + currentExtraPanY)
                         } else {
-                            localNormX to localNormY
+                            activeCtrl.localCursorNormX to activeCtrl.localCursorNormY
                         }
                         var pendingScrollX = 0.0
                         var pendingScrollY = 0.0
@@ -5468,7 +5540,7 @@ internal fun RemoteDesktopViewport(
                             if (pressed.size >= 2) {
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
-                                val centroid = event.calculateCentroid(useCurrent = true)
+                                val centroid = pressedCentroid(pressed)
                                 val stepped = stepDesktopPinchZoomPan(
                                     prevScale = zoomScale,
                                     prevPanX = panX,
@@ -5496,6 +5568,12 @@ internal fun RemoteDesktopViewport(
                             val totalDy = change.position.y - startPos.y
                             if (!moved && hypot(totalDx, totalDy) < trackpadMoveSlopPx) {
                                 continue
+                            }
+                            if (!moved &&
+                                initialUi.pointerMode == RemoteDesktopPointerMode.DirectTouch &&
+                                !anyHeldAtStart
+                            ) {
+                                updateLocalPointer(anchorX, anchorY)
                             }
                             moved = true
                             wheelAxis = resolveStageSingleFingerAxis(wheelAxis, totalDx, totalDy, axisLockSlopPx)
@@ -5527,18 +5605,13 @@ internal fun RemoteDesktopViewport(
                                     } else {
                                         null
                                     }
-                                    activeCtrl.sendInputEvents(
-                                        listOf(
-                                            RemoteDesktopInputEvent.Mouse(
-                                                action = "scroll",
-                                                displayId = displayId,
-                                                normX = anchorX.toDouble(),
-                                                normY = anchorY.toDouble(),
-                                                scrollX = sendX.toDouble(),
-                                                scrollY = sendY.toDouble(),
-                                                scrollPhase = phase,
-                                            ),
-                                        ),
+                                    activeCtrl.sendWheelScroll(
+                                        deltaX = sendX.toDouble(),
+                                        deltaY = sendY.toDouble(),
+                                        scrollPhase = phase,
+                                        normX = anchorX,
+                                        normY = anchorY,
+                                        displayId = displayId,
                                     )
                                     lastScrollSentMs = now
                                 }
@@ -5560,18 +5633,13 @@ internal fun RemoteDesktopViewport(
                                 } else {
                                     null
                                 }
-                                activeCtrl.sendInputEvents(
-                                    listOf(
-                                        RemoteDesktopInputEvent.Mouse(
-                                            action = "scroll",
-                                            displayId = displayId,
-                                            normX = anchorX.toDouble(),
-                                            normY = anchorY.toDouble(),
-                                            scrollX = tailX.toDouble(),
-                                            scrollY = tailY.toDouble(),
-                                            scrollPhase = phase,
-                                        ),
-                                    ),
+                                activeCtrl.sendWheelScroll(
+                                    deltaX = tailX.toDouble(),
+                                    deltaY = tailY.toDouble(),
+                                    scrollPhase = phase,
+                                    normX = anchorX,
+                                    normY = anchorY,
+                                    displayId = displayId,
                                 )
                             }
                             if (SystemClock.uptimeMillis() - lastSampleMs <= 65L) {
@@ -5581,8 +5649,221 @@ internal fun RemoteDesktopViewport(
                         return@awaitEachGesture
                     }
 
+                    // Armed One-Shot Right/Middle real-time Hold & Drag with 40ms 2nd-finger preemption (ADR-0156 §2.3.1)
+                    var preemptedMultiEvent: androidx.compose.ui.input.pointer.PointerEvent? = null
+                    val initialArmedBtn = initialUi.mouseSwitchState.armedOneShot
+                    if (initialArmedBtn != null &&
+                        initialUi.mouseSwitchState.backgroundHeldButtons.isEmpty() &&
+                        initialUi.controlEnabled &&
+                        !currentWheelModeLocked &&
+                        currentController != null
+                    ) {
+                        val activeCtrl = currentController!!
+                        val displayId = initialUi.activeDisplay?.id
+                        val rect = currentFitRect
+                        val armedOwnerId = down.id
+                        val armedUsesRelative = initialUi.pointerMode == RemoteDesktopPointerMode.Trackpad ||
+                            initialUi.mouseSwitchState.heldButtons.isNotEmpty()
+                        val (normX0, normY0) = if (!armedUsesRelative) {
+                            mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, rect, zoomScale, panX, panY + currentExtraPanY)
+                        } else {
+                            activeCtrl.localCursorNormX to activeCtrl.localCursorNormY
+                        }
+                        var quickTapReleased = false
+                        var dragBrokenOut = false
+                        var armedCancelled = false
+                        var latestPos = startPos
+
+                        val preWindowResult = withTimeoutOrNull(40L) {
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                if (isPointerEventCancelled(ev)) {
+                                    armedCancelled = true
+                                    break
+                                }
+                                val pressed = ev.changes.filter { it.pressed }
+                                if (pressed.size >= 2) {
+                                    preemptedMultiEvent = ev
+                                    break
+                                }
+                                val owner = ev.changes.firstOrNull { it.id == armedOwnerId }
+                                if (owner == null || !owner.pressed) {
+                                    quickTapReleased = true
+                                    break
+                                }
+                                latestPos = owner.position
+                                if (hypot(owner.position.x - startPos.x, owner.position.y - startPos.y) >= stationaryHoldMoveSlopPx) {
+                                    dragBrokenOut = true
+                                    owner.consume()
+                                    break
+                                }
+                            }
+                            Unit
+                        }
+
+                        if (armedCancelled) {
+                            lastSingleTapUpMs = 0L
+                            return@awaitEachGesture
+                        }
+
+                        if (preemptedMultiEvent == null) {
+                            lastSingleTapUpMs = 0L
+                            activeCtrl.consumeArmedOneShotButton()
+                            if (!armedUsesRelative) {
+                                updateLocalPointer(normX0, normY0)
+                            } else {
+                                localNormX = activeCtrl.localCursorNormX
+                                localNormY = activeCtrl.localCursorNormY
+                            }
+                            currentOnTapNormPosition?.invoke(localNormX, localNormY)
+                            if (quickTapReleased && preWindowResult != null) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                val stickyMods = activeCtrl.activeStickyModifierWireNames()
+                                activeCtrl.sendInputEvents(
+                                    listOf(
+                                        RemoteDesktopInputEvent.Mouse(
+                                            action = "click",
+                                            button = initialArmedBtn.wireName,
+                                            displayId = displayId,
+                                            normX = localNormX.toDouble(),
+                                            normY = localNormY.toDouble(),
+                                            modifiers = stickyMods.takeIf { it.isNotEmpty() },
+                                        ),
+                                    ),
+                                    clearStickyAfter = true,
+                                )
+                                activeCtrl.completeOneShotMouseGestureIfIdle()
+                                return@awaitEachGesture
+                            }
+
+                            isGestureDragging = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            activeCtrl.setCanvasHeldButton(
+                                button = initialArmedBtn,
+                                pressed = true,
+                                normX = if (!armedUsesRelative) normX0 else null,
+                                normY = if (!armedUsesRelative) normY0 else null,
+                                displayId = displayId,
+                            )
+                            var prevTrackPos = startPos
+
+                            fun dispatchArmedMove(pos: Offset) {
+                                val liveUi = currentUi
+                                val useRel = armedUsesRelative ||
+                                    liveUi.pointerMode == RemoteDesktopPointerMode.Trackpad ||
+                                    (liveUi.mouseSwitchState.heldButtons - initialArmedBtn).isNotEmpty()
+                                if (useRel) {
+                                    val dispW = liveUi.activeDisplay?.width ?: liveUi.effectiveWidth
+                                    val dispH = liveUi.activeDisplay?.height ?: liveUi.effectiveHeight
+                                    val step = stepTrackpadCursor(
+                                        currentNormX = activeCtrl.localCursorNormX,
+                                        currentNormY = activeCtrl.localCursorNormY,
+                                        dragDxPx = pos.x - prevTrackPos.x,
+                                        dragDyPx = pos.y - prevTrackPos.y,
+                                        fitRect = currentFitRect,
+                                        scale = zoomScale,
+                                        displayLogicalWidth = dispW,
+                                        displayLogicalHeight = dispH,
+                                    )
+                                    prevTrackPos = pos
+                                    updateLocalPointer(step.normX, step.normY)
+                                    followCursorIfZoomed(step.normX, step.normY)
+                                    activeCtrl.queueMouseMove(
+                                        displayId = displayId,
+                                        normX = step.normX,
+                                        normY = step.normY,
+                                        deltaX = step.deltaX,
+                                        deltaY = step.deltaY,
+                                    )
+                                } else {
+                                    prevTrackPos = pos
+                                    directDragTouchPos = pos
+                                    val (nx, ny) = mapViewportPointToNormalized(
+                                        pos.x,
+                                        pos.y,
+                                        vw,
+                                        vh,
+                                        currentFitRect,
+                                        zoomScale,
+                                        panX,
+                                        panY + currentExtraPanY,
+                                    )
+                                    updateLocalPointer(nx, ny)
+                                    activeCtrl.queueMouseMove(
+                                        displayId = displayId,
+                                        normX = nx,
+                                        normY = ny,
+                                    )
+                                }
+                            }
+
+                            try {
+                                if (dragBrokenOut) {
+                                    dispatchArmedMove(latestPos)
+                                }
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val owner = ev.changes.firstOrNull { it.id == armedOwnerId }
+                                    if (owner == null || !owner.pressed) {
+                                        owner?.consume()
+                                        break
+                                    }
+                                    latestPos = owner.position
+                                    owner.consume()
+                                    if (!dragBrokenOut &&
+                                        hypot(latestPos.x - startPos.x, latestPos.y - startPos.y) >= stationaryHoldMoveSlopPx
+                                    ) {
+                                        dragBrokenOut = true
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    if (dragBrokenOut) {
+                                        dispatchArmedMove(latestPos)
+                                    }
+                                }
+                            } finally {
+                                directDragTouchPos = null
+                                isGestureDragging = false
+                                activeCtrl.flushPendingMouseMove()
+                                if (dragBrokenOut &&
+                                    !armedUsesRelative &&
+                                    currentUi.pointerMode == RemoteDesktopPointerMode.DirectTouch
+                                ) {
+                                    val (endX, endY) = mapViewportPointToNormalized(
+                                        latestPos.x,
+                                        latestPos.y,
+                                        vw,
+                                        vh,
+                                        currentFitRect,
+                                        zoomScale,
+                                        panX,
+                                        panY + currentExtraPanY,
+                                    )
+                                    updateLocalPointer(endX, endY)
+                                    activeCtrl.setCanvasHeldButton(
+                                        button = initialArmedBtn,
+                                        pressed = false,
+                                        normX = endX,
+                                        normY = endY,
+                                        displayId = displayId,
+                                    )
+                                } else {
+                                    activeCtrl.setCanvasHeldButton(
+                                        button = initialArmedBtn,
+                                        pressed = false,
+                                        displayId = displayId,
+                                    )
+                                    localNormX = activeCtrl.localCursorNormX
+                                    localNormY = activeCtrl.localCursorNormY
+                                }
+                                activeCtrl.completeOneShotMouseGestureIfIdle()
+                            }
+                            return@awaitEachGesture
+                        }
+                    }
+
+                    val initialChordHeld = initialUi.mouseSwitchState.hasHeldNonLeftButton
                     val preMoveSlop = when {
-                        initialUi.controlEnabled && (isSecondTapCandidate || initialUi.dragLocked) ->
+                        initialUi.controlEnabled && (isSecondTapCandidate || initialUi.dragLocked || initialChordHeld) ->
                             minOf(touchSlop, trackpadMoveSlopPx)
                         initialUi.controlEnabled && initialUi.pointerMode == RemoteDesktopPointerMode.Trackpad ->
                             maxOf(touchSlop, trackpadMoveSlopPx)
@@ -5591,48 +5872,88 @@ internal fun RemoteDesktopViewport(
                     }
                     val postHoldDragSlop = maxOf(touchSlop, longPressDragSlopPx)
                     var multiTouch = false
+                    var initialMultiCentroid = startPos
+                    var initialMultiCount = 2
+                    var initialMultiPositions: Map<Long, Offset> = mapOf(down.id.value to startPos)
                     var movedPastSlop = false
                     var upBeforeMove = false
+                    var singleGestureCancelled = false
                     var holdDragArmed = false
                     var rightClickArmed = false
                     var initialMoveDelta = Offset.Zero
                     var initialMovePosition = startPos
 
-                    // Single-tier 300ms hold threshold:
-                    // - Move > preMoveSlop before 300ms -> immediate Stage scroll / Trackpad move / double-tap-drag
-                    // - Hold >= 300ms (1 crisp haptic): lift within 12dp -> Right-Click; slide > 12dp -> Left-Button Drag / Select
-                    val preHoldDone = withTimeoutOrNull(300L) {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val pressed = event.changes.filter { it.pressed }
-                            if (pressed.isEmpty()) {
-                                upBeforeMove = true
-                                break
-                            }
-                            if (pressed.size >= 2) {
-                                multiTouch = true
-                                break
-                            }
-                            val p = pressed.first()
-                            val dx = p.position.x - startPos.x
-                            val dy = p.position.y - startPos.y
-                            if (hypot(dx, dy) > preMoveSlop) {
-                                movedPastSlop = true
-                                initialMoveDelta = Offset(dx, dy)
-                                initialMovePosition = p.position
-                                p.consume()
-                                break
-                            }
-                        }
-                        Unit
+                    val seededMultiEvent = preemptedMultiEvent
+                    if (seededMultiEvent != null) {
+                        val pressed = seededMultiEvent.changes.filter { it.pressed }
+                        multiTouch = true
+                        initialMultiCount = pressed.size
+                        initialMultiPositions = pressed.associate { it.id.value to it.position }
+                        initialMultiCentroid = pressedCentroid(pressed)
+                        currentController?.noteCanvasTouch(
+                            active = true,
+                            surface = StagePointerTouchSurface.Canvas,
+                            beganNewTouch = true,
+                        )
                     }
 
-                    if (preHoldDone == null && !isSecondTapCandidate && !initialUi.dragLocked) {
+                    // Single-tier 300ms hold threshold:
+                    // - Move > preMoveSlop before 300ms -> immediate Stage scroll / Trackpad move / chorded LMB drag / double-tap-drag
+                    // - Hold >= 300ms (1 crisp haptic): lift within 12dp -> Right-Click; slide > 12dp -> Left-Button Drag / Select
+                    val preHoldDone = if (multiTouch) {
+                        Unit
+                    } else {
+                        withTimeoutOrNull(300L) {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (isPointerEventCancelled(event)) {
+                                    singleGestureCancelled = true
+                                    upBeforeMove = true
+                                    break
+                                }
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) {
+                                    upBeforeMove = true
+                                    break
+                                }
+                                if (pressed.size >= 2) {
+                                    multiTouch = true
+                                    initialMultiCount = pressed.size
+                                    initialMultiPositions = pressed.associate { it.id.value to it.position }
+                                    initialMultiCentroid = pressedCentroid(pressed)
+                                    currentController?.noteCanvasTouch(
+                                        active = true,
+                                        surface = StagePointerTouchSurface.Canvas,
+                                        beganNewTouch = true,
+                                    )
+                                    break
+                                }
+                                val p = pressed.firstOrNull { it.id == down.id } ?: pressed.first()
+                                val dx = p.position.x - startPos.x
+                                val dy = p.position.y - startPos.y
+                                if (hypot(dx, dy) > preMoveSlop) {
+                                    movedPastSlop = true
+                                    initialMoveDelta = Offset(dx, dy)
+                                    initialMovePosition = p.position
+                                    p.consume()
+                                    break
+                                }
+                            }
+                            Unit
+                        }
+                    }
+
+                    if (!multiTouch && !singleGestureCancelled && preHoldDone == null && !isSecondTapCandidate && !initialUi.dragLocked) {
                         if (currentUi.controlEnabled && currentController != null) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         }
                         while (true) {
                             val event = awaitPointerEvent()
+                            if (isPointerEventCancelled(event)) {
+                                singleGestureCancelled = true
+                                upBeforeMove = true
+                                break
+                            }
                             val pressed = event.changes.filter { it.pressed }
                             if (pressed.isEmpty()) {
                                 upBeforeMove = true
@@ -5643,9 +5964,17 @@ internal fun RemoteDesktopViewport(
                             }
                             if (pressed.size >= 2) {
                                 multiTouch = true
+                                initialMultiCount = pressed.size
+                                initialMultiPositions = pressed.associate { it.id.value to it.position }
+                                initialMultiCentroid = pressedCentroid(pressed)
+                                currentController?.noteCanvasTouch(
+                                    active = true,
+                                    surface = StagePointerTouchSurface.Canvas,
+                                    beganNewTouch = true,
+                                )
                                 break
                             }
-                            val p = pressed.first()
+                            val p = pressed.firstOrNull { it.id == down.id } ?: pressed.first()
                             val dx = p.position.x - startPos.x
                             val dy = p.position.y - startPos.y
                             if (hypot(dx, dy) > postHoldDragSlop) {
@@ -5666,10 +5995,13 @@ internal fun RemoteDesktopViewport(
                     val activeCtrl = currentController
                     val rect = currentFitRect
                     val displayId = snapshotUi.activeDisplay?.id
-                    val stickyMods = snapshotUi.stickyModifiers.map { it.wireName }
 
-                    // Case 1: Stationary single-finger lift (quick tap, double-tap, drag-lock release, or >= 480ms stationary right-click)
+                    // Case 1: Stationary single-finger lift (quick tap, double-tap, drag-lock release, or >= 300ms stationary right-click)
                     if (upBeforeMove && !multiTouch && !movedPastSlop) {
+                        if (singleGestureCancelled) {
+                            lastSingleTapUpMs = 0L
+                            return@awaitEachGesture
+                        }
                         if (snapshotUi.controlEnabled && activeCtrl != null) {
                             if (snapshotUi.dragLocked) {
                                 lastSingleTapUpMs = 0L
@@ -5677,25 +6009,26 @@ internal fun RemoteDesktopViewport(
                                 activeCtrl.setDragLocked(false, displayId)
                                 return@awaitEachGesture
                             }
-                            val (tx, ty) = if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
+                            val chordHeldNow = snapshotUi.mouseSwitchState.hasHeldNonLeftButton
+                            val useDirectTapCoords = snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !chordHeldNow
+                            val (tx, ty) = if (useDirectTapCoords) {
                                 mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, rect, zoomScale, panX, panY + currentExtraPanY).also {
                                     updateLocalPointer(it.first, it.second)
                                 }
                             } else {
-                                updateLocalPointer(localNormX, localNormY)
+                                localNormX = activeCtrl.localCursorNormX
+                                localNormY = activeCtrl.localCursorNormY
                                 localNormX to localNormY
                             }
                             currentOnTapNormPosition?.invoke(tx, ty)
-                            val armedBtn = currentArmedMouseButton
-                            if (armedBtn != null) {
-                                currentOnConsumeArmedMouseButton?.invoke()
+                            val stickyMods = activeCtrl.activeStickyModifierWireNames()
+                            if (rightClickArmed) {
                                 lastSingleTapUpMs = 0L
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 activeCtrl.sendInputEvents(
                                     listOf(
                                         RemoteDesktopInputEvent.Mouse(
                                             action = "click",
-                                            button = armedBtn,
+                                            button = "right",
                                             displayId = displayId,
                                             normX = tx.toDouble(),
                                             normY = ty.toDouble(),
@@ -5704,13 +6037,13 @@ internal fun RemoteDesktopViewport(
                                     ),
                                     clearStickyAfter = true,
                                 )
-                            } else if (rightClickArmed) {
+                            } else if (RemoteDesktopMouseButton.Left in activeCtrl.uiState.value.mouseSwitchState.heldButtons) {
                                 lastSingleTapUpMs = 0L
                                 activeCtrl.sendInputEvents(
                                     listOf(
                                         RemoteDesktopInputEvent.Mouse(
                                             action = "click",
-                                            button = "right",
+                                            button = "left",
                                             displayId = displayId,
                                             normX = tx.toDouble(),
                                             normY = ty.toDouble(),
@@ -5757,19 +6090,28 @@ internal fun RemoteDesktopViewport(
                         return@awaitEachGesture
                     }
 
-                    // Case 2: Multi-touch (2-finger tap = right click, 3-finger tap = middle click, pinch = zoom/pan, parallel 2-finger drag = inertial wheel scroll)
+                    // Case 2: Multi-touch (2-finger tap = right click, 3-finger tap = middle click, >=260ms stationary hold = real-time Right/Middle hold & drag, pinch = zoom/pan, parallel 2-finger drag = inertial wheel scroll)
                     if (multiTouch) {
                         lastSingleTapUpMs = 0L
                         val multiStartMs = SystemClock.uptimeMillis()
                         var multiMoved = false
-                        var maxPressedCount = 2
-                        var anchorCapturedCount = 0
-                        val downPosById = HashMap<Long, Offset>()
-                        downPosById[down.id.value] = startPos
+                        var maxPressedCount = maxOf(2, initialMultiCount)
+                        var anchorCapturedCount = initialMultiCount
+                        val downPosById = HashMap<Long, Offset>(initialMultiPositions)
+                        var prevPressedPositions: Map<Long, Offset> = initialMultiPositions
+                        var holdEligible = initialMultiCount >= 2
+                        var holdCandidateCount = if (initialMultiCount >= 3) 3 else 2
+                        var holdCandidateSinceMs = multiStartMs
                         var initialSpanPx = -1f
                         var cumulativePanDist = 0f
                         var pinchLatched = !snapshotUi.controlEnabled
                         var scrollLatched = false
+                        var multiHoldButton: RemoteDesktopMouseButton? = null
+                        var multiHoldDragBrokenOut = false
+                        var multiHoldLastCentroid = initialMultiCentroid
+                        var multiHoldVirtualPos = initialMultiCentroid
+                        var multiHoldAccumMovement = Offset.Zero
+                        var multiHoldUsesRelative = false
                         var lastScrollSentMs = 0L
                         var lastSampleMs = multiStartMs
                         var velX = 0f
@@ -5777,108 +6119,246 @@ internal fun RemoteDesktopViewport(
                         var pendingScrollX = 0.0
                         var pendingScrollY = 0.0
                         var sentScrollBegan = false
-                        var anchorNormX = localNormX
-                        var anchorNormY = localNormY
+                        var multiCancelled = seededMultiEvent != null && isPointerEventCancelled(seededMultiEvent)
+                        val initialAnyHeldForMulti = snapshotUi.mouseSwitchState.heldButtons.isNotEmpty()
+                        var (anchorNormX, anchorNormY) = if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !initialAnyHeldForMulti) {
+                            mapViewportPointToNormalized(
+                                initialMultiCentroid.x,
+                                initialMultiCentroid.y,
+                                vw,
+                                vh,
+                                currentFitRect,
+                                zoomScale,
+                                panX,
+                                panY + currentExtraPanY,
+                            )
+                        } else {
+                            (activeCtrl?.localCursorNormX ?: localNormX) to (activeCtrl?.localCursorNormY ?: localNormY)
+                        }
 
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val pressed = event.changes.filter { it.pressed }
-                            if (pressed.isEmpty()) break
-                            if (pressed.size > maxPressedCount) {
-                                maxPressedCount = pressed.size
+                        fun engageMultiHoldNow(currentCentroid: Offset) {
+                            if (multiHoldButton != null ||
+                                activeCtrl == null ||
+                                !currentUi.controlEnabled ||
+                                !holdEligible ||
+                                holdCandidateCount < 2 ||
+                                prevPressedPositions.size < holdCandidateCount
+                            ) {
+                                return
                             }
-                            for (p in pressed) {
-                                val startP = downPosById.getOrPut(p.id.value) { p.position }
-                                if (hypot(p.position.x - startP.x, p.position.y - startP.y) > touchSlop) {
-                                    multiMoved = true
-                                }
+                            val btn = if (holdCandidateCount >= 3) {
+                                RemoteDesktopMouseButton.Middle
+                            } else {
+                                RemoteDesktopMouseButton.Right
                             }
-                            if (pressed.size >= 2) {
-                                if (pressed.size > anchorCapturedCount) {
-                                    anchorCapturedCount = pressed.size
-                                    val c0 = event.calculateCentroid(useCurrent = true)
-                                    val fallbackX = pressed.map { it.position.x }.average().toFloat()
-                                    val fallbackY = pressed.map { it.position.y }.average().toFloat()
-                                    val c0x = if (c0.x.isFinite()) c0.x else fallbackX
-                                    val c0y = if (c0.y.isFinite()) c0.y else fallbackY
-                                    if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
-                                        val mapped = mapViewportPointToNormalized(
-                                            c0x,
-                                            c0y,
-                                            vw,
-                                            vh,
-                                            currentFitRect,
-                                            zoomScale,
-                                            panX,
-                                            panY + currentExtraPanY,
-                                        )
-                                        anchorNormX = mapped.first
-                                        anchorNormY = mapped.second
-                                    } else {
-                                        anchorNormX = localNormX
-                                        anchorNormY = localNormY
-                                    }
-                                }
-                                if (maxPressedCount == 2 && pressed.size == 2) {
-                                    val p0 = pressed[0].position
-                                    val p1 = pressed[1].position
-                                    val spanPx = hypot(p0.x - p1.x, p0.y - p1.y)
-                                    if (initialSpanPx < 0f) {
-                                        initialSpanPx = spanPx
-                                    }
-                                    val spanDeltaPx = abs(spanPx - initialSpanPx)
-                                    val zoomChange = event.calculateZoom()
-                                    val panChange = event.calculatePan()
-                                    val centroid = event.calculateCentroid(useCurrent = true)
-                                    val centroidX = if (centroid.x.isFinite()) centroid.x else (p0.x + p1.x) * 0.5f
-                                    val centroidY = if (centroid.y.isFinite()) centroid.y else (p0.y + p1.y) * 0.5f
-                                    val safePanDx = if (panChange.x.isFinite()) panChange.x else 0f
-                                    val safePanDy = if (panChange.y.isFinite()) panChange.y else 0f
-                                    cumulativePanDist += hypot(safePanDx, safePanDy)
+                            val anyHeld = currentUi.mouseSwitchState.heldButtons.isNotEmpty()
+                            multiHoldUsesRelative = currentUi.pointerMode == RemoteDesktopPointerMode.Trackpad || anyHeld
+                            multiHoldButton = btn
+                            multiHoldDragBrokenOut = false
+                            multiHoldLastCentroid = currentCentroid
+                            multiHoldVirtualPos = currentCentroid
+                            multiHoldAccumMovement = Offset.Zero
+                            if (!multiHoldUsesRelative) {
+                                val mapped = mapViewportPointToNormalized(
+                                    currentCentroid.x,
+                                    currentCentroid.y,
+                                    vw,
+                                    vh,
+                                    currentFitRect,
+                                    zoomScale,
+                                    panX,
+                                    panY + currentExtraPanY,
+                                )
+                                anchorNormX = mapped.first
+                                anchorNormY = mapped.second
+                                isGestureDragging = true
+                                updateLocalPointer(anchorNormX, anchorNormY)
+                                currentOnTapNormPosition?.invoke(anchorNormX, anchorNormY)
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                activeCtrl.setCanvasHeldButton(
+                                    button = btn,
+                                    pressed = true,
+                                    normX = anchorNormX,
+                                    normY = anchorNormY,
+                                    displayId = displayId,
+                                )
+                            } else {
+                                anchorNormX = activeCtrl.localCursorNormX
+                                anchorNormY = activeCtrl.localCursorNormY
+                                localNormX = anchorNormX
+                                localNormY = anchorNormY
+                                isGestureDragging = true
+                                currentOnTapNormPosition?.invoke(anchorNormX, anchorNormY)
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                activeCtrl.setCanvasHeldButton(
+                                    button = btn,
+                                    pressed = true,
+                                    displayId = displayId,
+                                )
+                            }
+                        }
 
-                                    if (!pinchLatched && !scrollLatched) {
-                                        if (spanDeltaPx > pinchSlopPx && spanDeltaPx > cumulativePanDist * 0.85f) {
-                                            pinchLatched = true
-                                            multiMoved = true
-                                        } else if (cumulativePanDist > scrollLatchPx && cumulativePanDist >= spanDeltaPx * 1.1f) {
-                                            scrollLatched = true
-                                            multiMoved = true
+                        try {
+                            while (!multiCancelled) {
+                                val canAwaitHoldTimer = multiHoldButton == null &&
+                                    holdEligible &&
+                                    holdCandidateCount >= 2 &&
+                                    prevPressedPositions.size >= holdCandidateCount &&
+                                    !pinchLatched &&
+                                    !scrollLatched &&
+                                    !multiMoved &&
+                                    snapshotUi.controlEnabled &&
+                                    activeCtrl != null &&
+                                    !currentWheelModeLocked
+                                val elapsedHoldMs = SystemClock.uptimeMillis() - holdCandidateSinceMs
+                                if (canAwaitHoldTimer && elapsedHoldMs >= 260L) {
+                                    engageMultiHoldNow(multiHoldLastCentroid)
+                                }
+                                val event = if (canAwaitHoldTimer && multiHoldButton == null) {
+                                    val waitMs = (260L - (SystemClock.uptimeMillis() - holdCandidateSinceMs)).coerceAtLeast(1L)
+                                    val nextEv = withTimeoutOrNull(waitMs) { awaitPointerEvent() }
+                                    if (nextEv == null) {
+                                        engageMultiHoldNow(multiHoldLastCentroid)
+                                        continue
+                                    }
+                                    nextEv
+                                } else {
+                                    awaitPointerEvent()
+                                }
+
+                                if (isPointerEventCancelled(event)) {
+                                    multiCancelled = true
+                                    break
+                                }
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
+                                if (pressed.size > prevPressedPositions.size) {
+                                    currentController?.noteCanvasTouch(
+                                        active = true,
+                                        surface = StagePointerTouchSurface.Canvas,
+                                        beganNewTouch = true,
+                                    )
+                                }
+                                if (pressed.size > maxPressedCount) {
+                                    maxPressedCount = pressed.size
+                                }
+
+                                val liveCentroid = pressedCentroid(pressed)
+
+                                if (multiHoldButton != null && activeCtrl != null) {
+                                    var sumDx = 0f
+                                    var sumDy = 0f
+                                    var continuingCount = 0
+                                    for (p in pressed) {
+                                        val prevP = prevPressedPositions[p.id.value]
+                                        if (prevP != null) {
+                                            sumDx += (p.position.x - prevP.x)
+                                            sumDy += (p.position.y - prevP.y)
+                                            continuingCount += 1
                                         }
                                     }
-                                    if (cumulativePanDist > touchSlop || spanDeltaPx > pinchSlopPx) {
+                                    val frameDelta = if (continuingCount > 0) {
+                                        Offset(sumDx / continuingCount, sumDy / continuingCount)
+                                    } else {
+                                        Offset.Zero
+                                    }
+                                    prevPressedPositions = pressed.associate { it.id.value to it.position }
+                                    multiHoldLastCentroid = liveCentroid
+
+                                    if (frameDelta != Offset.Zero) {
+                                        multiHoldAccumMovement = Offset(
+                                            multiHoldAccumMovement.x + frameDelta.x,
+                                            multiHoldAccumMovement.y + frameDelta.y,
+                                        )
+                                        if (!multiHoldDragBrokenOut &&
+                                            hypot(multiHoldAccumMovement.x, multiHoldAccumMovement.y) >= stationaryHoldMoveSlopPx
+                                        ) {
+                                            multiHoldDragBrokenOut = true
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        if (multiHoldDragBrokenOut) {
+                                            multiHoldVirtualPos = Offset(
+                                                multiHoldVirtualPos.x + frameDelta.x,
+                                                multiHoldVirtualPos.y + frameDelta.y,
+                                            )
+                                            if (multiHoldUsesRelative) {
+                                                val liveUi = currentUi
+                                                val dispW = liveUi.activeDisplay?.width ?: liveUi.effectiveWidth
+                                                val dispH = liveUi.activeDisplay?.height ?: liveUi.effectiveHeight
+                                                val step = stepTrackpadCursor(
+                                                    currentNormX = activeCtrl.localCursorNormX,
+                                                    currentNormY = activeCtrl.localCursorNormY,
+                                                    dragDxPx = frameDelta.x,
+                                                    dragDyPx = frameDelta.y,
+                                                    fitRect = currentFitRect,
+                                                    scale = zoomScale,
+                                                    displayLogicalWidth = dispW,
+                                                    displayLogicalHeight = dispH,
+                                                )
+                                                updateLocalPointer(step.normX, step.normY)
+                                                followCursorIfZoomed(step.normX, step.normY)
+                                                activeCtrl.queueMouseMove(
+                                                    displayId = displayId,
+                                                    normX = step.normX,
+                                                    normY = step.normY,
+                                                    deltaX = step.deltaX,
+                                                    deltaY = step.deltaY,
+                                                )
+                                            } else {
+                                                directDragTouchPos = multiHoldVirtualPos
+                                                val (nx, ny) = mapViewportPointToNormalized(
+                                                    multiHoldVirtualPos.x,
+                                                    multiHoldVirtualPos.y,
+                                                    vw,
+                                                    vh,
+                                                    currentFitRect,
+                                                    zoomScale,
+                                                    panX,
+                                                    panY + currentExtraPanY,
+                                                )
+                                                updateLocalPointer(nx, ny)
+                                                activeCtrl.queueMouseMove(
+                                                    displayId = displayId,
+                                                    normX = nx,
+                                                    normY = ny,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                    continue
+                                }
+
+                                val nextCandidateCount = when {
+                                    pressed.size >= 3 -> 3
+                                    pressed.size == 2 -> 2
+                                    else -> 0
+                                }
+                                if (nextCandidateCount < 2 || nextCandidateCount < holdCandidateCount) {
+                                    holdEligible = false
+                                    holdCandidateCount = 0
+                                } else if (holdEligible && nextCandidateCount > holdCandidateCount) {
+                                    holdCandidateCount = nextCandidateCount
+                                    holdCandidateSinceMs = SystemClock.uptimeMillis()
+                                    for (p in pressed) {
+                                        downPosById[p.id.value] = p.position
+                                    }
+                                }
+                                prevPressedPositions = pressed.associate { it.id.value to it.position }
+                                multiHoldLastCentroid = liveCentroid
+                                for (p in pressed) {
+                                    val startP = downPosById.getOrPut(p.id.value) { p.position }
+                                    if (hypot(p.position.x - startP.x, p.position.y - startP.y) > touchSlop) {
                                         multiMoved = true
                                     }
-
-                                    if (pinchLatched) {
-                                        val stepped = stepDesktopPinchZoomPan(
-                                            prevScale = zoomScale,
-                                            prevPanX = panX,
-                                            prevPanY = panY,
-                                            zoomChange = zoomChange,
-                                            panChangeX = safePanDx,
-                                            panChangeY = safePanDy,
-                                            centroidX = centroidX,
-                                            centroidY = centroidY,
-                                            viewportWidth = vw,
-                                            viewportHeight = vh,
-                                            fitRect = currentFitRect,
-                                        )
-                                        zoomScale = stepped.first
-                                        panX = stepped.second
-                                        panY = stepped.third
-                                    } else if (scrollLatched && snapshotUi.controlEnabled && activeCtrl != null) {
-                                        val now = SystemClock.uptimeMillis()
-                                        val dt = (now - lastSampleMs).coerceIn(1L, 80L).toFloat()
-                                        lastSampleMs = now
-                                        val instVx = safePanDx / dt
-                                        val instVy = safePanDy / dt
-                                        velX = if (velX == 0f) instVx else (velX * 0.45f + instVx * 0.55f)
-                                        velY = if (velY == 0f) instVy else (velY * 0.45f + instVy * 0.55f)
-
-                                        if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
+                                }
+                                if (pressed.size >= 2) {
+                                    if (pressed.size > anchorCapturedCount) {
+                                        anchorCapturedCount = pressed.size
+                                        if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !initialAnyHeldForMulti) {
                                             val mapped = mapViewportPointToNormalized(
-                                                centroidX,
-                                                centroidY,
+                                                liveCentroid.x,
+                                                liveCentroid.y,
                                                 vw,
                                                 vh,
                                                 currentFitRect,
@@ -5889,48 +6369,135 @@ internal fun RemoteDesktopViewport(
                                             anchorNormX = mapped.first
                                             anchorNormY = mapped.second
                                         } else {
-                                            anchorNormX = localNormX
-                                            anchorNormY = localNormY
+                                            anchorNormX = activeCtrl?.localCursorNormX ?: localNormX
+                                            anchorNormY = activeCtrl?.localCursorNormY ?: localNormY
+                                        }
+                                    }
+                                    if (maxPressedCount == 2 && pressed.size == 2) {
+                                        val p0 = pressed[0].position
+                                        val p1 = pressed[1].position
+                                        val spanPx = hypot(p0.x - p1.x, p0.y - p1.y)
+                                        if (initialSpanPx < 0f) {
+                                            initialSpanPx = spanPx
+                                        }
+                                        val spanDeltaPx = abs(spanPx - initialSpanPx)
+                                        val zoomChange = event.calculateZoom()
+                                        val panChange = event.calculatePan()
+                                        val centroidX = liveCentroid.x
+                                        val centroidY = liveCentroid.y
+                                        val safePanDx = if (panChange.x.isFinite()) panChange.x else 0f
+                                        val safePanDy = if (panChange.y.isFinite()) panChange.y else 0f
+                                        cumulativePanDist += hypot(safePanDx, safePanDy)
+
+                                        if (!pinchLatched && !scrollLatched) {
+                                            if (spanDeltaPx > pinchSlopPx && spanDeltaPx > cumulativePanDist * 0.85f) {
+                                                pinchLatched = true
+                                                multiMoved = true
+                                            } else if (cumulativePanDist > scrollLatchPx && cumulativePanDist >= spanDeltaPx * 1.1f) {
+                                                scrollLatched = true
+                                                multiMoved = true
+                                            }
+                                        }
+                                        if (cumulativePanDist > touchSlop || spanDeltaPx > pinchSlopPx) {
+                                            multiMoved = true
                                         }
 
-                                        pendingScrollX += safePanDx * wheelGainX
-                                        pendingScrollY += safePanDy * wheelGainY
-                                        if (now - lastScrollSentMs >= 16L) {
-                                            val sendX = pendingScrollX.roundToInt()
-                                            val sendY = pendingScrollY.roundToInt()
-                                            if (sendX != 0 || sendY != 0) {
-                                                pendingScrollX -= sendX
-                                                pendingScrollY -= sendY
-                                                val phase = if (snapshotUi.stageNegotiated) {
-                                                    if (!sentScrollBegan) {
-                                                        sentScrollBegan = true
-                                                        "began"
-                                                    } else {
-                                                        "changed"
-                                                    }
-                                                } else {
-                                                    null
-                                                }
-                                                activeCtrl.sendInputEvents(
-                                                    listOf(
-                                                        RemoteDesktopInputEvent.Mouse(
-                                                            action = "scroll",
-                                                            displayId = displayId,
-                                                            normX = anchorNormX.toDouble(),
-                                                            normY = anchorNormY.toDouble(),
-                                                            scrollX = sendX.toDouble(),
-                                                            scrollY = sendY.toDouble(),
-                                                            scrollPhase = phase,
-                                                        ),
-                                                    ),
+                                        if (pinchLatched) {
+                                            val stepped = stepDesktopPinchZoomPan(
+                                                prevScale = zoomScale,
+                                                prevPanX = panX,
+                                                prevPanY = panY,
+                                                zoomChange = zoomChange,
+                                                panChangeX = safePanDx,
+                                                panChangeY = safePanDy,
+                                                centroidX = centroidX,
+                                                centroidY = centroidY,
+                                                viewportWidth = vw,
+                                                viewportHeight = vh,
+                                                fitRect = currentFitRect,
+                                            )
+                                            zoomScale = stepped.first
+                                            panX = stepped.second
+                                            panY = stepped.third
+                                        } else if (scrollLatched && snapshotUi.controlEnabled && activeCtrl != null) {
+                                            val now = SystemClock.uptimeMillis()
+                                            val dt = (now - lastSampleMs).coerceIn(1L, 80L).toFloat()
+                                            lastSampleMs = now
+                                            val instVx = safePanDx / dt
+                                            val instVy = safePanDy / dt
+                                            velX = if (velX == 0f) instVx else (velX * 0.45f + instVx * 0.55f)
+                                            velY = if (velY == 0f) instVy else (velY * 0.45f + instVy * 0.55f)
+
+                                            if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !initialAnyHeldForMulti) {
+                                                val mapped = mapViewportPointToNormalized(
+                                                    centroidX,
+                                                    centroidY,
+                                                    vw,
+                                                    vh,
+                                                    currentFitRect,
+                                                    zoomScale,
+                                                    panX,
+                                                    panY + currentExtraPanY,
                                                 )
-                                                lastScrollSentMs = now
+                                                anchorNormX = mapped.first
+                                                anchorNormY = mapped.second
+                                            } else {
+                                                anchorNormX = activeCtrl.localCursorNormX
+                                                anchorNormY = activeCtrl.localCursorNormY
+                                            }
+
+                                            pendingScrollX += safePanDx * wheelGainX
+                                            pendingScrollY += safePanDy * wheelGainY
+                                            if (now - lastScrollSentMs >= 16L) {
+                                                val sendX = pendingScrollX.roundToInt()
+                                                val sendY = pendingScrollY.roundToInt()
+                                                if (sendX != 0 || sendY != 0) {
+                                                    pendingScrollX -= sendX
+                                                    pendingScrollY -= sendY
+                                                    val phase = if (snapshotUi.stageNegotiated) {
+                                                        if (!sentScrollBegan) {
+                                                            sentScrollBegan = true
+                                                            "began"
+                                                        } else {
+                                                            "changed"
+                                                        }
+                                                    } else {
+                                                        null
+                                                    }
+                                                    activeCtrl.sendWheelScroll(
+                                                        deltaX = sendX.toDouble(),
+                                                        deltaY = sendY.toDouble(),
+                                                        scrollPhase = phase,
+                                                        normX = anchorNormX,
+                                                        normY = anchorNormY,
+                                                        displayId = displayId,
+                                                    )
+                                                    lastScrollSentMs = now
+                                                }
                                             }
                                         }
                                     }
+                                    event.changes.forEach { it.consume() }
                                 }
-                                event.changes.forEach { it.consume() }
                             }
+                        } finally {
+                            directDragTouchPos = null
+                            isGestureDragging = false
+                            val heldMulti = multiHoldButton
+                            if (heldMulti != null && activeCtrl != null) {
+                                activeCtrl.flushPendingMouseMove()
+                                activeCtrl.setCanvasHeldButton(
+                                    button = heldMulti,
+                                    pressed = false,
+                                    displayId = displayId,
+                                )
+                                localNormX = activeCtrl.localCursorNormX
+                                localNormY = activeCtrl.localCursorNormY
+                            }
+                        }
+
+                        if (multiHoldButton != null) {
+                            return@awaitEachGesture
                         }
 
                         if (pinchLatched) {
@@ -5945,12 +6512,25 @@ internal fun RemoteDesktopViewport(
                         }
 
                         if (scrollLatched && snapshotUi.controlEnabled && activeCtrl != null) {
+                            if (multiCancelled) {
+                                if (snapshotUi.stageNegotiated && sentScrollBegan) {
+                                    activeCtrl.sendWheelScroll(
+                                        deltaX = 0.0,
+                                        deltaY = 0.0,
+                                        scrollPhase = "ended",
+                                        normX = anchorNormX,
+                                        normY = anchorNormY,
+                                        displayId = displayId,
+                                    )
+                                }
+                                return@awaitEachGesture
+                            }
                             val tailX = pendingScrollX.roundToInt()
                             val tailY = pendingScrollY.roundToInt()
                             val willStartInertia = SystemClock.uptimeMillis() - lastSampleMs <= 65L &&
                                 hypot(velX, velY) >= minFlingSpeedPxPerMs
                             if (tailX != 0 || tailY != 0 || (snapshotUi.stageNegotiated && sentScrollBegan && !willStartInertia)) {
-                                val phase = if (snapshotUi.stageNegotiated) {
+                                val phase = if (initialUi.stageNegotiated) {
                                     when {
                                         !sentScrollBegan -> "began"
                                         !willStartInertia -> "ended"
@@ -5959,37 +6539,36 @@ internal fun RemoteDesktopViewport(
                                 } else {
                                     null
                                 }
-                                activeCtrl.sendInputEvents(
-                                    listOf(
-                                        RemoteDesktopInputEvent.Mouse(
-                                            action = "scroll",
-                                            displayId = displayId,
-                                            normX = anchorNormX.toDouble(),
-                                            normY = anchorNormY.toDouble(),
-                                            scrollX = tailX.toDouble(),
-                                            scrollY = tailY.toDouble(),
-                                            scrollPhase = phase,
-                                        ),
-                                    ),
+                                activeCtrl.sendWheelScroll(
+                                    deltaX = tailX.toDouble(),
+                                    deltaY = tailY.toDouble(),
+                                    scrollPhase = phase,
+                                    normX = anchorNormX,
+                                    normY = anchorNormY,
+                                    displayId = displayId,
                                 )
                             }
                             if (SystemClock.uptimeMillis() - lastSampleMs <= 65L) {
                                 startScrollInertia(displayId, anchorNormX, anchorNormY, velX, velY, wheelGainX, wheelGainY)
                             }
-                        } else if (!pinchLatched &&
+                        } else if (!multiCancelled &&
+                            !pinchLatched &&
                             !multiMoved &&
                             SystemClock.uptimeMillis() - multiStartMs <= 320L &&
                             snapshotUi.controlEnabled &&
                             activeCtrl != null
                         ) {
                             val tapButton = if (maxPressedCount >= 3) "middle" else "right"
-                            val (tapNormX, tapNormY) = if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
+                            val (tapNormX, tapNormY) = if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !initialAnyHeldForMulti) {
                                 updateLocalPointer(anchorNormX, anchorNormY)
                                 anchorNormX to anchorNormY
                             } else {
+                                localNormX = activeCtrl.localCursorNormX
+                                localNormY = activeCtrl.localCursorNormY
                                 localNormX to localNormY
                             }
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val stickyMods = activeCtrl.activeStickyModifierWireNames()
                             activeCtrl.sendInputEvents(
                                 listOf(
                                     RemoteDesktopInputEvent.Mouse(
@@ -6007,12 +6586,15 @@ internal fun RemoteDesktopViewport(
                         return@awaitEachGesture
                     }
 
-                    // Case 3: Single-finger move, Stage 1:1 DirectTouch natural scroll, or Left-Button Drag
+                    // Case 3: Single-finger move, Stage 1:1 DirectTouch natural scroll, or Left-Button Drag (including chorded relative LMB drag when Middle/Right is held)
                     lastSingleTapUpMs = 0L
+                    val chordHeldForDrag = snapshotUi.mouseSwitchState.hasHeldNonLeftButton
+                    val switchHeldLeft = snapshotUi.dragLocked || snapshotUi.mouseSwitchState.hasBackgroundHeldLeftButton
                     val isOneFingerStageScroll = currentStageMode &&
                         snapshotUi.controlEnabled &&
                         activeCtrl != null &&
-                        !snapshotUi.dragLocked &&
+                        !switchHeldLeft &&
+                        !chordHeldForDrag &&
                         !holdDragArmed &&
                         !isSecondTapCandidate &&
                         snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch &&
@@ -6077,18 +6659,13 @@ internal fun RemoteDesktopViewport(
                             } else {
                                 null
                             }
-                            activeCtrl!!.sendInputEvents(
-                                listOf(
-                                    RemoteDesktopInputEvent.Mouse(
-                                        action = "scroll",
-                                        displayId = displayId,
-                                        normX = anchorX.toDouble(),
-                                        normY = anchorY.toDouble(),
-                                        scrollX = firstSendX.toDouble(),
-                                        scrollY = firstSendY.toDouble(),
-                                        scrollPhase = phase,
-                                    ),
-                                ),
+                            activeCtrl!!.sendWheelScroll(
+                                deltaX = firstSendX.toDouble(),
+                                deltaY = firstSendY.toDouble(),
+                                scrollPhase = phase,
+                                normX = anchorX,
+                                normY = anchorY,
+                                displayId = displayId,
                             )
                             lastScrollSentMs = lastSampleMs
                         }
@@ -6100,7 +6677,7 @@ internal fun RemoteDesktopViewport(
                             if (pressed.size >= 2) {
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
-                                val centroid = event.calculateCentroid(useCurrent = true)
+                                val centroid = pressedCentroid(pressed)
                                 val stepped = stepDesktopPinchZoomPan(
                                     prevScale = zoomScale,
                                     prevPanX = panX,
@@ -6179,18 +6756,13 @@ internal fun RemoteDesktopViewport(
                                     } else {
                                         null
                                     }
-                                    activeCtrl!!.sendInputEvents(
-                                        listOf(
-                                            RemoteDesktopInputEvent.Mouse(
-                                                action = "scroll",
-                                                displayId = displayId,
-                                                normX = anchorX.toDouble(),
-                                                normY = anchorY.toDouble(),
-                                                scrollX = sendX.toDouble(),
-                                                scrollY = sendY.toDouble(),
-                                                scrollPhase = phase,
-                                            ),
-                                        ),
+                                    activeCtrl!!.sendWheelScroll(
+                                        deltaX = sendX.toDouble(),
+                                        deltaY = sendY.toDouble(),
+                                        scrollPhase = phase,
+                                        normX = anchorX,
+                                        normY = anchorY,
+                                        displayId = displayId,
                                     )
                                     lastScrollSentMs = now
                                 }
@@ -6218,18 +6790,13 @@ internal fun RemoteDesktopViewport(
                             } else {
                                 null
                             }
-                            activeCtrl!!.sendInputEvents(
-                                listOf(
-                                    RemoteDesktopInputEvent.Mouse(
-                                        action = "scroll",
-                                        displayId = displayId,
-                                        normX = anchorX.toDouble(),
-                                        normY = anchorY.toDouble(),
-                                        scrollX = tailX.toDouble(),
-                                        scrollY = tailY.toDouble(),
-                                        scrollPhase = phase,
-                                    ),
-                                ),
+                            activeCtrl!!.sendWheelScroll(
+                                deltaX = tailX.toDouble(),
+                                deltaY = tailY.toDouble(),
+                                scrollPhase = phase,
+                                normX = anchorX,
+                                normY = anchorY,
+                                displayId = displayId,
                             )
                         }
                         if (willStartCameraInertia) {
@@ -6242,36 +6809,35 @@ internal fun RemoteDesktopViewport(
                         return@awaitEachGesture
                     }
 
-                    val isTransientRemoteDrag = snapshotUi.controlEnabled && activeCtrl != null && !snapshotUi.dragLocked && (
+                    val useRelativeChordDrag = chordHeldForDrag && snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch
+                    val isTransientRemoteDrag = snapshotUi.controlEnabled && activeCtrl != null && !switchHeldLeft && (
                         holdDragArmed ||
                             isSecondTapCandidate ||
+                            useRelativeChordDrag ||
                             (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && zoomScale <= 1.02f && !currentStageMode)
                         )
                     val isRemoteDragActive = isTransientRemoteDrag ||
-                        (snapshotUi.controlEnabled && activeCtrl != null && snapshotUi.dragLocked)
+                        (snapshotUi.controlEnabled && activeCtrl != null && switchHeldLeft)
 
                     if (isTransientRemoteDrag) {
                         isGestureDragging = true
-                        val (downNormX, downNormY) = if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
+                        val useDirectDragCoords = snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !useRelativeChordDrag
+                        val (downNormX, downNormY) = if (useDirectDragCoords) {
                             mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, rect, zoomScale, panX, panY + currentExtraPanY).also {
                                 updateLocalPointer(it.first, it.second)
                             }
                         } else {
-                            updateLocalPointer(localNormX, localNormY)
+                            localNormX = activeCtrl.localCursorNormX
+                            localNormY = activeCtrl.localCursorNormY
                             localNormX to localNormY
                         }
                         currentOnTapNormPosition?.invoke(downNormX, downNormY)
-                        activeCtrl.sendInputEvents(
-                            listOf(
-                                RemoteDesktopInputEvent.Mouse(
-                                    action = "down",
-                                    button = "left",
-                                    displayId = displayId,
-                                    normX = downNormX.toDouble(),
-                                    normY = downNormY.toDouble(),
-                                    modifiers = stickyMods.takeIf { it.isNotEmpty() },
-                                ),
-                            ),
+                        activeCtrl.setCanvasHeldButton(
+                            button = RemoteDesktopMouseButton.Left,
+                            pressed = true,
+                            normX = if (useDirectDragCoords) downNormX else null,
+                            normY = if (useDirectDragCoords) downNormY else null,
+                            displayId = displayId,
                         )
                     }
 
@@ -6282,7 +6848,7 @@ internal fun RemoteDesktopViewport(
                             val clamped = clampDesktopPan(panX + initialMoveDelta.x, panY + initialMoveDelta.y, vw, vh, currentFitRect, zoomScale)
                             panX = clamped.first
                             panY = clamped.second
-                        } else if (snapshotUi.pointerMode == RemoteDesktopPointerMode.Trackpad) {
+                        } else if (snapshotUi.pointerMode == RemoteDesktopPointerMode.Trackpad || useRelativeChordDrag) {
                             val dispW = snapshotUi.activeDisplay?.width ?: snapshotUi.effectiveWidth
                             val dispH = snapshotUi.activeDisplay?.height ?: snapshotUi.effectiveHeight
                             val step = stepTrackpadCursor(
@@ -6335,9 +6901,7 @@ internal fun RemoteDesktopViewport(
                             if (pressed.size >= 2 && !isTransientRemoteDrag) {
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
-                                val centroid = event.calculateCentroid(useCurrent = true)
-                                val p0 = pressed[0].position
-                                val p1 = pressed[1].position
+                                val centroid = pressedCentroid(pressed)
                                 val stepped = stepDesktopPinchZoomPan(
                                     prevScale = zoomScale,
                                     prevPanX = panX,
@@ -6345,8 +6909,8 @@ internal fun RemoteDesktopViewport(
                                     zoomChange = zoomChange,
                                     panChangeX = panChange.x,
                                     panChangeY = panChange.y,
-                                    centroidX = if (centroid.x.isFinite()) centroid.x else (p0.x + p1.x) * 0.5f,
-                                    centroidY = if (centroid.y.isFinite()) centroid.y else (p0.y + p1.y) * 0.5f,
+                                    centroidX = centroid.x,
+                                    centroidY = centroid.y,
                                     viewportWidth = vw,
                                     viewportHeight = vh,
                                     fitRect = currentFitRect,
@@ -6364,14 +6928,15 @@ internal fun RemoteDesktopViewport(
                             if (delta == Offset.Zero) continue
 
                             val liveUi = currentUi
-                            val liveDragActive = isTransientRemoteDrag || (liveUi.controlEnabled && activeCtrl != null && liveUi.dragLocked)
+                            val liveSwitchHeldLeft = liveUi.dragLocked || liveUi.mouseSwitchState.hasBackgroundHeldLeftButton
+                            val liveDragActive = isTransientRemoteDrag || (liveUi.controlEnabled && activeCtrl != null && liveSwitchHeldLeft)
                             val canPanCanvas = zoomScale > 1.02f || currentFitRect.width * zoomScale > vw + 1f
                             if (!liveUi.controlEnabled || (liveUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !liveDragActive && canPanCanvas)) {
                                 // Pan zoomed or wide Fit-Height viewport
                                 val clamped = clampDesktopPan(panX + delta.x, panY + delta.y, vw, vh, currentFitRect, zoomScale)
                                 panX = clamped.first
                                 panY = clamped.second
-                            } else if (liveUi.pointerMode == RemoteDesktopPointerMode.Trackpad) {
+                            } else if (liveUi.pointerMode == RemoteDesktopPointerMode.Trackpad || useRelativeChordDrag || (liveUi.mouseSwitchState.hasHeldNonLeftButton && liveDragActive)) {
                                 val dispW = liveUi.activeDisplay?.width ?: liveUi.effectiveWidth
                                 val dispH = liveUi.activeDisplay?.height ?: liveUi.effectiveHeight
                                 val step = stepTrackpadCursor(
@@ -6418,21 +6983,27 @@ internal fun RemoteDesktopViewport(
                         isGestureDragging = false
                         if (isTransientRemoteDrag) {
                             activeCtrl.flushPendingMouseMove()
-                            activeCtrl.sendInputEvents(
-                                listOf(
-                                    RemoteDesktopInputEvent.Mouse(
-                                        action = "up",
-                                        button = "left",
-                                        displayId = displayId,
-                                        normX = localNormX.toDouble(),
-                                        normY = localNormY.toDouble(),
-                                    ),
-                                ),
-                                clearStickyAfter = true,
+                            val releaseDirectCoords = currentUi.pointerMode == RemoteDesktopPointerMode.DirectTouch &&
+                                !useRelativeChordDrag &&
+                                !currentUi.mouseSwitchState.hasHeldNonLeftButton
+                            activeCtrl.setCanvasHeldButton(
+                                button = RemoteDesktopMouseButton.Left,
+                                pressed = false,
+                                normX = if (releaseDirectCoords) localNormX else null,
+                                normY = if (releaseDirectCoords) localNormY else null,
+                                displayId = displayId,
                             )
+                            localNormX = activeCtrl.localCursorNormX
+                            localNormY = activeCtrl.localCursorNormY
                         } else {
                             activeCtrl?.flushPendingMouseMove()
                         }
+                    }
+                    } finally {
+                        currentController?.noteCanvasTouch(
+                            active = false,
+                            surface = StagePointerTouchSurface.Canvas,
+                        )
                     }
                 }
             }
@@ -6581,13 +7152,14 @@ internal fun RemoteDesktopViewport(
             }
         }
 
-        // Crisp local cursor overlay in Trackpad mode (drawn at screen resolution so it never blurs under 5x zoom,
-        // and never vanishes when Windows hides its OS pointer during typing via SPI_GETMOUSEVANISH or on headless PCs!)
+        // Crisp local cursor overlay in Trackpad mode or whenever any mouse button is actively held/latched in DirectTouch chording
+        val heldButtons = ui.mouseSwitchState.heldButtons
         val showTrackpadCursor = ui.controlEnabled &&
-            (ui.pointerMode == RemoteDesktopPointerMode.Trackpad || forceShowCursor)
+            (ui.pointerMode == RemoteDesktopPointerMode.Trackpad || forceShowCursor || heldButtons.isNotEmpty())
         val showViewOnlyCursor = !ui.controlEnabled && cursorVisible && remoteCursor?.visible == true && ui.streaming
         if ((showTrackpadCursor || showViewOnlyCursor) && viewportSize.width > 0 && viewportSize.height > 0) {
-            val activeDragging = ui.dragLocked || isGestureDragging
+            val activeDragging = ui.dragLocked || isGestureDragging || heldButtons.isNotEmpty()
+            val nonLeftHeld = RemoteDesktopMouseButton.Middle in heldButtons || RemoteDesktopMouseButton.Right in heldButtons
             Canvas(Modifier.fillMaxSize()) {
                 val (cx, cy) = mapNormalizedToViewportPoint(
                     normX = localNormX,
@@ -6604,6 +7176,7 @@ internal fun RemoteDesktopViewport(
                     y = cy,
                     shape = cursorShape,
                     dragging = activeDragging,
+                    nonLeftHeld = nonLeftHeld,
                 )
             }
         }
@@ -6616,11 +7189,11 @@ internal fun RemoteDesktopViewport(
                 modeHint = composingPreview
                 modeDismissAction = null
             }
-            ui.dragLocked -> {
+            ui.dragLocked && (!stageMode || !ui.mouseSwitchState.capsuleVisible) -> {
                 modeHint = L10n.tr("拖拽锁定中 · 滑动拖拽 / 轻点释放")
                 modeDismissAction = onReleaseDragLock
             }
-            wheelModeLocked -> {
+            wheelModeLocked && (!stageMode || !ui.mouseSwitchState.capsuleVisible) -> {
                 modeHint = L10n.tr("单指滚轮中 · 单指上下滑动滚动")
                 modeDismissAction = onReleaseWheelMode
             }
@@ -7010,16 +7583,19 @@ private fun DrawScope.drawRemoteCursorGlyph(
     y: Float,
     shape: String,
     dragging: Boolean = false,
+    nonLeftHeld: Boolean = false,
 ) {
     val u = 1.dp.toPx()
     if (dragging) {
+        val fillCol = if (nonLeftHeld) Color(0x5CF59E0B) else Color(0x553B82F6)
+        val strokeCol = if (nonLeftHeld) Color(0xEBFBBF24) else Color(0xCC60A5FA)
         drawCircle(
-            color = Color(0x553B82F6),
+            color = fillCol,
             radius = 11f * u,
             center = Offset(x + 2f * u, y + 3f * u),
         )
         drawCircle(
-            color = Color(0xCC60A5FA),
+            color = strokeCol,
             radius = 11f * u,
             center = Offset(x + 2f * u, y + 3f * u),
             style = Stroke(width = 1.4f * u),

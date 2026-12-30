@@ -50,6 +50,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -102,6 +103,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardHide
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.PhotoCamera
@@ -197,6 +199,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -867,7 +870,8 @@ private fun StageWorkspaceContent(
     var lastTapNormY by remember { mutableStateOf<Float?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var transientNotice by remember { mutableStateOf<String?>(null) }
-    var armedMouseButton by remember { mutableStateOf<String?>(null) }
+    var mouseCapsuleOffsetPx by remember { mutableStateOf(Offset.Zero) }
+    var radialDwellLatched by remember { mutableStateOf(false) }
     var radialFanOpen by remember { mutableStateOf(false) }
     var radialAnchorInRootPx by remember { mutableStateOf(Offset.Zero) }
     var radialEverEngaged by remember { mutableStateOf(false) }
@@ -944,13 +948,13 @@ private fun StageWorkspaceContent(
             manualKeyboardOpen = false
             imeRequested = false
             stageImeView?.hideKeyboard(hostActivity)
-            armedMouseButton = null
+            radialDwellLatched = false
             radialFanOpen = false
             radialEverEngaged = false
         }
     }
 
-    // Dismiss keyboard when Stage becomes hidden (e.g. switched to Chat)
+    // Dismiss keyboard & release held mouse switches when Stage becomes hidden (e.g. switched to Chat)
     LaunchedEffect(stageActiveVisible) {
         if (!stageActiveVisible) {
             manualKeyboardOpen = false
@@ -958,7 +962,8 @@ private fun StageWorkspaceContent(
             markedPreview = ""
             moreSheetOpen = false
             menuSheetOpen = false
-            armedMouseButton = null
+            controller?.releaseAllMouseButtons(sendWireEvents = true)
+            radialDwellLatched = false
             radialFanOpen = false
             radialEverEngaged = false
             onCancelVoice()
@@ -1058,8 +1063,10 @@ private fun StageWorkspaceContent(
         controller?.setStageLauncherOpen(launcherOpen)
     }
     DisposableEffect(controller) {
+        val boundController = controller
         onDispose {
-            controller?.setStageLauncherOpen(false)
+            boundController?.setStageLauncherOpen(false)
+            boundController?.releaseAllMouseButtons(sendWireEvents = true)
         }
     }
 
@@ -1176,7 +1183,19 @@ private fun StageWorkspaceContent(
     val currentUi by rememberUpdatedState(ui)
     val isMacHost = ui.hostState?.platform == "darwin"
 
-    val triggerRadialFanAction: (StageRadialFanAction) -> Unit = { action ->
+    LaunchedEffect(radialFanOpen, radialHit.action) {
+        radialDwellLatched = false
+        val act = radialHit.action
+        if (radialFanOpen && act != null && act.mouseSwitchButton != null) {
+            delay(STAGE_RADIAL_LATCH_DWELL_MS)
+            if (radialFanOpen && radialHit.action == act) {
+                radialDwellLatched = true
+                performStageHapticTick(view, strong = true)
+            }
+        }
+    }
+
+    val triggerRadialFanAction: (StageRadialFanAction, Boolean) -> Unit = { action, latchByDwell ->
         val ctrl = currentController
         val snapUi = currentUi
         if (ctrl != null && snapUi.controlEnabled) {
@@ -1222,48 +1241,42 @@ private fun StageWorkspaceContent(
                         transientNotice = L10n.tr("手机剪贴板为空")
                     }
                 }
-                StageRadialFanAction.RightClick -> {
-                    performStageHapticTick(view, strong = false)
-                    if (snapUi.pointerMode == RemoteDesktopPointerMode.Trackpad) {
-                        val stickyMods = snapUi.stickyModifiers.sortedBy { it.ordinal }.map { it.wireName }
-                        ctrl.sendInputEvents(
-                            listOf(
-                                RemoteDesktopInputEvent.Mouse(
-                                    action = "click",
-                                    button = "right",
-                                    displayId = snapUi.activeDisplay?.id,
-                                    normX = ctrl.localCursorNormX.toDouble(),
-                                    normY = ctrl.localCursorNormY.toDouble(),
-                                    modifiers = stickyMods.takeIf { it.isNotEmpty() },
-                                ),
-                            ),
-                            clearStickyAfter = true,
-                        )
-                        transientNotice = L10n.tr("已发送右键")
+                StageRadialFanAction.RightClick,
+                StageRadialFanAction.MiddleClick,
+                -> {
+                    val btn = if (action == StageRadialFanAction.MiddleClick) {
+                        RemoteDesktopMouseButton.Middle
                     } else {
-                        armedMouseButton = if (armedMouseButton == "right") null else "right"
+                        RemoteDesktopMouseButton.Right
                     }
-                }
-                StageRadialFanAction.MiddleClick -> {
-                    performStageHapticTick(view, strong = false)
-                    if (snapUi.pointerMode == RemoteDesktopPointerMode.Trackpad) {
-                        val stickyMods = snapUi.stickyModifiers.sortedBy { it.ordinal }.map { it.wireName }
+                    if (latchByDwell) {
+                        performStageHapticTick(view, strong = true)
+                        ctrl.openStageMouseCapsule(arming = btn, latching = true)
+                        transientNotice = L10n.tr(
+                            if (btn == RemoteDesktopMouseButton.Middle) "中键已锁定" else "右键已锁定",
+                        )
+                    } else if (snapUi.pointerMode == RemoteDesktopPointerMode.Trackpad) {
+                        performStageHapticTick(view, strong = false)
+                        val stickyMods = ctrl.activeStickyModifierWireNames()
                         ctrl.sendInputEvents(
                             listOf(
                                 RemoteDesktopInputEvent.Mouse(
                                     action = "click",
-                                    button = "middle",
+                                    button = btn.wireName,
                                     displayId = snapUi.activeDisplay?.id,
                                     normX = ctrl.localCursorNormX.toDouble(),
                                     normY = ctrl.localCursorNormY.toDouble(),
                                     modifiers = stickyMods.takeIf { it.isNotEmpty() },
                                 ),
                             ),
-                            clearStickyAfter = true,
+                            clearStickyAfter = ctrl.uiState.value.mouseSwitchState.heldButtons.isEmpty(),
                         )
-                        transientNotice = L10n.tr("已发送中键")
+                        transientNotice = L10n.tr(
+                            if (btn == RemoteDesktopMouseButton.Middle) "已发送中键" else "已发送右键",
+                        )
                     } else {
-                        armedMouseButton = if (armedMouseButton == "middle") null else "middle"
+                        performStageHapticTick(view, strong = false)
+                        ctrl.openStageMouseCapsule(arming = btn, latching = false)
                     }
                 }
             }
@@ -1318,11 +1331,14 @@ private fun StageWorkspaceContent(
         },
         onFanRelease = { fingerInRoot ->
             val finalHit = resolveRadialHitFromRoot(radialAnchorInRootPx, fingerInRoot, radialIsHorizontalRail)
+            val latched = radialDwellLatched && (finalHit.action == radialHit.action)
+            radialDwellLatched = false
             radialFanOpen = false
             radialEverEngaged = false
-            finalHit.action?.let(triggerRadialFanAction)
+            finalHit.action?.let { triggerRadialFanAction(it, latched) }
         },
         onFanCancel = {
+            radialDwellLatched = false
             radialFanOpen = false
             radialEverEngaged = false
         },
@@ -1358,11 +1374,12 @@ private fun StageWorkspaceContent(
                             currentController?.sendKeyPress(key, extraMods, consumeSticky = true)
                         }
                         v.onShortcutChar = { ch ->
-                            val mods = currentUi.stickyModifiers
+                            val ctrl = currentController
+                            val mods = ctrl?.uiState?.value?.stickyModifiers.orEmpty()
                             if (mods.isNotEmpty() && ch.code in 0x21..0x7E) {
                                 val nonShift = mods.any { it != RemoteDesktopModifier.Shift }
                                 if (nonShift || ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9') {
-                                    currentController?.sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
+                                    ctrl?.sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
                                     true
                                 } else {
                                     false
@@ -1393,11 +1410,12 @@ private fun StageWorkspaceContent(
                         currentController?.sendKeyPress(key, extraMods, consumeSticky = true)
                     }
                     v.onShortcutChar = { ch ->
-                        val mods = currentUi.stickyModifiers
+                        val ctrl = currentController
+                        val mods = ctrl?.uiState?.value?.stickyModifiers.orEmpty()
                         if (mods.isNotEmpty() && ch.code in 0x21..0x7E) {
                             val nonShift = mods.any { it != RemoteDesktopModifier.Shift }
                             if (nonShift || ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9') {
-                                currentController?.sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
+                                ctrl?.sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
                                 true
                             } else {
                                 false
@@ -1469,7 +1487,9 @@ private fun StageWorkspaceContent(
                         isMacHost = ui.hostState?.platform == "darwin",
                         hudVisible = false,
                         showTelemetry = false,
-                        wheelModeLocked = false,
+                        wheelModeLocked = ui.mouseSwitchState.wheelLocked,
+                        onReleaseDragLock = { controller?.setDragLocked(false) },
+                        onReleaseWheelMode = { controller?.setStageWheelLocked(false) },
                         composingPreview = markedPreview,
                         transientToast = null,
                         gestureGuideOpen = false,
@@ -1484,8 +1504,6 @@ private fun StageWorkspaceContent(
                             lastTapNormY = ny
                             stageImeView?.resetFenceAndMarked()
                         },
-                        armedMouseButton = armedMouseButton,
-                        onConsumeArmedMouseButton = { armedMouseButton = null },
                     )
                 }
 
@@ -1640,6 +1658,7 @@ private fun StageWorkspaceContent(
                     virtualMicLevel = ui.micLevel,
                     stickyModifiers = ui.stickyModifiers,
                     lockedModifiers = ui.lockedModifiers,
+                    mouseSwitchState = ui.mouseSwitchState,
                     canvasSize = canvasSize,
                     displayWidth = ui.activeDisplay?.width ?: ui.videoWidth,
                     displayHeight = ui.activeDisplay?.height ?: ui.videoHeight,
@@ -1711,7 +1730,7 @@ private fun StageWorkspaceContent(
                                 .padding(start = 3.dp, top = 3.dp, bottom = 3.dp, end = rightRailReserve + 3.dp)
                         },
                     ),
-                forceShowCursor = false,
+                forceShowCursor = ui.mouseSwitchState.capsuleVisible,
             )
         }
 
@@ -1829,6 +1848,10 @@ private fun StageWorkspaceContent(
                     } else {
                         L10n.tr("玻璃触控板")
                     }
+                },
+                onToggleMouseCapsule = {
+                    performStageHapticTick(view, strong = true)
+                    controller?.toggleStageMouseCapsule(ui.activeDisplay?.id)
                 },
                 onOpenMore = {
                     performStageHapticTick(view, strong = false)
@@ -2030,6 +2053,10 @@ private fun StageWorkspaceContent(
                         L10n.tr("玻璃触控板")
                     }
                 },
+                onToggleMouseCapsule = {
+                    performStageHapticTick(view, strong = true)
+                    controller?.toggleStageMouseCapsule(ui.activeDisplay?.id)
+                },
                 onOpenClipboard = {
                     performStageHapticTick(view, strong = false)
                     onOpenClipboard()
@@ -2177,63 +2204,33 @@ private fun StageWorkspaceContent(
             }
         }
 
-        // Single-shot armed Right / Middle click banner (DirectTouch precision override)
-        val activeArmedBtn = armedMouseButton
-        if (activeArmedBtn != null && ui.controlEnabled && launcherPresentation == StageLauncherPresentation.Hidden) {
-            val bannerText = if (activeArmedBtn == "middle") {
-                L10n.tr("点画面任意处触发中键")
-            } else {
-                L10n.tr("点画面任意处触发右键")
-            }
-            OrbisFrostedFloaterSurface(
+        // Draggable Tactile Porcelain Mouse Microswitch & Scroll-Wheel Capsule (`[左键 | 中键↕ | 右键 | 滚轮 | ✕]`)
+        if (ui.mouseSwitchState.capsuleVisible && ui.controlEnabled && launcherPresentation == StageLauncherPresentation.Hidden) {
+            val maxDxPx = ((workspaceSizePx.width.toFloat() * 0.5f) - with(density) { 142.dp.toPx() }).coerceAtLeast(0f)
+            val maxDyPx = (workspaceSizePx.height.toFloat() - with(density) { 140.dp.toPx() }).coerceAtLeast(0f)
+            val clampedDx = mouseCapsuleOffsetPx.x.coerceIn(-maxDxPx, maxDxPx)
+            val clampedDy = mouseCapsuleOffsetPx.y.coerceIn(0f, maxDyPx)
+            StageAndroidMouseMicroswitchCapsule(
+                mouseSwitchState = ui.mouseSwitchState,
+                controlEnabled = ui.controlEnabled,
+                isMacHost = isMacHost,
+                stageNegotiated = ui.stageNegotiated,
+                controller = controller,
+                displayId = ui.activeDisplay?.id,
+                onDragDelta = { delta ->
+                    mouseCapsuleOffsetPx = Offset(
+                        (mouseCapsuleOffsetPx.x + delta.x).coerceIn(-maxDxPx, maxDxPx),
+                        (mouseCapsuleOffsetPx.y + delta.y).coerceIn(0f, maxDyPx),
+                    )
+                },
+                onShowNotice = { msg -> transientNotice = msg },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
                     .padding(top = 10.dp)
+                    .offset { androidx.compose.ui.unit.IntOffset(clampedDx.roundToInt(), clampedDy.roundToInt()) }
                     .testTag("stage-armed-mouse-pill"),
-                shape = CircleShape,
-                shadowScale = 0.72f,
-            ) {
-                Row(
-                    modifier = Modifier.padding(start = 13.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Mouse,
-                        contentDescription = null,
-                        tint = palette.accent,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text(
-                        text = bannerText,
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = palette.ink,
-                        maxLines = 1,
-                    )
-                    CompositionLocalProvider(LocalOrbisSurface provides null) {
-                        NeumorphSurface(
-                            modifier = Modifier.size(24.dp),
-                            shape = CircleShape,
-                            style = NeumorphStyle.Raised,
-                            shadowScale = 0.32f,
-                            onClick = {
-                                performStageHapticTick(view, strong = false)
-                                armedMouseButton = null
-                            },
-                        ) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = L10n.tr("取消"),
-                                    tint = palette.muted,
-                                    modifier = Modifier.size(13.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            )
         }
 
         // Transient 2-second Frosted Jade notice pill smoothly avoiding both bottom bar and IME modifier bar
@@ -2307,6 +2304,7 @@ private fun StageWorkspaceContent(
                 viewportHeightDp = vhDp,
                 hit = radialHit,
                 everEngaged = radialEverEngaged,
+                dwellLatched = radialDwellLatched,
                 isLandscape = radialIsHorizontalRail,
                 isMacHost = isMacHost,
             )
@@ -2551,6 +2549,7 @@ private fun StagePortraitBottomBar(
     voiceCallbacks: RemoteDesktopVoiceGestureCallbacks,
     onToggleVirtualMic: () -> Unit = {},
     onTogglePointerMode: () -> Unit = {},
+    onToggleMouseCapsule: (() -> Unit)? = null,
     onOpenMore: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -2806,6 +2805,7 @@ private fun StagePortraitBottomBar(
                                 active = pointerMode == RemoteDesktopPointerMode.Trackpad,
                                 size = discSize,
                                 onClick = onTogglePointerMode,
+                                onLongClick = onToggleMouseCapsule,
                                 modifier = Modifier.testTag("stage-bottom-pointer-mode"),
                             )
                         }
@@ -2851,6 +2851,7 @@ private fun StageLandscapeRightRail(
     voiceCallbacks: RemoteDesktopVoiceGestureCallbacks,
     onToggleVirtualMic: () -> Unit = {},
     onTogglePointerMode: () -> Unit,
+    onToggleMouseCapsule: (() -> Unit)? = null,
     onOpenClipboard: () -> Unit,
     onHideRail: () -> Unit,
     onOpenMore: () -> Unit,
@@ -2966,6 +2967,7 @@ private fun StageLandscapeRightRail(
                         active = pointerMode == RemoteDesktopPointerMode.Trackpad,
                         size = btnSize,
                         onClick = onTogglePointerMode,
+                        onLongClick = onToggleMouseCapsule,
                     )
                     StageBarIconButton(
                         icon = Icons.Rounded.ContentPaste,
@@ -3400,6 +3402,7 @@ private fun StageKeyboardRadialFanOverlay(
     viewportHeightDp: Float,
     hit: StageRadialFanHit,
     everEngaged: Boolean,
+    dwellLatched: Boolean = false,
     isLandscape: Boolean,
     isMacHost: Boolean,
 ) {
@@ -3740,10 +3743,20 @@ private fun StageKeyboardRadialFanOverlay(
                         color = if (selected) palette.accent else palette.ink,
                         maxLines = 1,
                     )
+                    if (selected && dwellLatched && spec.action.mouseSwitchButton != null) {
+                        Spacer(Modifier.height(1.5.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(14.dp)
+                                .height(2.5.dp)
+                                .clip(CircleShape)
+                                .background(palette.accent),
+                        )
+                    }
                 }
             }
 
-            // 5. Center recessed porcelain hub well (⌨ at rest, danger-ink ✕ when cancelled inside/outside)
+            // 5. Center recessed porcelain hub well (⌨ at rest, lock on dwell latch, danger-ink ✕ when cancelled)
             val showCancel = everEngaged && hit.action == null
             CompositionLocalProvider(LocalOrbisSurface provides null) {
                 NeumorphSurface(
@@ -3756,9 +3769,17 @@ private fun StageKeyboardRadialFanOverlay(
                 ) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = if (showCancel) Icons.Rounded.Close else OrbisSymbols.Keyboard,
+                            imageVector = when {
+                                showCancel -> Icons.Rounded.Close
+                                dwellLatched -> Icons.Rounded.Lock
+                                else -> OrbisSymbols.Keyboard
+                            },
                             contentDescription = null,
-                            tint = if (showCancel) palette.danger else palette.muted,
+                            tint = when {
+                                showCancel -> palette.danger
+                                dwellLatched -> palette.accent
+                                else -> palette.muted
+                            },
                             modifier = Modifier.size(16.dp),
                         )
                     }
@@ -6146,6 +6167,7 @@ private fun StageTabletopControlDeck(
     virtualMicLevel: Float,
     stickyModifiers: Set<RemoteDesktopModifier>,
     lockedModifiers: Set<RemoteDesktopModifier>,
+    mouseSwitchState: StageMouseSwitchState,
     canvasSize: IntSize,
     displayWidth: Int,
     displayHeight: Int,
@@ -6326,6 +6348,7 @@ private fun StageTabletopControlDeck(
                     imeOpen = imeOpen,
                     stickyModifiers = stickyModifiers,
                     lockedModifiers = lockedModifiers,
+                    mouseSwitchState = mouseSwitchState,
                     displayId = displayId,
                     controller = controller,
                     onToggleSystemIme = onToggleSystemIme,
@@ -6347,153 +6370,180 @@ private fun StageTabletopControlDeck(
                 shadowScale = 0.56f,
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
+                    DisposableEffect(controller) {
+                        val boundController = controller
+                        onDispose {
+                            boundController?.noteCanvasTouch(
+                                active = false,
+                                surface = StagePointerTouchSurface.DeckTrackpad,
+                            )
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .pointerInput(controlEnabled) {
                                 if (!controlEnabled) return@pointerInput
-                                var lastTapMs = 0L
+                                var lastTrackpadTapUpMs = 0L
                                 awaitEachGesture {
                                     val down = awaitFirstDown(requireUnconsumed = false)
-                                    val downMs = SystemClock.uptimeMillis()
-                                    var prevPrimary = down.position
-                                    var prevTwoCentroid: Offset? = null
-                                    var maxPointers = 1
-                                    var totalMovePx = 0f
-                                    var scrollStarted = false
+                                    currentController?.noteCanvasTouch(
+                                        active = true,
+                                        surface = StagePointerTouchSurface.DeckTrackpad,
+                                        beganNewTouch = true,
+                                    )
+                                    try {
+                                        val downMs = SystemClock.uptimeMillis()
+                                        var prevPrimary = down.position
+                                        var prevTwoCentroid: Offset? = null
+                                        var maxPointers = 1
+                                        var totalMovePx = 0f
+                                        var scrollStarted = false
+                                        var trackpadCancelled = false
 
-                                    do {
-                                        val ev = awaitPointerEvent()
-                                        val pressed = ev.changes.filter { it.pressed }
-                                        if (pressed.size > maxPointers) {
-                                            maxPointers = pressed.size
-                                        }
-                                        if (pressed.size >= 2) {
-                                            val c = Offset(
-                                                (pressed[0].position.x + pressed[1].position.x) * 0.5f,
-                                                (pressed[0].position.y + pressed[1].position.y) * 0.5f,
-                                            )
-                                            val prevC = prevTwoCentroid
-                                            if (prevC != null) {
-                                                val dx = c.x - prevC.x
-                                                val dy = c.y - prevC.y
-                                                totalMovePx += hypot(dx, dy)
-                                                if (hypot(dx, dy) >= 0.8f) {
+                                        do {
+                                            val ev = awaitPointerEvent()
+                                            if (ev.changes.any { !it.pressed && it.isConsumed }) {
+                                                trackpadCancelled = true
+                                                break
+                                            }
+                                            val pressed = ev.changes.filter { it.pressed }
+                                            if (pressed.size > maxPointers) {
+                                                maxPointers = pressed.size
+                                                currentController?.noteCanvasTouch(
+                                                    active = true,
+                                                    surface = StagePointerTouchSurface.DeckTrackpad,
+                                                    beganNewTouch = true,
+                                                )
+                                            }
+                                            if (pressed.size >= 2) {
+                                                val c = Offset(
+                                                    (pressed[0].position.x + pressed[1].position.x) * 0.5f,
+                                                    (pressed[0].position.y + pressed[1].position.y) * 0.5f,
+                                                )
+                                                val prevC = prevTwoCentroid
+                                                if (prevC != null) {
+                                                    val dx = c.x - prevC.x
+                                                    val dy = c.y - prevC.y
+                                                    totalMovePx += hypot(dx, dy)
+                                                    if (hypot(dx, dy) >= 0.8f) {
+                                                        val ctrl = currentController
+                                                        if (ctrl != null) {
+                                                            val notchPx = 18.dp.toPx().coerceAtLeast(1f).toDouble()
+                                                            val gainX = stageMouseWheelGainX(isMacHost, notchPx)
+                                                            val gainY = stageMouseWheelGainY(isMacHost, notchPx)
+                                                            val phase = if (!scrollStarted) {
+                                                                scrollStarted = true
+                                                                "began"
+                                                            } else {
+                                                                "changed"
+                                                            }
+                                                            ctrl.sendWheelScroll(
+                                                                deltaX = dx * gainX,
+                                                                deltaY = dy * gainY,
+                                                                scrollPhase = phase,
+                                                                displayId = currentDisplayId,
+                                                            )
+                                                        }
+                                                        pressed.forEach { it.consume() }
+                                                    }
+                                                }
+                                                prevTwoCentroid = c
+                                            } else if (pressed.size == 1 && maxPointers == 1) {
+                                                val cur = pressed[0].position
+                                                val dx = cur.x - prevPrimary.x
+                                                val dy = cur.y - prevPrimary.y
+                                                prevPrimary = cur
+                                                val stepDist = hypot(dx, dy)
+                                                totalMovePx += stepDist
+                                                if (stepDist >= 0.35f) {
                                                     val ctrl = currentController
                                                     if (ctrl != null) {
-                                                        val phase = if (!scrollStarted) {
-                                                            scrollStarted = true
-                                                            "began"
-                                                        } else {
-                                                            "changed"
-                                                        }
+                                                        val refW = currentCanvasSize.width.coerceAtLeast(320).toFloat()
+                                                        val refH = currentCanvasSize.height.coerceAtLeast(180).toFloat()
+                                                        val gain = (1.15f + (stepDist / 24f).coerceIn(0f, 1.35f))
+                                                        val nextNormX = (ctrl.localCursorNormX + (dx / refW) * 1000f * gain)
+                                                            .coerceIn(0f, 1000f)
+                                                        val nextNormY = (ctrl.localCursorNormY + (dy / refH) * 1000f * gain)
+                                                            .coerceIn(0f, 1000f)
+                                                        val dW = currentDispW.coerceAtLeast(640).toDouble()
+                                                        val dH = currentDispH.coerceAtLeast(360).toDouble()
+                                                        val logicalDx = ((nextNormX - ctrl.localCursorNormX) / 1000.0) * dW
+                                                        val logicalDy = ((nextNormY - ctrl.localCursorNormY) / 1000.0) * dH
+                                                        ctrl.queueMouseMove(
+                                                            displayId = currentDisplayId,
+                                                            normX = nextNormX,
+                                                            normY = nextNormY,
+                                                            deltaX = logicalDx,
+                                                            deltaY = logicalDy,
+                                                        )
+                                                        currentOnCursorMoved()
+                                                    }
+                                                    pressed[0].consume()
+                                                }
+                                            }
+                                        } while (ev.changes.any { it.pressed })
+
+                                        if (scrollStarted) {
+                                            currentController?.sendWheelScroll(
+                                                deltaX = 0.0,
+                                                deltaY = 0.0,
+                                                scrollPhase = "ended",
+                                                displayId = currentDisplayId,
+                                            )
+                                        } else if (!trackpadCancelled) {
+                                            val elapsed = SystemClock.uptimeMillis() - downMs
+                                            if (elapsed < 260L && totalMovePx < viewConfiguration.touchSlop * 0.9f) {
+                                                val ctrl = currentController
+                                                if (ctrl != null) {
+                                                    if (maxPointers >= 2) {
+                                                        lastTrackpadTapUpMs = 0L
+                                                        performStageHapticTick(view, strong = true)
+                                                        val mods = ctrl.activeStickyModifierWireNames().takeIf { it.isNotEmpty() }
                                                         ctrl.sendInputEvents(
                                                             listOf(
                                                                 RemoteDesktopInputEvent.Mouse(
-                                                                    action = "scroll",
+                                                                    action = "click",
+                                                                    button = "right",
                                                                     displayId = currentDisplayId,
                                                                     normX = ctrl.localCursorNormX.toDouble(),
                                                                     normY = ctrl.localCursorNormY.toDouble(),
-                                                                    scrollX = (dx * 0.45f).toDouble(),
-                                                                    scrollY = (dy * 0.45f).toDouble(),
-                                                                    scrollPhase = phase,
+                                                                    modifiers = mods,
                                                                 ),
                                                             ),
+                                                            clearStickyAfter = true,
+                                                        )
+                                                    } else {
+                                                        performStageHapticTick(view, strong = false)
+                                                        val nowUpMs = SystemClock.uptimeMillis()
+                                                        val leftHeld = RemoteDesktopMouseButton.Left in ctrl.uiState.value.mouseSwitchState.heldButtons
+                                                        val isDouble = !leftHeld &&
+                                                            lastTrackpadTapUpMs > 0L &&
+                                                            (nowUpMs - lastTrackpadTapUpMs) <= 300L
+                                                        lastTrackpadTapUpMs = if (leftHeld || isDouble) 0L else nowUpMs
+                                                        val mods = ctrl.activeStickyModifierWireNames().takeIf { it.isNotEmpty() }
+                                                        ctrl.sendInputEvents(
+                                                            listOf(
+                                                                RemoteDesktopInputEvent.Mouse(
+                                                                    action = if (isDouble) "double_click" else "click",
+                                                                    button = "left",
+                                                                    displayId = currentDisplayId,
+                                                                    normX = ctrl.localCursorNormX.toDouble(),
+                                                                    normY = ctrl.localCursorNormY.toDouble(),
+                                                                    modifiers = mods,
+                                                                ),
+                                                            ),
+                                                            clearStickyAfter = true,
                                                         )
                                                     }
-                                                    pressed.forEach { it.consume() }
                                                 }
-                                            }
-                                            prevTwoCentroid = c
-                                        } else if (pressed.size == 1 && maxPointers == 1) {
-                                            val cur = pressed[0].position
-                                            val dx = cur.x - prevPrimary.x
-                                            val dy = cur.y - prevPrimary.y
-                                            prevPrimary = cur
-                                            val stepDist = hypot(dx, dy)
-                                            totalMovePx += stepDist
-                                            if (stepDist >= 0.35f) {
-                                                val ctrl = currentController
-                                                if (ctrl != null) {
-                                                    val refW = currentCanvasSize.width.coerceAtLeast(320).toFloat()
-                                                    val refH = currentCanvasSize.height.coerceAtLeast(180).toFloat()
-                                                    val gain = (1.15f + (stepDist / 24f).coerceIn(0f, 1.35f))
-                                                    val nextNormX = (ctrl.localCursorNormX + (dx / refW) * 1000f * gain)
-                                                        .coerceIn(0f, 1000f)
-                                                    val nextNormY = (ctrl.localCursorNormY + (dy / refH) * 1000f * gain)
-                                                        .coerceIn(0f, 1000f)
-                                                    val dW = currentDispW.coerceAtLeast(640).toDouble()
-                                                    val dH = currentDispH.coerceAtLeast(360).toDouble()
-                                                    val logicalDx = ((nextNormX - ctrl.localCursorNormX) / 1000.0) * dW
-                                                    val logicalDy = ((nextNormY - ctrl.localCursorNormY) / 1000.0) * dH
-                                                    ctrl.queueMouseMove(
-                                                        displayId = currentDisplayId,
-                                                        normX = nextNormX,
-                                                        normY = nextNormY,
-                                                        deltaX = logicalDx,
-                                                        deltaY = logicalDy,
-                                                    )
-                                                    currentOnCursorMoved()
-                                                }
-                                                pressed[0].consume()
                                             }
                                         }
-                                    } while (ev.changes.any { it.pressed })
-
-                                    if (scrollStarted) {
-                                        val ctrl = currentController
-                                        ctrl?.sendInputEvents(
-                                            listOf(
-                                                RemoteDesktopInputEvent.Mouse(
-                                                    action = "scroll",
-                                                    displayId = currentDisplayId,
-                                                    normX = ctrl.localCursorNormX.toDouble(),
-                                                    normY = ctrl.localCursorNormY.toDouble(),
-                                                    scrollX = 0.0,
-                                                    scrollY = 0.0,
-                                                    scrollPhase = "ended",
-                                                ),
-                                            ),
+                                    } finally {
+                                        currentController?.noteCanvasTouch(
+                                            active = false,
+                                            surface = StagePointerTouchSurface.DeckTrackpad,
                                         )
-                                    } else {
-                                        val elapsed = SystemClock.uptimeMillis() - downMs
-                                        if (elapsed < 260L && totalMovePx < viewConfiguration.touchSlop * 0.9f) {
-                                            val ctrl = currentController
-                                            if (ctrl != null) {
-                                                if (maxPointers >= 2) {
-                                                    performStageHapticTick(view, strong = true)
-                                                    ctrl.sendInputEvents(
-                                                        listOf(
-                                                            RemoteDesktopInputEvent.Mouse(
-                                                                action = "click",
-                                                                button = "right",
-                                                                displayId = currentDisplayId,
-                                                                normX = ctrl.localCursorNormX.toDouble(),
-                                                                normY = ctrl.localCursorNormY.toDouble(),
-                                                            ),
-                                                        ),
-                                                        clearStickyAfter = true,
-                                                    )
-                                                } else {
-                                                    val now = SystemClock.uptimeMillis()
-                                                    val isDouble = (now - lastTapMs) < 280L
-                                                    lastTapMs = if (isDouble) 0L else now
-                                                    performStageHapticTick(view, strong = false)
-                                                    ctrl.sendInputEvents(
-                                                        listOf(
-                                                            RemoteDesktopInputEvent.Mouse(
-                                                                action = if (isDouble) "double_click" else "click",
-                                                                button = "left",
-                                                                displayId = currentDisplayId,
-                                                                normX = ctrl.localCursorNormX.toDouble(),
-                                                                normY = ctrl.localCursorNormY.toDouble(),
-                                                            ),
-                                                        ),
-                                                        clearStickyAfter = true,
-                                                    )
-                                                }
-                                            }
-                                        }
                                     }
                                 }
                             },
@@ -6526,71 +6576,39 @@ private fun StageTabletopControlDeck(
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        fun clickMouseButton(button: String) {
-                            val ctrl = currentController ?: return
-                            if (!controlEnabled) return
-                            performStageHapticTick(view, strong = button != "left")
-                            ctrl.sendInputEvents(
-                                listOf(
-                                    RemoteDesktopInputEvent.Mouse(
-                                        action = "click",
-                                        button = button,
-                                        displayId = currentDisplayId,
-                                        normX = ctrl.localCursorNormX.toDouble(),
-                                        normY = ctrl.localCursorNormY.toDouble(),
-                                    ),
-                                ),
-                                clearStickyAfter = true,
-                            )
-                        }
-                        NeumorphSurface(
+                        StageAndroidTabletopMouseSwitchButton(
+                            label = L10n.tr("左键"),
+                            button = RemoteDesktopMouseButton.Left,
+                            mouseSwitchState = mouseSwitchState,
+                            enabled = controlEnabled,
+                            isMacHost = isMacHost,
+                            stageNegotiated = controller?.uiState?.value?.stageNegotiated ?: true,
+                            controller = currentController,
+                            displayId = currentDisplayId,
                             modifier = Modifier.weight(1f).height(28.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            style = NeumorphStyle.Raised,
-                            shadowScale = 0.42f,
+                        )
+                        StageAndroidTabletopMouseSwitchButton(
+                            label = L10n.tr("中键"),
+                            button = RemoteDesktopMouseButton.Middle,
+                            mouseSwitchState = mouseSwitchState,
                             enabled = controlEnabled,
-                            onClick = { clickMouseButton("left") },
-                        ) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = L10n.tr("左键"),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = palette.ink,
-                                )
-                            }
-                        }
-                        NeumorphSurface(
-                            modifier = Modifier.width(84.dp).height(28.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            style = NeumorphStyle.Raised,
-                            shadowScale = 0.42f,
+                            isMacHost = isMacHost,
+                            stageNegotiated = controller?.uiState?.value?.stageNegotiated ?: true,
+                            controller = currentController,
+                            displayId = currentDisplayId,
+                            modifier = Modifier.width(88.dp).height(28.dp),
+                        )
+                        StageAndroidTabletopMouseSwitchButton(
+                            label = L10n.tr("右键"),
+                            button = RemoteDesktopMouseButton.Right,
+                            mouseSwitchState = mouseSwitchState,
                             enabled = controlEnabled,
-                            onClick = { clickMouseButton("middle") },
-                        ) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = L10n.tr("中键"),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = palette.ink,
-                                )
-                            }
-                        }
-                        NeumorphSurface(
+                            isMacHost = isMacHost,
+                            stageNegotiated = controller?.uiState?.value?.stageNegotiated ?: true,
+                            controller = currentController,
+                            displayId = currentDisplayId,
                             modifier = Modifier.weight(1f).height(28.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            style = NeumorphStyle.Raised,
-                            shadowScale = 0.42f,
-                            enabled = controlEnabled,
-                            onClick = { clickMouseButton("right") },
-                        ) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = L10n.tr("右键"),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = palette.ink,
-                                )
-                            }
-                        }
+                        )
                     }
                 }
             }
@@ -6693,6 +6711,7 @@ private fun StageAndroidPorcelainKeyboardDeck(
     imeOpen: Boolean,
     stickyModifiers: Set<RemoteDesktopModifier>,
     lockedModifiers: Set<RemoteDesktopModifier>,
+    mouseSwitchState: StageMouseSwitchState,
     displayId: String?,
     controller: RemoteDesktopController?,
     onToggleSystemIme: () -> Unit,
@@ -6726,6 +6745,7 @@ private fun StageAndroidPorcelainKeyboardDeck(
             }
             is StageAndroidCDeckKeyAction.MouseClick -> {
                 if (ctrl != null) {
+                    val mods = ctrl.activeStickyModifierWireNames().takeIf { it.isNotEmpty() }
                     ctrl.sendInputEvents(
                         listOf(
                             RemoteDesktopInputEvent.Mouse(
@@ -6734,6 +6754,7 @@ private fun StageAndroidPorcelainKeyboardDeck(
                                 displayId = displayId,
                                 normX = ctrl.localCursorNormX.toDouble(),
                                 normY = ctrl.localCursorNormY.toDouble(),
+                                modifiers = mods,
                             ),
                         ),
                         clearStickyAfter = true,
@@ -6830,9 +6851,14 @@ private fun StageAndroidPorcelainKeyboardDeck(
                         ) {
                             for (spec in row) {
                                 val modKey = (spec.action as? StageAndroidCDeckKeyAction.ModifierKey)?.modifier
+                                val mouseBtn = (spec.action as? StageAndroidCDeckKeyAction.MouseClick)
+                                    ?.button
+                                    ?.let(RemoteDesktopMouseButton::fromWireName)
                                 val armed = (modKey != null && modKey in stickyModifiers) ||
-                                    (spec.action == StageAndroidCDeckKeyAction.ToggleSystemIme && imeOpen)
-                                val locked = modKey != null && modKey in lockedModifiers
+                                    (spec.action == StageAndroidCDeckKeyAction.ToggleSystemIme && imeOpen) ||
+                                    (mouseBtn != null && mouseSwitchState.isDepressed(mouseBtn))
+                                val locked = (modKey != null && modKey in lockedModifiers) ||
+                                    (mouseBtn != null && mouseSwitchState.isLatched(mouseBtn))
                                 StageAndroidPorcelainKeyCap(
                                     spec = spec,
                                     compact = compactCaps,
@@ -6848,6 +6874,19 @@ private fun StageAndroidPorcelainKeyboardDeck(
                                         {
                                             performStageHapticTick(view, strong = true)
                                             controller?.toggleLockModifier(modKey)
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onMomentaryMouseChange = if (mouseBtn != null) {
+                                        { pressed ->
+                                            if (pressed) performStageHapticTick(view, strong = false)
+                                            controller?.setMouseButtonMomentary(
+                                                mouseBtn,
+                                                pressed = pressed,
+                                                source = StageMousePressSource.DeckKeycap,
+                                                displayId = displayId,
+                                            )
                                         }
                                     } else {
                                         null
@@ -6876,13 +6915,24 @@ private fun StageAndroidPorcelainKeyCap(
     enabled: Boolean,
     onTrigger: () -> Unit,
     onLongPress: (() -> Unit)?,
+    onMomentaryMouseChange: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalOrbisPalette.current
     val currentOnTrigger by rememberUpdatedState(onTrigger)
     val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val currentOnMomentaryMouseChange by rememberUpdatedState(onMomentaryMouseChange)
     val shape = RoundedCornerShape(if (compact) 6.5.dp else 8.5.dp)
     var pressed by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (pressed) {
+                pressed = false
+                currentOnMomentaryMouseChange?.invoke(false)
+            }
+        }
+    }
 
     LaunchedEffect(pressed, spec.repeatable, enabled) {
         if (!pressed || !spec.repeatable || !enabled) return@LaunchedEffect
@@ -6896,30 +6946,59 @@ private fun StageAndroidPorcelainKeyCap(
     CompositionLocalProvider(LocalOrbisSurface provides null) {
         NeumorphSurface(
             modifier = modifier
-                .pointerInput(enabled, spec.id) {
+                .pointerInput(enabled, spec.id, onMomentaryMouseChange != null) {
                     if (!enabled) return@pointerInput
-                    detectTapGestures(
-                        onPress = {
+                    val mouseHoldCb = currentOnMomentaryMouseChange
+                    if (mouseHoldCb != null) {
+                        val slopPx = 14.dp.toPx()
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val ownerId = down.id
+                            down.consume()
                             pressed = true
+                            mouseHoldCb(true)
                             try {
-                                val released = tryAwaitRelease()
-                                pressed = false
-                                if (released && currentOnLongPress != null) {
-                                    // Handled in onTap below
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val ownerChange = ev.changes.firstOrNull { it.id == ownerId }
+                                    ev.changes.forEach { it.consume() }
+                                    if (ownerChange == null || !ownerChange.pressed) break
+                                    val pos = ownerChange.position
+                                    if (pos.x < -slopPx ||
+                                        pos.x > size.width + slopPx ||
+                                        pos.y < -slopPx ||
+                                        pos.y > size.height + slopPx
+                                    ) {
+                                        break
+                                    }
                                 }
                             } finally {
-                                pressed = false
+                                if (pressed) {
+                                    pressed = false
+                                    mouseHoldCb(false)
+                                }
                             }
-                        },
-                        onTap = {
-                            currentOnTrigger()
-                        },
-                        onLongPress = if (onLongPress != null) {
-                            { currentOnLongPress?.invoke() }
-                        } else {
-                            null
-                        },
-                    )
+                        }
+                    } else {
+                        detectTapGestures(
+                            onPress = {
+                                pressed = true
+                                try {
+                                    tryAwaitRelease()
+                                } finally {
+                                    pressed = false
+                                }
+                            },
+                            onTap = {
+                                currentOnTrigger()
+                            },
+                            onLongPress = if (onLongPress != null) {
+                                { currentOnLongPress?.invoke() }
+                            } else {
+                                null
+                            },
+                        )
+                    }
                 },
             shape = shape,
             style = if (pressed || armed) NeumorphStyle.Pressed else NeumorphStyle.Raised,
@@ -6994,6 +7073,1335 @@ private fun StageAndroidPorcelainKeyCap(
                             .background(palette.accent),
                     )
                 }
+            }
+        }
+    }
+}
+
+private class StageAndroidMiddleWheelScrubDriver(
+    private val scope: kotlinx.coroutines.CoroutineScope,
+) {
+    var isScrubbing: Boolean = false
+        private set
+
+    private var axis: StageSingleFingerAxis = StageSingleFingerAxis.Undecided
+    private var pendingX: Double = 0.0
+    private var pendingY: Double = 0.0
+    private var notchProgressPx: Float = 0f
+    private var lastNotchHapticMs: Long = 0L
+    private var sentBegan: Boolean = false
+    private var momentumOpen: Boolean = false
+    private var lastEmitMs: Long = 0L
+    private var flingJob: kotlinx.coroutines.Job? = null
+
+    val isFlinging: Boolean
+        get() = flingJob != null || momentumOpen
+
+    fun stopFling(
+        stageNegotiated: Boolean,
+        controller: RemoteDesktopController?,
+        displayId: String?,
+    ) {
+        if (!isFlinging) return
+        flingJob?.cancel()
+        flingJob = null
+        if (momentumOpen) {
+            momentumOpen = false
+            if (stageNegotiated && controller?.uiState?.value?.controlEnabled == true) {
+                controller.sendWheelScroll(
+                    deltaX = 0.0,
+                    deltaY = 0.0,
+                    scrollPhase = "ended",
+                    displayId = displayId,
+                )
+            }
+        }
+    }
+
+    fun resetForTouchDown(
+        stageNegotiated: Boolean,
+        controller: RemoteDesktopController?,
+        displayId: String?,
+    ) {
+        flingJob?.cancel()
+        flingJob = null
+        if (isScrubbing) {
+            controller?.noteCanvasTouch(active = false, surface = StagePointerTouchSurface.WheelScrub)
+        }
+        if (momentumOpen) {
+            momentumOpen = false
+            if (stageNegotiated && controller?.uiState?.value?.controlEnabled == true) {
+                controller.sendWheelScroll(
+                    deltaX = 0.0,
+                    deltaY = 0.0,
+                    scrollPhase = "ended",
+                    displayId = displayId,
+                )
+            }
+        }
+        isScrubbing = false
+        axis = StageSingleFingerAxis.Undecided
+        pendingX = 0.0
+        pendingY = 0.0
+        notchProgressPx = 0f
+        sentBegan = false
+        lastEmitMs = 0L
+    }
+
+    fun handlePanMove(
+        totalDxPx: Float,
+        totalDyPx: Float,
+        stepDxPx: Float,
+        stepDyPx: Float,
+        activateXPx: Float,
+        activateYPx: Float,
+        notchSpanPx: Float,
+        canActivate: Boolean,
+        isMacHost: Boolean,
+        stageNegotiated: Boolean,
+        view: android.view.View,
+        controller: RemoteDesktopController?,
+        displayId: String?,
+    ): Boolean {
+        val ctrl = controller ?: return false
+        if (!ctrl.uiState.value.controlEnabled) return false
+
+        var effDx = stepDxPx
+        var effDy = stepDyPx
+        if (!isScrubbing) {
+            if (!canActivate ||
+                !shouldActivateMiddleButtonWheelScrub(
+                    totalDx = totalDxPx,
+                    totalDy = totalDyPx,
+                    activateX = activateXPx,
+                    activateY = activateYPx,
+                )
+            ) {
+                return false
+            }
+            isScrubbing = true
+            axis = if (kotlin.math.abs(totalDyPx) >= kotlin.math.abs(totalDxPx) * 0.85f) {
+                StageSingleFingerAxis.Vertical
+            } else {
+                StageSingleFingerAxis.Horizontal
+            }
+            effDx = totalDxPx
+            effDy = totalDyPx
+            ctrl.noteCanvasTouch(
+                active = true,
+                surface = StagePointerTouchSurface.WheelScrub,
+                beganNewTouch = true,
+            )
+            performStageHapticTick(view, strong = false)
+            lastNotchHapticMs = SystemClock.uptimeMillis()
+        }
+
+        val lockedDx = if (axis == StageSingleFingerAxis.Vertical) 0f else effDx
+        val lockedDy = if (axis == StageSingleFingerAxis.Horizontal) 0f else effDy
+        val activeStep = if (axis == StageSingleFingerAxis.Horizontal) lockedDx else lockedDy
+        notchProgressPx += activeStep
+        val safeNotch = notchSpanPx.coerceAtLeast(1f)
+        val now = SystemClock.uptimeMillis()
+        if (kotlin.math.abs(notchProgressPx) >= safeNotch) {
+            val notches = (notchProgressPx / safeNotch).toInt()
+            notchProgressPx -= notches * safeNotch
+            if (now - lastNotchHapticMs >= 28L) {
+                lastNotchHapticMs = now
+                performStageHapticTick(view, strong = false)
+            }
+        }
+
+        val gainY = stageMouseWheelGainY(isMacHost, safeNotch.toDouble())
+        val gainX = stageMouseWheelGainX(isMacHost, safeNotch.toDouble(), horizontalBoost = 1.8)
+        pendingX += lockedDx * gainX
+        pendingY += lockedDy * gainY
+
+        if (!sentBegan || now - lastEmitMs >= 16L) {
+            val sx = pendingX.roundToInt()
+            val sy = pendingY.roundToInt()
+            if (sx != 0 || sy != 0) {
+                pendingX -= sx
+                pendingY -= sy
+                lastEmitMs = now
+                val phase = if (stageNegotiated) {
+                    if (sentBegan) "changed" else "began"
+                } else {
+                    null
+                }
+                sentBegan = true
+                ctrl.sendWheelScroll(
+                    deltaX = sx.toDouble(),
+                    deltaY = sy.toDouble(),
+                    scrollPhase = phase,
+                    displayId = displayId,
+                )
+            }
+        }
+        return true
+    }
+
+    fun finishTouch(
+        cancelled: Boolean,
+        velXPxPerMs: Float,
+        velYPxPerMs: Float,
+        minFlingSpeedPxPerMs: Float,
+        notchSpanPx: Float,
+        isMacHost: Boolean,
+        stageNegotiated: Boolean,
+        controller: RemoteDesktopController?,
+        displayId: String?,
+    ) {
+        if (!isScrubbing) return
+        isScrubbing = false
+        controller?.noteCanvasTouch(active = false, surface = StagePointerTouchSurface.WheelScrub)
+        val sx = pendingX.roundToInt()
+        val sy = pendingY.roundToInt()
+        pendingX = 0.0
+        pendingY = 0.0
+        val ctrl = controller ?: return
+
+        if (cancelled) {
+            if (stageNegotiated && sentBegan) {
+                sentBegan = false
+                ctrl.sendWheelScroll(
+                    deltaX = 0.0,
+                    deltaY = 0.0,
+                    scrollPhase = "cancelled",
+                    displayId = displayId,
+                )
+            }
+            sentBegan = false
+            return
+        }
+
+        val lockedVx = if (axis == StageSingleFingerAxis.Vertical) 0f else velXPxPerMs
+        val lockedVy = if (axis == StageSingleFingerAxis.Horizontal) 0f else velYPxPerMs
+        val willStartInertia = ctrl.uiState.value.controlEnabled &&
+            hypot(lockedVx, lockedVy) >= minFlingSpeedPxPerMs
+
+        if (sx != 0 || sy != 0) {
+            val phase = if (stageNegotiated) {
+                when {
+                    !sentBegan -> "began"
+                    willStartInertia -> "changed"
+                    else -> "ended"
+                }
+            } else {
+                null
+            }
+            sentBegan = true
+            ctrl.sendWheelScroll(
+                deltaX = sx.toDouble(),
+                deltaY = sy.toDouble(),
+                scrollPhase = phase,
+                displayId = displayId,
+            )
+        } else if (stageNegotiated && sentBegan && !willStartInertia) {
+            ctrl.sendWheelScroll(
+                deltaX = 0.0,
+                deltaY = 0.0,
+                scrollPhase = "ended",
+                displayId = displayId,
+            )
+        }
+        val hadSentBegan = sentBegan
+        sentBegan = false
+
+        if (!willStartInertia) return
+        val safeNotch = notchSpanPx.coerceAtLeast(1f).toDouble()
+        val gainY = stageMouseWheelGainY(isMacHost, safeNotch)
+        val gainX = stageMouseWheelGainX(isMacHost, safeNotch, horizontalBoost = 1.8)
+        flingJob?.cancel()
+        flingJob = scope.launch {
+            var vx = lockedVx
+            var vy = lockedVy
+            var remX = 0.0
+            var remY = 0.0
+            var sentMomentum = false
+            while (isActive && hypot(vx, vy) >= minFlingSpeedPxPerMs * 0.16f && ctrl.uiState.value.controlEnabled) {
+                delay(16L)
+                remX += vx * 16.0 * gainX
+                remY += vy * 16.0 * gainY
+                val mx = remX.roundToInt()
+                val my = remY.roundToInt()
+                if (mx != 0 || my != 0) {
+                    remX -= mx
+                    remY -= my
+                    sentMomentum = true
+                    momentumOpen = true
+                    ctrl.sendWheelScroll(
+                        deltaX = mx.toDouble(),
+                        deltaY = my.toDouble(),
+                        scrollPhase = if (stageNegotiated) "momentum" else null,
+                        displayId = displayId,
+                    )
+                }
+                vx *= 0.88f
+                vy *= 0.88f
+            }
+            if (isActive && (sentMomentum || hadSentBegan)) {
+                momentumOpen = false
+                if (stageNegotiated && ctrl.uiState.value.controlEnabled) {
+                    ctrl.sendWheelScroll(
+                        deltaX = 0.0,
+                        deltaY = 0.0,
+                        scrollPhase = "ended",
+                        displayId = displayId,
+                    )
+                }
+            }
+            flingJob = null
+        }
+    }
+
+    fun cancelImmediate(
+        stageNegotiated: Boolean,
+        controller: RemoteDesktopController?,
+        displayId: String?,
+    ) {
+        flingJob?.cancel()
+        flingJob = null
+        val wasScrubbing = isScrubbing
+        val shouldCancel = isScrubbing && sentBegan && stageNegotiated
+        val shouldEndMomentum = !shouldCancel && momentumOpen && stageNegotiated
+        isScrubbing = false
+        sentBegan = false
+        momentumOpen = false
+        pendingX = 0.0
+        pendingY = 0.0
+        if (wasScrubbing) {
+            controller?.noteCanvasTouch(active = false, surface = StagePointerTouchSurface.WheelScrub)
+        }
+        if (shouldCancel) {
+            controller?.sendWheelScroll(
+                deltaX = 0.0,
+                deltaY = 0.0,
+                scrollPhase = "cancelled",
+                displayId = displayId,
+            )
+        } else if (shouldEndMomentum && controller?.uiState?.value?.controlEnabled == true) {
+            controller.sendWheelScroll(
+                deltaX = 0.0,
+                deltaY = 0.0,
+                scrollPhase = "ended",
+                displayId = displayId,
+            )
+        }
+    }
+}
+
+@Composable
+private fun StageAndroidTabletopMouseSwitchButton(
+    label: String,
+    button: RemoteDesktopMouseButton,
+    mouseSwitchState: StageMouseSwitchState,
+    enabled: Boolean,
+    isMacHost: Boolean,
+    stageNegotiated: Boolean,
+    controller: RemoteDesktopController?,
+    displayId: String?,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalOrbisPalette.current
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val wheelScrub = remember(scope) { StageAndroidMiddleWheelScrubDriver(scope) }
+    val currentController by rememberUpdatedState(controller)
+    val currentDisplayId by rememberUpdatedState(displayId)
+    val currentIsMacHost by rememberUpdatedState(isMacHost)
+    val currentStageNegotiated by rememberUpdatedState(stageNegotiated)
+    val currentState by rememberUpdatedState(mouseSwitchState)
+    val depressed = mouseSwitchState.isDepressed(button)
+    val latched = mouseSwitchState.isLatched(button)
+
+    var isTouchDown by remember { mutableStateOf(false) }
+    var engagedMomentary by remember { mutableStateOf(false) }
+    var pendingMomentaryJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+    LaunchedEffect(mouseSwitchState.canvasTouchSources) {
+        if (button == RemoteDesktopMouseButton.Middle &&
+            StagePointerTouchSurface.DeckTrackpad in mouseSwitchState.canvasTouchSources &&
+            isTouchDown &&
+            !engagedMomentary &&
+            !wheelScrub.isScrubbing &&
+            !mouseSwitchState.isLatched(RemoteDesktopMouseButton.Middle)
+        ) {
+            pendingMomentaryJob?.cancel()
+            pendingMomentaryJob = null
+            engagedMomentary = true
+            performStageHapticTick(view, strong = true)
+            currentController?.setMouseButtonMomentary(
+                RemoteDesktopMouseButton.Middle,
+                pressed = true,
+                source = StageMousePressSource.DeckBar,
+                displayId = currentDisplayId,
+            )
+        }
+    }
+
+    LaunchedEffect(mouseSwitchState.canvasTouchGeneration) {
+        if (button == RemoteDesktopMouseButton.Middle && !isTouchDown && wheelScrub.isFlinging) {
+            wheelScrub.stopFling(
+                stageNegotiated = currentStageNegotiated,
+                controller = currentController,
+                displayId = currentDisplayId,
+            )
+        }
+    }
+
+    LaunchedEffect(mouseSwitchState.wheelLocked) {
+        if (button == RemoteDesktopMouseButton.Middle && !mouseSwitchState.wheelLocked && wheelScrub.isFlinging) {
+            wheelScrub.stopFling(
+                stageNegotiated = currentStageNegotiated,
+                controller = currentController,
+                displayId = currentDisplayId,
+            )
+        }
+    }
+
+    DisposableEffect(button) {
+        onDispose {
+            pendingMomentaryJob?.cancel()
+            pendingMomentaryJob = null
+            wheelScrub.cancelImmediate(
+                stageNegotiated = currentStageNegotiated,
+                controller = currentController,
+                displayId = currentDisplayId,
+            )
+            currentController?.setMouseButtonMomentary(
+                button,
+                pressed = false,
+                source = StageMousePressSource.DeckBar,
+                displayId = currentDisplayId,
+            )
+        }
+    }
+
+    NeumorphSurface(
+        modifier = modifier.pointerInput(enabled, button) {
+            if (!enabled) return@pointerInput
+            val slopPx = 14.dp.toPx()
+            val activateYPx = 7.dp.toPx()
+            val activateXPx = 10.dp.toPx()
+            val notchSpanPx = 14.dp.toPx().coerceAtLeast(1f)
+            val minFlingPxPerMs = 0.36.dp.toPx()
+            var lastQualifiedShortTapUpMs = 0L
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val ownerId = down.id
+                val startPos = down.position
+                var lastPos = startPos
+                down.consume()
+                val downMs = SystemClock.uptimeMillis()
+                var lastSampleMs = downMs
+                var velX = 0f
+                var velY = 0f
+                val wasLatchedAtDown = currentState.isLatched(button)
+                val isDoubleTap = !wasLatchedAtDown &&
+                    lastQualifiedShortTapUpMs > 0L &&
+                    (downMs - lastQualifiedShortTapUpMs) <= 300L
+                wheelScrub.resetForTouchDown(
+                    stageNegotiated = currentStageNegotiated,
+                    controller = currentController,
+                    displayId = currentDisplayId,
+                )
+                pendingMomentaryJob?.cancel()
+                pendingMomentaryJob = null
+                isTouchDown = true
+                engagedMomentary = false
+                var latchedDuringPress = false
+                var pendingDoubleTapLatch = false
+
+                if (isDoubleTap && button != RemoteDesktopMouseButton.Middle) {
+                    latchedDuringPress = true
+                    lastQualifiedShortTapUpMs = 0L
+                    performStageHapticTick(view, strong = true)
+                    currentController?.setMouseButtonLatched(
+                        button = button,
+                        locked = true,
+                        source = StageMousePressSource.DeckBar,
+                        openCapsule = false,
+                        displayId = currentDisplayId,
+                    )
+                    engagedMomentary = true
+                    currentController?.setMouseButtonMomentary(
+                        button,
+                        pressed = true,
+                        source = StageMousePressSource.DeckBar,
+                        displayId = currentDisplayId,
+                    )
+                } else if (button != RemoteDesktopMouseButton.Middle) {
+                    performStageHapticTick(view, strong = button != RemoteDesktopMouseButton.Left)
+                    engagedMomentary = true
+                    currentController?.setMouseButtonMomentary(
+                        button,
+                        pressed = true,
+                        source = StageMousePressSource.DeckBar,
+                        displayId = currentDisplayId,
+                    )
+                } else if (!wasLatchedAtDown) {
+                    if (isDoubleTap) {
+                        lastQualifiedShortTapUpMs = 0L
+                        pendingDoubleTapLatch = true
+                    }
+                    pendingMomentaryJob = scope.launch {
+                        delay(90L)
+                        if (isTouchDown && !wheelScrub.isScrubbing) {
+                            if (pendingDoubleTapLatch) {
+                                pendingDoubleTapLatch = false
+                                latchedDuringPress = true
+                                performStageHapticTick(view, strong = true)
+                                currentController?.setMouseButtonLatched(
+                                    button = RemoteDesktopMouseButton.Middle,
+                                    locked = true,
+                                    source = StageMousePressSource.DeckBar,
+                                    openCapsule = false,
+                                    displayId = currentDisplayId,
+                                )
+                            } else {
+                                performStageHapticTick(view, strong = true)
+                            }
+                            engagedMomentary = true
+                            currentController?.setMouseButtonMomentary(
+                                RemoteDesktopMouseButton.Middle,
+                                pressed = true,
+                                source = StageMousePressSource.DeckBar,
+                                displayId = currentDisplayId,
+                            )
+                        }
+                    }
+                }
+
+                var cancelled = false
+                var slidOut = false
+                try {
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        val ownerChange = ev.changes.firstOrNull { it.id == ownerId }
+                        if (ownerChange == null) {
+                            cancelled = true
+                            break
+                        }
+                        if (ownerChange.isConsumed && !ownerChange.pressed) {
+                            cancelled = true
+                        }
+                        ev.changes.forEach { it.consume() }
+                        if (!ownerChange.pressed) break
+                        val pos = ownerChange.position
+                        val now = SystemClock.uptimeMillis()
+                        val dt = (now - lastSampleMs).coerceIn(1L, 80L).toFloat()
+                        lastSampleMs = now
+                        val stepDx = pos.x - lastPos.x
+                        val stepDy = pos.y - lastPos.y
+                        lastPos = pos
+                        val instVx = stepDx / dt
+                        val instVy = stepDy / dt
+                        velX = if (velX == 0f) instVx else (velX * 0.45f + instVx * 0.55f)
+                        velY = if (velY == 0f) instVy else (velY * 0.45f + instVy * 0.55f)
+
+                        if (button == RemoteDesktopMouseButton.Middle) {
+                            val activeScrub = wheelScrub.handlePanMove(
+                                totalDxPx = pos.x - startPos.x,
+                                totalDyPx = pos.y - startPos.y,
+                                stepDxPx = stepDx,
+                                stepDyPx = stepDy,
+                                activateXPx = activateXPx,
+                                activateYPx = activateYPx,
+                                notchSpanPx = notchSpanPx,
+                                canActivate = !engagedMomentary && !latchedDuringPress,
+                                isMacHost = currentIsMacHost,
+                                stageNegotiated = currentStageNegotiated,
+                                view = view,
+                                controller = currentController,
+                                displayId = currentDisplayId,
+                            )
+                            if (activeScrub) {
+                                pendingDoubleTapLatch = false
+                                pendingMomentaryJob?.cancel()
+                                pendingMomentaryJob = null
+                                continue
+                            }
+                        }
+
+                        if (!wheelScrub.isScrubbing && (
+                                pos.x < -slopPx ||
+                                    pos.x > size.width + slopPx ||
+                                    pos.y < -slopPx ||
+                                    pos.y > size.height + slopPx
+                            )
+                        ) {
+                            slidOut = true
+                            break
+                        }
+                    }
+
+                    isTouchDown = false
+                    pendingMomentaryJob?.cancel()
+                    pendingMomentaryJob = null
+                    val upMs = SystemClock.uptimeMillis()
+                    val durationMs = upMs - downMs
+
+                    if (button == RemoteDesktopMouseButton.Middle && wheelScrub.isScrubbing) {
+                        lastQualifiedShortTapUpMs = 0L
+                        val liftRecent = (upMs - lastSampleMs) <= 65L
+                        wheelScrub.finishTouch(
+                            cancelled = cancelled,
+                            velXPxPerMs = if (liftRecent) velX else 0f,
+                            velYPxPerMs = if (liftRecent) velY else 0f,
+                            minFlingSpeedPxPerMs = minFlingPxPerMs,
+                            notchSpanPx = notchSpanPx,
+                            isMacHost = currentIsMacHost,
+                            stageNegotiated = currentStageNegotiated,
+                            controller = currentController,
+                            displayId = currentDisplayId,
+                        )
+                    } else {
+                        val hadMomentary = engagedMomentary
+                        engagedMomentary = false
+                        if (hadMomentary) {
+                            currentController?.setMouseButtonMomentary(
+                                button,
+                                pressed = false,
+                                source = StageMousePressSource.DeckBar,
+                                displayId = currentDisplayId,
+                            )
+                        }
+                        if (!cancelled && !slidOut) {
+                            if (button == RemoteDesktopMouseButton.Middle &&
+                                pendingDoubleTapLatch &&
+                                !currentState.isLatched(RemoteDesktopMouseButton.Middle)
+                            ) {
+                                pendingDoubleTapLatch = false
+                                lastQualifiedShortTapUpMs = 0L
+                                performStageHapticTick(view, strong = true)
+                                currentController?.setMouseButtonLatched(
+                                    button = RemoteDesktopMouseButton.Middle,
+                                    locked = true,
+                                    source = StageMousePressSource.DeckBar,
+                                    openCapsule = false,
+                                    displayId = currentDisplayId,
+                                )
+                            } else if (wasLatchedAtDown && !latchedDuringPress && durationMs < 280L) {
+                                lastQualifiedShortTapUpMs = 0L
+                                performStageHapticTick(view, strong = false)
+                                currentController?.setMouseButtonLatched(
+                                    button = button,
+                                    locked = false,
+                                    openCapsule = false,
+                                    displayId = currentDisplayId,
+                                )
+                            } else if (button == RemoteDesktopMouseButton.Middle &&
+                                !wasLatchedAtDown &&
+                                !latchedDuringPress &&
+                                !hadMomentary &&
+                                durationMs < 280L
+                            ) {
+                                lastQualifiedShortTapUpMs = upMs
+                                performStageHapticTick(view, strong = true)
+                                val ctrl = currentController
+                                if (ctrl != null) {
+                                    val mods = ctrl.activeStickyModifierWireNames().takeIf { it.isNotEmpty() }
+                                    ctrl.sendInputEvents(
+                                        listOf(
+                                            RemoteDesktopInputEvent.Mouse(
+                                                action = "click",
+                                                button = "middle",
+                                                displayId = currentDisplayId,
+                                                normX = ctrl.localCursorNormX.toDouble(),
+                                                normY = ctrl.localCursorNormY.toDouble(),
+                                                modifiers = mods,
+                                            ),
+                                        ),
+                                        clearStickyAfter = true,
+                                    )
+                                }
+                            } else if (!wasLatchedAtDown && !latchedDuringPress && durationMs < 280L) {
+                                lastQualifiedShortTapUpMs = upMs
+                            } else {
+                                lastQualifiedShortTapUpMs = 0L
+                            }
+                        } else {
+                            lastQualifiedShortTapUpMs = 0L
+                        }
+                    }
+                } finally {
+                    isTouchDown = false
+                    pendingMomentaryJob?.cancel()
+                    pendingMomentaryJob = null
+                    if (wheelScrub.isScrubbing) {
+                        wheelScrub.cancelImmediate(
+                            stageNegotiated = currentStageNegotiated,
+                            controller = currentController,
+                            displayId = currentDisplayId,
+                        )
+                    }
+                    if (engagedMomentary) {
+                        engagedMomentary = false
+                        currentController?.setMouseButtonMomentary(
+                            button,
+                            pressed = false,
+                            source = StageMousePressSource.DeckBar,
+                            displayId = currentDisplayId,
+                        )
+                    }
+                }
+            }
+        },
+        shape = RoundedCornerShape(10.dp),
+        style = if (depressed) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+        shadowScale = if (latched) 0.56f else 0.42f,
+    ) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (depressed) palette.accent else palette.ink,
+                )
+                if (button == RemoteDesktopMouseButton.Middle) {
+                    Icon(
+                        imageVector = RemoteDesktopSymbols.ScrollWheel,
+                        contentDescription = null,
+                        tint = if (depressed) palette.accent else palette.muted.copy(alpha = 0.78f),
+                        modifier = Modifier.size(11.dp),
+                    )
+                }
+            }
+            if (latched) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 2.5.dp)
+                        .width(16.dp)
+                        .height(2.5.dp)
+                        .clip(CircleShape)
+                        .background(palette.accent),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StageAndroidMouseMicroswitchCapsule(
+    mouseSwitchState: StageMouseSwitchState,
+    controlEnabled: Boolean,
+    isMacHost: Boolean,
+    stageNegotiated: Boolean,
+    controller: RemoteDesktopController?,
+    displayId: String?,
+    onDragDelta: (Offset) -> Unit,
+    onShowNotice: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalOrbisPalette.current
+    val view = LocalView.current
+    val currentOnDragDelta by rememberUpdatedState(onDragDelta)
+
+    OrbisFrostedFloaterSurface(
+        modifier = modifier,
+        shape = CircleShape,
+        shadowScale = 0.72f,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 7.dp, end = 5.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(width = 22.dp, height = 28.dp)
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            currentOnDragDelta(dragAmount)
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Mouse,
+                    contentDescription = null,
+                    tint = if (mouseSwitchState.heldButtons.isEmpty() && !mouseSwitchState.wheelLocked) {
+                        palette.muted
+                    } else {
+                        palette.accent
+                    },
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+
+            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                StageAndroidCapsuleMicroswitchKey(
+                    label = L10n.tr("左键"),
+                    button = RemoteDesktopMouseButton.Left,
+                    mouseSwitchState = mouseSwitchState,
+                    enabled = controlEnabled,
+                    isMacHost = isMacHost,
+                    stageNegotiated = stageNegotiated,
+                    controller = controller,
+                    displayId = displayId,
+                    onShowNotice = onShowNotice,
+                )
+                StageAndroidCapsuleMicroswitchKey(
+                    label = L10n.tr("中键"),
+                    button = RemoteDesktopMouseButton.Middle,
+                    mouseSwitchState = mouseSwitchState,
+                    enabled = controlEnabled,
+                    isMacHost = isMacHost,
+                    stageNegotiated = stageNegotiated,
+                    controller = controller,
+                    displayId = displayId,
+                    onShowNotice = onShowNotice,
+                )
+                StageAndroidCapsuleMicroswitchKey(
+                    label = L10n.tr("右键"),
+                    button = RemoteDesktopMouseButton.Right,
+                    mouseSwitchState = mouseSwitchState,
+                    enabled = controlEnabled,
+                    isMacHost = isMacHost,
+                    stageNegotiated = stageNegotiated,
+                    controller = controller,
+                    displayId = displayId,
+                    onShowNotice = onShowNotice,
+                )
+                StageAndroidCapsuleWheelToggleKey(
+                    wheelLocked = mouseSwitchState.wheelLocked,
+                    enabled = controlEnabled,
+                    controller = controller,
+                    onShowNotice = onShowNotice,
+                )
+
+                NeumorphSurface(
+                    modifier = Modifier.size(24.dp),
+                    shape = CircleShape,
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.32f,
+                    onClick = {
+                        performStageHapticTick(view, strong = false)
+                        controller?.closeStageMouseCapsule(displayId)
+                    },
+                ) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = L10n.tr("取消"),
+                            tint = palette.muted,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StageAndroidCapsuleWheelToggleKey(
+    wheelLocked: Boolean,
+    enabled: Boolean,
+    controller: RemoteDesktopController?,
+    onShowNotice: (String) -> Unit,
+) {
+    val palette = LocalOrbisPalette.current
+    val view = LocalView.current
+    NeumorphSurface(
+        modifier = Modifier
+            .height(28.dp)
+            .widthIn(min = 42.dp),
+        shape = RoundedCornerShape(9.dp),
+        style = if (wheelLocked) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+        shadowScale = if (wheelLocked) 0.56f else 0.42f,
+        enabled = enabled,
+        onClick = {
+            if (!enabled) return@NeumorphSurface
+            performStageHapticTick(view, strong = false)
+            val nextLocked = controller?.toggleStageWheelLocked() ?: false
+            onShowNotice(L10n.tr(if (nextLocked) "已开启单指滚轮" else "已关闭单指滚轮"))
+        },
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                if (wheelLocked) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(palette.accent),
+                    )
+                }
+                Text(
+                    text = L10n.tr("滚轮"),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = if (wheelLocked) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = if (wheelLocked) palette.accent else palette.ink,
+                    maxLines = 1,
+                )
+            }
+            if (wheelLocked) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 2.5.dp)
+                        .width(14.dp)
+                        .height(2.5.dp)
+                        .clip(CircleShape)
+                        .background(palette.accent),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StageAndroidCapsuleMicroswitchKey(
+    label: String,
+    button: RemoteDesktopMouseButton,
+    mouseSwitchState: StageMouseSwitchState,
+    enabled: Boolean,
+    isMacHost: Boolean,
+    stageNegotiated: Boolean,
+    controller: RemoteDesktopController?,
+    displayId: String?,
+    onShowNotice: (String) -> Unit,
+) {
+    val palette = LocalOrbisPalette.current
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val wheelScrub = remember(scope) { StageAndroidMiddleWheelScrubDriver(scope) }
+    val currentController by rememberUpdatedState(controller)
+    val currentDisplayId by rememberUpdatedState(displayId)
+    val currentIsMacHost by rememberUpdatedState(isMacHost)
+    val currentStageNegotiated by rememberUpdatedState(stageNegotiated)
+    val currentState by rememberUpdatedState(mouseSwitchState)
+    val currentOnShowNotice by rememberUpdatedState(onShowNotice)
+
+    var pendingLatchOnLift by remember { mutableStateOf(false) }
+    var sawConcurrentCanvasStroke by remember { mutableStateOf(false) }
+    var pressStartCanvasGeneration by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(
+        mouseSwitchState.canvasHeld,
+        mouseSwitchState.canvasTouchActive,
+        mouseSwitchState.canvasTouchGeneration,
+    ) {
+        if (mouseSwitchState.canvasHeld.isNotEmpty() ||
+            mouseSwitchState.canvasTouchActive ||
+            mouseSwitchState.canvasTouchGeneration != pressStartCanvasGeneration
+        ) {
+            sawConcurrentCanvasStroke = true
+            if (pendingLatchOnLift) {
+                pendingLatchOnLift = false
+            }
+        }
+    }
+
+    LaunchedEffect(mouseSwitchState.canvasTouchGeneration) {
+        if (button == RemoteDesktopMouseButton.Middle && !wheelScrub.isScrubbing && wheelScrub.isFlinging) {
+            wheelScrub.stopFling(
+                stageNegotiated = currentStageNegotiated,
+                controller = currentController,
+                displayId = currentDisplayId,
+            )
+        }
+    }
+
+    LaunchedEffect(mouseSwitchState.wheelLocked) {
+        if (button == RemoteDesktopMouseButton.Middle && !mouseSwitchState.wheelLocked && wheelScrub.isFlinging) {
+            wheelScrub.stopFling(
+                stageNegotiated = currentStageNegotiated,
+                controller = currentController,
+                displayId = currentDisplayId,
+            )
+        }
+    }
+
+    DisposableEffect(button) {
+        onDispose {
+            wheelScrub.cancelImmediate(
+                stageNegotiated = currentStageNegotiated,
+                controller = currentController,
+                displayId = currentDisplayId,
+            )
+            currentController?.setMouseButtonMomentary(
+                button,
+                pressed = false,
+                source = StageMousePressSource.Capsule,
+                displayId = currentDisplayId,
+            )
+        }
+    }
+
+    val armed = mouseSwitchState.isArmed(button)
+    val depressed = mouseSwitchState.isDepressed(button)
+    val latched = mouseSwitchState.isLatched(button) || pendingLatchOnLift
+    val lockedToast = when (button) {
+        RemoteDesktopMouseButton.Left -> L10n.tr("左键已锁定")
+        RemoteDesktopMouseButton.Middle -> L10n.tr("中键已锁定")
+        RemoteDesktopMouseButton.Right -> L10n.tr("右键已锁定")
+    }
+
+    NeumorphSurface(
+        modifier = Modifier
+            .height(28.dp)
+            .widthIn(min = 42.dp)
+            .pointerInput(enabled, button) {
+                if (!enabled) return@pointerInput
+                val slopPx = 14.dp.toPx()
+                val activateYPx = 7.dp.toPx()
+                val activateXPx = 10.dp.toPx()
+                val notchSpanPx = 14.dp.toPx().coerceAtLeast(1f)
+                val minFlingPxPerMs = 0.36.dp.toPx()
+                var lastQualifiedShortTapUpMs = 0L
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val ownerId = down.id
+                    val startPos = down.position
+                    var lastPos = startPos
+                    down.consume()
+                    val downMs = SystemClock.uptimeMillis()
+                    var lastSampleMs = downMs
+                    var velX = 0f
+                    var velY = 0f
+                    val snap = currentState
+                    val wasLatchedAtDown = snap.isLatched(button)
+                    val isDoubleTap = !wasLatchedAtDown &&
+                        lastQualifiedShortTapUpMs > 0L &&
+                        (downMs - lastQualifiedShortTapUpMs) <= 300L
+                    wheelScrub.resetForTouchDown(
+                        stageNegotiated = currentStageNegotiated,
+                        controller = currentController,
+                        displayId = currentDisplayId,
+                    )
+                    pendingLatchOnLift = false
+                    pressStartCanvasGeneration = snap.canvasTouchGeneration
+                    sawConcurrentCanvasStroke = snap.canvasTouchActive || snap.canvasHeld.isNotEmpty()
+
+                    if (isDoubleTap && button != RemoteDesktopMouseButton.Middle) {
+                        lastQualifiedShortTapUpMs = 0L
+                        performStageHapticTick(view, strong = true)
+                        currentController?.setMouseButtonLatched(
+                            button = button,
+                            locked = true,
+                            source = StageMousePressSource.Capsule,
+                            openCapsule = true,
+                            displayId = currentDisplayId,
+                        )
+                        currentOnShowNotice(lockedToast)
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val ownerChange = ev.changes.firstOrNull { it.id == ownerId }
+                            ev.changes.forEach { it.consume() }
+                            if (ownerChange == null || !ownerChange.pressed) break
+                        }
+                        return@awaitEachGesture
+                    }
+
+                    var pendingDoubleTapLatch = isDoubleTap && button == RemoteDesktopMouseButton.Middle
+                    if (pendingDoubleTapLatch) {
+                        lastQualifiedShortTapUpMs = 0L
+                    }
+                    var committedDoubleTap = false
+                    var engagedMomentary = false
+                    val momentaryJob = if (wasLatchedAtDown) {
+                        null
+                    } else {
+                        scope.launch {
+                            delay(110L)
+                            if (!wheelScrub.isScrubbing) {
+                                if (pendingDoubleTapLatch) {
+                                    pendingDoubleTapLatch = false
+                                    committedDoubleTap = true
+                                    performStageHapticTick(view, strong = true)
+                                    currentController?.setMouseButtonLatched(
+                                        button = button,
+                                        locked = true,
+                                        source = StageMousePressSource.Capsule,
+                                        openCapsule = true,
+                                        displayId = currentDisplayId,
+                                    )
+                                    currentOnShowNotice(lockedToast)
+                                } else {
+                                    engagedMomentary = true
+                                    performStageHapticTick(view, strong = false)
+                                    currentController?.setMouseButtonMomentary(
+                                        button,
+                                        pressed = true,
+                                        source = StageMousePressSource.Capsule,
+                                        displayId = currentDisplayId,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    val latchJob = if (wasLatchedAtDown) {
+                        null
+                    } else {
+                        scope.launch {
+                            delay(360L)
+                            if (!wheelScrub.isScrubbing && !committedDoubleTap) {
+                                val cur = currentState
+                                val concurrent = sawConcurrentCanvasStroke ||
+                                    cur.canvasTouchActive ||
+                                    cur.canvasTouchGeneration != pressStartCanvasGeneration ||
+                                    cur.canvasHeld.isNotEmpty()
+                                if (!concurrent && !cur.isLatched(button)) {
+                                    pendingLatchOnLift = true
+                                    performStageHapticTick(view, strong = true)
+                                }
+                            }
+                        }
+                    }
+
+                    var cancelled = false
+                    var slidOut = false
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val ownerChange = ev.changes.firstOrNull { it.id == ownerId }
+                            if (ownerChange == null) {
+                                cancelled = true
+                                break
+                            }
+                            if (ownerChange.isConsumed && !ownerChange.pressed) {
+                                cancelled = true
+                            }
+                            ev.changes.forEach { it.consume() }
+                            if (!ownerChange.pressed) break
+                            val pos = ownerChange.position
+                            val now = SystemClock.uptimeMillis()
+                            val dt = (now - lastSampleMs).coerceIn(1L, 80L).toFloat()
+                            lastSampleMs = now
+                            val stepDx = pos.x - lastPos.x
+                            val stepDy = pos.y - lastPos.y
+                            lastPos = pos
+                            val instVx = stepDx / dt
+                            val instVy = stepDy / dt
+                            velX = if (velX == 0f) instVx else (velX * 0.45f + instVx * 0.55f)
+                            velY = if (velY == 0f) instVy else (velY * 0.45f + instVy * 0.55f)
+
+                            if (button == RemoteDesktopMouseButton.Middle) {
+                                val activeScrub = wheelScrub.handlePanMove(
+                                    totalDxPx = pos.x - startPos.x,
+                                    totalDyPx = pos.y - startPos.y,
+                                    stepDxPx = stepDx,
+                                    stepDyPx = stepDy,
+                                    activateXPx = activateXPx,
+                                    activateYPx = activateYPx,
+                                    notchSpanPx = notchSpanPx,
+                                    canActivate = !engagedMomentary && !committedDoubleTap,
+                                    isMacHost = currentIsMacHost,
+                                    stageNegotiated = currentStageNegotiated,
+                                    view = view,
+                                    controller = currentController,
+                                    displayId = currentDisplayId,
+                                )
+                                if (activeScrub) {
+                                    pendingDoubleTapLatch = false
+                                    momentaryJob?.cancel()
+                                    latchJob?.cancel()
+                                    pendingLatchOnLift = false
+                                    continue
+                                }
+                            }
+
+                            if (!wheelScrub.isScrubbing && (
+                                    pos.x < -slopPx ||
+                                        pos.x > size.width + slopPx ||
+                                        pos.y < -slopPx ||
+                                        pos.y > size.height + slopPx
+                                )
+                            ) {
+                                slidOut = true
+                                break
+                            }
+                        }
+
+                        momentaryJob?.cancel()
+                        latchJob?.cancel()
+                        val upMs = SystemClock.uptimeMillis()
+                        val durMs = upMs - downMs
+                        val cur = currentState
+                        val concurrent = sawConcurrentCanvasStroke ||
+                            cur.canvasTouchActive ||
+                            cur.canvasTouchGeneration != pressStartCanvasGeneration ||
+                            cur.canvasHeld.isNotEmpty()
+                        val shouldLatch = !cancelled && !slidOut && pendingLatchOnLift && !concurrent
+                        val hadMomentary = engagedMomentary
+                        engagedMomentary = false
+                        pendingLatchOnLift = false
+                        sawConcurrentCanvasStroke = false
+
+                        if (button == RemoteDesktopMouseButton.Middle && wheelScrub.isScrubbing) {
+                            lastQualifiedShortTapUpMs = 0L
+                            val liftRecent = (upMs - lastSampleMs) <= 65L
+                            wheelScrub.finishTouch(
+                                cancelled = cancelled,
+                                velXPxPerMs = if (liftRecent) velX else 0f,
+                                velYPxPerMs = if (liftRecent) velY else 0f,
+                                minFlingSpeedPxPerMs = minFlingPxPerMs,
+                                notchSpanPx = notchSpanPx,
+                                isMacHost = currentIsMacHost,
+                                stageNegotiated = currentStageNegotiated,
+                                controller = currentController,
+                                displayId = currentDisplayId,
+                            )
+                        } else if (committedDoubleTap) {
+                            lastQualifiedShortTapUpMs = 0L
+                        } else if (button == RemoteDesktopMouseButton.Middle &&
+                            !cancelled &&
+                            !slidOut &&
+                            pendingDoubleTapLatch &&
+                            !cur.isLatched(RemoteDesktopMouseButton.Middle)
+                        ) {
+                            pendingDoubleTapLatch = false
+                            lastQualifiedShortTapUpMs = 0L
+                            performStageHapticTick(view, strong = true)
+                            currentController?.setMouseButtonLatched(
+                                button = RemoteDesktopMouseButton.Middle,
+                                locked = true,
+                                source = StageMousePressSource.Capsule,
+                                openCapsule = true,
+                                displayId = currentDisplayId,
+                            )
+                            currentOnShowNotice(lockedToast)
+                        } else if (shouldLatch) {
+                            lastQualifiedShortTapUpMs = 0L
+                            currentController?.setMouseButtonLatched(
+                                button = button,
+                                locked = true,
+                                source = StageMousePressSource.Capsule,
+                                openCapsule = true,
+                                displayId = currentDisplayId,
+                            )
+                            if (hadMomentary) {
+                                currentController?.setMouseButtonMomentary(
+                                    button,
+                                    pressed = false,
+                                    source = StageMousePressSource.Capsule,
+                                    displayId = currentDisplayId,
+                                )
+                            }
+                            currentOnShowNotice(lockedToast)
+                        } else {
+                            if (hadMomentary) {
+                                currentController?.setMouseButtonMomentary(
+                                    button,
+                                    pressed = false,
+                                    source = StageMousePressSource.Capsule,
+                                    displayId = currentDisplayId,
+                                )
+                            }
+                            if (!cancelled && !slidOut && durMs < 280L) {
+                                if (wasLatchedAtDown) {
+                                    lastQualifiedShortTapUpMs = 0L
+                                    performStageHapticTick(view, strong = false)
+                                    currentController?.setMouseButtonLatched(
+                                        button = button,
+                                        locked = false,
+                                        openCapsule = true,
+                                        displayId = currentDisplayId,
+                                    )
+                                    currentOnShowNotice(L10n.tr("已解除鼠键锁定"))
+                                } else if (!hadMomentary) {
+                                    performStageHapticTick(view, strong = false)
+                                    lastQualifiedShortTapUpMs = upMs
+                                    currentController?.tapStageMouseCapsuleButton(
+                                        button,
+                                        displayId = currentDisplayId,
+                                    )
+                                } else {
+                                    lastQualifiedShortTapUpMs = 0L
+                                }
+                            } else {
+                                lastQualifiedShortTapUpMs = 0L
+                            }
+                        }
+                    } finally {
+                        momentaryJob?.cancel()
+                        latchJob?.cancel()
+                        pendingLatchOnLift = false
+                        sawConcurrentCanvasStroke = false
+                        if (wheelScrub.isScrubbing) {
+                            wheelScrub.cancelImmediate(
+                                stageNegotiated = currentStageNegotiated,
+                                controller = currentController,
+                                displayId = currentDisplayId,
+                            )
+                        }
+                        if (engagedMomentary) {
+                            engagedMomentary = false
+                            currentController?.setMouseButtonMomentary(
+                                button,
+                                pressed = false,
+                                source = StageMousePressSource.Capsule,
+                                displayId = currentDisplayId,
+                            )
+                        }
+                    }
+                }
+            },
+        shape = RoundedCornerShape(9.dp),
+        style = if (depressed || armed) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+        shadowScale = if (latched) 0.56f else 0.42f,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                if (depressed || armed) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(palette.accent.copy(alpha = if (depressed) 1f else 0.45f)),
+                    )
+                }
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = if (depressed || armed) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = if (depressed || armed) palette.accent else palette.ink,
+                    maxLines = 1,
+                )
+                if (button == RemoteDesktopMouseButton.Middle) {
+                    Icon(
+                        imageVector = RemoteDesktopSymbols.ScrollWheel,
+                        contentDescription = null,
+                        tint = if (depressed || armed) palette.accent else palette.muted.copy(alpha = 0.78f),
+                        modifier = Modifier.size(11.dp),
+                    )
+                }
+            }
+            if (latched) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 2.5.dp)
+                        .width(14.dp)
+                        .height(2.5.dp)
+                        .clip(CircleShape)
+                        .background(palette.accent),
+                )
             }
         }
     }

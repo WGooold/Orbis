@@ -84,6 +84,7 @@ internal const val REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES = 16 * 1024
 internal const val REMOTE_DESKTOP_MOVE_INTERVAL_MS = 16L
 internal const val REMOTE_DESKTOP_UDP_DIRECT_MOVE_INTERVAL_MS = 8L
 internal const val REMOTE_DESKTOP_CURSOR_ECHO_SUPPRESS_MS = 1_500L
+internal const val HELD_MOUSE_LEASE_RENEW_INTERVAL_MS = 5_000L
 
 internal const val ORBU_KIND_PROBE = 0x01
 internal const val ORBU_PROBE_FLAG_NOMINATE = 0x01
@@ -265,6 +266,7 @@ internal sealed interface RemoteDesktopInputEvent {
         val scrollY: Double? = null,
         val scrollPhase: String? = null,
         val modifiers: List<String>? = null,
+        val includeEmptyModifiers: Boolean = false,
     ) : RemoteDesktopInputEvent {
         override fun toJsonObject(): JsonObject = buildJsonObject {
             put("kind", "mouse")
@@ -279,7 +281,7 @@ internal sealed interface RemoteDesktopInputEvent {
             scrollY?.let { put("scrollY", it.coerceIn(-16_384.0, 16_384.0)) }
             scrollPhase?.takeIf { it in ALLOWED_SCROLL_PHASES }?.let { put("scrollPhase", it) }
             val cleanMods = sanitizeModifiers(modifiers)
-            if (cleanMods.isNotEmpty()) {
+            if (cleanMods.isNotEmpty() || includeEmptyModifiers) {
                 put("modifiers", JsonArray(cleanMods.map(::JsonPrimitive)))
             }
         }
@@ -2830,7 +2832,24 @@ internal class RemoteDesktopUdpClient(
     private val probeSeq = java.util.concurrent.atomic.AtomicInteger(1)
     private val probeSentAtMs = java.util.concurrent.ConcurrentHashMap<Long, Long>()
     private val controlSeq = java.util.concurrent.atomic.AtomicInteger(1)
-    private val pendingControlAcks = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+    private data class QueuedReliableControl(
+        val jsonBytes: ByteArray,
+        val onAcked: (() -> Unit)?,
+        val onFallback: (() -> Unit)?,
+    )
+
+    private data class InFlightReliableControl(
+        val seq: Long,
+        val packetBytes: ByteArray,
+        val onAcked: (() -> Unit)?,
+        val onFallback: (() -> Unit)?,
+        var retryJob: Job? = null,
+    )
+
+    private val reliableControlLock = Any()
+    private var inFlightReliableControl: InFlightReliableControl? = null
+    private val reliableControlQueue = ArrayDeque<QueuedReliableControl>()
+    private var reliableControlCooldownUntilMs: Long = 0L
     private val txExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "orbis-rdp-udp-tx").apply {
             isDaemon = true
@@ -3797,6 +3816,7 @@ internal class RemoteDesktopUdpClient(
             }
             rebound
         }
+        failAllReliableControlsToFallback(applyCooldown = false)
         if (notifyInactive) {
             onUdpInactive()
         }
@@ -3847,6 +3867,7 @@ internal class RemoteDesktopUdpClient(
         ensureBound()
         var resyncSrflx: Triple<List<RemoteDesktopUdpCandidate>, String, Int?>? = null
         var notifyInactive = false
+        var failReliableControls = false
         synchronized(lock) {
             if (closed.get()) return
             val offer = reconcileUdpOffer(currentOffer, incoming) ?: return
@@ -3872,6 +3893,7 @@ internal class RemoteDesktopUdpClient(
                 verifiedPeer = null
                 verifiedSocket = null
                 peerActivatedAtMs = 0L
+                failReliableControls = true
                 if (!sameSession || wasActive) {
                     synchronized(birthdayLock) { exhaustedBirthdaySignature = "" }
                     teardownBirthdayState(keepSocket = null)
@@ -4045,7 +4067,9 @@ internal class RemoteDesktopUdpClient(
                         teardownBirthdayState(keepSocket = null)
                         peerActivatedAtMs = 0L
                         lastMediaInboundMs = 0L
-                        if (signaledActive.compareAndSet(true, false)) {
+                        val becameInactive = signaledActive.compareAndSet(true, false)
+                        failAllReliableControlsToFallback(applyCooldown = false)
+                        if (becameInactive) {
                             onUdpInactive()
                         }
                         reconcileBirthdayPunch()
@@ -4122,6 +4146,9 @@ internal class RemoteDesktopUdpClient(
                     delay(220L)
                 }
             }
+        }
+        if (failReliableControls) {
+            failAllReliableControlsToFallback(applyCooldown = false)
         }
         if (notifyInactive) {
             onUdpInactive()
@@ -4214,57 +4241,200 @@ internal class RemoteDesktopUdpClient(
         }
     }
 
+    private fun nextNonZeroControlSeq(): Long {
+        while (true) {
+            val seq = controlSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
+            if (seq != 0L) return seq
+        }
+    }
+
+    private fun drainReliableControlsToFallbackLocked(applyCooldown: Boolean): List<() -> Unit> {
+        if (applyCooldown) {
+            reliableControlCooldownUntilMs = monoMs() + 2_000L
+        }
+        val fallbacks = ArrayList<() -> Unit>()
+        val active = inFlightReliableControl
+        if (active != null) {
+            inFlightReliableControl = null
+            active.retryJob?.cancel()
+            active.onFallback?.let(fallbacks::add)
+        }
+        while (reliableControlQueue.isNotEmpty()) {
+            val item = reliableControlQueue.removeFirst()
+            item.onFallback?.let(fallbacks::add)
+        }
+        return fallbacks
+    }
+
+    private fun failAllReliableControlsToFallback(applyCooldown: Boolean) {
+        synchronized(reliableControlLock) {
+            val fallbacks = drainReliableControlsToFallbackLocked(applyCooldown)
+            for (fb in fallbacks) {
+                fb.invoke()
+            }
+        }
+    }
+
+    private fun stepReliableControlQueueLocked(
+        nowMs: Long,
+    ): Pair<Pair<Long, ByteArray>?, List<() -> Unit>> {
+        if (inFlightReliableControl != null || reliableControlQueue.isEmpty()) {
+            return null to emptyList()
+        }
+        if (!canSendDirectControl() || nowMs < reliableControlCooldownUntilMs) {
+            return null to drainReliableControlsToFallbackLocked(applyCooldown = false)
+        }
+        val key = sessionKeyBytes
+        val tok = tokenBytes
+        if (key == null || tok == null) {
+            return null to drainReliableControlsToFallbackLocked(applyCooldown = false)
+        }
+        val fallbacks = ArrayList<() -> Unit>()
+        while (reliableControlQueue.isNotEmpty()) {
+            val next = reliableControlQueue.removeFirst()
+            val seq = nextNonZeroControlSeq()
+            val pktBytes = runCatching {
+                encodeOrbuDirectControlPacket(
+                    sessionKey = key,
+                    tokenBytes = tok,
+                    controlSeq = seq,
+                    jsonBytes = next.jsonBytes,
+                    requiresAck = true,
+                )
+            }.getOrNull()
+            if (pktBytes == null) {
+                next.onFallback?.let(fallbacks::add)
+                continue
+            }
+            inFlightReliableControl = InFlightReliableControl(
+                seq = seq,
+                packetBytes = pktBytes,
+                onAcked = next.onAcked,
+                onFallback = next.onFallback,
+            )
+            return (seq to pktBytes) to fallbacks
+        }
+        return null to fallbacks
+    }
+
+    private fun scheduleReliableControlRetry(seq: Long) {
+        val job = scope.launch(Dispatchers.IO) {
+            val delays = longArrayOf(28L, 42L, 65L)
+            for (i in delays.indices) {
+                delay(delays[i])
+                if (closed.get()) return@launch
+                var retryBytes: ByteArray? = null
+                var stopLoop = false
+                synchronized(reliableControlLock) {
+                    val active = inFlightReliableControl
+                    if (active == null || active.seq != seq) {
+                        stopLoop = true
+                        return@synchronized
+                    }
+                    if (!canSendDirectControl()) {
+                        val fallbacks = drainReliableControlsToFallbackLocked(applyCooldown = false)
+                        for (fb in fallbacks) {
+                            fb.invoke()
+                        }
+                        stopLoop = true
+                        return@synchronized
+                    }
+                    if (i < delays.lastIndex) {
+                        retryBytes = active.packetBytes
+                    } else {
+                        val fallbacks = drainReliableControlsToFallbackLocked(applyCooldown = true)
+                        for (fb in fallbacks) {
+                            fb.invoke()
+                        }
+                        stopLoop = true
+                    }
+                }
+                retryBytes?.let { dispatchControlDatagram(it) }
+                if (stopLoop) return@launch
+            }
+        }
+        synchronized(reliableControlLock) {
+            if (inFlightReliableControl?.seq == seq) {
+                inFlightReliableControl?.retryJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
     /**
      * Sends `host.desktop.input` or `host.desktop.frame.ack` directly over the active P2P UDP socket
      * on a dedicated non-UI high-priority sender thread (bypassing overseas Relay WebSocket TCP & main-thread locks).
-     * Discrete inputs (`requiresAck = true`) retry idempotently over UDP at +28ms/+70ms and fall back to E2EE if UDP drops.
+     * Discrete inputs (`requiresAck = true`) serialize through a 1-in-flight stop-and-wait FIFO queue
+     * so retransmissions and E2EE fallback strictly preserve causal button down/up ordering.
      */
     fun sendDirectControl(
         payload: JsonObject,
         requiresAck: Boolean,
+        onAcked: (() -> Unit)? = null,
         onFallback: (() -> Unit)? = null,
     ): Boolean {
-        if (!canSendDirectControl()) return false
-        val key = sessionKeyBytes ?: return false
-        val tok = tokenBytes ?: return false
         val jsonBytes = payload.toString().toByteArray(Charsets.UTF_8)
-        if (ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + tok.size + 4 + jsonBytes.size + ORBU_TAG_BYTES > ORBU_MAX_DATAGRAM_BYTES) {
-            return false
-        }
-        val seq = controlSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
-        val pktBytes = runCatching {
-            encodeOrbuDirectControlPacket(
-                sessionKey = key,
-                tokenBytes = tok,
-                controlSeq = seq,
-                jsonBytes = jsonBytes,
-                requiresAck = requiresAck,
-            )
-        }.getOrNull() ?: return false
-
         if (!requiresAck) {
+            if (!canSendDirectControl()) return false
+            val key = sessionKeyBytes ?: return false
+            val tok = tokenBytes ?: return false
+            if (ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + tok.size + 4 + jsonBytes.size + ORBU_TAG_BYTES > ORBU_MAX_DATAGRAM_BYTES) {
+                return false
+            }
+            val seq = nextNonZeroControlSeq()
+            val pktBytes = runCatching {
+                encodeOrbuDirectControlPacket(
+                    sessionKey = key,
+                    tokenBytes = tok,
+                    controlSeq = seq,
+                    jsonBytes = jsonBytes,
+                    requiresAck = false,
+                )
+            }.getOrNull() ?: return false
             dispatchControlDatagram(pktBytes)
             return true
         }
 
-        pendingControlAcks[seq] = true
-        dispatchControlDatagram(pktBytes)
-        scope.launch(Dispatchers.IO) {
-            val delays = longArrayOf(28L, 42L, 65L)
-            for (i in delays.indices) {
-                delay(delays[i])
-                if (closed.get() || !pendingControlAcks.containsKey(seq)) return@launch
-                if (!signaledActive.get() || verifiedPeer == null) {
-                    if (pendingControlAcks.remove(seq) != null) {
-                        onFallback?.invoke()
-                    }
-                    return@launch
-                }
-                if (i < delays.lastIndex) {
-                    dispatchControlDatagram(pktBytes)
+        var packetToSend: Pair<Long, ByteArray>? = null
+        val accepted = synchronized(reliableControlLock) {
+            val now = monoMs()
+            val tok = tokenBytes
+            val fitsMtu = tok != null &&
+                (ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + tok.size + 4 + jsonBytes.size + ORBU_TAG_BYTES <= ORBU_MAX_DATAGRAM_BYTES)
+            val readyForUdp = fitsMtu && canSendDirectControl() && now >= reliableControlCooldownUntilMs
+            if (inFlightReliableControl == null && reliableControlQueue.isEmpty()) {
+                if (!readyForUdp) {
+                    return@synchronized false
                 }
             }
-            pendingControlAcks.remove(seq)
+            if (!fitsMtu) {
+                val fallbacks = drainReliableControlsToFallbackLocked(applyCooldown = false)
+                for (fb in fallbacks) {
+                    fb.invoke()
+                }
+                return@synchronized false
+            }
+            reliableControlQueue.addLast(
+                QueuedReliableControl(
+                    jsonBytes = jsonBytes,
+                    onAcked = onAcked,
+                    onFallback = onFallback,
+                ),
+            )
+            val (pkt, fallbacks) = stepReliableControlQueueLocked(now)
+            packetToSend = pkt
+            for (fb in fallbacks) {
+                fb.invoke()
+            }
+            true
+        }
+        if (!accepted) {
+            return false
+        }
+        packetToSend?.let { (seq, pktBytes) ->
+            dispatchControlDatagram(pktBytes)
+            scheduleReliableControlRetry(seq)
         }
         return true
     }
@@ -4503,8 +4673,27 @@ internal class RemoteDesktopUdpClient(
                     val ackSeq = ByteBuffer.wrap(decoded.plaintext, expected.size, 4)
                         .order(ByteOrder.BIG_ENDIAN)
                         .int.toLong() and 0xFFFFFFFFL
-                    pendingControlAcks.remove(ackSeq)
                     noteVerifiedInbound(sock, peerAddress, now)
+                    var ackedCallback: (() -> Unit)? = null
+                    var nextPacketToSend: Pair<Long, ByteArray>? = null
+                    synchronized(reliableControlLock) {
+                        val active = inFlightReliableControl
+                        if (active != null && active.seq == ackSeq) {
+                            inFlightReliableControl = null
+                            active.retryJob?.cancel()
+                            ackedCallback = active.onAcked
+                            val (pkt, fallbacks) = stepReliableControlQueueLocked(now)
+                            nextPacketToSend = pkt
+                            for (fb in fallbacks) {
+                                fb.invoke()
+                            }
+                        }
+                    }
+                    ackedCallback?.invoke()
+                    nextPacketToSend?.let { (nextSeq, pktBytes) ->
+                        dispatchControlDatagram(pktBytes)
+                        scheduleReliableControlRetry(nextSeq)
+                    }
                 }
             }
             is OrbuDecodedPacket.DirectControl -> Unit
@@ -4617,7 +4806,12 @@ internal class RemoteDesktopUdpClient(
             verifiedSocket = null
             supportsDirectControl = false
             needsReprobe = true
-            pendingControlAcks.clear()
+            synchronized(reliableControlLock) {
+                inFlightReliableControl?.retryJob?.cancel()
+                inFlightReliableControl = null
+                reliableControlQueue.clear()
+                reliableControlCooldownUntilMs = 0L
+            }
             signaledActive.set(false)
             flushAllHeldFrames()
             reassembler.clear()
@@ -6298,6 +6492,7 @@ internal data class RemoteDesktopUiState(
     val lastAutoSyncedClipboardText: String? = null,
     val lastAutoSyncedClipboardSeq: Long = 0L,
     val dragLocked: Boolean = false,
+    val mouseSwitchState: StageMouseSwitchState = StageMouseSwitchState(),
     val pointerMode: RemoteDesktopPointerMode = RemoteDesktopPointerMode.Trackpad,
     val stickyModifiers: Set<RemoteDesktopModifier> = emptySet(),
     val lockedModifiers: Set<RemoteDesktopModifier> = emptySet(),
@@ -6770,6 +6965,8 @@ internal class RemoteDesktopController(
         val normY: Double,
         val deltaX: Double?,
         val deltaY: Double?,
+        val modifiers: List<String>?,
+        val includeEmptyModifiers: Boolean,
     )
 
     private data class PendingTouchMove(
@@ -7151,6 +7348,9 @@ internal class RemoteDesktopController(
     fun setStageMode(mode: RemoteDesktopStageMode) {
         val cur = mutableUi.value
         if (!cur.isStageSupported && mode == RemoteDesktopStageMode.Stage) return
+        if (cur.stageMode != mode) {
+            releaseAllMouseButtons(sendWireEvents = true)
+        }
         userPickedStageMode = true
         clearStageSwitchingJobsAndState()
         if (mode == RemoteDesktopStageMode.Stage) {
@@ -7368,6 +7568,12 @@ internal class RemoteDesktopController(
         val triggersSwitchOverlay = action == StageWindowActionKind.Focus ||
             action == StageWindowActionKind.OpenApp ||
             action == StageWindowActionKind.NewWindow
+        if (triggersSwitchOverlay ||
+            action == StageWindowActionKind.QuitApp ||
+            (action == StageWindowActionKind.Close && !windowId.isNullOrBlank() && cur.hostState?.stage?.activeWindowId == windowId)
+        ) {
+            releaseMouseButtonsForTargetSwitch()
+        }
         if (triggersSwitchOverlay) {
             flushPendingStageViewportIfNeeded()
             val lookupIcon = stageHostIconStore.lookup(appId, bundleId)
@@ -7438,7 +7644,7 @@ internal class RemoteDesktopController(
         if (text.isEmpty() && safeBackspaces <= 0) return
         val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
         if (normalized.length > 1 && '\n' in normalized) {
-            if (cur.stickyModifiers.isNotEmpty()) {
+            if (cur.mouseSwitchState.heldButtons.isEmpty() && cur.stickyModifiers.isNotEmpty()) {
                 clearStickyModifiers()
             }
             if (safeBackspaces > 0) {
@@ -7463,7 +7669,7 @@ internal class RemoteDesktopController(
             return
         }
         if (cur.isStageModeActive) {
-            if (cur.stickyModifiers.isNotEmpty()) {
+            if (cur.mouseSwitchState.heldButtons.isEmpty() && cur.stickyModifiers.isNotEmpty()) {
                 clearStickyModifiers()
             }
             val reqId = connectionRequestId()
@@ -7569,9 +7775,22 @@ internal class RemoteDesktopController(
             if (it.cachedActiveStageIconBase64 == null) it else it.copy(cachedActiveStageIconBase64 = null)
         }
     }
+    private sealed interface ControlTxEntry {
+        data class Ordered(
+            val payload: JsonObject,
+            val allowAfterStop: Boolean,
+        ) : ControlTxEntry
+
+        class Coalescable(
+            val key: String,
+            var payload: JsonObject,
+        ) : ControlTxEntry
+    }
+
     private val controlTxClosed = AtomicBoolean(false)
-    private val coalescedControlPayloads = java.util.concurrent.ConcurrentHashMap<String, JsonObject>()
-    private val coalescedDrainScheduled = AtomicBoolean(false)
+    private val controlTxLock = Any()
+    private val controlTxQueue = ArrayDeque<ControlTxEntry>()
+    private var controlTxDrainScheduled = false
     @Volatile private var controlTxThread: Thread? = null
     private val controlTxExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "orbis-rdp-ctl-tx").apply {
@@ -7584,26 +7803,68 @@ internal class RemoteDesktopController(
     private fun hasAndroidMainLooper(): Boolean =
         runCatching { android.os.Looper.getMainLooper() != null }.getOrDefault(false)
 
-    private val coalescedControlPriorityKeys = arrayOf("mouse_move", "touch_move", "frame_ack")
-
-    private fun drainCoalescedControlsOnTxThread() {
-        coalescedDrainScheduled.set(false)
-        if (controlTxClosed.get()) return
-        for (key in coalescedControlPriorityKeys) {
-            coalescedControlPayloads.remove(key)?.let { payload ->
-                if (isReady()) runCatching { sendControl(payload) }
-            }
+    private fun clearControlTxQueue() {
+        synchronized(controlTxLock) {
+            controlTxQueue.clear()
         }
-        if (coalescedControlPayloads.isNotEmpty()) {
-            for (key in coalescedControlPayloads.keys.toList()) {
-                coalescedControlPayloads.remove(key)?.let { payload ->
-                    if (isReady()) runCatching { sendControl(payload) }
+    }
+
+    private fun dropPendingCoalescableControls(vararg keys: String, trailingOnly: Boolean = false) {
+        if (keys.isEmpty()) return
+        synchronized(controlTxLock) {
+            if (controlTxQueue.isEmpty()) return
+            if (trailingOnly) {
+                for (idx in controlTxQueue.lastIndex downTo 0) {
+                    val entry = controlTxQueue[idx]
+                    if (entry is ControlTxEntry.Ordered) break
+                    if (entry is ControlTxEntry.Coalescable && entry.key in keys) {
+                        controlTxQueue.removeAt(idx)
+                    }
+                }
+            } else {
+                controlTxQueue.removeAll { entry ->
+                    entry is ControlTxEntry.Coalescable && entry.key in keys
                 }
             }
         }
-        if (coalescedControlPayloads.isNotEmpty() && coalescedDrainScheduled.compareAndSet(false, true)) {
-            runCatching { controlTxExecutor.execute(::drainCoalescedControlsOnTxThread) }
-                .onFailure { coalescedDrainScheduled.set(false) }
+    }
+
+    private fun scheduleControlTxDrainLocked(): Boolean {
+        if (controlTxDrainScheduled) return true
+        controlTxDrainScheduled = true
+        return runCatching {
+            controlTxExecutor.execute(::drainControlTxOnTxThread)
+            true
+        }.getOrElse {
+            controlTxDrainScheduled = false
+            false
+        }
+    }
+
+    private fun drainControlTxOnTxThread() {
+        while (true) {
+            val next = synchronized(controlTxLock) {
+                val head = controlTxQueue.removeFirstOrNull()
+                if (head == null) {
+                    controlTxDrainScheduled = false
+                    return
+                }
+                head
+            }
+            when (next) {
+                is ControlTxEntry.Ordered -> {
+                    if (controlTxClosed.get() && !next.allowAfterStop) continue
+                    if (next.allowAfterStop || isReady()) {
+                        runCatching { sendControl(next.payload) }
+                    }
+                }
+                is ControlTxEntry.Coalescable -> {
+                    if (controlTxClosed.get()) continue
+                    if (isReady()) {
+                        runCatching { sendControl(next.payload) }
+                    }
+                }
+            }
         }
     }
 
@@ -7617,32 +7878,29 @@ internal class RemoteDesktopController(
         }
         if (!allowAfterStop && !isReady()) return false
         if (controlTxClosed.get()) return sendControl(payload)
-        if (coalescableKey != null) {
-            coalescedControlPayloads[coalescableKey] = payload
-            if (coalescedDrainScheduled.compareAndSet(false, true)) {
-                return runCatching {
-                    controlTxExecutor.execute(::drainCoalescedControlsOnTxThread)
-                    true
-                }.getOrElse {
-                    coalescedDrainScheduled.set(false)
-                    false
+        return synchronized(controlTxLock) {
+            if (coalescableKey != null) {
+                var merged = false
+                for (idx in controlTxQueue.lastIndex downTo 0) {
+                    when (val existing = controlTxQueue[idx]) {
+                        is ControlTxEntry.Ordered -> break
+                        is ControlTxEntry.Coalescable -> {
+                            if (existing.key == coalescableKey) {
+                                existing.payload = payload
+                                merged = true
+                                break
+                            }
+                        }
+                    }
                 }
+                if (!merged) {
+                    controlTxQueue.addLast(ControlTxEntry.Coalescable(coalescableKey, payload))
+                }
+            } else {
+                controlTxQueue.addLast(ControlTxEntry.Ordered(payload, allowAfterStop))
             }
-            return true
+            scheduleControlTxDrainLocked()
         }
-        return runCatching {
-            controlTxExecutor.execute {
-                if (controlTxClosed.get() && !allowAfterStop) return@execute
-                coalescedControlPayloads.remove("mouse_move")?.let { movePayload ->
-                    if (isReady()) runCatching { sendControl(movePayload) }
-                }
-                coalescedControlPayloads.remove("touch_move")?.let { touchMovePayload ->
-                    if (isReady()) runCatching { sendControl(touchMovePayload) }
-                }
-                runCatching { sendControl(payload) }
-            }
-            true
-        }.getOrDefault(false)
     }
 
     private val directControlClient: RemoteDesktopUdpClient?
@@ -7653,20 +7911,41 @@ internal class RemoteDesktopController(
         reliable: Boolean,
         coalescableKey: String? = null,
     ) {
+        val isInputPayload = (payload["type"] as? JsonPrimitive)?.contentOrNull == "host.desktop.input"
+        val onAcked: (() -> Unit)? = if (reliable && isInputPayload) {
+            {
+                if (!controlTxClosed.get() && isReady() && mutableUi.value.mouseSwitchState.heldButtons.isNotEmpty()) {
+                    lastReliableHeldInputMs = clockMs()
+                }
+            }
+        } else {
+            null
+        }
+        val onFallback: (() -> Unit)? = if (reliable) {
+            {
+                if (!controlTxClosed.get() && isReady() && sendControlOffMainThread(payload)) {
+                    if (isInputPayload && mutableUi.value.mouseSwitchState.heldButtons.isNotEmpty()) {
+                        lastReliableHeldInputMs = clockMs()
+                    }
+                }
+            }
+        } else {
+            null
+        }
         val sentViaUdp = directControlClient?.sendDirectControl(
             payload = payload,
             requiresAck = reliable,
-            onFallback = if (reliable) {
-                { if (isReady()) sendControlOffMainThread(payload) }
-            } else {
-                null
-            },
+            onAcked = onAcked,
+            onFallback = onFallback,
         ) == true
         if (!sentViaUdp) {
-            sendControlOffMainThread(
+            val sentOk = sendControlOffMainThread(
                 payload = payload,
                 coalescableKey = if (!reliable) coalescableKey else null,
             )
+            if (sentOk && reliable && isInputPayload && mutableUi.value.mouseSwitchState.heldButtons.isNotEmpty()) {
+                lastReliableHeldInputMs = clockMs()
+            }
         }
     }
 
@@ -7899,9 +8178,7 @@ internal class RemoteDesktopController(
             screenOpen = false
             return
         }
-        if (mutableUi.value.dragLocked) {
-            setDragLocked(false)
-        }
+        releaseAllMouseButtons(sendWireEvents = true)
         if (mutableUi.value.micEnabled) {
             setMicEnabled(false)
         }
@@ -7987,12 +8264,15 @@ internal class RemoteDesktopController(
             pendingForegroundResumeSid = sid
         }
         resetPendingMoveInternal(resetActivity = false)
+        heldMouseKeepaliveJob?.cancel()
+        heldMouseKeepaliveJob = null
         mutableUi.update { current ->
             if (current.sessionId != sid) {
                 current
             } else {
                 current.copy(
                     dragLocked = false,
+                    mouseSwitchState = StageMouseSwitchState(),
                     stickyModifiers = emptySet(),
                     lockedModifiers = emptySet(),
                 )
@@ -8165,6 +8445,7 @@ internal class RemoteDesktopController(
                 controlEnabled = control,
                 userRequestedViewOnly = userRequestedViewOnly,
                 dragLocked = false,
+                mouseSwitchState = StageMouseSwitchState(),
                 stickyModifiers = emptySet(),
                 lockedModifiers = emptySet(),
                 udpMediaActive = false,
@@ -8380,9 +8661,7 @@ internal class RemoteDesktopController(
         if (wasSuspended) {
             decoder.setBackgroundSuspended(false)
         }
-        if (mutableUi.value.dragLocked) {
-            setDragLocked(false)
-        }
+        releaseAllMouseButtons(sendWireEvents = sendStop)
         if (sendStop && preservePreferences) {
             needsFreshSurfaceOnNextStart = true
         }
@@ -8444,7 +8723,7 @@ internal class RemoteDesktopController(
         statsTracker.reset()
         pendingStateReadSentAtMs.clear()
         lastUdpRttAtMs = Long.MIN_VALUE / 2
-        coalescedControlPayloads.clear()
+        clearControlTxQueue()
         ackCoalescer.reset()
         resetPendingMoveInternal(resetActivity = true)
         decoder.resetForSession(null, clearSurface = clearDecoderSurface || (sendStop && preservePreferences))
@@ -8476,9 +8755,7 @@ internal class RemoteDesktopController(
             return false
         }
         if (!enabled) {
-            if (current.dragLocked) {
-                setDragLocked(false)
-            }
+            releaseAllMouseButtons(sendWireEvents = true)
             if (current.micEnabled) {
                 micBackend.stop()
                 pendingMicReqId = null
@@ -8494,6 +8771,7 @@ internal class RemoteDesktopController(
                 micEnabled = if (enabled) it.micEnabled else false,
                 micLevel = if (enabled) it.micLevel else 0f,
                 dragLocked = if (enabled) it.dragLocked else false,
+                mouseSwitchState = if (enabled) it.mouseSwitchState else StageMouseSwitchState(),
                 stickyModifiers = if (enabled) it.stickyModifiers else emptySet(),
                 lockedModifiers = if (enabled) it.lockedModifiers else emptySet(),
                 clipboardNotice = null,
@@ -8857,10 +9135,12 @@ internal class RemoteDesktopController(
         sendInputEvents(events, clearStickyAfter = true)
     }
 
+    private var heldMouseKeepaliveJob: Job? = null
+
     fun setPointerMode(mode: RemoteDesktopPointerMode) {
         userPickedPointerMode = true
-        if (mutableUi.value.dragLocked && mutableUi.value.pointerMode != mode) {
-            setDragLocked(false)
+        if (mutableUi.value.pointerMode != mode) {
+            releaseMouseButtonsForTargetSwitch()
         }
         mutableUi.update { it.copy(pointerMode = mode) }
     }
@@ -8868,51 +9148,505 @@ internal class RemoteDesktopController(
     fun setDragLocked(
         locked: Boolean,
         displayId: String? = mutableUi.value.activeDisplay?.id,
-    ): Boolean {
-        val current = mutableUi.value
-        if (locked) {
-            if (!current.controlEnabled || current.sessionId == null || !isReady()) return false
-            if (current.dragLocked) return true
-            mutableUi.update { it.copy(dragLocked = true) }
-            val stickyMods = current.stickyModifiers.map { it.wireName }.takeIf { it.isNotEmpty() }
-            sendInputEvents(
-                listOf(
-                    RemoteDesktopInputEvent.Mouse(
-                        action = "down",
-                        button = "left",
-                        displayId = displayId,
-                        normX = localCursorNormX.toDouble(),
-                        normY = localCursorNormY.toDouble(),
-                        modifiers = stickyMods,
-                    ),
-                ),
-            )
-            return true
-        } else {
-            if (!current.dragLocked) return false
-            mutableUi.update { it.copy(dragLocked = false) }
-            if (current.controlEnabled && current.sessionId != null && isReady()) {
-                sendInputEvents(
-                    listOf(
-                        RemoteDesktopInputEvent.Mouse(
-                            action = "up",
-                            button = "left",
-                            displayId = displayId,
-                            normX = localCursorNormX.toDouble(),
-                            normY = localCursorNormY.toDouble(),
-                        ),
-                    ),
-                    clearStickyAfter = true,
-                )
-            }
-            return true
-        }
-    }
+    ): Boolean = setMouseButtonLatched(
+        button = RemoteDesktopMouseButton.Left,
+        locked = locked,
+        source = StageMousePressSource.Capsule,
+        openCapsule = false,
+        displayId = displayId,
+    )
 
     fun toggleDragLock(displayId: String? = mutableUi.value.activeDisplay?.id): Boolean =
         setDragLocked(!mutableUi.value.dragLocked, displayId = displayId)
 
+    fun openStageMouseCapsule(
+        arming: RemoteDesktopMouseButton? = null,
+        latching: Boolean = false,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ) {
+        val current = mutableUi.value
+        if (!current.controlEnabled) return
+        val prev = current.mouseSwitchState
+        val next = if (arming == null) {
+            prev.copy(capsuleVisible = true)
+        } else if (latching) {
+            prev.withLatched(arming, locked = true, source = StageMousePressSource.Capsule)
+                .copy(capsuleVisible = true)
+        } else if (prev.isLatched(arming)) {
+            prev.withLatched(arming, locked = false)
+                .copy(capsuleVisible = true, armedOneShot = null)
+        } else {
+            val nextArmed = if (prev.armedOneShot == arming) null else arming
+            prev.copy(
+                capsuleVisible = true,
+                armedOneShot = nextArmed,
+                wheelLocked = if (nextArmed != null) false else prev.wheelLocked,
+            )
+        }
+        applyMouseSwitchState(next, sendWireEvents = true, displayId = displayId)
+    }
+
+    fun toggleStageMouseCapsule(displayId: String? = mutableUi.value.activeDisplay?.id) {
+        if (mutableUi.value.mouseSwitchState.capsuleVisible) {
+            closeStageMouseCapsule(displayId)
+        } else {
+            openStageMouseCapsule(displayId = displayId)
+        }
+    }
+
+    fun setStageWheelLocked(
+        locked: Boolean,
+        openCapsule: Boolean = true,
+    ): Boolean {
+        val current = mutableUi.value
+        if (locked && (!current.controlEnabled || current.sessionId == null || !isReady())) {
+            return false
+        }
+        val prev = current.mouseSwitchState
+        val next = if (locked) {
+            prev.copy(
+                capsuleVisible = prev.capsuleVisible || openCapsule,
+                wheelLocked = true,
+                armedOneShot = null,
+            )
+        } else {
+            prev.copy(wheelLocked = false)
+        }
+        applyMouseSwitchState(next, sendWireEvents = false)
+        return next.wheelLocked
+    }
+
+    fun toggleStageWheelLocked(): Boolean =
+        setStageWheelLocked(!mutableUi.value.mouseSwitchState.wheelLocked, openCapsule = true)
+
+    fun closeStageMouseCapsule(displayId: String? = mutableUi.value.activeDisplay?.id) {
+        val prev = mutableUi.value.mouseSwitchState
+        val next = prev
+            .withoutMomentarySource(StageMousePressSource.Capsule)
+            .withoutLatchedSource(StageMousePressSource.Capsule)
+            .copy(
+                capsuleVisible = false,
+                wheelLocked = false,
+                armedOneShot = null,
+            )
+        applyMouseSwitchState(next, sendWireEvents = true, displayId = displayId)
+    }
+
+    fun tapStageMouseCapsuleButton(
+        button: RemoteDesktopMouseButton,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ) {
+        val current = mutableUi.value
+        if (!current.controlEnabled) return
+        if (current.mouseSwitchState.isLatched(button)) {
+            setMouseButtonLatched(button, locked = false, openCapsule = true, displayId = displayId)
+            return
+        }
+        if (button == RemoteDesktopMouseButton.Left) {
+            val mods = activeStickyModifierWireNames().takeIf { it.isNotEmpty() }
+            sendInputEvents(
+                listOf(
+                    RemoteDesktopInputEvent.Mouse(
+                        action = "click",
+                        button = "left",
+                        displayId = displayId ?: current.activeDisplay?.id,
+                        normX = localCursorNormX.toDouble(),
+                        normY = localCursorNormY.toDouble(),
+                        modifiers = mods,
+                    ),
+                ),
+                clearStickyAfter = true,
+            )
+            return
+        }
+        val prev = current.mouseSwitchState
+        val nextArmed = if (prev.armedOneShot == button) null else button
+        applyMouseSwitchState(
+            prev.copy(
+                capsuleVisible = true,
+                armedOneShot = nextArmed,
+                wheelLocked = if (nextArmed != null) false else prev.wheelLocked,
+            ),
+            sendWireEvents = true,
+            displayId = displayId,
+        )
+    }
+
+    fun setMouseButtonLatched(
+        button: RemoteDesktopMouseButton,
+        locked: Boolean,
+        source: StageMousePressSource = StageMousePressSource.Capsule,
+        openCapsule: Boolean = true,
+        normX: Float? = null,
+        normY: Float? = null,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ): Boolean {
+        val current = mutableUi.value
+        if (locked && (!current.controlEnabled || current.sessionId == null || !isReady())) {
+            return false
+        }
+        if (!locked && !current.mouseSwitchState.isLatched(button)) {
+            return false
+        }
+        if (normX != null && normY != null) {
+            noteLocalCursorActivity(normX, normY)
+        }
+        val live = mutableUi.value
+        val prev = live.mouseSwitchState
+        val next = if (locked) {
+            prev.withLatched(button, locked = true, source = source)
+                .copy(capsuleVisible = prev.capsuleVisible || openCapsule)
+        } else {
+            prev.withLatched(button, locked = false)
+        }
+        applyMouseSwitchState(next, sendWireEvents = true, displayId = displayId)
+        return true
+    }
+
+    fun setMouseButtonMomentary(
+        button: RemoteDesktopMouseButton,
+        pressed: Boolean,
+        source: StageMousePressSource = StageMousePressSource.Capsule,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ) {
+        val current = mutableUi.value
+        if (pressed && (!current.controlEnabled || current.sessionId == null || !isReady())) return
+        val next = current.mouseSwitchState.withMomentary(
+            button = button,
+            source = source,
+            pressed = pressed,
+        )
+        applyMouseSwitchState(next, sendWireEvents = true, displayId = displayId)
+    }
+
+    fun noteCanvasTouch(
+        active: Boolean,
+        surface: StagePointerTouchSurface = StagePointerTouchSurface.Canvas,
+        beganNewTouch: Boolean = false,
+    ) {
+        mutableUi.update { current ->
+            val prev = current.mouseSwitchState
+            val wasSurfaceActive = surface in prev.canvasTouchSources
+            val nextSources = if (active) {
+                prev.canvasTouchSources + surface
+            } else {
+                prev.canvasTouchSources - surface
+            }
+            val nextGen = if (beganNewTouch || (active && !wasSurfaceActive)) {
+                prev.canvasTouchGeneration + 1
+            } else {
+                prev.canvasTouchGeneration
+            }
+            val next = prev.copy(
+                canvasTouchSources = nextSources,
+                canvasTouchGeneration = nextGen,
+            )
+            if (next == prev) current else current.copy(mouseSwitchState = next)
+        }
+    }
+
+    fun setCanvasHeldButton(
+        button: RemoteDesktopMouseButton,
+        pressed: Boolean,
+        normX: Float? = null,
+        normY: Float? = null,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ) {
+        val current = mutableUi.value
+        if (pressed && (!current.controlEnabled || current.sessionId == null || !isReady())) return
+        if (normX != null && normY != null) {
+            noteLocalCursorActivity(normX, normY)
+        }
+        val prev = mutableUi.value.mouseSwitchState
+        val next = if (pressed) {
+            prev.copy(canvasHeld = prev.canvasHeld + button)
+        } else {
+            prev.copy(canvasHeld = prev.canvasHeld - button)
+        }
+        applyMouseSwitchState(next, sendWireEvents = true, displayId = displayId)
+    }
+
+    fun consumeArmedOneShotButton(): RemoteDesktopMouseButton? {
+        val armed = mutableUi.value.mouseSwitchState.armedOneShot ?: return null
+        applyMouseSwitchState(
+            mutableUi.value.mouseSwitchState.copy(armedOneShot = null),
+            sendWireEvents = false,
+        )
+        return armed
+    }
+
+    fun completeOneShotMouseGestureIfIdle() {
+        val prev = mutableUi.value.mouseSwitchState
+        if (!prev.wheelLocked &&
+            prev.armedOneShot == null &&
+            prev.latched.isEmpty() &&
+            prev.momentary.isEmpty() &&
+            prev.canvasHeld.isEmpty()
+        ) {
+            applyMouseSwitchState(prev.copy(capsuleVisible = false), sendWireEvents = false)
+        }
+    }
+
+    fun releaseCanvasHeldButtons(
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ) {
+        val prev = mutableUi.value.mouseSwitchState
+        if (prev.canvasHeld.isEmpty()) return
+        applyMouseSwitchState(
+            prev.copy(canvasHeld = emptySet()),
+            sendWireEvents = true,
+            displayId = displayId,
+        )
+    }
+
+    fun releaseMouseButtonsForTargetSwitch(
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ) {
+        val prev = mutableUi.value.mouseSwitchState
+        applyMouseSwitchState(
+            prev.copy(
+                wheelLocked = false,
+                armedOneShot = null,
+                latchedSources = emptyMap(),
+                momentarySources = emptyMap(),
+                canvasHeld = emptySet(),
+            ),
+            sendWireEvents = true,
+            displayId = displayId,
+        )
+    }
+
+    private fun reconcileMouseHoldForStageTargetTransition(
+        previousMode: RemoteDesktopStageMode?,
+        previousWindowId: String?,
+        nextWindowId: String?,
+        nextMode: RemoteDesktopStageMode?,
+    ) {
+        val sw = mutableUi.value.mouseSwitchState
+        if (sw.heldButtons.isEmpty() && sw.armedOneShot == null && !sw.wheelLocked) {
+            return
+        }
+        val exitedStage = previousMode == RemoteDesktopStageMode.Stage &&
+            nextMode == RemoteDesktopStageMode.Desktop
+        val switchedStageWindow = nextMode == RemoteDesktopStageMode.Stage &&
+            previousWindowId != null &&
+            previousWindowId != nextWindowId
+        if (exitedStage || switchedStageWindow) {
+            releaseMouseButtonsForTargetSwitch()
+        }
+    }
+
+    fun releaseAllMouseButtons(
+        sendWireEvents: Boolean,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ) {
+        heldMouseKeepaliveJob?.cancel()
+        heldMouseKeepaliveJob = null
+        applyMouseSwitchState(StageMouseSwitchState(), sendWireEvents = sendWireEvents, displayId = displayId)
+    }
+
+    @Volatile private var lastReliableHeldInputMs: Long = Long.MIN_VALUE
+
+    fun activeStickyModifierWireNames(): List<String> =
+        mutableUi.value.stickyModifiers.sortedBy { it.ordinal }.map { it.wireName }
+
+    private fun resolveDiscreteClickAgainstHeldButtons(
+        button: RemoteDesktopMouseButton,
+        normX: Float? = null,
+        normY: Float? = null,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ): Boolean {
+        val liveSwitch = mutableUi.value.mouseSwitchState
+        if (button !in liveSwitch.heldButtons) return false
+        flushPendingMouseMove()
+        if (liveSwitch.isLatched(button) &&
+            !liveSwitch.isMomentary(button) &&
+            button !in liveSwitch.canvasHeld
+        ) {
+            setMouseButtonLatched(
+                button = button,
+                locked = false,
+                openCapsule = liveSwitch.capsuleVisible,
+                normX = normX,
+                normY = normY,
+                displayId = displayId,
+            )
+        }
+        return true
+    }
+
+    private fun applyMouseSwitchState(
+        next: StageMouseSwitchState,
+        sendWireEvents: Boolean,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ) {
+        val current = mutableUi.value
+        val prev = current.mouseSwitchState
+        if (prev == next && current.dragLocked == next.dragLocked) {
+            return
+        }
+        val prevHeld = prev.heldButtons
+        val nextHeld = next.heldButtons
+        val newlyPressed = RemoteDesktopMouseButton.pressOrder.filter { it in nextHeld && it !in prevHeld }
+        val newlyReleased = RemoteDesktopMouseButton.releaseOrder.filter { it in prevHeld && it !in nextHeld }
+
+        if (sendWireEvents &&
+            current.controlEnabled &&
+            current.sessionId != null &&
+            isReady() &&
+            (newlyPressed.isNotEmpty() || newlyReleased.isNotEmpty())
+        ) {
+            flushPendingMouseMove()
+        }
+
+        val postFlushUi = mutableUi.value
+        mutableUi.update {
+            it.copy(
+                mouseSwitchState = next,
+                dragLocked = next.dragLocked,
+            )
+        }
+        if (nextHeld.isEmpty()) {
+            lastReliableHeldInputMs = Long.MIN_VALUE
+        } else if (prevHeld.isEmpty() && lastReliableHeldInputMs == Long.MIN_VALUE) {
+            lastReliableHeldInputMs = clockMs()
+        }
+
+        val sid = postFlushUi.sessionId
+        if (sendWireEvents &&
+            postFlushUi.controlEnabled &&
+            sid != null &&
+            isReady() &&
+            (newlyPressed.isNotEmpty() || newlyReleased.isNotEmpty())
+        ) {
+            val stickyMods = postFlushUi.stickyModifiers.sortedBy { it.ordinal }.map { it.wireName }
+            val events = ArrayList<RemoteDesktopInputEvent>(newlyPressed.size + newlyReleased.size)
+            val effectiveDisplayId = displayId ?: postFlushUi.activeDisplay?.id
+            for (btn in newlyPressed) {
+                events.add(
+                    RemoteDesktopInputEvent.Mouse(
+                        action = "down",
+                        button = btn.wireName,
+                        displayId = effectiveDisplayId,
+                        normX = localCursorNormX.toDouble(),
+                        normY = localCursorNormY.toDouble(),
+                        modifiers = stickyMods,
+                        includeEmptyModifiers = true,
+                    ),
+                )
+            }
+            for (btn in newlyReleased) {
+                events.add(
+                    RemoteDesktopInputEvent.Mouse(
+                        action = "up",
+                        button = btn.wireName,
+                        displayId = effectiveDisplayId,
+                        normX = localCursorNormX.toDouble(),
+                        normY = localCursorNormY.toDouble(),
+                        modifiers = stickyMods,
+                        includeEmptyModifiers = true,
+                    ),
+                )
+            }
+            lastLocalPointerActivityMs = clockMs()
+            dispatchRealtimeControl(
+                payload = buildHostDesktopInputPayload(sessionId = sid, events = events),
+                reliable = true,
+                coalescableKey = null,
+            )
+            if (nextHeld.isEmpty() && mutableUi.value.stickyModifiers.isNotEmpty()) {
+                clearStickyModifiers()
+            }
+        }
+
+        syncHeldMouseKeepaliveJob()
+    }
+
+    internal fun sendHeldMouseLeaseKeepaliveIfDue(
+        nowMs: Long = clockMs(),
+        leaseIntervalMs: Long = HELD_MOUSE_LEASE_RENEW_INTERVAL_MS,
+    ): Boolean {
+        val snap = mutableUi.value
+        val sid = snap.sessionId ?: return false
+        if (snap.mouseSwitchState.heldButtons.isEmpty() || !snap.controlEnabled || !isReady()) {
+            return false
+        }
+        val last = lastReliableHeldInputMs
+        if (last != Long.MIN_VALUE && nowMs - last < leaseIntervalMs) {
+            return false
+        }
+        val mods = snap.stickyModifiers.sortedBy { it.ordinal }.map { it.wireName }
+        val ev = RemoteDesktopInputEvent.Mouse(
+            action = "move",
+            displayId = snap.activeDisplay?.id,
+            normX = localCursorNormX.toDouble(),
+            normY = localCursorNormY.toDouble(),
+            modifiers = mods,
+            includeEmptyModifiers = true,
+        )
+        val payload = buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev))
+        val sentOk = sendControlOffMainThread(payload)
+        if (sentOk) {
+            lastReliableHeldInputMs = nowMs
+        }
+        return sentOk
+    }
+
+    private fun syncHeldMouseKeepaliveJob() {
+        val ui = mutableUi.value
+        if (ui.mouseSwitchState.heldButtons.isEmpty() || !ui.controlEnabled || ui.sessionId == null) {
+            heldMouseKeepaliveJob?.cancel()
+            heldMouseKeepaliveJob = null
+            return
+        }
+        if (heldMouseKeepaliveJob?.isActive == true) return
+        heldMouseKeepaliveJob = ioScope.launch {
+            while (isActive) {
+                val snap = mutableUi.value
+                if (snap.mouseSwitchState.heldButtons.isEmpty() || !snap.controlEnabled || snap.sessionId == null || !isReady()) {
+                    break
+                }
+                val last = lastReliableHeldInputMs
+                val elapsed = if (last == Long.MIN_VALUE) {
+                    HELD_MOUSE_LEASE_RENEW_INTERVAL_MS
+                } else {
+                    (clockMs() - last).coerceAtLeast(0L)
+                }
+                val remaining = HELD_MOUSE_LEASE_RENEW_INTERVAL_MS - elapsed
+                if (remaining > 50L) {
+                    delay(remaining.coerceAtLeast(100L))
+                }
+                if (!sendHeldMouseLeaseKeepaliveIfDue()) {
+                    delay(250L)
+                }
+            }
+        }
+    }
+
+    private fun syncLiveHeldMouseModifiersOnChange() {
+        val snap = mutableUi.value
+        val sid = snap.sessionId ?: return
+        if (!snap.controlEnabled || !isReady() || snap.mouseSwitchState.heldButtons.isEmpty()) return
+        lastLocalPointerActivityMs = clockMs()
+        val mods = snap.stickyModifiers.sortedBy { it.ordinal }.map { it.wireName }
+        val ev = RemoteDesktopInputEvent.Mouse(
+            action = "move",
+            displayId = snap.activeDisplay?.id,
+            normX = localCursorNormX.toDouble(),
+            normY = localCursorNormY.toDouble(),
+            modifiers = mods,
+            includeEmptyModifiers = true,
+        )
+        dispatchRealtimeControl(
+            payload = buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)),
+            reliable = true,
+        )
+    }
+
     fun toggleStickyModifier(modifier: RemoteDesktopModifier) {
+        if (mutableUi.value.mouseSwitchState.heldButtons.isNotEmpty()) {
+            flushPendingMouseMove()
+        }
         mutableUi.update { current ->
             if (modifier in current.stickyModifiers) {
                 current.copy(
@@ -8923,9 +9657,13 @@ internal class RemoteDesktopController(
                 current.copy(stickyModifiers = current.stickyModifiers + modifier)
             }
         }
+        syncLiveHeldMouseModifiersOnChange()
     }
 
     fun toggleLockModifier(modifier: RemoteDesktopModifier) {
+        if (mutableUi.value.mouseSwitchState.heldButtons.isNotEmpty()) {
+            flushPendingMouseMove()
+        }
         mutableUi.update { current ->
             if (modifier in current.lockedModifiers) {
                 current.copy(
@@ -8939,16 +9677,29 @@ internal class RemoteDesktopController(
                 )
             }
         }
+        syncLiveHeldMouseModifiersOnChange()
     }
 
     fun clearStickyModifiers() {
-        mutableUi.update { current ->
-            val remaining = current.stickyModifiers.intersect(current.lockedModifiers)
-            if (current.stickyModifiers == remaining) current else current.copy(stickyModifiers = remaining)
+        val before = mutableUi.value
+        val remaining = before.stickyModifiers.intersect(before.lockedModifiers)
+        if (before.stickyModifiers == remaining) return
+        if (before.mouseSwitchState.heldButtons.isNotEmpty()) {
+            flushPendingMouseMove()
         }
+        mutableUi.update { current ->
+            val rem = current.stickyModifiers.intersect(current.lockedModifiers)
+            if (current.stickyModifiers == rem) current else current.copy(stickyModifiers = rem)
+        }
+        syncLiveHeldMouseModifiersOnChange()
     }
 
     fun clearAllModifiers() {
+        val before = mutableUi.value
+        if (before.stickyModifiers.isEmpty() && before.lockedModifiers.isEmpty()) return
+        if (before.mouseSwitchState.heldButtons.isNotEmpty()) {
+            flushPendingMouseMove()
+        }
         mutableUi.update { current ->
             if (current.stickyModifiers.isEmpty() && current.lockedModifiers.isEmpty()) {
                 current
@@ -8956,6 +9707,7 @@ internal class RemoteDesktopController(
                 current.copy(stickyModifiers = emptySet(), lockedModifiers = emptySet())
             }
         }
+        syncLiveHeldMouseModifiersOnChange()
     }
 
     fun noteLocalCursorActivity(normX: Float, normY: Float) {
@@ -8981,12 +9733,20 @@ internal class RemoteDesktopController(
             pendingTouchMove = null
             lastTouchMoveSentMs = -1_000L
         }
-        coalescedControlPayloads.remove("mouse_move")
-        coalescedControlPayloads.remove("touch_move")
+        dropPendingCoalescableControls("mouse_move", "touch_move")
         if (resetActivity) {
             lastLocalPointerActivityMs = Long.MIN_VALUE
         }
     }
+
+    private fun activeHeldMoveModifiers(
+        state: RemoteDesktopUiState = mutableUi.value,
+    ): Pair<List<String>?, Boolean> =
+        if (state.mouseSwitchState.heldButtons.isNotEmpty()) {
+            state.stickyModifiers.sortedBy { it.ordinal }.map { it.wireName } to true
+        } else {
+            null to false
+        }
 
     private fun takePendingMouseMove(): RemoteDesktopInputEvent.Mouse? = synchronized(moveLock) {
         moveFlushJob?.cancel()
@@ -9003,6 +9763,8 @@ internal class RemoteDesktopController(
                 normY = pending.normY,
                 deltaX = pending.deltaX,
                 deltaY = pending.deltaY,
+                modifiers = pending.modifiers,
+                includeEmptyModifiers = pending.includeEmptyModifiers,
             )
         }
     }
@@ -9023,6 +9785,7 @@ internal class RemoteDesktopController(
         val current = mutableUi.value
         val sid = current.sessionId ?: return
         if (!current.controlEnabled || !isReady()) return
+        val (moveMods, includeEmpty) = activeHeldMoveModifiers(current)
 
         var immediateEvent: RemoteDesktopInputEvent.Mouse? = null
         synchronized(moveLock) {
@@ -9035,6 +9798,8 @@ internal class RemoteDesktopController(
                 normY = localCursorNormY.toDouble(),
                 deltaX = mergedDeltaX,
                 deltaY = mergedDeltaY,
+                modifiers = moveMods,
+                includeEmptyModifiers = includeEmpty,
             )
             val now = clockMs()
             val elapsed = now - lastMoveSentMs
@@ -9055,6 +9820,8 @@ internal class RemoteDesktopController(
                     normY = merged.normY,
                     deltaX = merged.deltaX,
                     deltaY = merged.deltaY,
+                    modifiers = merged.modifiers,
+                    includeEmptyModifiers = merged.includeEmptyModifiers,
                 )
             } else {
                 pendingMove = merged
@@ -9093,6 +9860,8 @@ internal class RemoteDesktopController(
                 normY = pending.normY,
                 deltaX = pending.deltaX,
                 deltaY = pending.deltaY,
+                modifiers = pending.modifiers,
+                includeEmptyModifiers = pending.includeEmptyModifiers,
             )
         }
         if (ev != null && sid != null && current.controlEnabled && isReady()) {
@@ -9104,18 +9873,75 @@ internal class RemoteDesktopController(
         }
     }
 
+    fun sendWheelScroll(
+        deltaX: Double,
+        deltaY: Double,
+        scrollPhase: String? = null,
+        normX: Float? = null,
+        normY: Float? = null,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ) {
+        val current = mutableUi.value
+        if (!current.controlEnabled || current.sessionId == null || !isReady()) return
+        val clampedX = if (deltaX.isFinite()) deltaX.coerceIn(-2400.0, 2400.0) else 0.0
+        val clampedY = if (deltaY.isFinite()) deltaY.coerceIn(-2400.0, 2400.0) else 0.0
+        val isTerminal = scrollPhase == "ended" || scrollPhase == "cancelled"
+        if (!isTerminal && kotlin.math.abs(clampedX) < 0.25 && kotlin.math.abs(clampedY) < 0.25) {
+            return
+        }
+        val targetX = (normX ?: localCursorNormX).coerceIn(0f, 1000f)
+        val targetY = (normY ?: localCursorNormY).coerceIn(0f, 1000f)
+        val mods = activeStickyModifierWireNames().takeIf { it.isNotEmpty() }
+        sendInputEvents(
+            listOf(
+                RemoteDesktopInputEvent.Mouse(
+                    action = "scroll",
+                    displayId = displayId ?: current.activeDisplay?.id,
+                    normX = targetX.toDouble(),
+                    normY = targetY.toDouble(),
+                    scrollX = clampedX,
+                    scrollY = clampedY,
+                    scrollPhase = scrollPhase,
+                    modifiers = mods,
+                ),
+            ),
+            clearStickyAfter = false,
+        )
+    }
+
     fun sendInputEvents(events: List<RemoteDesktopInputEvent>, clearStickyAfter: Boolean = false) {
         val current = mutableUi.value
         val sid = current.sessionId ?: return
         if (!current.controlEnabled || events.isEmpty() || !isReady()) return
 
+        val filteredEvents = ArrayList<RemoteDesktopInputEvent>(events.size)
+        for (ev in events) {
+            if (ev is RemoteDesktopInputEvent.Mouse &&
+                (ev.action == "click" || ev.action == "double_click")
+            ) {
+                val parsed = RemoteDesktopMouseButton.fromWireName(ev.button ?: "left")
+                if (parsed != null &&
+                    resolveDiscreteClickAgainstHeldButtons(
+                        button = parsed,
+                        normX = ev.normX?.toFloat(),
+                        normY = ev.normY?.toFloat(),
+                        displayId = ev.displayId ?: mutableUi.value.activeDisplay?.id,
+                    )
+                ) {
+                    continue
+                }
+            }
+            filteredEvents.add(ev)
+        }
+        if (filteredEvents.isEmpty()) return
+
         val queuedMove = takePendingMouseMove()
-        val firstEvent = events.first()
+        val firstEvent = filteredEvents.first()
         val firstCarriesPosition = firstEvent is RemoteDesktopInputEvent.Mouse &&
             firstEvent.normX != null &&
             firstEvent.normY != null
 
-        events.asReversed()
+        filteredEvents.asReversed()
             .firstOrNull { it is RemoteDesktopInputEvent.Mouse && it.normX != null && it.normY != null }
             ?.let { lastMouse ->
                 val m = lastMouse as RemoteDesktopInputEvent.Mouse
@@ -9124,26 +9950,39 @@ internal class RemoteDesktopController(
 
         val effectiveEvents = if (queuedMove != null && !firstCarriesPosition) {
             synchronized(moveLock) { lastMoveSentMs = clockMs() }
-            ArrayList<RemoteDesktopInputEvent>(events.size + 1).apply {
+            ArrayList<RemoteDesktopInputEvent>(filteredEvents.size + 1).apply {
                 add(queuedMove)
-                addAll(events)
+                addAll(filteredEvents)
             }
         } else {
-            events
+            filteredEvents
         }
 
         var index = 0
         while (index < effectiveEvents.size) {
             val batch = effectiveEvents.subList(index, minOf(index + 32, effectiveEvents.size))
             val allMoves = batch.all { it is RemoteDesktopInputEvent.Mouse && it.action == "move" }
+            val allStreamingMotion = batch.all { ev ->
+                ev is RemoteDesktopInputEvent.Mouse && (
+                    ev.action == "move" || (
+                        ev.action == "scroll" &&
+                            ev.scrollPhase != "began" &&
+                            ev.scrollPhase != "ended" &&
+                            ev.scrollPhase != "cancelled"
+                    )
+                )
+            }
             dispatchRealtimeControl(
                 payload = buildHostDesktopInputPayload(sessionId = sid, events = batch),
-                reliable = !allMoves,
+                reliable = !allStreamingMotion,
                 coalescableKey = if (allMoves) "mouse_move" else null,
             )
             index += 32
         }
-        if (clearStickyAfter && current.stickyModifiers.isNotEmpty()) {
+        if (clearStickyAfter &&
+            mutableUi.value.mouseSwitchState.heldButtons.isEmpty() &&
+            mutableUi.value.stickyModifiers.isNotEmpty()
+        ) {
             clearStickyModifiers()
         }
     }
@@ -9223,7 +10062,7 @@ internal class RemoteDesktopController(
             val pending = pendingTouchMove
             pendingTouchMove = null
             if (action == "cancel") {
-                coalescedControlPayloads.remove("touch_move")
+                dropPendingCoalescableControls("touch_move", trailingOnly = true)
             } else if (pending != null) {
                 val survivingMoves = if (action == "up") {
                     pending.touches.filter { pt -> capped.none { it.id == pt.id } }
@@ -9243,7 +10082,7 @@ internal class RemoteDesktopController(
                         coalescableKey = "touch_move",
                     )
                 } else {
-                    coalescedControlPayloads.remove("touch_move")
+                    dropPendingCoalescableControls("touch_move", trailingOnly = true)
                 }
             }
             val ev = RemoteDesktopInputEvent.Touch(
@@ -9378,7 +10217,7 @@ internal class RemoteDesktopController(
             sendUnicodeText(normalized)
             return
         }
-        if (current.stickyModifiers.isNotEmpty()) {
+        if (current.mouseSwitchState.heldButtons.isEmpty() && current.stickyModifiers.isNotEmpty()) {
             clearStickyModifiers()
         }
         writeRemoteClipboardAndPaste(normalized) {}
@@ -9950,10 +10789,20 @@ internal class RemoteDesktopController(
                     pendingPrivacyCoverReqId = null
                 }
                 var stopLocalMicFromHost = false
-                val prevHostStageMode = mutableUi.value.hostState?.stage?.mode
+                val preStateUi = mutableUi.value
+                val prevHostStageMode = preStateUi.hostState?.stage?.mode
+                val prevEffectiveStageMode = prevHostStageMode ?: preStateUi.stageMode
+                val prevActiveWindowId = preStateUi.hostState?.stage?.activeWindowId ?: preStateUi.stageTargetWindowId
+                var controlRevokedByState = false
+                var reconcileStageTransition = false
+                var reconciledStageMode: RemoteDesktopStageMode? = null
+                var reconciledNextWindowId: String? = null
                 var matchedSwitchInState = false
                 mutableUi.update { current ->
                     val nextControl = !userRequestedViewOnly && parsed.policy.allowInput
+                    if (current.controlEnabled && !nextControl) {
+                        controlRevokedByState = true
+                    }
                     val verifiedActiveDisplayId = parsed.activeDisplayId?.takeIf { actId ->
                         parsed.displays.any { it.id == actId }
                     }
@@ -10010,8 +10859,15 @@ internal class RemoteDesktopController(
                     }
                     val nextStageTargetWindowId = if (nextStageMode == RemoteDesktopStageMode.Desktop) {
                         null
+                    } else if (!stageModeLockedByPending && isAuthoritativeSessionState && parsedStage != null) {
+                        parsedStage.activeWindowId
                     } else {
                         parsedStage?.activeWindowId ?: current.stageTargetWindowId
+                    }
+                    if (!stageModeLockedByPending && isAuthoritativeSessionState && (parsedStage != null || nextStageMode == RemoteDesktopStageMode.Desktop)) {
+                        reconcileStageTransition = true
+                        reconciledStageMode = nextStageMode
+                        reconciledNextWindowId = nextStageTargetWindowId
                     }
                     val activeSwitching = current.stageSwitchingTarget
                     if (activeSwitching != null && parsedStage != null) {
@@ -10059,6 +10915,7 @@ internal class RemoteDesktopController(
                         micEnabled = nextMicEnabled,
                         micLevel = if (nextMicEnabled) current.micLevel else 0f,
                         dragLocked = if (nextControl) current.dragLocked else false,
+                        mouseSwitchState = if (nextControl) current.mouseSwitchState else StageMouseSwitchState(),
                         stickyModifiers = if (nextControl) current.stickyModifiers else emptySet(),
                         lockedModifiers = if (nextControl) current.lockedModifiers else emptySet(),
                         activeCodec = parsed.activeCodec ?: current.activeCodec,
@@ -10082,8 +10939,20 @@ internal class RemoteDesktopController(
                         },
                     ).withRefreshedActiveStageIcon()
                 }
+                if (!controlRevokedByState && reconcileStageTransition) {
+                    reconcileMouseHoldForStageTargetTransition(
+                        previousMode = prevEffectiveStageMode,
+                        previousWindowId = prevActiveWindowId,
+                        nextWindowId = reconciledNextWindowId,
+                        nextMode = reconciledStageMode,
+                    )
+                }
                 if (stopLocalMicFromHost) {
                     micBackend.stop()
+                }
+                if (mutableUi.value.mouseSwitchState.heldButtons.isEmpty()) {
+                    heldMouseKeepaliveJob?.cancel()
+                    heldMouseKeepaliveJob = null
                 }
                 if (matchedSwitchInState) {
                     markStageSwitchConfirmed()
@@ -10155,6 +11024,8 @@ internal class RemoteDesktopController(
                     pendingMicReqId = null
                     pendingMicDeadlineMs = 0L
                     closeUdpInternal()
+                    heldMouseKeepaliveJob?.cancel()
+                    heldMouseKeepaliveJob = null
                     resetPendingMoveInternal(resetActivity = true)
                     decoder.resetForSession(null, clearSurface = true)
                     mutableJpegFrame.value = null
@@ -10174,6 +11045,7 @@ internal class RemoteDesktopController(
                             micEnabled = false,
                             micLevel = 0f,
                             dragLocked = false,
+                            mouseSwitchState = StageMouseSwitchState(),
                             stickyModifiers = emptySet(),
                             lockedModifiers = emptySet(),
                             udpMediaActive = false,
@@ -10535,6 +11407,7 @@ internal class RemoteDesktopController(
                     StageEventKind.WindowClosed -> {
                         var shouldOpenLauncher = false
                         var clearSwitching = false
+                        var releaseMouseForClosedActive = false
                         mutableUi.update { current ->
                             val isActiveClosed = ev.windowId != null &&
                                 (ev.windowId == current.stageTargetWindowId || ev.windowId == current.hostState?.stage?.activeWindowId)
@@ -10543,6 +11416,7 @@ internal class RemoteDesktopController(
                                 ev.windowId == current.hostState?.stage?.secondaryWindowId
                             if (isActiveClosed) {
                                 shouldOpenLauncher = true
+                                releaseMouseForClosedActive = true
                             }
                             if (isActiveClosed || isSwitchingClosed) {
                                 clearSwitching = true
@@ -10576,6 +11450,7 @@ internal class RemoteDesktopController(
                             }
                             current.copy(
                                 hostState = nextHost,
+                                stageTargetWindowId = if (isActiveClosed) null else current.stageTargetWindowId,
                                 stageSwitchingTarget = if (isActiveClosed) null else current.stageSwitchingTarget,
                                 stageSwitchingOverlayVisible = if (isActiveClosed) false else current.stageSwitchingOverlayVisible,
                                 stageNotice = when {
@@ -10587,6 +11462,9 @@ internal class RemoteDesktopController(
                                 stageLauncher = current.stageLauncher.copy(windows = remainingWindows),
                             ).withRefreshedActiveStageIcon()
                         }
+                        if (releaseMouseForClosedActive) {
+                            releaseMouseButtonsForTargetSwitch()
+                        }
                         if (clearSwitching) {
                             clearStageSwitchingJobsAndState()
                         }
@@ -10595,6 +11473,9 @@ internal class RemoteDesktopController(
                         }
                     }
                     StageEventKind.FocusChanged -> {
+                        val preFocusUi = mutableUi.value
+                        val prevFocusWinId = preFocusUi.hostState?.stage?.activeWindowId ?: preFocusUi.stageTargetWindowId
+                        val nextFocusWinId = ev.windowId ?: prevFocusWinId
                         var matchedSwitch = false
                         mutableUi.update { current ->
                             val prevHost = current.hostState
@@ -10649,6 +11530,12 @@ internal class RemoteDesktopController(
                                 },
                             ).withRefreshedActiveStageIcon()
                         }
+                        reconcileMouseHoldForStageTargetTransition(
+                            previousMode = RemoteDesktopStageMode.Stage,
+                            previousWindowId = prevFocusWinId,
+                            nextWindowId = nextFocusWinId,
+                            nextMode = RemoteDesktopStageMode.Stage,
+                        )
                         if (matchedSwitch) {
                             markStageSwitchConfirmed()
                         } else {
@@ -10748,7 +11635,7 @@ internal class RemoteDesktopController(
         screenOpen = false
         stopSession(sendStop = false, preservePreferences = false)
         controlTxClosed.set(true)
-        coalescedControlPayloads.clear()
+        clearControlTxQueue()
         ioScope.cancel()
         controlTxExecutor.shutdown()
         audioPlayer.close()
