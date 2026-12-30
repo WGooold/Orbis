@@ -70,6 +70,34 @@ class WorkbenchCloseTest {
         assertTrue(latest.canCloseWorkbenchCards(request.copy(targets = setOf(other)), "project"))
     }
 
+    // BOT-CLOSE-12: projected dispatch topology groups (Bot & Gemini MCP) are closable individually and as a whole,
+    // including queued or session-less nodes that cannot open an original session.
+    @Test fun projectedDispatchGroupMembersAreClosableIndividuallyAndAsWholeGroup() {
+        val impl = worker.copy(id = "impl", orchestrator = "gemini_mcp", runtimeId = "rt-impl", sessionId = "s-impl")
+        val queuedRev = done.copy(id = "rev", status = "running", orchestrator = "gemini_mcp", runtimeId = null, sessionId = null)
+        val implNode = BotCollabNodeUi("dispatch:impl", "impl", "Impl", "implementer", "codex", "running")
+        val revNode = BotCollabNodeUi("dispatch:rev", "rev", "Review", "reviewer", "claude", "queued", dependsOn = listOf("dispatch:impl"))
+        val group = BotCollabGroupUi("dispatch:impl", "Impl", "review_loop", "running", nodes = listOf(implNode, revNode))
+        val snapshot = snap.copy(items = listOf(impl, queuedRev, done), collabGroups = listOf(group), settledRecords = emptyList())
+        val board = snapshot.workbench
+        val card = board.groups.single()
+        assertTrue(group.isDispatchGroup)
+        assertNull(revNode.originalItem(card.members))
+        assertEquals(queuedRev, revNode.closeableItem(card.members))
+
+        val implTarget = requireNotNull(impl.closeTarget())
+        val revTarget = requireNotNull(queuedRev.closeTarget())
+        val standaloneTarget = requireNotNull(done.closeTarget())
+        assertEquals(setOf(implTarget, revTarget), card.closeTargets())
+        assertEquals(setOf(implTarget, revTarget, standaloneTarget), board.closeTargets(emptyList()))
+
+        val groupedState = state.copy(botSnapshot = snapshot)
+        assertTrue(groupedState.canCloseWorkbenchCards(batch.copy(targets = setOf(implTarget)), "project"))
+        assertTrue(groupedState.canCloseWorkbenchCards(batch.copy(targets = setOf(revTarget)), "project"))
+        assertTrue(groupedState.canCloseWorkbenchCards(batch.copy(targets = setOf(implTarget, revTarget)), "project"))
+        assertTrue(groupedState.canCloseWorkbenchCards(batch.copy(targets = setOf(implTarget, revTarget, standaloneTarget)), "project"))
+    }
+
     private fun result(status: String, rows: String = "[]", records: String = "[]", bot: String = "project") =
         Json.parseToJsonElement("""{
             "type":"host.bot.result","requestId":"${batch.requestId}","status":"$status",

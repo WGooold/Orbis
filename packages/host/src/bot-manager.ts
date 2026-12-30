@@ -9237,16 +9237,22 @@ export class BotManager {
     const worker = { runtimeId, sessionId, agentKind, freshWorkerOnly: true };
     // Closing a shared view only detaches it; stop the worker turn instead.
     const shared = sharedViewBackend(agentKind);
+    const currentStatus = cb.runtimeStatus(runtimeId, sessionId);
+    if (currentStatus === "offline" || (shared && currentStatus === "idle")) return true;
     const sent = shared ? await cb.stopRuntime?.(worker) : await cb.closeRuntime?.({ ...worker, archive: false });
-    if (!sent) return false;
+    if (!sent) {
+      const afterStatus = cb.runtimeStatus(runtimeId, sessionId);
+      return afterStatus === "offline" || (shared && afterStatus === "idle");
+    }
     // “handled” means dispatched, not stopped. Wait for the runtime fact, not a command acknowledgement.
     const expected = shared ? "idle" : "offline";
     const deadline = Date.now() + EDGE_MS.idle;
-    while (cb.runtimeStatus(runtimeId, sessionId) !== expected) {
+    while (true) {
+      const liveStatus = cb.runtimeStatus(runtimeId, sessionId);
+      if (liveStatus === expected || liveStatus === "offline") return true;
       if (Date.now() >= deadline) return false;
       await delay(50);
     }
-    return true;
   }
 
   async #closeWorkbenchCards(targets: BotWorkbenchCloseTarget[]) {

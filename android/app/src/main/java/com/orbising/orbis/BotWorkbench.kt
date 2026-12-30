@@ -107,11 +107,22 @@ internal class BotWorkbenchGroup(val group: BotCollabGroupUi, val members: List<
 // Projected dispatch nodes are not scheduler nodes. Resolve the current member, never a cwd or another round.
 internal val BotCollabNodeUi.isDispatchNode: Boolean get() = nodeId.startsWith("dispatch:")
 
+// Dynamic topology groups projected from visible dispatched items share the item-level close protocol,
+// unlike pre-ADR-0114 static DAG groups.
+internal val BotCollabGroupUi.isDispatchGroup: Boolean
+    get() = groupId.startsWith("dispatch:") || (nodes.isNotEmpty() && nodes.all { it.isDispatchNode })
+
 internal fun BotCollabNodeUi.originalItem(members: List<BotDispatchItemUi>): BotDispatchItemUi? {
     if (status == "queued" || itemId.isNullOrBlank()) return null
     return members.singleOrNull { it.id == itemId }?.takeIf {
         !it.isWatched && it.agentKind == agentKind && (!it.sessionId.isNullOrBlank() || !it.runtimeId.isNullOrBlank())
     }
+}
+
+// Closing a projected node must also cover queued or session-less failed tasks.
+internal fun BotCollabNodeUi.closeableItem(members: List<BotDispatchItemUi>): BotDispatchItemUi? {
+    val id = itemId?.takeIf { it.isNotBlank() } ?: return null
+    return members.singleOrNull { it.id == id }?.takeIf { !it.isWatched }
 }
 
 // A receipt and a dispatch may have the same id. Keep the operation and the original
@@ -130,7 +141,7 @@ data class WorkbenchCloseTarget(
     }
 }
 
-// BotWorkbench.items already excludes group members. Standalone rows can retain a historical pipelineGroupId.
+// Standalone rows can retain a historical pipelineGroupId. Projected dispatch groups expose member close targets.
 internal fun BotDispatchItemUi.closeTarget(): WorkbenchCloseTarget? = when {
     isWatched -> WorkbenchCloseTarget(id, WorkbenchCloseKind.Unwatch, runtimeId, sessionId)
     status == "completed" || status == "failed" -> WorkbenchCloseTarget(id, WorkbenchCloseKind.Dismiss)
@@ -138,10 +149,15 @@ internal fun BotDispatchItemUi.closeTarget(): WorkbenchCloseTarget? = when {
     else -> null
 }
 
+internal fun BotWorkbenchGroup.closeTargets(): Set<WorkbenchCloseTarget> =
+    if (!group.isDispatchGroup) emptySet()
+    else members.mapNotNullTo(linkedSetOf()) { it.closeTarget() }
+
 internal fun BotSettledRecordUi.closeTarget() = WorkbenchCloseTarget(id, WorkbenchCloseKind.Settled)
 
 internal fun BotWorkbench.closeTargets(records: List<BotSettledRecordUi>) = buildSet {
     items.mapNotNullTo(this) { it.closeTarget() }
+    groups.forEach { addAll(it.closeTargets()) }
     records.mapTo(this) { it.closeTarget() }
 }
 

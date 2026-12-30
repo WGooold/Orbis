@@ -529,6 +529,22 @@ extension BotCollabNodeUi {
               [item.runtimeId, item.sessionId].contains(where: { !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
         return item
     }
+
+    /// Closing a projected node must also cover queued or session-less failed tasks.
+    func closeableItem(in members: [BotDispatchItemUi]) -> BotDispatchItemUi? {
+        guard let itemId, !itemId.isEmpty else { return nil }
+        let matches = members.filter { $0.id == itemId }
+        guard matches.count == 1, let item = matches.first, !item.isWatched else { return nil }
+        return item
+    }
+}
+
+extension BotCollabGroupUi {
+    /// Dynamic topology groups projected from visible dispatched items share the item-level close protocol,
+    /// unlike pre-ADR-0114 static DAG groups.
+    var isDispatchGroup: Bool {
+        groupId.hasPrefix("dispatch:") || (!nodes.isEmpty && nodes.allSatisfy(\.isDispatchNode))
+    }
 }
 
 struct BotCollabGroupUi: Equatable, Identifiable {
@@ -750,6 +766,11 @@ struct BotWorkbenchGroup: Identifiable {
         if b.dependsOn.contains(a.nodeId) { return [a, b] }
         return []
     }
+
+    var closeTargets: Set<WorkbenchCloseTarget> {
+        guard group.isDispatchGroup else { return [] }
+        return Set(members.map(WorkbenchCloseTarget.init))
+    }
 }
 
 extension HostBotSnapshotUi {
@@ -818,8 +839,11 @@ extension HostBotSnapshotUi {
 
 extension BotWorkbench {
     // The partition already resolved group membership, including IDs left by old Hosts.
+    // Projected dispatch groups share the same item-level close protocol as standalone cards.
     func closeTargets(records: [BotSettledRecordUi]) -> Set<WorkbenchCloseTarget> {
-        Set(items.map(WorkbenchCloseTarget.init) + records.map(WorkbenchCloseTarget.init))
+        Set(items.map(WorkbenchCloseTarget.init) +
+            groups.flatMap(\.closeTargets) +
+            records.map(WorkbenchCloseTarget.init))
     }
 }
 

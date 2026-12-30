@@ -697,6 +697,7 @@ enum LocalizationCatalog {
         "关闭会话未确认：会话仍在运行。": "Session close unconfirmed: the session is still running.",
         "关闭会话目录": "Close session drawer",
         "关闭会话？": "Close session?",
+        "关闭协作组": "Close group",
         "关闭可能中断电脑端的工作；不能确认所有后台任务都会停止。": "Closing can interrupt work on the computer. Some background tasks may continue.",
         "关闭小窗聊天": "Close floating chat",
         "关闭工作台卡片？": "Close workbench cards?",

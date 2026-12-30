@@ -1491,6 +1491,85 @@ struct WorkbenchCardActions {
     let close: () -> Bool
 }
 
+private struct WorkbenchGroupCardActions {
+    let active: Bool
+    let allowSwipe: Bool
+    let targets: Set<WorkbenchCloseTarget>
+    let selecting: Bool
+    let selected: Bool
+    let toggle: () -> Void
+    let close: () -> Bool
+    var needsConfirmation: Bool { targets.contains { $0.kind == .stop } }
+}
+
+private struct WorkbenchGroupCardSwipe: ViewModifier {
+    let actions: WorkbenchGroupCardActions
+    @Binding var tracking: Bool
+    @Environment(\.orbisReduceMotion) private var reduced
+    @State private var swipe = CardCloseSwipe(width: 0, horizontal: 0)
+    @State private var armed = false
+
+    func body(content: Content) -> some View {
+        let enabled = actions.active && actions.allowSwipe && !actions.selecting
+        content.allowsHitTesting(!tracking).offset(x: swipe.offset)
+            .background {
+                if swipe.horizontal < 0 {
+                    CardCloseReveal(swipe: swipe, armed: armed,
+                                    releaseLabel: actions.needsConfirmation ? L10n.tr("松手确认") : L10n.tr("松手关闭"))
+                }
+            }
+            .background(WorkbenchCardGestures(enabled: enabled, allowHold: actions.allowSwipe, hold: hold, drag: drag))
+            .onChange(of: enabled) { _, isEnabled in
+                if !isEnabled {
+                    tracking = false
+                    armed = false
+                    swipe = CardCloseSwipe(width: 0, horizontal: 0)
+                }
+            }
+    }
+
+    private func hold(_ state: UIGestureRecognizer.State) {
+        if state == .began {
+            tracking = true
+            actions.toggle()
+        } else if state != .changed {
+            DispatchQueue.main.async { tracking = false }
+        }
+    }
+
+    private func drag(_ value: CardCloseSwipe, _ state: UIGestureRecognizer.State) {
+        if state == .began || state == .changed {
+            tracking = true
+            let next = value.armed(previously: armed)
+            if next && !armed { OrbisHaptics.commit() }
+            armed = next
+            swipe = value
+        } else {
+            DispatchQueue.main.async { tracking = false }
+            let committed = state == .ended && !actions.selecting && value.commits(wasArmed: armed) && actions.close()
+            armed = false
+            let animation = committed ? (reduced ? nil : InteractionMotion.dismiss) : CardCloseReveal.rebound(reduced)
+            withAnimation(animation) { swipe = CardCloseSwipe(width: 0, horizontal: 0) }
+        }
+    }
+}
+
+private struct WorkbenchGroupSwipeContainer<Content: View>: View {
+    let actions: WorkbenchGroupCardActions?
+    @ViewBuilder let content: (Bool) -> Content
+    @State private var tracking = false
+
+    var body: some View {
+        if let actions {
+            content(tracking)
+                .modifier(WorkbenchGroupCardSwipe(actions: actions, tracking: $tracking))
+                .transition(.asymmetric(insertion: .opacity, removal: .move(edge: .leading).combined(with: .opacity)))
+        } else {
+            content(false)
+        }
+    }
+}
+
 /// The phone pager and the vertical list both own native pans. Decide before
 /// either scroll view begins, and only take an initially leftward card drag.
 /// Observe from the scroll view, not a hit-test overlay covering the buttons.
@@ -1773,6 +1852,26 @@ struct OrbisBotLiveWorkbench: View {
         }, close: { close([target]) })
     }
 
+    private func toggleGroup(_ targets: Set<WorkbenchCloseTarget>) {
+        guard !targets.isEmpty else { return }
+        if selecting { OrbisHaptics.selectionChanged() } else { OrbisHaptics.beginSelection() }
+        if targets.isSubset(of: selected) { selected.subtract(targets) }
+        else { selected.formUnion(targets) }
+    }
+
+    private func groupActions(_ targets: Set<WorkbenchCloseTarget>, allowSwipe: Bool) -> WorkbenchGroupCardActions? {
+        guard !targets.isEmpty else { return nil }
+        return WorkbenchGroupCardActions(
+            active: active,
+            allowSwipe: allowSwipe,
+            targets: targets,
+            selecting: selecting,
+            selected: targets.isSubset(of: selected),
+            toggle: { toggleGroup(targets) },
+            close: { close(targets) }
+        )
+    }
+
     @discardableResult
     private func close(_ targets: Set<WorkbenchCloseTarget>) -> Bool {
         guard active, let hostId, let botId else { return false }
@@ -1934,8 +2033,13 @@ struct OrbisBotLiveWorkbench: View {
         let snap = store.botSnapshot
         let delegating = snap?.allowApprovalDelegation == true
         let closing = store.closingWorkbenchCards
+        let closingGroupIds = Set((snap?.workbench.groups ?? []).compactMap { card -> String? in
+            let targets = card.closeTargets
+            return !targets.isEmpty && targets.isSubset(of: closing) ? card.id : nil
+        })
         let board = BotWorkbench(items: (snap?.items ?? []).filter { !closing.contains(WorkbenchCloseTarget($0)) },
-                                 groups: snap?.collabGroups ?? [], delegating: delegating)
+                                 groups: (snap?.collabGroups ?? []).filter { !closingGroupIds.contains($0.groupId) },
+                                 delegating: delegating)
         let records = (snap?.settledRecords ?? []).filter { !closing.contains(WorkbenchCloseTarget($0)) }
         let available = board.closeTargets(records: archiveExpanded ? Array(records.suffix(6)) : [])
         let runtimeIds = Set((snap?.items ?? []).compactMap(\.runtimeId))
@@ -2034,9 +2138,17 @@ struct OrbisBotLiveWorkbench: View {
         .onChange(of: board.groups.map(\.id)) { _, ids in
             if let id = activeCollabGroupId, !ids.contains(id) { activeCollabGroupId = nil }
         }
-        .sheet(isPresented: Binding(get: { activeCollabGroupId != nil }, set: { if !$0 { activeCollabGroupId = nil } })) {
+        .orbisBottomSheet(isPresented: Binding(get: { activeCollabGroupId != nil }, set: { if !$0 { activeCollabGroupId = nil } })) {
             if let gid = activeCollabGroupId {
-                OrbisBotCollabCanvasSheet(store: store, groupId: gid, onOpenNodeItem: onOpenItem)
+                OrbisBotCollabCanvasSheet(
+                    store: store,
+                    hostId: hostId,
+                    botId: botId,
+                    groupId: gid,
+                    onOpenNodeItem: onOpenItem,
+                    onDismiss: { activeCollabGroupId = nil }
+                )
+                .orbisSheet([.large])
             }
         }
     }
@@ -2055,91 +2167,118 @@ struct OrbisBotLiveWorkbench: View {
         let group = card.group
         let doneCount = group.nodes.filter { $0.status == "completed" }.count
         let showingMembers = expandedGroups.contains(group.id)
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 8) {
-                OrbisBotStatusDot(status: card.status == "draft" ? "needs_you" : card.status, palette: palette)
-                    .padding(.top, 2)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        BotStatusCapsuleBadge(
-                            text: collabModeDisplayName(group.mode),
-                            tint: palette.accent,
-                            background: palette.accentSoft
-                        )
-                        Text(group.title)
-                            .font(.orbisBody(.semibold))
-                            .foregroundStyle(palette.text)
-                            .lineLimit(2)
-                        Spacer(minLength: 4)
-                        Text("\(doneCount)/\(group.nodes.count)")
-                            .font(.orbisCaption(.semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.secondary)
-                    }
-                    Text(workbenchProgress(card))
-                        .font(.orbisCaption())
-                        .foregroundStyle(card.status == "needs_you" ? palette.warning : palette.secondary)
-                        .lineLimit(2)
-                    if let time = botWorkbenchTime(group.createdAt) {
-                        Text(time)
+        let groupTargets = card.closeTargets
+        let closableGroup = !groupTargets.isEmpty
+        let groupSelected = closableGroup && groupTargets.isSubset(of: selected)
+        let swipeActions = groupActions(groupTargets, allowSwipe: !showingMembers)
+
+        WorkbenchGroupSwipeContainer(actions: swipeActions) { tracking in
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    OrbisBotStatusDot(status: card.status == "draft" ? "needs_you" : card.status, palette: palette)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            BotStatusCapsuleBadge(
+                                text: collabModeDisplayName(group.mode),
+                                tint: palette.accent,
+                                background: palette.accentSoft
+                            )
+                            Text(group.title)
+                                .font(.orbisBody(.semibold))
+                                .foregroundStyle(palette.text)
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                            Text("\(doneCount)/\(group.nodes.count)")
+                                .font(.orbisCaption(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(palette.secondary)
+                            if closableGroup {
+                                OrbisSelectionIndicator(selected: groupSelected, selecting: selecting)
+                            }
+                        }
+                        Text(workbenchProgress(card))
                             .font(.orbisCaption())
-                            .monospacedDigit()
-                            .foregroundStyle(palette.secondary)
-                    }
-                }
-            }
-
-            OrbisBotCollabMiniStrip(group: group, palette: palette) {
-                activeCollabGroupId = group.groupId
-            }
-
-            if !card.members.isEmpty {
-                Button {
-                    withAnimation(reduceMotion ? nil : .orbisCollapse) {
-                        if showingMembers { expandedGroups.remove(group.id) } else { expandedGroups.insert(group.id) }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: showingMembers ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(L10n.tr("节点任务（{0}）", card.members.count))
-                            .font(.orbisCaption(.semibold))
-                            .monospacedDigit()
-                    }
-                    .foregroundStyle(palette.accent)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("orbis-bot-members-\(group.id)")
-                if showingMembers {
-                    VStack(spacing: 10) {
-                        ForEach(card.members) { item in
-                            workbenchItemRow(item, palette: palette, grouped: true)
+                            .foregroundStyle(card.status == "needs_you" ? palette.warning : palette.secondary)
+                            .lineLimit(2)
+                        if let time = botWorkbenchTime(group.createdAt) {
+                            Text(time)
+                                .font(.orbisCaption())
+                                .monospacedDigit()
+                                .foregroundStyle(palette.secondary)
                         }
                     }
                 }
-            }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard !tracking, selecting, closableGroup else { return }
+                    toggleGroup(groupTargets)
+                }
 
-            if group.status == "draft" {
-                HStack(spacing: 10) {
-                    workbenchActionButton(title: L10n.tr("调整阵型"), primary: false, palette: palette) {
+                OrbisBotCollabMiniStrip(group: group, palette: palette) {
+                    guard !tracking else { return }
+                    if selecting && closableGroup {
+                        toggleGroup(groupTargets)
+                    } else {
                         activeCollabGroupId = group.groupId
                     }
-                    workbenchActionButton(title: L10n.tr("开始执行"), primary: true, palette: palette) {
-                        store.controlHostBot(action: "start_collab_group", groupId: group.groupId)
+                }
+
+                if !card.members.isEmpty {
+                    Button {
+                        guard !tracking else { return }
+                        withAnimation(reduceMotion ? nil : .orbisCollapse) {
+                            if showingMembers { expandedGroups.remove(group.id) } else { expandedGroups.insert(group.id) }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: showingMembers ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(L10n.tr("节点任务（{0}）", card.members.count))
+                                .font(.orbisCaption(.semibold))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(palette.accent)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
-                    .accessibilityIdentifier("orbis-bot-workbench-start-\(group.groupId)")
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("orbis-bot-members-\(group.id)")
+                    if showingMembers {
+                        VStack(spacing: 10) {
+                            ForEach(card.members) { item in
+                                workbenchItemRow(item, palette: palette, grouped: true, allowGroupedClose: group.isDispatchGroup)
+                            }
+                        }
+                    }
+                }
+
+                if group.status == "draft" {
+                    HStack(spacing: 10) {
+                        workbenchActionButton(title: L10n.tr("调整阵型"), primary: false, palette: palette) {
+                            activeCollabGroupId = group.groupId
+                        }
+                        workbenchActionButton(title: L10n.tr("开始执行"), primary: true, palette: palette) {
+                            store.controlHostBot(action: "start_collab_group", groupId: group.groupId)
+                        }
+                        .accessibilityIdentifier("orbis-bot-workbench-start-\(group.groupId)")
+                    }
+                }
+            }
+            .neuSurface(radius: OrbisRadius.card, padding: OrbisRadius.cardPadding + 2)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("orbis-bot-collab-group-\(group.groupId)")
+            .accessibilityActions {
+                if closableGroup && !selecting {
+                    Button(L10n.tr("选择卡片")) { toggleGroup(groupTargets) }
+                    Button(L10n.tr("关闭协作组")) { _ = close(groupTargets) }
                 }
             }
         }
-        .neuSurface(radius: OrbisRadius.card, padding: OrbisRadius.cardPadding + 2)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("orbis-bot-collab-group-\(group.groupId)")
     }
 
     @ViewBuilder
-    private func workbenchItemRow(_ item: BotDispatchItemUi, palette: OrbisPalette, grouped: Bool = false) -> some View {
+    private func workbenchItemRow(_ item: BotDispatchItemUi, palette: OrbisPalette, grouped: Bool = false, allowGroupedClose: Bool = false) -> some View {
         let canOpen = store.workbenchTarget(runtimeId: item.runtimeId, sessionId: item.sessionId) != nil
         let isRunning = item.status == "running"
         let isNeedsYou = item.status == "needs_you"
@@ -2250,7 +2389,7 @@ struct OrbisBotLiveWorkbench: View {
                 HStack {
                     Spacer(minLength: 0)
                     workbenchActionButton(title: L10n.tr("停止"), primary: false, danger: true, palette: palette) {
-                        if grouped {
+                        if grouped && !allowGroupedClose {
                             store.controlHostBot(action: "stop_worker", itemId: item.id)
                         } else {
                             stopWorker(item)
@@ -2261,7 +2400,7 @@ struct OrbisBotLiveWorkbench: View {
         }
         .modifier(WorkbenchCard(title: item.title, identifier: "orbis-bot-item-\(item.id)",
                                 open: canOpen ? { onOpenItem(item) } : nil,
-                                actions: grouped ? nil : actions(WorkbenchCloseTarget(item))))
+                                actions: (grouped && !allowGroupedClose) ? nil : actions(WorkbenchCloseTarget(item))))
     }
 
     @ViewBuilder

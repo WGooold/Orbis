@@ -224,17 +224,57 @@ private struct CollabNodeBoundsPreferenceKey: PreferenceKey {
 /// Interactive layered topology canvas sheet for inspecting & tweaking a multi-agent collaboration group.
 struct OrbisBotCollabCanvasSheet: View {
     @ObservedObject var store: OrbisStore
+    var hostId: String? = nil
+    var botId: String? = nil
     let groupId: String
     let onOpenNodeItem: (BotDispatchItemUi) -> Void
-    @Environment(\.dismiss) private var dismiss
+    var onDismiss: (() -> Void)? = nil
+    @Environment(\.orbisDismiss) private var orbisDismiss
+    @Environment(\.dismiss) private var systemDismiss
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
+    @EnvironmentObject private var overlay: OrbisOverlay
     @State private var selectedNodeId: String = ""
+    @State private var confirmation: (id: UUID, plan: WorkbenchClosePlan)?
 
+    private var resolvedHostId: String? { hostId ?? store.selectedHostId }
+    private var resolvedBotId: String? { botId ?? store.botSnapshot?.botId }
     private var groupCard: BotWorkbenchGroup? {
         store.botSnapshot?.workbench.groups.first(where: { $0.id == groupId })
     }
     private var group: BotCollabGroupUi? { groupCard?.group }
+
+    private func dismissSheet() {
+        if let onDismiss { onDismiss() }
+        else if let orbisDismiss { orbisDismiss() }
+        else { systemDismiss() }
+    }
+
+    private func closeTargets(_ targets: Set<WorkbenchCloseTarget>, dismissOnCommit: Bool = false) {
+        guard let host = resolvedHostId, let bot = resolvedBotId, !targets.isEmpty else { return }
+        let plan = WorkbenchClosePlan(hostId: host, botId: bot, targets: targets)
+        if plan.needsConfirmation {
+            overlay.showDialog(
+                L10n.tr("关闭工作台卡片？"),
+                message: L10n.tr("将停止其中仍在运行或等待处理的任务。跟踪的会话只取消跟踪，历史记录和代码会保留。"),
+                actions: [
+                    OrbisDialogAction(title: L10n.tr("取消"), role: .cancel) { confirmation = nil },
+                    OrbisDialogAction(title: L10n.tr("停止并关闭"), role: .destructive) {
+                        guard confirmation?.plan == plan else { return }
+                        confirmation = nil
+                        if store.closeWorkbenchCards(plan, confirmed: true), dismissOnCommit {
+                            dismissSheet()
+                        }
+                    },
+                ]
+            )
+            if let id = overlay.dialog?.id { confirmation = (id, plan) }
+            return
+        }
+        if store.closeWorkbenchCards(plan), dismissOnCommit {
+            dismissSheet()
+        }
+    }
 
     private var candidateAgents: [String] {
         let base = (store.botSnapshot?.availableAgents ?? []).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -274,7 +314,7 @@ struct OrbisBotCollabCanvasSheet: View {
                     }
                 }
                 Spacer(minLength: 4)
-                OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭"), compact: true) { dismiss() }
+                OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭"), compact: true) { dismissSheet() }
                     .accessibilityIdentifier("orbis-bot-collab-canvas-close")
             }
 
@@ -359,6 +399,20 @@ struct OrbisBotCollabCanvasSheet: View {
             if selectedNodeId.isEmpty, let first = group?.nodes.first {
                 selectedNodeId = first.nodeId
             }
+        }
+        .onChange(of: store.botSnapshot?.workbenchCloseTargets) { _, available in
+            reconcileConfirmation(available: available)
+        }
+        .onChange(of: store.closingWorkbenchCards) { _, _ in
+            reconcileConfirmation(available: store.botSnapshot?.workbenchCloseTargets)
+        }
+    }
+
+    private func reconcileConfirmation(available: Set<WorkbenchCloseTarget>?) {
+        let valid = (available ?? []).subtracting(store.closingWorkbenchCards)
+        if let pending = confirmation, !pending.plan.targets.isSubset(of: valid) {
+            if pending.id == overlay.dialog?.id { overlay.dismissDialog() }
+            confirmation = nil
         }
     }
 
@@ -496,8 +550,16 @@ struct OrbisBotCollabCanvasSheet: View {
         let linkedItem = node.originalItem(in: groupCard?.members ?? [])
         let open: (() -> Void)? = linkedItem.flatMap { item in
             guard store.workbenchTarget(runtimeId: item.runtimeId, sessionId: item.sessionId) != nil else { return nil }
-            return { dismiss(); onOpenNodeItem(item) }
+            return { dismissSheet(); onOpenNodeItem(item) }
         }
+        let closeTarget: WorkbenchCloseTarget? = {
+            guard group.isDispatchGroup,
+                  let item = node.closeableItem(in: groupCard?.members ?? []) else { return nil }
+            let target = WorkbenchCloseTarget(item)
+            guard !store.closingWorkbenchCards.contains(target),
+                  store.botSnapshot?.workbenchCloseTargets.contains(target) == true else { return nil }
+            return target
+        }()
         let canSwapAgent = !node.isDispatchNode && (group.status == "draft" || node.status == "queued")
         let alreadyHasReviewer = group.nodes.contains {
             ($0.role == "reviewer" || ($0.reworkTargetNodeId?.isEmpty == false)) && $0.dependsOn.contains(node.nodeId)
@@ -639,6 +701,21 @@ struct OrbisBotCollabCanvasSheet: View {
                     }
                 }
             }
+            if let closeTarget {
+                let isStop = closeTarget.kind == .stop
+                HStack {
+                    Spacer(minLength: 0)
+                    actionButton(
+                        isStop ? L10n.tr("停止并关闭") : L10n.tr("关闭"),
+                        primary: false,
+                        danger: isStop,
+                        palette: palette,
+                        identifier: "orbis-bot-collab-close-node-\(node.nodeId)"
+                    ) {
+                        closeTargets([closeTarget])
+                    }
+                }
+            }
         }
         .modifier(WorkbenchCard(title: node.title, identifier: "orbis-bot-node-\(node.nodeId)", open: open))
     }
@@ -646,6 +723,14 @@ struct OrbisBotCollabCanvasSheet: View {
     @ViewBuilder
     private func groupFooterActions(group: BotCollabGroupUi, palette: OrbisPalette) -> some View {
         let escalatedRev = pendingEscalatedReviewer(group)
+        let groupCloseTargets: Set<WorkbenchCloseTarget> = {
+            guard let card = groupCard else { return [] }
+            let targets = card.closeTargets
+            guard !targets.isEmpty,
+                  targets.isDisjoint(with: store.closingWorkbenchCards),
+                  store.botSnapshot?.workbenchCloseTargets.isSuperset(of: targets) == true else { return [] }
+            return targets
+        }()
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 if group.status == "draft" {
@@ -656,11 +741,11 @@ struct OrbisBotCollabCanvasSheet: View {
                         identifier: "orbis-bot-collab-start-\(group.groupId)"
                     ) {
                         store.controlHostBot(action: "start_collab_group", groupId: group.groupId)
-                        dismiss()
+                        dismissSheet()
                     }
                     actionButton(L10n.tr("取消草案"), primary: false, palette: palette) {
                         store.controlHostBot(action: "stop_collab_group", groupId: group.groupId)
-                        dismiss()
+                        dismissSheet()
                     }
                 }
                 if let escalatedRev, group.status == "needs_you" {
@@ -671,6 +756,17 @@ struct OrbisBotCollabCanvasSheet: View {
                 if !group.nodes.contains(where: \.isDispatchNode) && (group.status == "running" || group.status == "needs_you") {
                     actionButton(L10n.tr("停止协作组"), primary: false, danger: true, palette: palette) {
                         store.controlHostBot(action: "stop_collab_group", groupId: group.groupId)
+                    }
+                }
+                if !groupCloseTargets.isEmpty {
+                    actionButton(
+                        L10n.tr("关闭协作组"),
+                        primary: false,
+                        danger: groupCloseTargets.contains { $0.kind == .stop },
+                        palette: palette,
+                        identifier: "orbis-bot-collab-close-group-\(group.groupId)"
+                    ) {
+                        closeTargets(groupCloseTargets, dismissOnCommit: true)
                     }
                 }
             }

@@ -297,6 +297,99 @@ describe("ADR-0114 Bot autonomous control & minimal orthogonal primitives", () =
     expect((await close(stopCard("waiting"))).status).toBe("applied");
   });
 
+  it("closes projected dispatch topology groups (including gemini_mcp, queued dependents, and already-offline workers)", async () => {
+    const root = await makeTempDir("orbis-dispatch-group-close-");
+    const cwd = join(root, "project");
+    await mkdir(cwd);
+    const { resolver } = makeFauxResolver();
+    const items: BotDispatchItem[] = [
+      {
+        id: "impl", title: "Implement", status: "running", origin: "dispatched", orchestrator: "gemini_mcp",
+        agentKind: "codex", repoPath: cwd, cwd, branch: "feat/impl",
+        runtimeId: "rt-impl", sessionId: "s-impl", createdAt: 1, updatedAt: 2, summary: null, pendingPrompt: null,
+      },
+      {
+        id: "rev", title: "Review", status: "running", origin: "dispatched", orchestrator: "gemini_mcp",
+        agentKind: "claude", repoPath: cwd, cwd, branch: null,
+        runtimeId: null, sessionId: null, createdAt: 2, updatedAt: 3, summary: null, pendingPrompt: null,
+      },
+      {
+        id: "orphaned", title: "Orphaned", status: "running", origin: "dispatched", orchestrator: "gemini_mcp",
+        agentKind: "codex", repoPath: cwd, cwd, branch: "feat/orphaned",
+        runtimeId: "rt-dead", sessionId: "s-dead", createdAt: 3, updatedAt: 4, summary: null, pendingPrompt: null,
+      },
+    ];
+    await mkdir(join(root, "bot"));
+    await writeFile(join(root, "orbis-bot.json"), JSON.stringify({ version: 2, projectDirs: [cwd], items }));
+    await writeFile(join(root, "bot", "internal-state.json"), JSON.stringify({
+      version: 2,
+      itemMeta: {
+        impl: { workerToken: "t1", orchestrator: "gemini_mcp" },
+        rev: {
+          workerToken: "t2",
+          orchestrator: "gemini_mcp",
+          readOnly: true,
+          relation: "review",
+          relatedItemIds: ["impl"],
+          dependsOn: ["impl"],
+          queuedDependsOn: ["impl"],
+          queuedLaunch: { repoPath: cwd, branch: null, agentKind: "claude", readOnly: true, prompt: "review" },
+        },
+        orphaned: { workerToken: "t3", orchestrator: "gemini_mcp", relatedItemIds: ["impl"] },
+      },
+    }));
+
+    const status = new Map<string, BotStatus>([
+      ["rt-impl", "running"],
+      ["rt-dead", "offline"],
+    ]);
+    const closeRuntime = vi.fn(async ({ runtimeId }: { runtimeId: string }) => {
+      if (status.get(runtimeId) === "offline") return false;
+      status.set(runtimeId, "offline");
+      return true;
+    });
+    const manager = new BotManager(root, { modelResolver: resolver, autoReleaseMs: 0 });
+    managers.push(manager);
+    manager.attachHost({
+      availableAgents: () => ["codex", "claude"],
+      listSessions: async () => [],
+      activateSession: async () => { throw new Error("No session launch expected"); },
+      sendPrompt: async () => false,
+      closeRuntime,
+      runtimeStatus: id => status.get(id ?? "") ?? "offline",
+    });
+
+    const initial = await manager.read();
+    expect(initial.collabGroups?.map(g => g.groupId)).toEqual(["dispatch:impl"]);
+    expect(initial.collabGroups?.[0]?.nodes.map(n => n.nodeId)).toEqual(["dispatch:impl", "dispatch:orphaned", "dispatch:rev"]);
+
+    // 1. Closing an already-offline worker succeeds cleanly without getting stuck on freshWorkerOnly closeRuntime=false.
+    const closeOrphan = await manager.handleControl({
+      botId: manager.botId,
+      action: "close_workbench_cards",
+      targets: [{ kind: "stop", itemId: "orphaned", runtimeId: "rt-dead", sessionId: "s-dead" }],
+    });
+    expect(closeOrphan.status).toBe("applied");
+    expect(closeOrphan.snapshot.items.map(i => i.id)).toEqual(["impl", "rev"]);
+    expect(closeOrphan.snapshot.collabGroups?.[0]?.nodes.map(n => n.nodeId)).toEqual(["dispatch:impl", "dispatch:rev"]);
+    expect(closeRuntime).not.toHaveBeenCalled();
+
+    // 2. Closing the whole remaining dispatch group (running implementer + queued reviewer) removes the group atomically.
+    const closeGroup = await manager.handleControl({
+      botId: manager.botId,
+      action: "close_workbench_cards",
+      targets: [
+        { kind: "stop", itemId: "impl", runtimeId: "rt-impl", sessionId: "s-impl" },
+        { kind: "stop", itemId: "rev" },
+      ],
+    });
+    expect(closeGroup.status).toBe("applied");
+    expect(closeGroup.snapshot.items).toEqual([]);
+    expect(closeGroup.snapshot.collabGroups).toEqual([]);
+    expect(closeRuntime).toHaveBeenCalledTimes(1);
+    expect(closeRuntime).toHaveBeenCalledWith(expect.objectContaining({ runtimeId: "rt-impl", sessionId: "s-impl", archive: false }));
+  });
+
   it("clears finished workbench tasks non-destructively via natural language, preserves code/sessions, supports restore and auto-reappear", async () => {
     const root = await makeTempDir("orbis-autonomy-wb-");
     const stateDir = join(root, "state");

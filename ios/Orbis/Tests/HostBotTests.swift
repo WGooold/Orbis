@@ -1716,6 +1716,62 @@ extension HostBotTests {
         #expect(store.closingWorkbenchCards == batch.targets)
     }
 
+    @Test("Projected dispatch topology groups (including Gemini MCP and queued nodes) are closable individually and as a whole")
+    @MainActor func workbenchDispatchGroupClose() async throws {
+        let (store, transport, raw) = await workspaceFixture()
+        var snapshot = closeSnapshot(raw)
+        let impl: [String: Any] = ["id": "impl", "title": "Impl", "agentKind": "codex", "repoPath": "/test",
+                                   "cwd": "/test", "status": "running", "orchestrator": "gemini_mcp",
+                                   "runtimeId": "rt-impl", "sessionId": "s-impl"]
+        let rev: [String: Any] = ["id": "rev", "title": "Review", "agentKind": "claude", "repoPath": "/test",
+                                  "cwd": "/test", "status": "running", "orchestrator": "gemini_mcp"]
+        let implNode: [String: Any] = ["nodeId": "dispatch:impl", "itemId": "impl", "title": "Impl",
+                                       "role": "implementer", "agentKind": "codex", "status": "running"]
+        let revNode: [String: Any] = ["nodeId": "dispatch:rev", "itemId": "rev", "title": "Review",
+                                      "role": "reviewer", "agentKind": "claude", "status": "queued",
+                                      "dependsOn": ["dispatch:impl"]]
+        snapshot["items"] = [impl, rev]
+        snapshot["settledRecords"] = []
+        snapshot["collabGroups"] = [["groupId": "dispatch:impl", "title": "Impl", "mode": "review_loop",
+                                     "status": "running", "nodes": [implNode, revNode]]]
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": snapshot])
+        let snap = try #require(store.botSnapshot)
+        let card = try #require(snap.workbench.groups.first)
+        #expect(card.group.isDispatchGroup)
+        #expect(card.members.count == 2)
+        let queuedNode = try #require(card.group.nodes.first(where: { $0.nodeId == "dispatch:rev" }))
+        #expect(queuedNode.originalItem(in: card.members) == nil)
+        #expect(queuedNode.closeableItem(in: card.members)?.id == "rev")
+
+        let groupTargets = card.closeTargets
+        #expect(groupTargets.count == 2)
+        #expect(snap.workbenchCloseTargets == groupTargets)
+        let host = try #require(store.selectedHostId)
+        let singleTarget = try #require(groupTargets.first(where: { $0.itemId == "rev" }))
+        let singlePlan = WorkbenchClosePlan(hostId: host, botId: "dev", targets: [singleTarget])
+        #expect(singlePlan.needsConfirmation)
+        #expect(!store.closeWorkbenchCards(singlePlan))
+
+        let groupPlan = WorkbenchClosePlan(hostId: host, botId: "dev", targets: groupTargets)
+        let before = transport.sent.count
+        #expect(store.closeWorkbenchCards(groupPlan, confirmed: true))
+        #expect(transport.sent.count == before + 1)
+        #expect(store.closingWorkbenchCards == groupTargets)
+        let sent = try #require(transport.sent.last)
+        #expect(sent["action"] as? String == "close_workbench_cards")
+        let payload = try #require(sent["targets"] as? [[String: String]])
+        #expect(payload.count == 2)
+        #expect(payload.contains(["itemId": "impl", "kind": "stop", "runtimeId": "rt-impl", "sessionId": "s-impl"]))
+        #expect(payload.contains(["itemId": "rev", "kind": "stop"]))
+
+        snapshot["revision"] = 4
+        snapshot["items"] = []
+        snapshot["collabGroups"] = []
+        await transport.emit(["type": "host.bot.result", "requestId": sent["requestId"]!, "status": "applied", "snapshot": snapshot])
+        #expect(store.closingWorkbenchCards.isEmpty)
+        #expect(store.botSnapshot?.workbench.groups.isEmpty == true)
+    }
+
     @Test("Selections cannot turn into stops or transfer to a replacement runtime, computer or Bot")
     @MainActor func workbenchStalePlan() async throws {
         let (store, transport, raw) = await workspaceFixture()

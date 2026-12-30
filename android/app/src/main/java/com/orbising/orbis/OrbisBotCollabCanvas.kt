@@ -280,6 +280,9 @@ internal fun OrbisBotCollabCanvasDialog(
     availableAgents: List<String> = emptyList(),
     connected: Boolean,
     palette: OrbisPalette,
+    canCloseTarget: (WorkbenchCloseTarget) -> Boolean = { false },
+    canCloseTargets: (Set<WorkbenchCloseTarget>) -> Boolean = { false },
+    onCloseTargets: (Set<WorkbenchCloseTarget>) -> Boolean = { false },
     onDismiss: () -> Unit,
     onOpenItem: (BotDispatchItemUi) -> Unit,
     onControl: (action: String, groupId: String, nodeId: String?, agentKind: String?) -> Unit,
@@ -496,6 +499,9 @@ internal fun OrbisBotCollabCanvasDialog(
         // Selected Node Tap-to-Tweak Inspector
         if (selectedNode != null) {
             val linkedItem = selectedNode.originalItem(items)
+            val closeTarget = if (group.isDispatchGroup) {
+                selectedNode.closeableItem(items)?.closeTarget()?.takeIf(canCloseTarget)
+            } else null
             val canSwapAgent = !selectedNode.isDispatchNode && (group.status == "draft" || selectedNode.status == "queued")
             val alreadyHasReviewer = group.nodes.any {
                 (it.role == "reviewer" || !it.reworkTargetNodeId.isNullOrBlank()) &&
@@ -649,10 +655,30 @@ internal fun OrbisBotCollabCanvasDialog(
                         }
                     }
                 }
+                if (closeTarget != null) {
+                    val isStop = closeTarget.kind == WorkbenchCloseKind.Stop
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        NeumorphTextButton(
+                            text = if (isStop) L10n.tr("停止并关闭") else L10n.tr("关闭"),
+                            onClick = { onCloseTargets(setOf(closeTarget)) },
+                            enabled = connected,
+                            danger = isStop,
+                            dismissOnClick = false,
+                            modifier = Modifier.testTag("orbis-bot-collab-close-node-${selectedNode.nodeId}"),
+                        )
+                    }
+                }
             }
         }
 
         // Group Footer Controls
+        val groupCloseTargets = remember(group, items) {
+            if (!group.isDispatchGroup) emptySet()
+            else items.mapNotNullTo(linkedSetOf()) { it.closeTarget() }
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -692,6 +718,18 @@ internal fun OrbisBotCollabCanvasDialog(
                     enabled = connected,
                     danger = true,
                     dismissOnClick = false,
+                )
+            }
+            if (groupCloseTargets.isNotEmpty() && canCloseTargets(groupCloseTargets)) {
+                NeumorphTextButton(
+                    text = L10n.tr("关闭协作组"),
+                    onClick = {
+                        if (onCloseTargets(groupCloseTargets)) onDismiss()
+                    },
+                    enabled = connected,
+                    danger = groupCloseTargets.any { it.kind == WorkbenchCloseKind.Stop },
+                    dismissOnClick = false,
+                    modifier = Modifier.testTag("orbis-bot-collab-close-group-${group.groupId}"),
                 )
             }
         }

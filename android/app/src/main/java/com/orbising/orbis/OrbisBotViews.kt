@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -88,14 +89,18 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.focus.FocusRequester
@@ -2916,7 +2921,7 @@ internal fun OrbisBotLiveWorkbench(
     }
     var canvasGroupId by rememberSaveable { mutableStateOf<String?>(null) }
     fun setCanvasGroup(id: String?) { canvasGroupId = id }
-    val activeCollabGroup = board.groups.firstOrNull { it.group.groupId == canvasGroupId }
+    val activeCollabGroup = cards.groups.firstOrNull { it.group.groupId == canvasGroupId }
     LaunchedEffect(canvasGroupId, activeCollabGroup?.group?.groupId) {
         if (canvasGroupId != null && activeCollabGroup == null) setCanvasGroup(null)
     }
@@ -2929,6 +2934,9 @@ internal fun OrbisBotLiveWorkbench(
                 availableAgents = snap.availableAgents,
                 connected = state.e2eReady,
                 palette = LocalOrbisPalette.current,
+                canCloseTarget = cards::canClose,
+                canCloseTargets = cards::canClose,
+                onCloseTargets = cards.closeImmediate,
                 onDismiss = { setCanvasGroup(null) },
                 onOpenItem = onOpenItem,
                 onControl = onControlCollab,
@@ -3113,11 +3121,12 @@ internal fun OrbisBotLiveWorkbench(
                         }
                     }
                 }
-                val renderItem: @Composable (BotDispatchItemUi, Boolean) -> Unit = { item, grouped ->
+                val renderItem: @Composable (BotDispatchItemUi, Boolean, Boolean) -> Unit = { item, grouped, allowGroupedClose ->
                     // A snapshot can reorder the board between pointer down and release.
                     key(item.id, item.runtimeId, item.sessionId) {
                         OrbisBotWorkbenchItemRow(
                             grouped = grouped,
+                            allowGroupedClose = allowGroupedClose,
                             cards = cards,
                             state = state,
                             item = item,
@@ -3129,85 +3138,129 @@ internal fun OrbisBotLiveWorkbench(
                     }
                 }
                 val (pending, other) = cards.items.partition { it.needsPersonalDecision(delegating) }
-                pending.forEach { item -> renderItem(item, false) }
-                board.groups.sortedByDescending { it.needsPersonalDecision(delegating) }.forEach { card ->
+                pending.forEach { item -> renderItem(item, false, false) }
+                cards.groups.sortedByDescending { it.needsPersonalDecision(delegating) }.forEach { card ->
                     val group = card.group
+                    key(group.groupId) {
                     var showingMembers by rememberSaveable(group.groupId) { mutableStateOf(false) }
-                    BotWorkbenchCard(Modifier.testTag("orbis-bot-collab-group-${group.groupId}")) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    val groupTargets = remember(card) { card.closeTargets() }
+                    val closableGroup = groupTargets.isNotEmpty()
+                    val groupLeaving = group.groupId in cards.departingGroupIds
+                    val groupSelected = closableGroup && groupTargets.all { it in cards.selected }
+                    val groupSelect = { if (!groupSelected) cards.toggleGroup(groupTargets) }
+                    SwipeCloseBox(
+                        modifier = Modifier.fillMaxWidth().then(if (groupLeaving) Modifier.clearAndSetSemantics {} else Modifier),
+                        enabled = closableGroup && !showingMembers && !groupLeaving,
+                        selecting = cards.selecting,
+                        identity = group.groupId to groupTargets,
+                        progressTag = "orbis-bot-collab-group-${group.groupId}-close-progress",
+                        departure = group.groupId.takeIf { groupLeaving },
+                        onDeparted = { cards.onGroupDeparted(group.groupId) },
+                        onClose = { cards.close(groupTargets) },
+                        needsReview = { groupTargets.any { it.kind == WorkbenchCloseKind.Stop } },
+                    ) { swipe, dragging ->
+                        val groupSemantics = if (closableGroup) {
+                            Modifier.semantics {
+                                selected = groupSelected
+                                if (!cards.selecting) {
+                                    onLongClick(L10n.tr("选择卡片")) { groupSelect(); true }
+                                    customActions = listOf(CustomAccessibilityAction(L10n.tr("关闭协作组")) { cards.close(groupTargets); true })
+                                } else onClick(L10n.tr("选择卡片"), action = null)
+                            }
+                        } else Modifier
+                        val groupLongPress = if (closableGroup && !showingMembers && !cards.selecting && !groupLeaving) {
+                            Modifier.pointerInput(group.groupId, groupTargets) {
+                                detectTapGestures(onLongPress = { cards.toggleGroup(groupTargets) })
+                            }
+                        } else Modifier
+                        BotWorkbenchCard(
+                            modifier = swipe.testTag("orbis-bot-collab-group-${group.groupId}").then(groupSemantics).then(groupLongPress),
+                            onOpen = if (closableGroup && cards.selecting && !groupLeaving) ({ cards.toggleGroup(groupTargets) }) else null,
+                            onLongClick = if (closableGroup && !showingMembers && !cards.selecting && !groupLeaving) groupSelect else null,
+                            selectionMode = closableGroup && cards.selecting,
+                            selectionSelected = if (closableGroup) groupSelected else null,
                         ) {
-                            BotStatusCapsuleBadge(
-                                text = collabModeDisplayName(group.mode),
-                                color = palette.accent,
-                                background = palette.accentSoft,
-                            )
-                            Text(
-                                group.title,
-                                modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val groupStatusColor = collabStatusColor(card.status, palette)
-                            BotStatusCapsuleBadge(
-                                text = collabNodeStatusDisplayName(card.status),
-                                color = groupStatusColor,
-                                background = groupStatusColor.copy(alpha = 0.14f),
-                            )
-                        }
-                        Text(
-                            workbenchProgress(card),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (card.status == "needs_you") palette.warning else palette.muted,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        botWorkbenchTime(group.createdAt)?.let { time ->
-                            Text(time, style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                        }
-                        OrbisBotCollabMiniStrip(
-                            group = group,
-                            palette = palette,
-                            onOpenCanvas = { setCanvasGroup(group.groupId) },
-                        )
-                        if (card.members.isNotEmpty()) {
-                            NeumorphTextButton(
-                                text = L10n.tr("节点任务（{0}）", card.members.size) + "  " + L10n.tr(if (showingMembers) "收起" else "展开"),
-                                onClick = { showingMembers = !showingMembers },
-                                dismissOnClick = false,
-                                modifier = Modifier.testTag("orbis-bot-members-${group.groupId}"),
-                            )
-                            if (showingMembers) card.members.forEach { item -> renderItem(item, true) }
-                        }
-                        if (group.status == "draft") {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                NeumorphTextButton(
-                                    text = L10n.tr("调整阵型"),
-                                    onClick = { setCanvasGroup(group.groupId) },
-                                    dismissOnClick = false,
+                                BotStatusCapsuleBadge(
+                                    text = collabModeDisplayName(group.mode),
+                                    color = palette.accent,
+                                    background = palette.accentSoft,
                                 )
-                                NeumorphTextButton(
-                                    text = L10n.tr("开始执行"),
-                                    onClick = { onControlCollab("start_collab_group", group.groupId, null, null) },
-                                    enabled = state.e2eReady && !state.botBusy,
-                                    filled = true,
-                                    dismissOnClick = false,
-                                    modifier = Modifier.testTag("orbis-bot-workbench-start-${group.groupId}"),
+                                Text(
+                                    group.title,
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                                val groupStatusColor = collabStatusColor(card.status, palette)
+                                BotStatusCapsuleBadge(
+                                    text = collabNodeStatusDisplayName(card.status),
+                                    color = groupStatusColor,
+                                    background = groupStatusColor.copy(alpha = 0.14f),
+                                )
+                                if (closableGroup && cards.selecting) OrbisSelectionIndicator(groupSelected, true)
+                            }
+                            Text(
+                                workbenchProgress(card),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (card.status == "needs_you") palette.warning else palette.muted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            botWorkbenchTime(group.createdAt)?.let { time ->
+                                Text(time, style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                            }
+                            OrbisBotCollabMiniStrip(
+                                group = group,
+                                palette = palette,
+                                onOpenCanvas = {
+                                    if (dragging || groupLeaving) return@OrbisBotCollabMiniStrip
+                                    if (cards.selecting && closableGroup) cards.toggleGroup(groupTargets)
+                                    else setCanvasGroup(group.groupId)
+                                },
+                            )
+                            if (card.members.isNotEmpty()) {
+                                NeumorphTextButton(
+                                    text = L10n.tr("节点任务（{0}）", card.members.size) + "  " + L10n.tr(if (showingMembers) "收起" else "展开"),
+                                    onClick = { if (!dragging && !groupLeaving) showingMembers = !showingMembers },
+                                    dismissOnClick = false,
+                                    modifier = Modifier.testTag("orbis-bot-members-${group.groupId}"),
+                                )
+                                if (showingMembers) card.members.forEach { item -> renderItem(item, true, group.isDispatchGroup) }
+                            }
+                            if (group.status == "draft") {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    NeumorphTextButton(
+                                        text = L10n.tr("调整阵型"),
+                                        onClick = { if (!dragging) setCanvasGroup(group.groupId) },
+                                        dismissOnClick = false,
+                                    )
+                                    NeumorphTextButton(
+                                        text = L10n.tr("开始执行"),
+                                        onClick = { if (!dragging) onControlCollab("start_collab_group", group.groupId, null, null) },
+                                        enabled = state.e2eReady && !state.botBusy,
+                                        filled = true,
+                                        dismissOnClick = false,
+                                        modifier = Modifier.testTag("orbis-bot-workbench-start-${group.groupId}"),
+                                    )
+                                }
                             }
                         }
                     }
+                    }
                 }
-                other.forEach { item -> renderItem(item, false) }
+                other.forEach { item -> renderItem(item, false, false) }
 
                 if (unwatchedExternals.isNotEmpty()) {
                     Text(
@@ -3320,6 +3373,7 @@ private fun workbenchProgress(card: BotWorkbenchGroup): String {
 @Composable
 private fun OrbisBotWorkbenchItemRow(
     grouped: Boolean,
+    allowGroupedClose: Boolean = false,
     cards: WorkbenchCardActions,
     state: RemoteState,
     item: BotDispatchItemUi,
@@ -3359,7 +3413,7 @@ private fun OrbisBotWorkbenchItemRow(
         }
     }
 
-    val target = if (grouped) null else item.closeTarget()
+    val target = if (grouped && !allowGroupedClose) null else item.closeTarget()
     val interactive = !cards.selecting && target !in cards.departing
     ClosableWorkbenchCard(
         tag = "orbis-bot-item-${item.id}", target = target, actions = cards,
