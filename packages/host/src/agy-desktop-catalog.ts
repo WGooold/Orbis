@@ -33,6 +33,7 @@ export function nativeAgyDesktopId(sessionId: string): string | undefined {
 export interface AgyConversationAnnotation {
   readonly archived: boolean;
   readonly title?: string | undefined;
+  readonly permissionPreset?: string | undefined;
 }
 
 export interface AgyDesktopCatalogRecord {
@@ -307,6 +308,7 @@ export function parseAgyConversationAnnotationText(raw: string): AgyConversation
   const fields = parsePbtxtTopLevelFields(raw);
   let archived = false;
   let title: string | undefined;
+  let permissionPreset: string | undefined;
 
   for (const field of fields) {
     if (field.name === "archived") {
@@ -316,12 +318,18 @@ export function parseAgyConversationAnnotationText(raw: string): AgyConversation
     } else if (field.name === "title" && field.stringLiterals && field.stringLiterals.length > 0) {
       const decoded = field.stringLiterals.map(unescapePbtxtQuotedLiteral).join("").trim();
       if (decoded) title = decoded;
+    } else if (field.name === "permission_preset") {
+      const decoded = field.stringLiterals && field.stringLiterals.length > 0
+        ? field.stringLiterals.map(unescapePbtxtQuotedLiteral).join("").trim()
+        : raw.slice(field.valueStart, field.valueEnd).trim();
+      if (decoded) permissionPreset = decoded;
     }
   }
 
   return {
     archived,
     ...(title ? { title } : {}),
+    ...(permissionPreset ? { permissionPreset } : {}),
   };
 }
 

@@ -1734,10 +1734,16 @@ export class HostService {
 
   hasConnectedAgyDesktopDevice(): boolean {
     for (const [deviceId, link] of this.#links) {
-      if (!link.active) continue;
+      if (!link.hasReachablePath) continue;
       if (this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_AGY_DESKTOP)) return true;
     }
     return false;
+  }
+
+  #syncAgyDesktopReachability(): void {
+    if (!this.hasConnectedAgyDesktopDevice()) {
+      this.#agyDesktop?.handleRemoteDevicesUnreachable();
+    }
   }
 
   hasConnectedGeminiWebDevice(): boolean {
@@ -3609,6 +3615,7 @@ export class HostService {
           // 只标记对端缺席：停掉这条路的 RTT 探针（否则每两秒换回一条回绝），
           // 日志每段离线只报一次；手机在中继上重新发来任何帧即解除。
           const freshAbsence = this.#links.get(targetDeviceId)?.markPeerAbsent("relay") ?? false;
+          if (freshAbsence) this.#syncAgyDesktopReachability();
           this.#sessionP2pManager.handleRelayPeerAbsent(targetDeviceId);
           if (failed > 0 || freshAbsence) {
             this.#options.log?.(`设备 ${targetDeviceId} 不在中继上${failed > 0 ? `：终止 ${failed} 条下载` : ""}`);
@@ -6601,6 +6608,7 @@ export class HostService {
     this.#deviceFeatures.delete(deviceId); this.#deviceViewEpochs.delete(deviceId);
     this.#bootstrapChats.delete(deviceId);
     this.#historyInterests.delete(deviceId);
+    this.#syncAgyDesktopReachability();
     this.#catalogQueryDevices.delete(deviceId);
     this.#fieldTraffic.release(deviceId);
     this.#agentStateSubscriptions.clearDevice(deviceId);
@@ -6791,6 +6799,7 @@ export class HostService {
       if (scoped && this.#historyInterests.get(deviceId) === undefined) {
         this.#historyInterests.set(deviceId, null);
       }
+      this.#syncAgyDesktopReachability();
       const after = this.#agentView(deviceId);
       if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !desktopNotificationsChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
       if (codexViewChanged) this.#invalidateCatalog();
@@ -9004,6 +9013,7 @@ export class HostService {
     this.#bootstrapChats.delete(deviceId);
     this.#historyInterests.delete(deviceId);
     this.#catalogQueryDevices.delete(deviceId);
+    this.#syncAgyDesktopReachability();
     this.#syncDeviceTransfers(deviceId);
     if (change.changed) {
       this.#options.log?.(`设备 ${deviceId} 的路径 ${describePath(change.from)} → ${describePath(change.to)}`);
@@ -9054,6 +9064,7 @@ export class HostService {
         + (change.rttMs === undefined ? "" : `（${Math.round(change.rttMs)} ms）`),
     );
     if (change.to === undefined) {
+      this.#syncAgyDesktopReachability();
       const now = performance.now();
       const prevSeenAt = this.#lastDeviceSeenAt.get(deviceId);
       const elapsedMs = prevSeenAt === undefined ? Number.POSITIVE_INFINITY : now - prevSeenAt;
