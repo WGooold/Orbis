@@ -12,39 +12,19 @@
 .cinema-site :is(button, select, summary) { min-height: var(--touch-target); }
 .cinema-site :is(button, a, select, summary, [tabindex]):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .cinema-site button:disabled { opacity: 1; cursor: default; color: var(--ink-faint); border: 1px solid var(--hairline); box-shadow: none; }
-.cinema-site :is(.button,.icon-button,.agent-pick,.playback,.chapter-tabs button,.appearance-option,.appearance-follow,.material-option) {
+.cinema-site :is(.button,.appearance-option,.appearance-follow,.material-option) {
   transition: background-color var(--dur-state) var(--ease-out), color var(--dur-state) var(--ease-out), box-shadow var(--dur-release) var(--ease-emphasized), transform var(--dur-release) var(--ease-emphasized);
 }
 .cinema-site .button { min-height: var(--control-height); border-radius: var(--radius-md); padding: 12px 16px; gap: var(--space-8); font: 600 15px/24px var(--font-sans); color: var(--ink); background: var(--surface-base); box-shadow: var(--raised-md); }
 .cinema-site .button.primary { color: var(--accent); background: var(--surface-base); box-shadow: var(--raised-md); }
 .cinema-site .button.small { min-height: var(--control-height); font: 600 13px/20px var(--font-sans); }
-.cinema-site :is(.button,.icon-button,.agent-pick):hover { transform: none; background-color: var(--surface-lift); }
-.cinema-site :is(.button,.icon-button,.agent-pick):active { box-shadow: var(--inset-md); transform: none; transition-duration: var(--dur-press); }
-.cinema-site :is(.button,.icon-button,.agent-pick,.playback):active > :is(span,img,i) { transform: scale(var(--scale-press)); opacity: var(--opacity-glyph-pressed); }
-.cinema-site :is(.icon-button,.agent-pick) { width: var(--touch-target); height: var(--touch-target); min-height: var(--touch-target); }
-.cinema-site .icon-button { display: inline-grid; place-items: center; border-radius: var(--radius-full); }
-.cinema-site .agent-pick { border-radius: var(--radius-md); }
-.cinema-site .agent-pick[aria-pressed=true] { color: var(--accent); background: var(--surface-base); box-shadow: var(--inset-sm); }
-.agent-pick .agent-mark-on-dark, :root[data-ob$="dark"] .agent-pick .agent-mark-on-light { display: none; }
-:root[data-ob$="dark"] .agent-pick .agent-mark-on-dark { display: block; }
-:root[data-ob$="dark"] .agent-pick img[src$="/lobe-hermesagent.svg"] { filter: invert(1); }
-.agent-pick img[src$="/omp-icon.svg"] { background: #16171b; padding: 3px; border-radius: 22%; }
-.cinema-site :is(.eyebrow,.card-heading small,.card-prompt,.card-tool,.card-composer,.preview-label,.agent-availability,.orbit-navigation p,.playback.subtle,.scroll-cue,.demo-disclaimer,.download-kind,.platform-select,.version-tag,.checksum-link,.download-card>small,.registration-status,.site-footer>p,.site-footer>div) { font-size: 12px; line-height: 18px; font-weight: 400; }
-.cinema-site :is(.card-heading h2,.agent-face>h2,.download-heading h3) { font: 600 15px/24px var(--font-sans); }
-.cinema-site :is(.brand,.agent-current,.agent-face.is-preview h2,.outro-tagline) { font: 600 20px/28px var(--font-sans); }
+.cinema-site :is(.button):hover { transform: none; background-color: var(--surface-lift); }
+.cinema-site :is(.button):active { box-shadow: var(--inset-md); transform: none; transition-duration: var(--dur-press); }
+.cinema-site :is(.button):active > :is(span,img,i) { transform: scale(var(--scale-press)); opacity: var(--opacity-glyph-pressed); }
+.cinema-site :is(.download-kind,.platform-select,.version-tag,.checksum-link,.download-card>small,.registration-status,.site-footer>p,.site-footer>div) { font-size: 12px; line-height: 18px; font-weight: 400; }
+.cinema-site :is(.download-heading h3) { font: 600 15px/24px var(--font-sans); }
+.cinema-site :is(.brand) { font: 600 20px/28px var(--font-sans); }
 .cinema-site .site-header nav { font-size: 13px; }
-.cinema-site .hero-heading h2 { font: 600 28px/34px var(--font-sans); letter-spacing: 0; }
-.cinema-site :is(.experience-heading h2,.download-intro h2) { font: 600 20px/28px var(--font-sans); letter-spacing: 0; }
-.cinema-site .hero-heading h2>.hero-tail { color: var(--accent); }
-.cinema-site .agent-face,.cinema-site .agent-back { border-radius: var(--radius-lg); background: var(--surface-base); box-shadow: var(--raised-md); }
-.cinema-site .agent-card:not(.is-front) :is(.agent-face,.agent-back) { color: var(--ink-muted); background: var(--surface-base); }
-.cinema-site .card-prompt { background: var(--surface-base); box-shadow: var(--inset-md); border-radius: var(--radius-sm); }
-.cinema-site .card-answer { color: var(--ink); font-size: 13px; line-height: 20px; }
-.cinema-site .card-composer { border-radius: var(--radius-md); background: var(--surface-base); box-shadow: var(--inset-md); }
-.cinema-site .card-tool { border: 0; }
-.cinema-site :is(.status-dot,.card-status) { width: var(--dot); height: var(--dot); background: var(--success); box-shadow: none; }
-.cinema-site .agent-current.is-preview .status-dot { background: transparent; border: 1.5px solid var(--ink-faint); }
-.cinema-site .agent-availability { border-radius: var(--radius-full); background: var(--surface-base); box-shadow: none; }
 .cinema-site .hero-download { margin: 24px auto 0; max-width: 880px; text-align: center; scroll-margin-top: 24px; }
 .cinema-site .hero-actions { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 14px; }
 .cinema-site .button.hero-download-primary { min-height: 48px; padding: 12px 24px; gap: 10px; border-radius: var(--radius-md); background: var(--accent); color: var(--on-accent); box-shadow: var(--raised-md); }
@@ -82,19 +62,9 @@
 .cinema-site .site-header .brand { color: var(--ink); }
 .cinema-site .site-footer { border: 0; gap: var(--space-20); }
 .cinema-site .site-footer .brand { font: 600 20px/28px var(--font-sans); }
-.cinema-site .outro-tagline span { font-size: 13px; line-height: 20px; }
 .cinema-site .shell { width: min(960px,100%); padding-inline: var(--space-40); }
-.cinema-site .experience-section,.cinema-site .download-section { padding-top: var(--space-64); }
-.cinema-site .experience-section { padding-bottom: var(--space-64); }
-.cinema-site .orbit-shadow { background: none; }
-.cinema-site .hero-heading .eyebrow { font-weight: 400; }
-.cinema-site .scroll-cue { letter-spacing: 0; }
-.cinema-site .scroll-cue>span:last-child { color: var(--ink-muted); }
 .cinema-site .ico { width: var(--icon-md); height: var(--icon-md); }
 .cinema-site .i-arrow-right { --i: url(promo/icons/material-arrow-right.svg); }
-.cinema-site .i-arrow-left { --i: url(promo/icons/material-arrow-left.svg); }
-.cinema-site .i-arrow-up { --i: url(promo/icons/material-arrow-up.svg); }
-.cinema-site .i-arrow-down { --i: url(promo/icons/material-arrow-down.svg); }
 .cinema-site .i-chevron-down { --i: url(promo/icons/material-chevron-down.svg); }
 .cinema-site .i-refresh { --i: url(promo/icons/material-refresh.svg); }
 .cinema-site .i-desktop { --i: url(promo/icons/material-desktop.svg); }
@@ -103,7 +73,7 @@
 .cinema-site .i-palette { --i: url(promo/icons/material-palette.svg); }
 .cinema-site .i-close { --i: url(promo/icons/material-close.svg); }
 .cinema-site .i-wechat { --i: url(promo/icons/wechat.svg); }
-.cinema-site .button .ico,.cinema-site .playback .ico { width: var(--icon-sm); height: var(--icon-sm); }
+.cinema-site .button .ico { width: var(--icon-sm); height: var(--icon-sm); }
 /* Appearance options stay within a single anchored material container. */
 .appearance-menu { position: relative; }
 .appearance-menu>summary { display: grid; place-items: center; cursor: pointer; list-style: none; width: 48px; color: var(--ink-muted); border-radius: var(--radius-full); }
@@ -150,8 +120,6 @@
 .wechat-caption { margin-top: var(--space-12); text-align: center; font: 400 12px/18px var(--font-sans); color: var(--ink-muted); }
 ::view-transition-old(root) { animation-duration: var(--dur-state); }
 ::view-transition-new(root) { animation-duration: var(--dur-state); }
-/* The embedded film retains its authored scenes, while its material follows the site. */
-.cinema-site .film-source .ui { --base: var(--surface-base); --well: var(--surface-base); --lift: var(--surface-lift); --top: var(--surface-top); --light: var(--highlight); --shadow: var(--shade); --text: var(--ink); --secondary: var(--ink-muted); --accent: var(--orbis-accent); --error: var(--danger); --outline: var(--hairline); --claude: var(--agent-claude); --codex: var(--agent-codex); --dsh: var(--agent-deepseek); --pi: var(--agent-pi); }
 @media(max-width:1000px) {
   .cinema-site .site-header { gap: 14px; }
   .cinema-site .site-header nav { gap: 16px; white-space: nowrap; }
@@ -178,10 +146,7 @@
   .cinema-site .download-more-toggle { font-size: 12px; padding: 6px 10px; }
   .cinema-site .download-grid { gap: var(--space-12); }
   .cinema-site .download-card.is-recommended { order: -1; }
-  .cinema-site .agent-picks { gap: 0; max-width: 336px; }
   .appearance-popover { right: -48px; }
-  .cinema-site .film-demo .chapter-tabs button { min-height: 48px; font-size: 13px; border-radius: 16px; }
-  .cinema-site .film-controls .playback { min-height: 48px; font-size: 13px; }
   .cinema-site .site-footer { padding-bottom: 84px; }
   .wechat-fab { right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom)); }
 }

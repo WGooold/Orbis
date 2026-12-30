@@ -1,31 +1,159 @@
-/* Original film phone mesh; styles externalized for the site CSP. */
-
-  .ph3-plate { position: absolute; left: 0; top: 0; width: 413px; height: 872px; border-radius: 62px; }
-  .ph3-side { position: absolute; backface-visibility: hidden; -webkit-backface-visibility: hidden; }
-  .ph3-bezel {
-    position: absolute; left: 0; top: 0; width: 413px; height: 872px; border-radius: 62px; box-sizing: border-box;
-    border: 10px solid #050608;
-    box-shadow: inset 0 0 0 1px #24272d, 0 0 0 1.2px #d7dbe1, 0 0 0 2.4px #8b929c;
-  }
-  .ph3-glare {
-    position: absolute; left: 10px; top: 10px; width: 393px; height: 852px; border-radius: 55px; pointer-events: none;
-    background-image: linear-gradient(118deg, rgba(255,255,255,0) 34%, rgba(255,255,255,0.16) 43%, rgba(255,255,255,0.05) 47%, rgba(255,255,255,0) 55%, rgba(255,255,255,0.06) 63%, rgba(255,255,255,0) 70%);
-    background-size: 260% 100%; background-position: 70% 0;
-  }
-  .ph3-island { position: absolute; left: 143.5px; top: 21px; width: 126px; height: 37px; border-radius: 19px; background: #000; }
-  .ph3-island::after { content: ""; position: absolute; right: 22px; top: 12px; width: 13px; height: 13px; border-radius: 50%;
-    background: radial-gradient(circle at 40% 38%, #3a4a6a 0%, #0c1220 55%, #000 75%); }
-  .ph3-back { background: linear-gradient(162deg, #e6e9ee 0%, #d4d9e0 46%, #c5ccd5 78%, #bcc3cd 100%);
-    box-shadow: inset 0 0 0 3px #b3bac4, inset 0 0 40px rgba(255,255,255,0.35); }
-  .ph3-plateau { position: absolute; left: 22px; top: 22px; width: 168px; height: 168px; border-radius: 46px;
-    background: linear-gradient(150deg, #dde1e7 0%, #c9cfd7 60%, #bbc2cb 100%);
-    box-shadow: inset 0 0 0 2px #aeb5bf, 0 3px 8px rgba(60,70,85,0.28); }
-  .ph3-lens { position: absolute; width: 64px; height: 64px; border-radius: 50%;
-    background: conic-gradient(from 30deg, #7d848e, #e1e5ea, #8a919b, #f0f2f5, #7a818b, #cfd4da, #7d848e);
-    box-shadow: 0 2px 4px rgba(30,36,46,0.45); }
-  .ph3-lens::before { content: ""; position: absolute; inset: 7px; border-radius: 50%;
-    background: radial-gradient(circle at 50% 50%, #0b0e14 0 34%, #1b2433 45%, #070a10 70%); box-shadow: inset 0 0 0 2px #2a313c; }
-  .ph3-lens::after { content: ""; position: absolute; left: 21px; top: 18px; width: 12px; height: 8px; border-radius: 50%;
-    background: radial-gradient(ellipse, rgba(170,190,255,0.75), rgba(170,190,255,0)); transform: rotate(-30deg); }
-  .ph3-flash { position: absolute; width: 20px; height: 20px; border-radius: 50%;
-    background: radial-gradient(circle, #f6f1e2 0 40%, #d9d2bd 60%, #a9a291 100%); box-shadow: inset 0 0 0 1.5px #9aa1ab; }
+/* Same 420 × 728 shell as Stage, with a scroll-friendly native app surface. */
+.handset {
+  position: relative;
+  isolation: isolate;
+  width: min(38vw, 45svh, 418px);
+  min-width: 328px;
+  aspect-ratio: 420 / 728;
+  margin: auto;
+  --base: var(--surface-base);
+}
+.handset::before {
+  content: '';
+  position: absolute;
+  inset: -6% -34%;
+  background: radial-gradient(circle, var(--ink-faint) 0.9px, transparent 1px) center / 17px 17px;
+  opacity: .36;
+  mask-image: radial-gradient(ellipse, black 22%, transparent 72%);
+}
+@media (max-width: 840px) {
+  .handset { min-width: 0; }
+}
+.handset .phone {
+  position: absolute;
+  width: 420px;
+  height: 728px;
+  transform: scale(var(--fit));
+  transform-origin: 0 0;
+  border-radius: 63px;
+  padding: 5px;
+  background: linear-gradient(90deg, #3d3936, #c1bbb2 1%, #99958e 2%, #a7a199 97%, #e0ddd7 99%, #4e4b47), #aaa;
+  box-shadow:
+    inset 0 1px 2px #fffc,
+    inset 0 -2px 3px #251d174f,
+    0 0 0 0.9px #59554f,
+    0 2px 3px #2421206b,
+    0 10px 13px -7px #24212357,
+    0 26px 40px -24px #24212668,
+    0 28px 98px -32px #25304627;
+}
+.handset .phone:before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(
+    #e8e5df,
+    #302e2a 1.7%,
+    #fffc 4%,
+    #68655e55 10%,
+    #0000 20% 83%,
+    #fffa 92%,
+    #282623 98%,
+    #f6f3ee
+  );
+  box-shadow: inset 0 0 0 1px #fff7;
+}
+.handset .side {
+  position: absolute;
+  width: 4px;
+  border-radius: 3px 0 0 3px;
+  background: linear-gradient(#37322b, #d6d1cb 6%, #99948d 16%, #8c877e 90%, #d6d2ca 95%, #4f4b46);
+  box-shadow: inset -1.4px 0 1px #393734;
+  left: -4px;
+  height: 31px;
+  top: 116px;
+}
+.handset .side:nth-child(2) {
+  top: 182px;
+  height: 57px;
+}
+.handset .side:nth-child(3) {
+  top: 256px;
+  height: 57px;
+}
+.handset .side:nth-child(4) {
+  left: auto;
+  right: -4px;
+  top: 201px;
+  height: 89px;
+  transform: rotate(180deg);
+}
+.handset .glass {
+  position: relative;
+  isolation: isolate;
+  border-radius: 58px;
+  background: #070709;
+  padding: 7px;
+  box-shadow:
+    0 0 0 1px #171719,
+    0 0 0 2px #fff5,
+    inset 0 1px 2px #fff3;
+}
+.handset .glass:after {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  pointer-events: none;
+  border-radius: inherit;
+  background: linear-gradient(118deg, #ffffff10, transparent 35%, transparent 74%, #ffffff06);
+  box-shadow: inset 0 0 1px #fff8;
+}
+.handset .screen {
+  position: relative;
+  overflow: hidden;
+  width: 396px;
+  height: 704px;
+  background: var(--base);
+  border-radius: 51px;
+  user-select: none;
+  -webkit-user-select: none;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 30px;
+}
+.handset .status {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 42px;
+  padding: 0 32px 0 44px;
+  flex: none;
+  font-size: 15px;
+  letter-spacing: 0.2px;
+}
+.handset .status svg {
+  width: 66px;
+}
+.handset .island {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #020203;
+  border-radius: 20px;
+  width: 110px;
+  height: 29px;
+  top: 8px;
+  box-shadow: inset 0 1px 1px #fff1;
+}
+.handset .island:after {
+  content: '';
+  position: absolute;
+  right: 10px;
+  top: 9px;
+  background: radial-gradient(circle at 65% 67%, #243468, #0c0f21 35%, #04040a 60%, #161622);
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+}
+.handset .indicator {
+  position: absolute;
+  bottom: 7px;
+  left: 137px;
+  width: 122px;
+  height: 5px;
+  background: currentColor;
+  border-radius: 4px;
+  pointer-events: none;
+}

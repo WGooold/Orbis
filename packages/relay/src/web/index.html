@@ -9,25 +9,12 @@
   <link rel="icon" type="image/png" href="assets/orbis.png">
   <link rel="stylesheet" href="assets/cinema.css">
   <link rel="stylesheet" href="assets/phone3d.css">
-  <link rel="stylesheet" href="assets/film-source.css">
-  <link rel="stylesheet" href="assets/film.css">
   <link rel="stylesheet" href="assets/tokens.css">
   <link rel="stylesheet" href="assets/design-system.css">
   <link rel="stylesheet" href="assets/design-demo.css">
-  <link rel="stylesheet" href="assets/feature-demos.css">
   <link rel="stylesheet" href="assets/mcp-section.css">
-  <link rel="stylesheet" href="assets/bot-section.css">
   <link rel="stylesheet" href="assets/stage/stage.css">
-  <script src="assets/vendor/gsap.min.js" defer></script>
-  <script src="assets/phone3d.js" defer></script>
-  <script src="assets/film-markup.js" defer></script>
-  <script src="assets/film-timeline.js" defer></script>
-  <script src="assets/design-demo.js" defer></script>
-  <script src="assets/feature-demos.js" defer></script>
-  <script src="assets/film.js" defer></script>
-  <script src="assets/cinema.js" defer></script>
-  <script src="assets/mcp-section.js" defer></script>
-  <script src="assets/bot-section.js" defer></script>
+  <script type="module" src="assets/cinema.js"></script>
   <script src="assets/site.js" defer></script>
   <script type="module" src="assets/stage/demo.js"></script>
 </head>
@@ -35,7 +22,7 @@
   <a class="skip-link" href="#main">跳到内容</a>
   <header class="site-header shell">
     <a class="brand" href="./" aria-label="Orbis 首页"><img src="assets/promo/orbis-symbol-2048.png" width="44" height="44" alt=""><span>Orbis</span></a>
-    <nav aria-label="主导航"><a href="#stage">原生桌面</a><a href="#agents">多端 Agent</a><a href="#experience">体验交互</a><a href="#mcp">Gemini MCP</a><a href="#bot">Orbis Bot</a><a href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer">GitHub <i class="ico i-arrow-right" aria-hidden="true"></i></a></nav>
+    <nav aria-label="主导航"><a href="#stage">原生桌面</a><a href="#agents">多端 Agent</a><a href="#bot">Orbis Bot</a><a href="#mcp">Gemini MCP</a><a href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer">GitHub <i class="ico i-arrow-right" aria-hidden="true"></i></a></nav>
     <details class="appearance-menu" id="appearance-menu">
       <summary aria-label="外观"><i class="ico i-palette" aria-hidden="true"></i></summary>
       <div class="appearance-popover" role="group" aria-label="外观设置">
@@ -137,124 +124,81 @@
         <p class="registration-status" id="registration-status" role="status">正在读取激活状态…</p>
         <a class="release-link" href="https://github.com/WGooold/Orbis/releases" target="_blank" rel="noopener noreferrer">所有版本 <i class="ico i-arrow-right" aria-hidden="true"></i></a>
       </div>
-      <noscript><p class="noscript-note">开启 JavaScript 可体验转盘和功能演示。也可以直接前往 <a href="https://github.com/WGooold/Orbis/releases">GitHub 版本页</a>。</p></noscript>
+      <noscript><p class="noscript-note">开启 JavaScript 可体验交互演示。也可以直接前往 <a href="https://github.com/WGooold/Orbis/releases">GitHub 版本页</a>。</p></noscript>
     </div>
-    <section class="agent-section" id="agents" aria-labelledby="hero-title">
-      <div class="hero-heading shell">
-        <p class="eyebrow">NOTHING BUT THE REMOTE</p>
-        <h2 id="hero-title">其实，你只缺<span class="hero-tail">一个远控<span class="full-stop">。</span></span></h2>
-        <p class="hero-lead">电脑上的 Agent，在手机上继续。</p>
+    <section class="story" id="agents" aria-labelledby="agents-title">
+      <div class="story-copy">
+        <p class="kicker">Coding Agents</p>
+        <h2 id="agents-title">电脑上写的代码，<span>手机上接着改</span></h2>
+        <p class="intro-text">切换 Agent 会话，审阅代码变更。预览满意了，直接让它跑测试。</p>
       </div>
-      <div class="agent-theatre" aria-label="Agent 环形选择器">
-        <div class="orbit-shadow" aria-hidden="true"></div>
-        <div class="orbit-stage" id="orbit-stage" aria-label="拖动切换 Agent，或使用下方选择按钮">
-          <div class="orbit-camera"><div class="agent-ring" id="agent-ring" aria-hidden="true">
-            <article class="agent-card is-front"><div class="agent-face"><img class="card-brand" src="assets/promo/agents/lobe-claudecode-color.svg" alt=""><h2>Claude Code</h2><p class="card-prompt">首页下拉回弹有点卡，帮我看看</p><p class="card-answer">从一个想法，到下一步行动。</p><div class="card-composer">发给 Claude Code <span>↑</span></div></div></article>
-          </div></div>
+      <div class="handset" aria-label="手机会话演示">
+        <div class="session-bar"><div id="agent-identity"></div><span class="connected">P2P 直连</span></div>
+        <div class="conversation" id="agent-feed"></div>
+        <div class="session-actions">
+          <div class="view-switch" role="group" aria-label="查看会话内容">
+            <button data-view="preview">文件预览</button><button data-view="diff">代码变更</button><button data-view="terminal">终端</button>
+          </div>
+          <button class="compose" id="agent-send"></button>
         </div>
       </div>
-      <div class="agent-controls shell">
-        <div class="agent-current"><span class="status-dot" aria-hidden="true"></span><span id="agent-name">Claude Code</span><span class="agent-availability" id="agent-availability">已接入</span></div>
-        <p class="agent-detail" id="agent-detail">在 Host 启用后即可连接</p>
-        <div class="orbit-navigation"><button class="icon-button" type="button" id="agent-prev" aria-label="上一个 Agent"><i class="ico i-arrow-left" aria-hidden="true"></i></button><p>转一转，找到你的 Agent</p><button class="icon-button" type="button" id="agent-next" aria-label="下一个 Agent"><i class="ico i-arrow-right" aria-hidden="true"></i></button></div>
-        <div class="agent-picks" id="agent-picks" role="group" aria-label="选择 Agent"></div>
-        <button class="playback subtle" type="button" id="orbit-play" aria-label="暂停 Agent 自动旋转"><span class="play-icon" aria-hidden="true">Ⅱ</span><span class="play-label">暂停旋转</span></button>
-        <p class="sr-only" id="agent-announcement" role="status"></p>
-      </div>
-      <a class="scroll-cue" href="#experience"><span>往下，亲手感受</span><i class="ico i-arrow-down" aria-hidden="true"></i></a>
-    </section>
-    <section class="experience-section" id="experience" aria-labelledby="experience-title">
-      <div class="experience-heading shell"><p class="eyebrow">MADE TO BE FELT.</p><h2 id="experience-title">拿起手机，<br><span class="accent">接着做</span>。</h2><p class="experience-lead">管理 Agent、预览文件、加密直连，不用回到电脑。</p></div>
-      <div class="film-demo" id="feature-demo">
-        <div class="chapter-tabs" role="tablist" aria-label="选择功能">
-          <button id="tab-chat" type="button" role="tab" aria-selected="true" aria-controls="film-viewport" tabindex="0" data-scene="chat">实时对话</button>
-          <button id="tab-diff" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="diff">文件审阅</button>
-          <button id="tab-download" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="download">文件下载</button>
-          <button id="tab-preview" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="preview">文件预览</button>
-          <button id="tab-sessions" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="sessions">会话管理</button>
-          <button id="tab-create" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="create">新建会话</button>
-          <button id="tab-agent" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="agent">Agent 配置</button>
-          <button id="tab-workspace" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="workspace">共享工作区</button>
-          <button id="tab-mcp" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="mcp">Gemini MCP</button>
-          <button id="tab-usage" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="usage">用量与账号</button>
-          <button id="tab-extensions" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="extensions">扩展与资源</button>
-          <button id="tab-privacy" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="privacy">隐私安全</button>
-        </div>
-        <div class="film-viewport" id="film-viewport" role="tabpanel" aria-labelledby="tab-chat">
-          <div id="film-canvas"></div>
-          <noscript><p class="film-fallback">实时对话、文件审阅、文件下载、文件预览、会话管理、新建会话、Agent 配置、共享工作区、Gemini MCP、用量与账号、扩展与资源、隐私安全</p></noscript>
-        </div>
-        <div class="film-controls">
-          <button class="playback" id="demo-play" type="button" aria-label="播放功能演示"><span class="play-icon" aria-hidden="true">▶</span><span class="play-label">播放</span></button>
-          <button class="playback" id="demo-replay" type="button"><i class="ico i-refresh" aria-hidden="true"></i> 重置</button>
-          <span class="demo-disclaimer">交互演示</span>
-        </div>
-        <p id="demo-announcement" class="sr-only" role="status"></p>
+      <div class="story-controls">
+        <div class="control-title"><h3>切换会话</h3><span id="agent-name" aria-live="polite"></span></div>
+        <div id="sessions" role="group" aria-label="切换 Agent 会话"></div>
       </div>
     </section>
-
-    <section class="mcp-section" id="mcp" aria-labelledby="mcp-title">
-      <div class="mcp-heading shell">
-        <p class="eyebrow">GEMINI MCP</p>
-        <h2 id="mcp-title">让 Gemini 直连你的<span class="accent">电脑</span>。</h2>
-        <p class="mcp-lead">读写文件、检索代码、执行命令，不暴露公网端口。</p>
+    <section class="story" id="bot" aria-labelledby="bot-title">
+      <div class="story-copy">
+        <p class="kicker">Orbis Bot</p>
+        <h2 id="bot-title">分头做，<span>关键一步你来定</span></h2>
+        <p class="intro-text">多个 Agent 在电脑上并行开发，再由另一个模型复核。需要你拍板时，手机会收到决策卡。</p>
       </div>
-      <div class="shell">
-        <div class="mcp-stage" id="mcp-stage" aria-label="Gemini MCP 交互演示">
-          <noscript><p class="noscript-note">开启 JavaScript 可体验 Gemini MCP 交互演示。</p></noscript>
+      <div class="handset" aria-label="手机派工与决策演示">
+        <div class="session-bar"><div><img src="assets/promo/bots/bot-icon.png" alt="">Orbis Bot</div><button id="bot-reset"><i class="ico i-refresh"></i>重新派工</button></div>
+        <div class="conversation">
+          <p class="request">给相册加个导出功能，再找人复核。</p>
+          <div id="workers" role="group" aria-label="查看子任务变更"></div>
+          <div id="decision" aria-live="polite"></div>
         </div>
-        <div class="mcp-pillars" aria-label="Gemini MCP 核心能力">
-          <article class="mcp-pillar">
-            <h3>端到端 TLS</h3>
-            <p>私钥留在电脑，中继不解密。</p>
-          </article>
-          <article class="mcp-pillar">
-            <h3>8 项本地工具</h3>
-            <p>文件读写、检索与命令直连。</p>
-          </article>
-          <article class="mcp-pillar">
-            <h3>按设备撤销</h3>
-            <p>配对码授权，随时单独收回。</p>
-          </article>
-          <article class="mcp-pillar">
-            <h3>按会话提权</h3>
-            <p>默认普通权限，按需单次开启。</p>
-          </article>
+        <div class="changes-sheet" hidden><button class="sheet-close"><i class="ico i-chevron-down"></i>收起变更</button><div></div></div>
+      </div>
+      <div class="story-controls">
+        <div class="control-title"><h3>任务进度</h3><span id="bot-state"></span></div>
+        <div id="pipeline" role="group" aria-label="选择工人查看变更">
+          <svg viewBox="0 0 500 148" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M44 74 C158 74 124 33 227 33 H273 C376 33 342 74 456 74"/>
+            <path d="M44 74 C158 74 124 115 227 115 H273 C376 115 342 74 456 74"/>
+          </svg>
+          <img class="supervisor" src="assets/promo/bots/bot-icon.png" alt="Orbis Bot">
         </div>
       </div>
     </section>
-
-    <section class="bot-section" id="bot" aria-labelledby="bot-title">
-      <div class="bot-heading shell">
-        <p class="eyebrow">ORBIS BOT</p>
-        <h2 id="bot-title">电脑上的主管，替你<span class="accent">调度多个 Agent</span>。</h2>
-        <p class="bot-lead">拆解任务、并行派工，只在需要确认时找你。</p>
+    <section class="story" id="mcp" aria-labelledby="mcp-title">
+      <div class="story-copy">
+        <p class="kicker">Gemini MCP</p>
+        <h2 id="mcp-title">问 Gemini，<span>让电脑动起来</span></h2>
+        <p class="intro-text">Gemini 通过端到端 TLS 直连电脑。读写代码、跑命令、操作桌面，权限由你掌握。</p>
       </div>
-      <div class="shell">
-        <div class="bot-stage" id="bot-stage" aria-label="Orbis Bot 交互演示">
-          <noscript><p class="noscript-note">开启 JavaScript 可体验 Orbis Bot 交互演示。</p></noscript>
+      <div class="workbench" aria-label="本地电脑操作演示">
+        <div class="display">
+          <div class="window-bar"><i></i><span id="window-title"></span></div>
+          <div class="desktop-view">
+            <div class="photo-site"><div class="photo-brand">Forma<span>Photography &nbsp; / &nbsp; 2026</span></div>
+              <div class="photo-cover"><canvas width="800" height="330" hidden></canvas><span>Studio Notes</span></div>
+              <div class="film-strip" role="group" aria-label="切换照片"></div>
+            </div>
+            <div class="tool-output" hidden><button class="return-gallery">返回相册</button><div></div></div>
+          </div>
         </div>
-        <div class="bot-pillars" aria-label="Orbis Bot 核心能力">
-          <article class="bot-pillar">
-            <h3>并行调度</h3>
-            <p>同时派工多个 Agent 并复验。</p>
-          </article>
-          <article class="bot-pillar">
-            <h3>异步决策卡</h3>
-            <p>关键确认推到手机，不中断进度。</p>
-          </article>
-          <article class="bot-pillar">
-            <h3>项目隔离</h3>
-            <p>目录、记忆与技能互不串扰。</p>
-          </article>
-          <article class="bot-pillar">
-            <h3>本地优先</h3>
-            <p>离线可看记录，闲置自动休眠。</p>
-          </article>
-        </div>
+        <div class="laptop-base"></div>
+        <div class="access"><span id="connection"></span><button id="admin-mode" aria-pressed="false">本会话提权</button><button id="revoke">撤销连接</button></div>
+      </div>
+      <div class="chat">
+        <div class="control-title"><h3><svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="gem-color" x2="1" y2="1"><stop stop-color="#e47379"/><stop offset=".48" stop-color="#7778ec"/><stop offset="1" stop-color="#289dff"/></linearGradient></defs><path fill="url(#gem-color)" d="M16 0Q18 14 32 16Q18 18 16 32Q14 18 0 16Q14 14 16 0"/></svg>Gemini</h3><span>本地演示</span></div>
+        <div id="exchange" aria-live="polite"></div>
+        <div id="prompts" role="group" aria-label="发送演示指令"></div>
       </div>
     </section>
-
   </main>
   <footer class="site-footer shell"><a class="brand" href="./"><span>Orbis</span></a><p>Nothing But the Remote</p><div><a href="assets/promo/agents/NOTICES.txt">图标许可</a><a href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer">GitHub <i class="ico i-arrow-right" aria-hidden="true"></i></a><span>© 2026 Orbis</span></div></footer>
   <details class="wechat-fab" id="wechat-fab">
