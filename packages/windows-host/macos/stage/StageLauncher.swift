@@ -326,6 +326,132 @@ final class StageLauncher: @unchecked Sendable {
         }
     }
 
+    /// Trims any residual transparent outer framing and flattens alpha against the window's own
+    /// sampled edge color so JPEG encoding never produces white corner triangles or drop-shadow bands.
+    private static func prepareFlushThumbnail(_ image: CGImage, maxDimension: Int) -> CGImage? {
+        let (tw, th) = computeScaledDimensions(
+            srcWidth: image.width,
+            srcHeight: image.height,
+            maxDimension: maxDimension,
+            forceEven: false
+        )
+        guard tw >= 8, th >= 8 else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bytesPerRow = tw * 4
+        var rgba = [UInt8](repeating: 0, count: bytesPerRow * th)
+        guard let alphaCtx = CGContext(
+            data: &rgba,
+            width: tw,
+            height: th,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return resizeCGImage(image, width: tw, height: th)
+        }
+        alphaCtx.interpolationQuality = .high
+        alphaCtx.draw(image, in: CGRect(x: 0, y: 0, width: tw, height: th))
+
+        func alphaAt(_ x: Int, _ y: Int) -> UInt8 {
+            rgba[y * bytesPerRow + x * 4 + 3]
+        }
+
+        // Trim any residual transparent framing bands (e.g. custom CSD/Electron shadow pads)
+        let maxTrimX = tw / 4
+        let maxTrimY = th / 4
+        let yStart = max(0, th / 8)
+        let yEnd = min(th - 1, th - 1 - th / 8)
+        func isTransparentCol(_ x: Int) -> Bool {
+            var opaqueCount = 0
+            var total = 0
+            let step = max(1, (yEnd - yStart) / 24)
+            var y = yStart
+            while y <= yEnd {
+                total += 1
+                if alphaAt(x, y) >= 220 { opaqueCount += 1 }
+                y += step
+            }
+            return total > 0 && opaqueCount * 5 < total
+        }
+
+        var left = 0
+        while left < maxTrimX && isTransparentCol(left) { left += 1 }
+        var right = 0
+        while right < maxTrimX && isTransparentCol(tw - 1 - right) { right += 1 }
+
+        let xStart = min(tw - 1, left + max(0, (tw - left - right) / 8))
+        let xEnd = max(xStart, tw - 1 - right - max(0, (tw - left - right) / 8))
+        func isTransparentRow(_ y: Int) -> Bool {
+            var opaqueCount = 0
+            var total = 0
+            let step = max(1, (xEnd - xStart) / 24)
+            var x = xStart
+            while x <= xEnd {
+                total += 1
+                if alphaAt(x, y) >= 220 { opaqueCount += 1 }
+                x += step
+            }
+            return total > 0 && opaqueCount * 5 < total
+        }
+
+        var top = 0
+        while top < maxTrimY && isTransparentRow(top) { top += 1 }
+        var bottom = 0
+        while bottom < maxTrimY && isTransparentRow(th - 1 - bottom) { bottom += 1 }
+
+        let cropW = tw - left - right
+        let cropH = th - top - bottom
+        let useCrop = cropW >= max(16, tw / 2) && cropH >= max(16, th / 2)
+        let cx = useCrop ? left : 0
+        let cy = useCrop ? top : 0
+        let cw = useCrop ? cropW : tw
+        let ch = useCrop ? cropH : th
+
+        // Sample opaque interior pixels near the 4 edges so macOS rounded corners flatten into the window's own tone
+        let probeOffsets: [(Int, Int)] = [
+            (cx + cw / 2, min(cy + ch - 1, cy + max(2, ch / 12))),
+            (cx + cw / 2, max(cy, cy + ch - 1 - max(2, ch / 12))),
+            (min(cx + cw - 1, cx + max(2, cw / 12)), cy + ch / 2),
+            (max(cx, cx + cw - 1 - max(2, cw / 12)), cy + ch / 2),
+        ]
+        var sumR = 0, sumG = 0, sumB = 0, hits = 0
+        for (px, py) in probeOffsets {
+            let idx = py * bytesPerRow + px * 4
+            let a = Int(rgba[idx + 3])
+            if a >= 220 {
+                sumR += min(255, (Int(rgba[idx]) * 255) / max(1, a))
+                sumG += min(255, (Int(rgba[idx + 1]) * 255) / max(1, a))
+                sumB += min(255, (Int(rgba[idx + 2]) * 255) / max(1, a))
+                hits += 1
+            }
+        }
+        let bgR = hits > 0 ? CGFloat(sumR / hits) / 255.0 : 0.93
+        let bgG = hits > 0 ? CGFloat(sumG / hits) / 255.0 : 0.94
+        let bgB = hits > 0 ? CGFloat(sumB / hits) / 255.0 : 0.96
+
+        guard let staged = alphaCtx.makeImage() else { return nil }
+        let cropped = (cx > 0 || cy > 0 || cw < tw || ch < th)
+            ? (staged.cropping(to: CGRect(x: cx, y: cy, width: cw, height: ch)) ?? staged)
+            : staged
+
+        guard let opaqueCtx = CGContext(
+            data: nil,
+            width: cropped.width,
+            height: cropped.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return cropped
+        }
+        opaqueCtx.setFillColor(red: bgR, green: bgG, blue: bgB, alpha: 1.0)
+        opaqueCtx.fill(CGRect(x: 0, y: 0, width: cropped.width, height: cropped.height))
+        opaqueCtx.draw(cropped, in: CGRect(x: 0, y: 0, width: cropped.width, height: cropped.height))
+        return opaqueCtx.makeImage() ?? cropped
+    }
+
     private func captureWindowThumbnailBase64(windowId: CGWindowID, logicalBounds: CGRect) -> String? {
         let nowMs = monotonicMillis()
         let rw = Int(logicalBounds.width.rounded())
@@ -341,13 +467,17 @@ final class StageLauncher: @unchecked Sendable {
         }
         memoLock.unlock()
 
-        guard let image = CGWindowListCreateImage(.null, .optionIncludingWindow, windowId, [.bestResolution]),
+        guard let image = CGWindowListCreateImage(
+            .null,
+            .optionIncludingWindow,
+            windowId,
+            [.bestResolution, .boundsIgnoreFraming]
+        ),
               image.width > 0, image.height > 0 else {
             return nil
         }
-        let (tw, th) = computeScaledDimensions(srcWidth: image.width, srcHeight: image.height, maxDimension: 240, forceEven: false)
-        guard let compact = resizeCGImage(image, width: tw, height: th),
-              let data = encodeCGImage(compact, format: "jpeg", quality: 62, maxBytes: 120_000)?.data else {
+        guard let compact = Self.prepareFlushThumbnail(image, maxDimension: 360),
+              let data = encodeCGImage(compact, format: "jpeg", quality: 68, maxBytes: 120_000)?.data else {
             return nil
         }
         let b64 = data.base64EncodedString()

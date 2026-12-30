@@ -1704,9 +1704,22 @@ class StageCoreTest {
             stageAllAppsForDisplay(apps = listOf(idleApp, safariWindowed, qqTray, clashTray), windows = listOf(safariWin), query = "cv").map { it.appName },
         )
         // Compact QuickPeek height keeps safe margins without leaking below-the-fold sections
-        assertEquals(292f, computeStageLauncherPeekHeightDp(hasWindows = true, showDock = true, isWideCard = false, navBottomDp = 0f), 0.01f)
-        assertEquals(310f, computeStageLauncherPeekHeightDp(hasWindows = true, showDock = true, isWideCard = false, navBottomDp = 34f), 0.01f)
+        assertEquals(264f, computeStageLauncherPeekHeightDp(hasWindows = true, showDock = true, isWideCard = false, navBottomDp = 0f), 0.01f)
+        assertEquals(282f, computeStageLauncherPeekHeightDp(hasWindows = true, showDock = true, isWideCard = false, navBottomDp = 34f), 0.01f)
         assertEquals(256f, computeStageLauncherPeekHeightDp(hasWindows = false, showDock = true, isWideCard = false, navBottomDp = 0f), 0.01f)
+
+        // Legacy macOS drop-shadow framing trim: trims symmetrical white/gray halo, leaves flush/white/asymmetric images untouched
+        val trimShadowed = computeStageThumbnailTrimInsets(width = 120, height = 200) { x, y ->
+            when {
+                x < 10 || x >= 110 || y < 6 || y >= 186 -> 0xFFFFFF
+                x < 14 || x >= 106 || y < 10 || y >= 180 -> 0xCCCCCC
+                else -> 0x181A1F
+            }
+        }
+        assertEquals(StageThumbnailTrimInsets(left = 15, top = 11, right = 15, bottom = 21), trimShadowed)
+        assertTrue(computeStageThumbnailTrimInsets(120, 200) { _, _ -> 0x181A1F }.isEmpty)
+        assertTrue(computeStageThumbnailTrimInsets(120, 200) { _, _ -> 0xFFFFFF }.isEmpty)
+        assertTrue(computeStageThumbnailTrimInsets(120, 200) { x, _ -> if (x < 12) 0xFFFFFF else 0x181A1F }.isEmpty)
 
         val sent = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)

@@ -1201,9 +1201,20 @@ struct StageCoreTests {
             ).map(\.appName) == ["Clash Verge"]
         )
         // Compact QuickPeek height keeps safe margins without leaking below-the-fold sections
-        #expect(computeStageLauncherPeekHeightPt(hasWindows: true, showDock: true, isWideCard: false, bottomSafeInsetPt: 0) == 292)
-        #expect(computeStageLauncherPeekHeightPt(hasWindows: true, showDock: true, isWideCard: false, bottomSafeInsetPt: 34) == 310)
+        #expect(computeStageLauncherPeekHeightPt(hasWindows: true, showDock: true, isWideCard: false, bottomSafeInsetPt: 0) == 264)
+        #expect(computeStageLauncherPeekHeightPt(hasWindows: true, showDock: true, isWideCard: false, bottomSafeInsetPt: 34) == 282)
         #expect(computeStageLauncherPeekHeightPt(hasWindows: false, showDock: true, isWideCard: false, bottomSafeInsetPt: 0) == 256)
+
+        // Legacy macOS drop-shadow framing trim: trims symmetrical white/gray halo, leaves flush/white/asymmetric images untouched
+        let trimShadowed = computeStageThumbnailTrimInsets(width: 120, height: 200) { x, y in
+            if x < 10 || x >= 110 || y < 6 || y >= 186 { return 0xFFFFFF }
+            if x < 14 || x >= 106 || y < 10 || y >= 180 { return 0xCCCCCC }
+            return 0x181A1F
+        }
+        #expect(trimShadowed == StageThumbnailTrimInsets(left: 15, top: 11, right: 15, bottom: 21))
+        #expect(computeStageThumbnailTrimInsets(width: 120, height: 200) { _, _ in 0x181A1F }.isEmpty)
+        #expect(computeStageThumbnailTrimInsets(width: 120, height: 200) { _, _ in 0xFFFFFF }.isEmpty)
+        #expect(computeStageThumbnailTrimInsets(width: 120, height: 200) { x, _ in x < 12 ? 0xFFFFFF : 0x181A1F }.isEmpty)
 
         // Verify quitStageApp refuses protected OS shells and optimistically clears running user apps + windows
         var sent: [[String: Any]] = []

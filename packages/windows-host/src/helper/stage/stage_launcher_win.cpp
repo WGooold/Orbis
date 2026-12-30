@@ -218,12 +218,32 @@ std::string captureWindowThumbnailJpegBase64(HWND hwnd) {
     const int srcH = rc.bottom - rc.top;
     if (srcW < 32 || srcH < 32) return {};
 
-    constexpr int kMaxThumbEdge = 240;
+    // Crop out Windows 10/11 invisible DWM resize borders so thumbnails sit 100% flush in rounded cards.
+    int cropX = 0;
+    int cropY = 0;
+    int cropW = srcW;
+    int cropH = srcH;
+    RECT ext{};
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext, sizeof(ext))) &&
+        ext.right > ext.left && ext.bottom > ext.top) {
+        const int candX = std::clamp(static_cast<int>(ext.left - rc.left), 0, srcW - 1);
+        const int candY = std::clamp(static_cast<int>(ext.top - rc.top), 0, srcH - 1);
+        const int candW = std::clamp(static_cast<int>(ext.right - ext.left), 0, srcW - candX);
+        const int candH = std::clamp(static_cast<int>(ext.bottom - ext.top), 0, srcH - candY);
+        if (candW >= 32 && candH >= 32) {
+            cropX = candX;
+            cropY = candY;
+            cropW = candW;
+            cropH = candH;
+        }
+    }
+
+    constexpr int kMaxThumbEdge = 360;
     const double ratio = std::min(
         1.0,
-        static_cast<double>(kMaxThumbEdge) / static_cast<double>(std::max(srcW, srcH)));
-    const int dstW = std::max(16, static_cast<int>(std::lround(srcW * ratio)));
-    const int dstH = std::max(16, static_cast<int>(std::lround(srcH * ratio)));
+        static_cast<double>(kMaxThumbEdge) / static_cast<double>(std::max(cropW, cropH)));
+    const int dstW = std::max(16, static_cast<int>(std::lround(cropW * ratio)));
+    const int dstH = std::max(16, static_cast<int>(std::lround(cropH * ratio)));
 
     HDC screenDc = GetDC(nullptr);
     if (!screenDc) return {};
@@ -239,9 +259,9 @@ std::string captureWindowThumbnailJpegBase64(HWND hwnd) {
             Gdiplus::Bitmap fullBmp(srcBmp, nullptr);
             Gdiplus::Bitmap thumb(dstW, dstH, PixelFormat24bppRGB);
             Gdiplus::Graphics g(&thumb);
-            g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
-            g.DrawImage(&fullBmp, 0, 0, dstW, dstH);
-            outB64 = encodeGdipBitmapToBase64(thumb, false, 70);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+            g.DrawImage(&fullBmp, Gdiplus::Rect(0, 0, dstW, dstH), cropX, cropY, cropW, cropH, Gdiplus::UnitPixel);
+            outB64 = encodeGdipBitmapToBase64(thumb, false, 72);
         }
         SelectObject(srcDc, oldObj);
     }

@@ -1054,17 +1054,157 @@ func computeStageLauncherPeekHeightPt(
 ) -> CGFloat {
     let basePeek: CGFloat
     if hasWindows && showDock {
-        basePeek = isWideCard ? 304 : 292
+        basePeek = isWideCard ? 276 : 264
     } else if showDock {
         basePeek = 256
     } else if hasWindows {
-        basePeek = isWideCard ? 220 : 208
+        basePeek = isWideCard ? 204 : 192
     } else {
         basePeek = 220
     }
     let safeNav = bottomSafeInsetPt.isFinite ? max(0, bottomSafeInsetPt) : 0
     let extraNav = min(18, max(0, safeNav - 16))
     return basePeek + extraNav
+}
+
+struct StageThumbnailTrimInsets: Equatable, Sendable {
+    let left: Int
+    let top: Int
+    let right: Int
+    let bottom: Int
+
+    static let zero = StageThumbnailTrimInsets(left: 0, top: 0, right: 0, bottom: 0)
+    var isEmpty: Bool { left == 0 && top == 0 && right == 0 && bottom == 0 }
+}
+
+/// Detects symmetrical neutral white/gray window drop-shadow framing (e.g. legacy macOS
+/// `CGWindowListCreateImage` without `.boundsIgnoreFraming` flattened onto white in JPEG)
+/// while strictly leaving flush screenshots, blank white windows, and asymmetric layouts untouched.
+func computeStageThumbnailTrimInsets(
+    width: Int,
+    height: Int,
+    rgbAt: (Int, Int) -> UInt32
+) -> StageThumbnailTrimInsets {
+    guard width >= 32, height >= 32 else { return .zero }
+    let sampleCount = 24
+    var lumas = [Int](repeating: 0, count: sampleCount)
+
+    @inline(__always)
+    func lumaOf(_ c: UInt32) -> Int {
+        let r = Int((c >> 16) & 0xFF)
+        let g = Int((c >> 8) & 0xFF)
+        let b = Int(c & 0xFF)
+        return (r * 77 + g * 150 + b * 29) >> 8
+    }
+
+    @inline(__always)
+    func chromaOf(_ c: UInt32) -> Int {
+        let r = Int((c >> 16) & 0xFF)
+        let g = Int((c >> 8) & 0xFF)
+        let b = Int(c & 0xFF)
+        return max(r, max(g, b)) - min(r, min(g, b))
+    }
+
+    let yStart = min(height - 1, max(0, Int(Double(height) * 0.14)))
+    let yEnd = min(height - 1, max(yStart, Int(Double(height) * 0.86)))
+
+    func isWhiteOuterCol(_ x: Int) -> Bool {
+        var hits = 0
+        for i in 0..<sampleCount {
+            let y = yStart + ((yEnd - yStart) * i) / (sampleCount - 1)
+            let c = rgbAt(x, y)
+            if chromaOf(c) <= 14 && lumaOf(c) >= 240 { hits += 1 }
+        }
+        return hits >= sampleCount - 2
+    }
+
+    func isHaloCol(_ x: Int) -> Bool {
+        var hits = 0
+        for i in 0..<sampleCount {
+            let y = yStart + ((yEnd - yStart) * i) / (sampleCount - 1)
+            let c = rgbAt(x, y)
+            let l = lumaOf(c)
+            lumas[i] = l
+            if chromaOf(c) <= 18 && l >= 175 { hits += 1 }
+        }
+        if hits < sampleCount - 2 { return false }
+        let sorted = lumas.sorted()
+        return (sorted[sampleCount - 3] - sorted[2]) <= 26
+    }
+
+    guard isWhiteOuterCol(0), isWhiteOuterCol(width - 1) else {
+        return .zero
+    }
+
+    let maxTrimX = max(4, Int(Double(width) * 0.26))
+    var left = 0
+    while left < maxTrimX && isHaloCol(left) { left += 1 }
+    var right = 0
+    while right < maxTrimX && isHaloCol(width - 1 - right) { right += 1 }
+
+    guard left >= 2, right >= 2, left < maxTrimX, right < maxTrimX else {
+        return .zero
+    }
+    let maxAsymmetry = max(4, width / 16)
+    guard abs(left - right) <= maxAsymmetry else {
+        return .zero
+    }
+
+    let trimL = min(maxTrimX, left + 1)
+    let trimR = min(maxTrimX, right + 1)
+    let innerXStart = min(width - 1, max(0, trimL + 2))
+    let innerXEnd = min(width - 1, max(innerXStart, width - 1 - trimR - 2))
+
+    func isWhiteOuterRow(_ y: Int) -> Bool {
+        var hits = 0
+        for i in 0..<sampleCount {
+            let x = innerXStart + ((innerXEnd - innerXStart) * i) / (sampleCount - 1)
+            let c = rgbAt(x, y)
+            if chromaOf(c) <= 14 && lumaOf(c) >= 240 { hits += 1 }
+        }
+        return hits >= sampleCount - 2
+    }
+
+    func isHaloRow(_ y: Int) -> Bool {
+        var hits = 0
+        for i in 0..<sampleCount {
+            let x = innerXStart + ((innerXEnd - innerXStart) * i) / (sampleCount - 1)
+            let c = rgbAt(x, y)
+            let l = lumaOf(c)
+            lumas[i] = l
+            if chromaOf(c) <= 18 && l >= 175 { hits += 1 }
+        }
+        if hits < sampleCount - 2 { return false }
+        let sorted = lumas.sorted()
+        return (sorted[sampleCount - 3] - sorted[2]) <= 26
+    }
+
+    let maxTrimTop = min(Int(Double(height) * 0.22), max(6, Int(Double(trimL) * 1.4)))
+    let maxTrimBottom = min(Int(Double(height) * 0.28), max(8, Int(Double(trimL) * 2.0)))
+
+    var trimT = 0
+    if maxTrimTop > 1 && isWhiteOuterRow(0) {
+        var t = 0
+        while t < maxTrimTop && isHaloRow(t) { t += 1 }
+        if t >= 1 && t < maxTrimTop {
+            trimT = min(maxTrimTop, t + 1)
+        }
+    }
+
+    var trimB = 0
+    if maxTrimBottom > 1 && isWhiteOuterRow(height - 1) {
+        var b = 0
+        while b < maxTrimBottom && isHaloRow(height - 1 - b) { b += 1 }
+        if b >= 1 && b < maxTrimBottom {
+            trimB = min(maxTrimBottom, b + 1)
+        }
+    }
+
+    guard width - trimL - trimR >= Int(Double(width) * 0.50),
+          height - trimT - trimB >= Int(Double(height) * 0.50) else {
+        return .zero
+    }
+    return StageThumbnailTrimInsets(left: trimL, top: trimT, right: trimR, bottom: trimB)
 }
 
 func groupStageLauncherWindows(_ windows: [StageLauncherWindow]) -> [StageLauncherWindowGroup] {
@@ -1885,7 +2025,7 @@ func resolveStageAdaptiveLayout(
     let gridCols = computeStageLauncherGridColumns(containerWidthPt: effectiveLauncherWidth)
     let largeCards = effectiveLauncherWidth >= 580
     let winCardW: CGFloat = largeCards ? 176 : 156
-    let winPreviewH: CGFloat = largeCards ? 104 : 92
+    let winPreviewH: CGFloat = largeCards ? 110 : 98
     let maxFullH = min(max(260, h - effTop - 8), isLargeFormat ? 860 : max(260, h - effTop - 8))
 
     return StageAdaptiveLayoutMetrics(
@@ -2499,15 +2639,50 @@ final class StageIconCache {
         return image
     }
 
+    private static func trimLegacyDropShadowFraming(from image: UIImage) -> UIImage {
+        guard let cg = image.cgImage, cg.width >= 32, cg.height >= 32 else { return image }
+        let w = cg.width
+        let h = cg.height
+        let bytesPerRow = w * 4
+        var rgba = [UInt8](repeating: 0, count: bytesPerRow * h)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return image
+        }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let insets = computeStageThumbnailTrimInsets(width: w, height: h) { x, y in
+            let idx = y * bytesPerRow + x * 4
+            return (UInt32(rgba[idx]) << 16) | (UInt32(rgba[idx + 1]) << 8) | UInt32(rgba[idx + 2])
+        }
+        guard !insets.isEmpty else { return image }
+        let cropRect = CGRect(
+            x: insets.left,
+            y: insets.top,
+            width: w - insets.left - insets.right,
+            height: h - insets.top - insets.bottom
+        )
+        guard let cropped = cg.cropping(to: cropRect) else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+    }
+
     func thumbnailImage(windowId: String, base64: String?) -> UIImage? {
         guard !windowId.isEmpty, let base64, !base64.isEmpty else { return nil }
         let cacheKey = "\(windowId)#\(stageStableStringHash(base64))" as NSString
         if let cached = thumbnailCache.object(forKey: cacheKey) {
             return cached
         }
-        guard let data = Data(base64Encoded: base64), let image = UIImage(data: data) else {
+        guard let data = Data(base64Encoded: base64), let rawImage = UIImage(data: data) else {
             return nil
         }
+        let image = Self.trimLegacyDropShadowFraming(from: rawImage)
         thumbnailCache.setObject(image, forKey: cacheKey)
         return image
     }

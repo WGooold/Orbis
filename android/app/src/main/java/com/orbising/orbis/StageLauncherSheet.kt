@@ -1,5 +1,6 @@
 package com.orbising.orbis
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.util.Base64
@@ -338,7 +339,7 @@ internal object StageIconCache {
         val raw = base64?.takeIf { it.isNotBlank() } ?: return null
         val key = contentKey(raw)
         thumbCache.get(key)?.let { return it }
-        val decoded = decodeImageBitmap(raw) ?: return null
+        val decoded = decodeThumbnailBitmap(raw) ?: return null
         thumbCache.put(key, decoded)
         return decoded
     }
@@ -347,6 +348,22 @@ internal object StageIconCache {
         val raw = Base64.decode(base64, Base64.DEFAULT)
         if (raw.isEmpty()) return@runCatching null
         BitmapFactory.decodeByteArray(raw, 0, raw.size)?.asImageBitmap()
+    }.getOrNull()
+
+    private fun decodeThumbnailBitmap(base64: String): ImageBitmap? = runCatching {
+        val raw = Base64.decode(base64, Base64.DEFAULT)
+        if (raw.isEmpty()) return@runCatching null
+        val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return@runCatching null
+        val insets = computeStageThumbnailTrimInsets(bmp.width, bmp.height) { x, y ->
+            bmp.getPixel(x, y)
+        }
+        if (insets.isEmpty) {
+            bmp.asImageBitmap()
+        } else {
+            val cropW = bmp.width - insets.left - insets.right
+            val cropH = bmp.height - insets.top - insets.bottom
+            Bitmap.createBitmap(bmp, insets.left, insets.top, cropW, cropH).asImageBitmap()
+        }
     }.getOrNull()
 }
 
@@ -440,20 +457,44 @@ private fun StageWindowThumbnailCard(
         }
     }
 
-    val outerShape = RoundedCornerShape(16.dp)
-    val innerShape = RoundedCornerShape(10.dp)
-    val cardContent: @Composable () -> Unit = {
+    val previewShape = RoundedCornerShape(14.dp)
+    val previewBorderWidth = when {
+        isActive -> 1.5.dp
+        isSecondary -> 1.dp
+        else -> 0.5.dp
+    }
+    val previewBorderColor = when {
+        isActive -> palette.accent.copy(alpha = if (dark) 0.85f else 0.75f)
+        isSecondary -> palette.accent.copy(alpha = 0.45f)
+        else -> palette.hairline.copy(alpha = if (dark) 0.50f else 0.60f)
+    }
+
+    Box(modifier = Modifier.width(width)) {
+        val cardInteraction = remember { MutableInteractionSource() }
         Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    interactionSource = cardInteraction,
+                    indication = null,
+                    role = Role.Button,
+                    onClick = onSelect,
+                    onLongClick = {
+                        performStageHapticTick(view, strong = true)
+                        menuExpanded = true
+                    },
+                )
+                .testTag("stage-window-card-${window.windowId}"),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            // Flush edge-to-edge window preview (no recessed bezel or double frame)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(previewHeight)
-                    .clip(innerShape)
-                    .background(if (isActive) palette.material.lift else palette.material.base)
-                    .border(0.5.dp, palette.hairline.copy(alpha = 0.35f), innerShape),
+                    .clip(previewShape)
+                    .background(palette.material.lift)
+                    .border(previewBorderWidth, previewBorderColor, previewShape),
             ) {
                 val bmp = thumb
                 if (bmp != null) {
@@ -478,10 +519,10 @@ private fun StageWindowThumbnailCard(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(5.dp)
+                        .padding(6.dp)
                         .size(22.dp)
                         .clip(CircleShape)
-                        .background(palette.material.top.copy(alpha = if (dark) 0.78f else 0.86f))
+                        .background(palette.material.top.copy(alpha = if (dark) 0.80f else 0.88f))
                         .border(0.5.dp, palette.hairline.copy(alpha = 0.55f), CircleShape)
                         .clickable(role = Role.Button, onClick = onClose)
                         .semantics { contentDescription = L10n.tr("关闭窗口") }
@@ -500,15 +541,15 @@ private fun StageWindowThumbnailCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 3.dp),
+                    .padding(horizontal = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 StageAppIcon(
                     appKey = window.appIdentityKey,
                     appName = window.appName,
                     iconPngBase64 = window.iconPngBase64,
-                    size = 16.dp,
+                    size = 15.dp,
                 )
                 Text(
                     text = window.title.ifBlank { window.appName },
@@ -529,44 +570,6 @@ private fun StageWindowThumbnailCard(
                             .background(if (isActive) palette.success else palette.accent),
                     )
                 }
-            }
-        }
-    }
-
-    Box(modifier = Modifier.width(width)) {
-        val cardInteractionModifier = Modifier
-            .fillMaxWidth()
-            .clip(outerShape)
-            .combinedClickable(
-                role = Role.Button,
-                onClick = onSelect,
-                onLongClick = {
-                    performStageHapticTick(view, strong = true)
-                    menuExpanded = true
-                },
-            )
-            .testTag("stage-window-card-${window.windowId}")
-
-        if (isActive) {
-            CompositionLocalProvider(LocalOrbisSurface provides null) {
-                NeumorphSurface(
-                    modifier = cardInteractionModifier,
-                    shape = outerShape,
-                    style = NeumorphStyle.Pressed,
-                    shadowScale = 0.40f,
-                    contentPadding = 6.dp,
-                ) {
-                    cardContent()
-                }
-            }
-        } else {
-            Box(
-                modifier = cardInteractionModifier
-                    .background(palette.material.lift)
-                    .border(0.5.dp, palette.hairline.copy(alpha = 0.30f), outerShape)
-                    .padding(6.dp),
-            ) {
-                cardContent()
             }
         }
 
@@ -1103,7 +1106,7 @@ internal fun StageInteractiveLauncherOverlay(
         val gridCols = computeStageLauncherGridColumns(effectiveCardWidthDp)
         val isWideCard = effectiveCardWidthDp >= 580f
         val winCardWidth = if (isWideCard) 176.dp else 156.dp
-        val winPreviewHeight = if (isWideCard) 104.dp else 92.dp
+        val winPreviewHeight = if (isWideCard) 110.dp else 98.dp
 
         val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(320f)
         val statusTopPx = with(density) { statusTopDp.toPx() }
@@ -1490,50 +1493,39 @@ internal fun StageInteractiveLauncherOverlay(
                             .weight(1f)
                             .fillMaxWidth()
                             .nestedScroll(nestedPullDownConnection),
-                        contentPadding = PaddingValues(top = 2.dp, bottom = 16.dp),
+                        contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        // 1. Open Windows carousel (hero section; hidden when empty so Dock & Apps float cleanly)
+                        // 1. Open Windows carousel (hero section; self-evident without label, hidden when empty)
                         if (filteredWindows.isNotEmpty()) {
                             item(key = "section-windows") {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(
-                                        text = L10n.tr("窗口"),
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        ),
-                                        color = palette.muted,
-                                        modifier = Modifier.padding(horizontal = 20.dp),
-                                    )
-                                    LazyRow(
-                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        items(filteredWindows, key = { it.windowId }) { win ->
-                                            StageWindowThumbnailCard(
-                                                window = win,
-                                                isActive = win.windowId == activeWindowId,
-                                                isSecondary = win.windowId == secondaryWindowId,
-                                                width = winCardWidth,
-                                                previewHeight = winPreviewHeight,
-                                                onSelect = { onSelectWindow(win) },
-                                                onNewWindow = {
-                                                    onNewWindowForApp(win.bundleId, win.bundleId, win.appName)
-                                                },
-                                                onSnapSecondary = if (canSnapSecondary && onSnapSecondaryWindow != null) {
-                                                    { onSnapSecondaryWindow(win) }
-                                                } else {
-                                                    null
-                                                },
-                                                onQuit = if (onQuitApp != null && !isStageProtectedShellApp(win.bundleId, null, win.appName)) {
-                                                    { onQuitApp(win.windowId, win.pid, win.bundleId, win.bundleId, win.appName) }
-                                                } else {
-                                                    null
-                                                },
-                                                onClose = { onCloseWindow(win) },
-                                            )
-                                        }
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    items(filteredWindows, key = { it.windowId }) { win ->
+                                        StageWindowThumbnailCard(
+                                            window = win,
+                                            isActive = win.windowId == activeWindowId,
+                                            isSecondary = win.windowId == secondaryWindowId,
+                                            width = winCardWidth,
+                                            previewHeight = winPreviewHeight,
+                                            onSelect = { onSelectWindow(win) },
+                                            onNewWindow = {
+                                                onNewWindowForApp(win.bundleId, win.bundleId, win.appName)
+                                            },
+                                            onSnapSecondary = if (canSnapSecondary && onSnapSecondaryWindow != null) {
+                                                { onSnapSecondaryWindow(win) }
+                                            } else {
+                                                null
+                                            },
+                                            onQuit = if (onQuitApp != null && !isStageProtectedShellApp(win.bundleId, null, win.appName)) {
+                                                { onQuitApp(win.windowId, win.pid, win.bundleId, win.bundleId, win.appName) }
+                                            } else {
+                                                null
+                                            },
+                                            onClose = { onCloseWindow(win) },
+                                        )
                                     }
                                 }
                             }

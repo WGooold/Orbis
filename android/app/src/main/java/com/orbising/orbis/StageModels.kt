@@ -815,14 +815,154 @@ internal fun computeStageLauncherPeekHeightDp(
     navBottomDp: Float = 0f,
 ): Float {
     val basePeek = when {
-        hasWindows && showDock -> if (isWideCard) 304f else 292f
+        hasWindows && showDock -> if (isWideCard) 276f else 264f
         showDock -> 256f
-        hasWindows -> if (isWideCard) 220f else 208f
+        hasWindows -> if (isWideCard) 204f else 192f
         else -> 220f
     }
     val safeNav = if (navBottomDp.isFinite()) navBottomDp.coerceAtLeast(0f) else 0f
     val extraNav = (safeNav - 16f).coerceIn(0f, 18f)
     return basePeek + extraNav
+}
+
+internal data class StageThumbnailTrimInsets(
+    val left: Int = 0,
+    val top: Int = 0,
+    val right: Int = 0,
+    val bottom: Int = 0,
+) {
+    val isEmpty: Boolean get() = left == 0 && top == 0 && right == 0 && bottom == 0
+}
+
+/**
+ * Detects symmetrical neutral white/gray window drop-shadow framing (e.g. legacy macOS
+ * `CGWindowListCreateImage` without `.boundsIgnoreFraming` flattened onto white in JPEG)
+ * while strictly leaving flush screenshots, blank white windows, and asymmetric layouts untouched.
+ */
+internal fun computeStageThumbnailTrimInsets(
+    width: Int,
+    height: Int,
+    rgbAt: (x: Int, y: Int) -> Int,
+): StageThumbnailTrimInsets {
+    if (width < 32 || height < 32) return StageThumbnailTrimInsets()
+    val sampleCount = 24
+    val lumas = IntArray(sampleCount)
+
+    fun lumaOf(c: Int): Int {
+        val r = (c ushr 16) and 0xFF
+        val g = (c ushr 8) and 0xFF
+        val b = c and 0xFF
+        return (r * 77 + g * 150 + b * 29) ushr 8
+    }
+
+    fun chromaOf(c: Int): Int {
+        val r = (c ushr 16) and 0xFF
+        val g = (c ushr 8) and 0xFF
+        val b = c and 0xFF
+        return maxOf(r, g, b) - minOf(r, g, b)
+    }
+
+    val yStart = (height * 0.14f).toInt().coerceIn(0, height - 1)
+    val yEnd = (height * 0.86f).toInt().coerceIn(yStart, height - 1)
+
+    fun isWhiteOuterCol(x: Int): Boolean {
+        var hits = 0
+        for (i in 0 until sampleCount) {
+            val y = yStart + ((yEnd - yStart) * i) / (sampleCount - 1)
+            val c = rgbAt(x, y)
+            if (chromaOf(c) <= 14 && lumaOf(c) >= 240) hits++
+        }
+        return hits >= sampleCount - 2
+    }
+
+    fun isHaloCol(x: Int): Boolean {
+        var hits = 0
+        for (i in 0 until sampleCount) {
+            val y = yStart + ((yEnd - yStart) * i) / (sampleCount - 1)
+            val c = rgbAt(x, y)
+            val l = lumaOf(c)
+            lumas[i] = l
+            if (chromaOf(c) <= 18 && l >= 175) hits++
+        }
+        if (hits < sampleCount - 2) return false
+        lumas.sort()
+        return (lumas[sampleCount - 3] - lumas[2]) <= 26
+    }
+
+    if (!isWhiteOuterCol(0) || !isWhiteOuterCol(width - 1)) {
+        return StageThumbnailTrimInsets()
+    }
+
+    val maxTrimX = (width * 0.26f).toInt().coerceAtLeast(4)
+    var left = 0
+    while (left < maxTrimX && isHaloCol(left)) left++
+    var right = 0
+    while (right < maxTrimX && isHaloCol(width - 1 - right)) right++
+
+    if (left < 2 || right < 2 || left >= maxTrimX || right >= maxTrimX) {
+        return StageThumbnailTrimInsets()
+    }
+    val maxAsymmetry = maxOf(4, width / 16)
+    if (kotlin.math.abs(left - right) > maxAsymmetry) {
+        return StageThumbnailTrimInsets()
+    }
+
+    val trimL = (left + 1).coerceAtMost(maxTrimX)
+    val trimR = (right + 1).coerceAtMost(maxTrimX)
+    val innerXStart = (trimL + 2).coerceIn(0, width - 1)
+    val innerXEnd = (width - 1 - trimR - 2).coerceIn(innerXStart, width - 1)
+
+    fun isWhiteOuterRow(y: Int): Boolean {
+        var hits = 0
+        for (i in 0 until sampleCount) {
+            val x = innerXStart + ((innerXEnd - innerXStart) * i) / (sampleCount - 1)
+            val c = rgbAt(x, y)
+            if (chromaOf(c) <= 14 && lumaOf(c) >= 240) hits++
+        }
+        return hits >= sampleCount - 2
+    }
+
+    fun isHaloRow(y: Int): Boolean {
+        var hits = 0
+        for (i in 0 until sampleCount) {
+            val x = innerXStart + ((innerXEnd - innerXStart) * i) / (sampleCount - 1)
+            val c = rgbAt(x, y)
+            val l = lumaOf(c)
+            lumas[i] = l
+            if (chromaOf(c) <= 18 && l >= 175) hits++
+        }
+        if (hits < sampleCount - 2) return false
+        lumas.sort()
+        return (lumas[sampleCount - 3] - lumas[2]) <= 26
+    }
+
+    val maxTrimTop = minOf((height * 0.22f).toInt(), maxOf(6, (trimL * 1.4f).toInt()))
+    val maxTrimBottom = minOf((height * 0.28f).toInt(), maxOf(8, (trimL * 2.0f).toInt()))
+
+    var trimT = 0
+    if (maxTrimTop > 1 && isWhiteOuterRow(0)) {
+        var t = 0
+        while (t < maxTrimTop && isHaloRow(t)) t++
+        if (t in 1 until maxTrimTop) {
+            trimT = (t + 1).coerceAtMost(maxTrimTop)
+        }
+    }
+
+    var trimB = 0
+    if (maxTrimBottom > 1 && isWhiteOuterRow(height - 1)) {
+        var b = 0
+        while (b < maxTrimBottom && isHaloRow(height - 1 - b)) b++
+        if (b in 1 until maxTrimBottom) {
+            trimB = (b + 1).coerceAtMost(maxTrimBottom)
+        }
+    }
+
+    if (width - trimL - trimR < (width * 0.50f).toInt() ||
+        height - trimT - trimB < (height * 0.50f).toInt()
+    ) {
+        return StageThumbnailTrimInsets()
+    }
+    return StageThumbnailTrimInsets(left = trimL, top = trimT, right = trimR, bottom = trimB)
 }
 
 internal data class StageDockCustomState(

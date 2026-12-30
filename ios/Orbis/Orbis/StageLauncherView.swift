@@ -54,7 +54,7 @@ private struct StageWindowThumbnailCard: View {
     let isActive: Bool
     var isSecondary: Bool = false
     var cardWidth: CGFloat = 156
-    var previewHeight: CGFloat = 92
+    var previewHeight: CGFloat = 98
     let onSelect: () -> Void
     let onNewWindow: () -> Void
     var onSnapSecondary: (() -> Void)? = nil
@@ -63,14 +63,20 @@ private struct StageWindowThumbnailCard: View {
 
     var body: some View {
         let p = stagePorcelainPalette(scheme)
-        let outerShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let innerShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let previewShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let borderWidth: CGFloat = isActive ? 1.5 : (isSecondary ? 1.0 : 0.5)
+        let borderColor: Color = {
+            if isActive { return p.accent.opacity(p.dark ? 0.85 : 0.75) }
+            if isSecondary { return p.accent.opacity(0.45) }
+            return p.outline.opacity(p.dark ? 0.50 : 0.60)
+        }()
 
-        let cardBody = ZStack(alignment: .topTrailing) {
-            Button(action: onSelect) {
-                VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
+            // Flush edge-to-edge window preview (no recessed bezel or double frame)
+            ZStack(alignment: .topTrailing) {
+                Button(action: onSelect) {
                     ZStack {
-                        isActive ? p.lift : p.base
+                        p.lift
                         if let thumb = StageIconCache.shared.thumbnailImage(
                             windowId: window.windowId,
                             base64: window.thumbnailJpegBase64
@@ -79,7 +85,7 @@ private struct StageWindowThumbnailCard: View {
                                 .resizable()
                                 .interpolation(.high)
                                 .aspectRatio(contentMode: .fill)
-                                .frame(width: cardWidth - 12, height: previewHeight)
+                                .frame(width: cardWidth, height: previewHeight)
                                 .clipped()
                         } else {
                             StageAppIconBadge(
@@ -92,67 +98,57 @@ private struct StageWindowThumbnailCard: View {
                             .opacity(0.9)
                         }
                     }
-                    .frame(width: cardWidth - 12, height: previewHeight)
-                    .clipShape(innerShape)
-                    .overlay(innerShape.strokeBorder(p.outline.opacity(0.35), lineWidth: 0.5))
-
-                    HStack(spacing: 6) {
-                        StageAppIconBadge(
-                            appId: window.bundleId ?? window.canonicalAppKey,
-                            bundleId: window.bundleId,
-                            appName: window.appName,
-                            iconPngBase64: window.iconPngBase64,
-                            size: 16,
-                            cornerRadius: 4
-                        )
-                        Text(window.title.isEmpty ? window.appName : window.title)
-                            .font(.orbisCaption(isActive ? .semibold : .medium))
-                            .foregroundStyle(isActive ? p.accent : p.text)
-                            .lineLimit(1)
-                        Spacer(minLength: 2)
-                        if isActive {
-                            Circle()
-                                .fill(p.success)
-                                .frame(width: 6, height: 6)
-                        } else if isSecondary {
-                            Circle()
-                                .fill(p.accent)
-                                .frame(width: 6, height: 6)
-                        }
-                    }
-                    .padding(.horizontal, 3)
-                    .frame(width: cardWidth - 12, alignment: .leading)
+                    .frame(width: cardWidth, height: previewHeight)
+                    .clipShape(previewShape)
+                    .overlay(previewShape.strokeBorder(borderColor, lineWidth: borderWidth))
                 }
-            }
-            .buttonStyle(.plain)
+                .buttonStyle(.plain)
 
-            // Single quiet corner close button; secondary actions (split / new window / quit) live in contextMenu
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(p.text)
-                    .frame(width: 22, height: 22)
-                    .background(p.top.opacity(p.dark ? 0.78 : 0.86), in: Circle())
-                    .overlay(Circle().strokeBorder(p.outline.opacity(0.55), lineWidth: 0.5))
+                // Single quiet corner close button; secondary actions (split / new window / quit) live in contextMenu
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(p.text)
+                        .frame(width: 22, height: 22)
+                        .background(p.top.opacity(p.dark ? 0.80 : 0.88), in: Circle())
+                        .overlay(Circle().strokeBorder(p.outline.opacity(0.55), lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .padding(6)
+                .accessibilityLabel(L10n.tr("关闭窗口"))
+            }
+
+            Button(action: onSelect) {
+                HStack(spacing: 5) {
+                    StageAppIconBadge(
+                        appId: window.bundleId ?? window.canonicalAppKey,
+                        bundleId: window.bundleId,
+                        appName: window.appName,
+                        iconPngBase64: window.iconPngBase64,
+                        size: 15,
+                        cornerRadius: 4
+                    )
+                    Text(window.title.isEmpty ? window.appName : window.title)
+                        .font(.orbisCaption(isActive ? .semibold : .medium))
+                        .foregroundStyle(isActive ? p.accent : p.text)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    if isActive {
+                        Circle()
+                            .fill(p.success)
+                            .frame(width: 6, height: 6)
+                    } else if isSecondary {
+                        Circle()
+                            .fill(p.accent)
+                            .frame(width: 6, height: 6)
+                    }
+                }
+                .padding(.horizontal, 2)
+                .frame(width: cardWidth, alignment: .leading)
             }
             .buttonStyle(.plain)
-            .padding(5)
-            .accessibilityLabel(L10n.tr("关闭窗口"))
         }
-        .padding(6)
         .frame(width: cardWidth)
-
-        Group {
-            if isActive {
-                cardBody
-                    .stagePorcelainSurface(outerShape, palette: p, inset: true, intensity: 0.40)
-            } else {
-                cardBody
-                    .background(outerShape.fill(p.lift))
-                    .overlay(outerShape.strokeBorder(p.outline.opacity(0.30), lineWidth: 0.5))
-                    .clipShape(outerShape)
-            }
-        }
         .contextMenu {
             Button {
                 onNewWindow()
@@ -203,7 +199,7 @@ struct StageInteractiveLauncherSheetView: View {
     var horizontalMarginPt: CGFloat = 0
     var gridColumnCount: Int = 4
     var windowCardWidthPt: CGFloat = 156
-    var windowPreviewHeightPt: CGFloat = 92
+    var windowPreviewHeightPt: CGFloat = 98
     var bottomSafeInsetPt: CGFloat = 0
     let onSheetDragChanged: (CGFloat, StageLauncherPresentation) -> Void
     let onSheetDragEnded: (CGFloat, CGFloat, StageLauncherPresentation) -> Void
@@ -366,7 +362,6 @@ struct StageInteractiveLauncherSheetView: View {
 
                             if !filteredWindows.isEmpty {
                                 windowsSection(
-                                    p: p,
                                     filteredWindows: filteredWindows,
                                     activeWindowId: activeWindowId,
                                     secondaryWindowId: secondaryWindowId,
@@ -393,7 +388,7 @@ struct StageInteractiveLauncherSheetView: View {
                                     .frame(maxWidth: .infinity, minHeight: 120)
                             }
                         }
-                        .padding(.top, 2)
+                        .padding(.top, 4)
                         .padding(.bottom, 16)
                     }
                     .scrollDisabled(presentation != .full)
@@ -569,57 +564,49 @@ struct StageInteractiveLauncherSheetView: View {
 
     @ViewBuilder
     private func windowsSection(
-        p: OrbisPalette,
         filteredWindows: [StageLauncherWindow],
         activeWindowId: String?,
         secondaryWindowId: String?,
         canSnapSplit: Bool
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(L10n.tr("窗口"))
-                .font(.orbisCaption(.medium))
-                .foregroundStyle(p.secondary)
-                .padding(.horizontal, 20)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 10) {
-                    ForEach(filteredWindows) { window in
-                        StageWindowThumbnailCard(
-                            window: window,
-                            isActive: window.windowId == activeWindowId || window.isFocused,
-                            isSecondary: window.windowId == secondaryWindowId,
-                            cardWidth: windowCardWidthPt,
-                            previewHeight: windowPreviewHeightPt,
-                            onSelect: { onSelectWindow(window) },
-                            onNewWindow: {
-                                onNewWindow(
-                                    StageLauncherWindowGroup(
-                                        appKey: window.canonicalAppKey,
-                                        appName: window.appName,
-                                        bundleId: window.bundleId,
-                                        pid: window.pid,
-                                        iconPngBase64: window.iconPngBase64,
-                                        windows: [window]
-                                    )
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 12) {
+                ForEach(filteredWindows) { window in
+                    StageWindowThumbnailCard(
+                        window: window,
+                        isActive: window.windowId == activeWindowId || window.isFocused,
+                        isSecondary: window.windowId == secondaryWindowId,
+                        cardWidth: windowCardWidthPt,
+                        previewHeight: windowPreviewHeightPt,
+                        onSelect: { onSelectWindow(window) },
+                        onNewWindow: {
+                            onNewWindow(
+                                StageLauncherWindowGroup(
+                                    appKey: window.canonicalAppKey,
+                                    appName: window.appName,
+                                    bundleId: window.bundleId,
+                                    pid: window.pid,
+                                    iconPngBase64: window.iconPngBase64,
+                                    windows: [window]
                                 )
-                            },
-                            onSnapSecondary: (canSnapSplit && onSnapSecondaryWindow != nil)
-                                ? { onSnapSecondaryWindow?(window) }
-                                : nil,
-                            onQuit: (desktop.controlEnabled && onQuitApp != nil &&
-                                !isStageProtectedShellApp(bundleId: window.bundleId, appId: nil, appName: window.appName))
-                                ? { onQuitApp?(window.windowId, window.pid, window.bundleId, window.bundleId, window.appName) }
-                                : nil,
-                            onClose: { onCloseWindow(window) }
-                        )
-                    }
+                            )
+                        },
+                        onSnapSecondary: (canSnapSplit && onSnapSecondaryWindow != nil)
+                            ? { onSnapSecondaryWindow?(window) }
+                            : nil,
+                        onQuit: (desktop.controlEnabled && onQuitApp != nil &&
+                            !isStageProtectedShellApp(bundleId: window.bundleId, appId: nil, appName: window.appName))
+                            ? { onQuitApp?(window.windowId, window.pid, window.bundleId, window.bundleId, window.appName) }
+                            : nil,
+                        onClose: { onCloseWindow(window) }
+                    )
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 4)
             }
-            .scrollDisabled(false)
-            .frame(height: windowPreviewHeightPt + 44)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
         }
+        .scrollDisabled(false)
+        .frame(height: windowPreviewHeightPt + 32)
     }
 
     @ViewBuilder
