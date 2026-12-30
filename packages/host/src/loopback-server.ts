@@ -53,6 +53,8 @@ export type HostLoopbackServerOptions = {
   onClaudeHook?: (input: unknown, signal?: AbortSignal) => Promise<unknown>;
   /** Authenticated Claude Mods long-poll bridge; the TUI remains the execution owner. */
   onClaudeModsHello?: (input: unknown) => { ok: boolean; [key: string]: unknown };
+  /** Authenticated Claude Desktop local Code handshake (opt-in only; returns 503 when unset). */
+  onClaudeDesktopHello?: (input: unknown, signal: AbortSignal) => Promise<{ ok: boolean; [key: string]: unknown }>;
   onClaudeModsPoll?: (input: unknown) => ClaudeModsPoll;
   onClaudeModsEvent?: (input: unknown, signal?: AbortSignal) => "accepted" | "invalid" | "stale" | "offline" | Promise<"accepted" | "invalid" | "stale" | "offline">;
   onFileChangeBoundary?: (input: unknown, signal?: AbortSignal) => Promise<boolean>;
@@ -333,7 +335,8 @@ export class HostLoopbackServer {
       }
       return;
     }
-    const claudeModsPath = path === "/v1/claude/mods/hello" || path === "/v1/claude/mods/poll" || path === "/v1/claude/mods/event";
+    const claudeDesktopHello = path === "/v1/claude/mods/desktop/hello";
+    const claudeModsPath = claudeDesktopHello || path === "/v1/claude/mods/hello" || path === "/v1/claude/mods/poll" || path === "/v1/claude/mods/event";
     if (path !== "/v1/codex/launch" && path !== "/v1/claude/hook" && !claudeModsPath && path !== "/v1/changes/boundary" && path !== "/v1/bot/rpc" && path !== "/v1/bot/mcp" && path !== "/v1/providers/rpc") {
       response.writeHead(404).end();
       return;
@@ -438,8 +441,13 @@ export class HostLoopbackServer {
       return;
     }
     if (claudeModsPath) {
-      const callback = path.endsWith("/hello") ? this.#options.onClaudeModsHello
-        : path.endsWith("/poll") ? this.#options.onClaudeModsPoll : this.#options.onClaudeModsEvent;
+      const callback = claudeDesktopHello
+        ? this.#options.onClaudeDesktopHello
+        : path.endsWith("/hello")
+          ? this.#options.onClaudeModsHello
+          : path.endsWith("/poll")
+            ? this.#options.onClaudeModsPoll
+            : this.#options.onClaudeModsEvent;
       if (callback === undefined) {
         this.#writeJson(response, 503, { error: "claude_mods_unavailable" });
         return;

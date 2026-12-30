@@ -220,6 +220,7 @@ import { AgentLaunchRevoked, ClaudeBackend, PiBackend } from "./agent-backend.js
 import type { KimiRuntime } from "./kimi-runtime.js";
 import { isKimiId, kimiKindFromId, KIMI_DESKTOP_KIND, KIMI_KIND, KimiLaunchBlocked, kimiLocalDirectory, type KimiKind } from "./kimi-sessions.js";
 import { ClaudeArchiveStore, ClaudeSessionCatalog } from "./claude-catalog.js";
+import type { ClaudeDesktopLocalLauncher } from "./claude-desktop-local.js";
 import { ClaudeHookBridge } from "./claude-hook-bridge.js";
 import { TerminalClaudeLauncher, type ClaudeLauncher } from "./claude-launcher.js";
 import { CLAUDE_AUTH_FAILURE, CLAUDE_LOCAL_WAIT } from "./claude-worker.js";
@@ -479,7 +480,12 @@ export type HostServiceOptions = {
    * Claude Code's transcript directory and phone-opened terminals (ADR-0033). Absent, Claude
    * Sessions appear only while an attached TUI reports in.
    */
-  claude?: { configDir?: string; launcher?: ClaudeLauncher };
+  claude?: {
+    configDir?: string;
+    launcher?: ClaudeLauncher;
+    desktopLauncher?: ClaudeDesktopLocalLauncher;
+    launchTimeoutMs?: number;
+  };
   /** Explicit isolated fixture, or false to prevent inheriting a user's opt-in. */
   openClaw?: OpenClawConfig | false;
   openClawLauncher?: OpenClawLocalLauncher;
@@ -585,6 +591,7 @@ export class HostService {
       },
       stop: async () => {
         this.#claudeLaunchable = false;
+        this.#claudeWorkerLaunchable = false;
         this.#stopClaudeBridge();
         await this.#claudeBackend.stop();
       },
@@ -645,6 +652,7 @@ export class HostService {
   readonly #claudePublishedRuntimes = new Set<string>();
   readonly #claudeRejections = new Map<string, number>();
   #claudeLaunchable = false;
+  #claudeWorkerLaunchable = false;
   #piLaunchable = false;
   #piProbeInFlight: Promise<boolean> | undefined;
   #claudeModsSweep: ReturnType<typeof setInterval> | undefined;
@@ -1418,6 +1426,8 @@ export class HostService {
         configDirs: () => [claudeConfig],
         catalog: new ClaudeSessionCatalog(),
         archive: new ClaudeArchiveStore(join(stateDir, "claude-archive.json")),
+        ...(claudeOptions.desktopLauncher ? { desktopLauncher: claudeOptions.desktopLauncher } : {}),
+        ...(claudeOptions.launchTimeoutMs === undefined ? {} : { launchTimeoutMs: claudeOptions.launchTimeoutMs }),
         launcher: claudeOptions.launcher ?? new TerminalClaudeLauncher({
           stateDir,
           configDir: () => options.providers ? options.providers.activeClaudeConfigDir() : claudeConfig,
@@ -3355,9 +3365,10 @@ export class HostService {
     return this.#backends.filter((backend) => !this.#disabledSources.has(backend.kind) && backend.isReady()).map((backend) => backend.kind);
   }
 
-  #launchableAgentsSnapshot(): AgentKind[] {
-    // Claude Code runs only in its official TUI: launchable where the Host can open a terminal.
-    const agents = this.#agentsSnapshot().filter(kind => kind !== "claude" || this.#claudeLaunchable);
+  #launchableAgentsSnapshot(forBot = false): AgentKind[] {
+    // Claude Code runs in its official TUI (or opt-in Claude Desktop for paired devices); Bot workers always require terminal CLI.
+    const claudeReady = forBot ? this.#claudeWorkerLaunchable : this.#claudeLaunchable;
+    const agents = this.#agentsSnapshot().filter(kind => kind !== "claude" || claudeReady);
     if (this.#managedCodexLaunchable.has("codex") && !agents.includes("codex")) agents.push("codex");
     if ((this.#managedPolicy ? this.#managedCodexLaunchable.has("codexDesktop") : this.#options.codexDesktopLaunchable === true) && !agents.includes("codexDesktop")) agents.push("codexDesktop");
     if ((this.#managedPolicy ? this.#managedDshLaunchable.has("dsh") : this.#options.dshLaunchable === true) && !agents.includes("dsh")) agents.push("dsh");
@@ -3730,6 +3741,7 @@ export class HostService {
     }
 
     if (this.#options.loopback !== false) {
+      const claudeDesktopLauncher = this.#options.claude?.desktopLauncher;
       const loopback = new HostLoopbackServer({
         stateDir: this.#stateDir,
         hostId: this.#identity.hostId,
@@ -3791,10 +3803,31 @@ export class HostService {
                 ),
             }
           : {}),
-        onClaudeHook: async (input, signal) => this.#disabledSources.has("claude") || this.#providerFactsClosing ? {} : this.#claudeBridge.accept(input, signal),
+        onClaudeHook: async (input, signal) => {
+          claudeDesktopLauncher?.revokeDisabledRuntimes(this.#claudeModsBridge, this.#claudeBridge);
+          if (this.#disabledSources.has("claude") || this.#providerFactsClosing) return {};
+          if (claudeDesktopLauncher?.blocksHookInput(input, this.#claudeModsBridge)) return {};
+          return this.#claudeBridge.accept(input, signal);
+        },
         onClaudeModsHello: input => this.#disabledSources.has("claude") || this.#providerFactsClosing ? { ok: false, error: "bridge_offline" } : this.#claudeModsBridge.hello(input),
-        onClaudeModsPoll: input => this.#disabledSources.has("claude") || this.#providerFactsClosing ? { ok: false, error: "bridge_offline" } : this.#claudeModsBridge.pollRequest(input),
-        onClaudeModsEvent: (input, signal) => this.#disabledSources.has("claude") || this.#providerFactsClosing ? "offline" : this.#claudeModsBridge.receiveRequestWithBoundaries(input, signal),
+        ...(claudeDesktopLauncher
+          ? {
+              onClaudeDesktopHello: (input: unknown, signal: AbortSignal) =>
+                claudeDesktopLauncher.hello(
+                  input,
+                  this.#claudeModsBridge,
+                  () => !signal.aborted && !this.#disabledSources.has("claude") && !this.#providerFactsClosing,
+                ),
+            }
+          : {}),
+        onClaudeModsPoll: input => {
+          claudeDesktopLauncher?.revokeDisabledRuntimes(this.#claudeModsBridge, this.#claudeBridge);
+          return this.#disabledSources.has("claude") || this.#providerFactsClosing ? { ok: false, error: "bridge_offline" } : this.#claudeModsBridge.pollRequest(input);
+        },
+        onClaudeModsEvent: (input, signal) => {
+          claudeDesktopLauncher?.revokeDisabledRuntimes(this.#claudeModsBridge, this.#claudeBridge);
+          return this.#disabledSources.has("claude") || this.#providerFactsClosing ? "offline" : this.#claudeModsBridge.receiveRequestWithBoundaries(input, signal);
+        },
         onFileChangeBoundary: (input, signal) => this.#acceptFileChangeBoundary(input, signal),
         onRuntimeOnline: (metadata) => {
           const displaced = this.#agentFacts.displacedRuntime(metadata.runtimeId, metadata);
@@ -3858,11 +3891,19 @@ export class HostService {
   async #startClaudeBridge(current = (): boolean => true): Promise<void> {
     this.#claudeModsSweep ??= setInterval(() => { this.#claudeModsBridge.expireStale(); }, 5_000);
     this.#claudeModsSweep.unref();
-    const launchable = await this.#claudeBackend.launchable();
-    if (!current() || this.#providerFactsClosing || launchable === this.#claudeLaunchable) return;
+    this.#options.claude?.desktopLauncher?.revokeDisabledRuntimes(this.#claudeModsBridge, this.#claudeBridge);
+    const [launchable, workerLaunchable] = await Promise.all([
+      this.#claudeBackend.launchable(),
+      this.#claudeBackend.workerLaunchable(),
+    ]);
+    if (!current() || this.#providerFactsClosing) return;
+    const deviceChanged = launchable !== this.#claudeLaunchable;
+    const workerChanged = workerLaunchable !== this.#claudeWorkerLaunchable;
+    if (!deviceChanged && !workerChanged) return;
     this.#claudeLaunchable = launchable;
-    this.#broadcastDeviceReady();
-    void this.#botBackend?.refreshAllBots();
+    this.#claudeWorkerLaunchable = workerLaunchable;
+    if (deviceChanged) this.#broadcastDeviceReady();
+    if (workerChanged) void this.#botBackend?.refreshAllBots();
   }
 
   #probePiLaunchable(current = (): boolean => !this.#providerFactsClosing && !this.#serviceClosed): Promise<boolean> {
@@ -3888,7 +3929,7 @@ export class HostService {
     const codexBackend = this.#backends.find((b) => b.kind === "codex");
     const claudeOpt: BotEngineOption = this.#disabledSources.has("claude")
       ? { kind: "claude", label: BOT_ENGINE_LABELS.claude, ready: false, reason: "未启用" }
-      : !this.#claudeLaunchable
+      : !this.#claudeWorkerLaunchable
         ? { kind: "claude", label: BOT_ENGINE_LABELS.claude, ready: false, reason: "未安装" }
         : { kind: "claude", label: BOT_ENGINE_LABELS.claude, ready: true };
     const codexOpt: BotEngineOption = this.#disabledSources.has("codex")
@@ -5554,11 +5595,11 @@ export class HostService {
     });
     manager.attachHost({
       desktopControl: this.#remoteDesktopManager,
-      availableAgents: () => this.#launchableAgentsSnapshot().filter(
+      availableAgents: () => this.#launchableAgentsSnapshot(true).filter(
         k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy" && k !== "agyDesktop" && k !== GEMINI_WEB_KIND,
       ),
       dispatchableAgents: () => {
-        const agents: AgentKind[] = this.#launchableAgentsSnapshot().filter(
+        const agents: AgentKind[] = this.#launchableAgentsSnapshot(true).filter(
           k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agyDesktop" && k !== GEMINI_WEB_KIND,
         );
         if (
@@ -8215,32 +8256,47 @@ export class HostService {
     let releaseProvider: (() => void) | undefined;
     try {
       if (message.type === "session.launch.read") {
-        // The caller's launch lane orders this read after the original create. Search each
-        // negotiated Kimi ledger before choosing an empty fallback; Web and Desktop can both
-        // be enabled, so selecting the first source is not sufficient.
-        let fallbackKimiLedger: SessionConfigurationStore | undefined;
-        let matchedKimiLedger = false;
-        for (const kimiKind of KIMI_KINDS) {
-          if (!allowsAgent(this.#agentView(deviceId), kimiKind)) continue;
-          const candidate = this.#kimiConfigurations[kimiKind];
-          fallbackKimiLedger ??= candidate;
-          if (await candidate.result(deviceId, message.launchId, message.requestId)) { ledger = candidate; matchedKimiLedger = true; break; }
+        // The caller's launch lane orders this read after the original create. Preserve
+        // a hit in the initial ledger (`#sessionConfigurations` when `kind` is omitted)
+        // before probing negotiated per-agent ledgers so enabling Kimi or other sources
+        // cannot shadow an existing Claude/Codex/Pi/DSH launch record.
+        if (!(await ledger.result(deviceId, message.launchId, message.requestId))) {
+          let matched = false;
+          for (const kimiKind of KIMI_KINDS) {
+            if (!allowsAgent(this.#agentView(deviceId), kimiKind)) continue;
+            const candidate = this.#kimiConfigurations[kimiKind];
+            if (await candidate.result(deviceId, message.launchId, message.requestId)) {
+              ledger = candidate;
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            const legacy = await this.#legacyKimiConfigurations.result(deviceId, message.launchId, message.requestId);
+            const legacyKind = legacy?.sessionId ? kimiKindFromId(legacy.sessionId) : undefined;
+            if (legacy && legacyKind && allowsAgent(this.#agentView(deviceId), legacyKind)) {
+              ledger = this.#legacyKimiConfigurations;
+              matched = true;
+            }
+          }
+          for (const [candidateKind, candidateLedger] of [
+            [OPENCLAW_KIND, this.#openClawLaunches],
+            ["hermes", this.#hermesConfigurations],
+            [OPENCODE_KIND, this.#openCodeConfigurations],
+            [AGY_DESKTOP_KIND, this.#agyDesktopConfigurations],
+            [GEMINI_WEB_KIND, this.#geminiWebConfigurations],
+          ] as const) {
+            if (matched) break;
+            if (!current()) return;
+            if (
+              allowsAgent(this.#agentView(deviceId), candidateKind)
+              && await candidateLedger.result(deviceId, message.launchId, message.requestId)
+            ) {
+              ledger = candidateLedger;
+              matched = true;
+            }
+          }
         }
-        if (!matchedKimiLedger && fallbackKimiLedger) ledger = fallbackKimiLedger;
-        if (!matchedKimiLedger && !(await ledger.result(deviceId, message.launchId, message.requestId))) {
-          const legacy = await this.#legacyKimiConfigurations.result(deviceId, message.launchId, message.requestId);
-          const legacyKind = legacy?.sessionId ? kimiKindFromId(legacy.sessionId) : undefined;
-          if (legacy && legacyKind && allowsAgent(this.#agentView(deviceId), legacyKind)) ledger = this.#legacyKimiConfigurations;
-        }
-        if (allowsAgent(this.#agentView(deviceId), OPENCLAW_KIND) && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#openClawLaunches;
-        if (!current()) return;
-        if (allowsAgent(this.#agentView(deviceId), "hermes") && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#hermesConfigurations;
-        if (!current()) return;
-        if (allowsAgent(this.#agentView(deviceId), OPENCODE_KIND) && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#openCodeConfigurations;
-        if (!current()) return;
-        if (allowsAgent(this.#agentView(deviceId), AGY_DESKTOP_KIND) && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#agyDesktopConfigurations;
-        if (!current()) return;
-        if (allowsAgent(this.#agentView(deviceId), GEMINI_WEB_KIND) && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#geminiWebConfigurations;
         if (!current()) return;
         await this.#recoverSessionLaunch(ledger, deviceId, message.launchId, current);
         await sendLaunch(message.launchId); return;
@@ -8436,9 +8492,15 @@ export class HostService {
         const expectedSessionId = await ledger.expectedSessionId(deviceId, launchId);
         // Legacy unknown records without a reserved identity cannot safely adopt an arbitrary hello.
         const found = expectedSessionId === undefined ? undefined : backend.findLaunch?.(launchId, expectedSessionId);
-        const recoveredMode = prior.agentKind === "claude" ? this.#claudeBackend.defaultSpawnMode() : "tui";
-        if (found?.sessionId && admitted()) await ledger.update(deviceId, launchId,
-          { sessionId: found.sessionId, phase: "configuring", spawnMode: recoveredMode });
+        const adoptedId = !found?.sessionId && prior.agentKind === "claude" && expectedSessionId && prior.cwd
+          ? await this.#claudeBackend.recoverDesktopLaunch(expectedSessionId, prior.cwd).catch(() => undefined)
+          : undefined;
+        const recoveredId = found?.sessionId ?? adoptedId;
+        const recoveredMode = prior.agentKind === "claude"
+          ? (adoptedId ? "tui" : this.#claudeBackend.defaultSpawnMode())
+          : "tui";
+        if (recoveredId && admitted()) await ledger.update(deviceId, launchId,
+          { sessionId: recoveredId, phase: "configuring", spawnMode: recoveredMode });
       }
     }
     let record = await ledger.recover(deviceId, launchId);

@@ -29,6 +29,7 @@ import { ClaudeTranscriptProjection, claudeConfigDir } from "./claude-transcript
 import { defaultPiSessionsRoot, listPiSessions, localHostname, readPiSessionEntry } from "./sessions.js";
 import { piArchiveRoot, SessionArchiveError, setPiSessionArchived } from "./session-archive.js";
 import type { ClaudeArchiveStore, ClaudeSessionCatalog } from "./claude-catalog.js";
+import type { ClaudeDesktopLocalLauncher } from "./claude-desktop-local.js";
 import type { ClaudeHookBridge } from "./claude-hook-bridge.js";
 import type { ClaudeLauncher } from "./claude-launcher.js";
 import { ClaudeStartupBlocked } from "./claude-startup.js";
@@ -337,6 +338,8 @@ export type ClaudeBackendOptions = {
   catalog?: ClaudeSessionCatalog;
   archive?: ClaudeArchiveStore;
   launcher?: ClaudeLauncher;
+  /** Opt-in Claude Desktop local Code launcher for paired remote devices (`ADR-0155`). */
+  desktopLauncher?: ClaudeDesktopLocalLauncher;
   /** How long an opened terminal may take to report its bridge. */
   launchTimeoutMs?: number;
   onCommandResult?: (runtimeId: string, event: Extract<RuntimeEvent, { type: "command.result" }>) => void;
@@ -378,13 +381,29 @@ export class ClaudeBackend implements AgentBackend {
     return this.#options.runtimeIds().length > 0 || this.#options.catalog !== undefined;
   }
 
-  /** Whether the phone can open a Claude Code terminal here (`launchableAgents`). */
-  async launchable(): Promise<boolean> { return await this.#launchUnavailable() === undefined; }
+  /** Whether this Host can open Claude Code sessions for paired devices (`launchableAgents`). */
+  async launchable(): Promise<boolean> {
+    const desktop = this.#options.desktopLauncher;
+    return (desktop ? await desktop.unavailable() : await this.#launchUnavailable()) === undefined;
+  }
 
-  async sessionConfiguration(cwd: string): Promise<SessionConfigurationCatalog> {
-    const read = this.#options.launcher?.sessionConfiguration;
-    if (!read) throw new Error("Claude 启动器尚未提供配置读取");
-    return read.call(this.#options.launcher, cwd);
+  /** Whether Host Bot workers and internal CLI flows can spawn terminal Claude Code. */
+  async workerLaunchable(): Promise<boolean> {
+    return (await this.#launchUnavailable()) === undefined;
+  }
+
+  /** Recovers a Desktop-adopted session across Host restarts via its reserved session UUID. */
+  async recoverDesktopLaunch(expectedSessionId: string, cwd: string): Promise<string | undefined> {
+    const adopted = await this.#options.desktopLauncher?.findAdoptedSession(expectedSessionId, cwd);
+    return adopted ? expectedSessionId : undefined;
+  }
+
+  async sessionConfiguration(cwd: string, mode?: "session-only"): Promise<SessionConfigurationCatalog> {
+    const targetLauncher = mode === "session-only"
+      ? this.#options.launcher
+      : this.#options.desktopLauncher ?? this.#options.launcher;
+    if (!targetLauncher?.sessionConfiguration) throw new Error("Claude 启动器尚未提供配置读取");
+    return targetLauncher.sessionConfiguration(cwd);
   }
 
   ownsRuntime(runtimeId: string): boolean { return runtimeId.startsWith("claude:") && this.#options.runtimeIds().includes(runtimeId); }
@@ -481,6 +500,9 @@ export class ClaudeBackend implements AgentBackend {
 
   async activate(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {
     const explicitTui = context?.spawnMode === "tui" && context?.legacyCodexSpawn === false;
+    const desktopLauncher = context?.deviceId && context.deviceId !== "host:bot"
+      ? this.#options.desktopLauncher
+      : undefined;
     if (target.type === "resume") {
       if (this.#options.runtimeIds().includes(`claude:${target.sessionId}`)) {
         const existingMode = this.#spawnModes.get(target.sessionId) ?? this.defaultSpawnMode();
@@ -495,16 +517,22 @@ export class ClaudeBackend implements AgentBackend {
         return { sessionId: target.sessionId, spawnMode: existingMode };
       }
       const file = await this.#options.catalog?.find(target.sessionId, this.#configDirs());
-      if (file === undefined) throw new ActivationError("session_not_found", `Claude Code 会话目录里没有 ${target.sessionId}`);
-      await this.#requireDirectory(file.cwd);
+      const adopted = file === undefined && desktopLauncher
+        ? await desktopLauncher.findAdoptedSession(target.sessionId)
+        : undefined;
+      const resumeCwd = file?.cwd ?? adopted?.cwd;
+      if (resumeCwd === undefined) {
+        throw new ActivationError("session_not_found", `Claude Code 会话目录里没有 ${target.sessionId}`);
+      }
+      await this.#requireDirectory(resumeCwd);
       const { runtime, spawnMode } = await this.#launch({
-        cwd: file.cwd,
+        cwd: resumeCwd,
         resume: target.sessionId,
         explicitTui,
         ...(context?.spawnMode === undefined ? {} : { spawnMode: context.spawnMode }),
         ...(context?.requireCurrent === undefined ? {} : { requireCurrent: context.requireCurrent }),
         ...(context?.configuration === undefined ? {} : { configuration: context.configuration }),
-      });
+      }, desktopLauncher);
       const resolvedId = runtime.sessionId ?? target.sessionId;
       this.#spawnModes.set(resolvedId, spawnMode);
       if (context?.configuration) await this.#confirmConfiguration(runtime, context.configuration);
@@ -520,7 +548,7 @@ export class ClaudeBackend implements AgentBackend {
       ...(context?.launchId === undefined ? {} : { launchId: context.launchId }),
       ...(context?.expectedSessionId === undefined ? {} : { sessionId: context.expectedSessionId }),
       ...(context?.configuration === undefined ? {} : { configuration: context.configuration }),
-    });
+    }, desktopLauncher);
     if (runtime.sessionId !== undefined) this.#spawnModes.set(runtime.sessionId, spawnMode);
     await context?.onCreated?.({ ...(runtime.sessionId === undefined ? {} : { sessionId: runtime.sessionId }), spawnMode });
     if (context?.configuration) await this.#confirmConfiguration(runtime, context.configuration);
@@ -529,7 +557,7 @@ export class ClaudeBackend implements AgentBackend {
 
   async #confirmConfiguration(runtime: RuntimeMetadata, value: SessionConfigurationValues): Promise<void> {
     const chosen = value.model === undefined ? undefined
-      : (await this.sessionConfiguration(runtime.cwd)).models.find(item => item.value === value.model);
+      : (await this.sessionConfiguration(runtime.cwd, "session-only")).models.find(item => item.value === value.model);
     const requireAuto = value.permissions?.mode === "auto";
     if (value.thinking !== undefined) {
       if (!this.#options.modsBridge.supportsTurnConfiguration(runtime.runtimeId)) throw new Error("请更新 Claude 的 Orbis 插件后确认思考深度；首句未发送");
@@ -736,34 +764,66 @@ export class ClaudeBackend implements AgentBackend {
     return anyReloaded;
   }
 
-  async #launch(request: {
-    cwd: string;
-    resume?: string;
-    sessionId?: string;
-    launchId?: string;
-    spawnMode?: SpawnMode;
-    explicitTui?: boolean;
-    configuration?: SessionConfigurationValues;
-    requireCurrent?: () => void;
-  }): Promise<{ runtime: RuntimeMetadata; spawnMode: "tui" | "headless" }> {
-    const reason = await this.#launchUnavailable();
-    if (reason !== undefined || this.#options.launcher === undefined) throw new ActivationError("agent_unsupported", reason ?? "无法打开 Claude Code");
+  async #launch(
+    request: {
+      cwd: string;
+      resume?: string;
+      sessionId?: string;
+      launchId?: string;
+      spawnMode?: SpawnMode;
+      explicitTui?: boolean;
+      configuration?: SessionConfigurationValues;
+      requireCurrent?: () => void;
+    },
+    desktopLauncher?: ClaudeDesktopLocalLauncher,
+  ): Promise<{ runtime: RuntimeMetadata; spawnMode: "tui" | "headless" }> {
+    const targetLauncher = desktopLauncher ?? this.#options.launcher;
+    if (!desktopLauncher) {
+      const reason = await this.#launchUnavailable();
+      if (reason !== undefined || targetLauncher === undefined) {
+        throw new ActivationError("agent_unsupported", reason ?? "无法打开 Claude Code");
+      }
+    } else if (targetLauncher === undefined) {
+      throw new ClaudeStartupBlocked("无法打开 Claude Desktop");
+    }
     request.requireCurrent?.();
     const launchId = request.launchId ?? randomUUID();
     const timeoutMs = this.#options.launchTimeoutMs ?? 60_000;
-    const connected = this.#options.modsBridge.waitForLaunch(launchId, timeoutMs, request.sessionId ?? request.resume);
+    const expectedId = request.sessionId ?? request.resume;
+    const connected = this.#options.modsBridge.waitForLaunch(launchId, timeoutMs, expectedId);
     let launchedMode: "tui" | "headless" | void;
     try {
-      launchedMode = await this.#options.launcher.launch({ ...request, launchId });
+      launchedMode = await targetLauncher.launch({ ...request, launchId });
     } catch (error) {
       this.#options.modsBridge.cancelLaunch(launchId);
-      if (error instanceof ClaudeStartupBlocked) throw error;
+      if (error instanceof ClaudeStartupBlocked || error instanceof AgentLaunchRevoked) throw error;
+      if (desktopLauncher) {
+        throw new ActivationError("spawn_failed", "无法打开 Claude Desktop，请检查本地 Code 项目与会话记录。");
+      }
       throw new ActivationError("spawn_failed", `无法在电脑上打开 Claude Code 终端：${error instanceof Error ? error.message : String(error)}`);
     }
     const spawnMode = launchedMode ?? this.defaultSpawnMode();
-    this.#options.log?.(`[activate] 已在电脑上打开 Claude Code ${spawnMode === "headless" ? "无头 PTY" : "终端"}（${request.resume === undefined ? "新会话" : `恢复 ${request.resume}`}，cwd=${request.cwd}）`);
+    if (desktopLauncher && expectedId !== undefined) {
+      const alreadyOnline = desktopLauncher.verifiedOnlineRuntime(
+        expectedId,
+        request.cwd,
+        this.#options.modsBridge,
+      );
+      if (alreadyOnline !== undefined) {
+        this.#options.modsBridge.cancelLaunch(launchId);
+        return { runtime: alreadyOnline, spawnMode };
+      }
+    }
+    if (desktopLauncher) {
+      this.#options.log?.("[activate] 已请求 Claude Desktop 打开本地 Code 会话");
+    } else {
+      this.#options.log?.(`[activate] 已在电脑上打开 Claude Code ${spawnMode === "headless" ? "无头 PTY" : "终端"}（${request.resume === undefined ? "新会话" : `恢复 ${request.resume}`}，cwd=${request.cwd}）`);
+    }
     const runtime = await connected;
     if (runtime === undefined) {
+      if (desktopLauncher) {
+        throw new ActivationError("spawn_failed", "Claude Desktop 未在超时内接通，首句未发送。请在电脑上检查项目确认提示与 Orbis 插件后刷新列表。");
+      }
       throw new ActivationError("spawn_failed", `已在电脑上打开 Claude Code，但 ${Math.round(timeoutMs / 1000)} 秒内没有连上 Orbis。`
         + `首句未发送。请检查电脑端终端提示、Orbis 插件或管理策略，并确认 Claude Code 为 ${CLAUDE_MIN_VERSION} 或更新版本。`);
     }

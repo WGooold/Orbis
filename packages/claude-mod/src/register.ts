@@ -31,20 +31,49 @@ const workerPrompts = new Map<string, string>();
 /** Native AskUserQuestion calls also shown on the phone, by tool call, until either side answers. */
 const questionWaiters = new Map<string, (answer: QuestionAnswer) => void>();
 let connection: Connection | undefined;
-let connecting: Promise<Connection | undefined> | undefined;
+let connecting: { epoch: number; promise: Promise<Connection | undefined> } | undefined;
 let activeTurnId: string | undefined;
+let activeTurnMeta: {
+  turnId: string;
+  sessionId: string;
+  startedAt: number;
+  workerCommandId?: string;
+  announcedGenerations: Set<string>;
+} | undefined;
 const activeCompactions = new Set<symbol>();
 // Main-loop response rows belong to the native step until its next request or turn completion.
 // A step can append several UUIDs; neither text equality nor row order identifies a message.
-let activeStep: { turnId: string; stepIndex: number; uuids: string[]; target: Connection | undefined } | undefined;
+let activeStep: {
+  turnId: string;
+  sessionId: string;
+  stepIndex: number;
+  uuids: string[];
+  target: Connection | undefined;
+  hadTarget: boolean;
+  flushPending?: () => Promise<void>;
+} | undefined;
 let polling = false;
 let pollingTimer: ReturnType<Api["clock"]["every"]> | undefined;
+let probeTimer: ReturnType<Api["clock"]["after"]> | undefined;
 let polls = 0;
 let reportedState: { connection: Connection; encoded: string } | undefined;
 let reporting = false;
 let rejected: { error: string; until: number; descriptor: Descriptor } | undefined;
+let unsupportedDesktopHost: Descriptor | undefined;
 let status: string | undefined;
-let interactiveSession = false;
+type BridgeMode = "inactive" | "terminal" | "desktop-candidate" | "desktop";
+let bridgeMode: BridgeMode = "inactive";
+let sessionEpoch = 0;
+const DESKTOP_HELLO_PATH = "/v1/claude/mods/desktop/hello";
+const DESKTOP_RETRY_DELAYS_MS = [300, 800, 2_000, 4_500, 9_000] as const;
+const DESKTOP_ENTRYPOINTS = new Set([
+  "claude-desktop",
+  "claude-desktop-3p",
+  "local-agent",
+  "local_agent",
+  "sdk",
+  "sdk-ts",
+]);
 let nativeWaitingDialog = false;
 let readingTasks = false;
 let reportedTasks: { connection: Connection; encoded: string; at: number } | undefined;
@@ -69,8 +98,24 @@ let currentTurnConfiguration: { turnId: string; requestIndex?: number; model?: {
 
 export const register: Register = on => {
   on("classic.PermissionRequest", async ($, event, next) => {
-    if (!interactiveSession) return await next(event);
-    const descriptor = connection?.descriptor ?? await readDescriptor($);
+    if (bridgeMode === "inactive") return await next(event);
+    const epoch = sessionEpoch;
+    const desktopSurface = bridgeMode === "desktop" || bridgeMode === "desktop-candidate";
+    let descriptor: Descriptor | undefined;
+    if (desktopSurface) {
+      // Re-verify the live Host descriptor and Desktop opt-in before sending tool
+      // input in case the Host restarted or toggled Claude integration between polls.
+      const current = await resolveSessionConnection($, {
+        allowCandidate: true,
+        reverifyDesktop: true,
+      }).catch(() => undefined);
+      if (!current || current.sessionId !== event.session_id || epoch !== sessionEpoch) {
+        return await next(event);
+      }
+      descriptor = current.descriptor;
+    } else {
+      descriptor = connection?.descriptor ?? await readDescriptor($);
+    }
     if (descriptor === undefined) return await next(event);
     const clientPollId = crypto.randomUUID();
     let pendingRequestId: string | undefined;
@@ -87,6 +132,18 @@ export const register: Register = on => {
           orbisPendingRequestId?: string;
           hookSpecificOutput?: { decision?: { behavior?: string } };
         }>($, "/v1/claude/hook", payload, descriptor);
+        if (
+          desktopSurface
+          && (
+            epoch !== sessionEpoch
+            || bridgeMode !== "desktop"
+            || !connection
+            || connection.sessionId !== event.session_id
+            || !sameDescriptor(connection.descriptor, descriptor)
+          )
+        ) {
+          break;
+        }
         if (!response.ok || response.body === undefined) break;
         if (typeof response.body.orbisPendingRequestId === "string" && response.body.orbisPendingRequestId.length > 0) {
           pendingRequestId = response.body.orbisPendingRequestId;
@@ -113,7 +170,7 @@ export const register: Register = on => {
       void reportState($, true);
     }
     if ("hook_event_name" in event && event.hook_event_name === "StopFailure" && !("agent_id" in event && event.agent_id)
-      && connection?.sessionId === event.session_id) {
+      && connection !== undefined && connection.sessionId === event.session_id) {
       // Error details and the last assistant message can contain private data.
       await postEvent($, connection, { type: "turn.failure", turnId: activeTurnId,
         authentication: event.error === "authentication_failed" || event.error === "cloud_credential_error" });
@@ -124,14 +181,29 @@ export const register: Register = on => {
     return await next(event);
   });
   on("session.start", async ($, event, next) => {
-    interactiveSession = event.isInteractive && event.surface === "terminal";
+    const epoch = ++sessionEpoch;
+    pollingTimer?.cancel();
+    pollingTimer = undefined;
+    probeTimer?.cancel();
+    probeTimer = undefined;
+    connection = undefined;
+    connecting = undefined;
+    unsupportedDesktopHost = undefined;
+    activeTurnId = undefined;
+    activeTurnMeta = undefined;
+    activeStep = undefined;
+    currentTurnConfiguration = null;
+    turnSelection = undefined;
+    const terminal = event.isInteractive && event.surface === "terminal";
+    const desktopCandidate = !terminal && ((event.isInteractive && event.surface === "desktop") || event.surface === null);
+    bridgeMode = terminal ? "terminal" : desktopCandidate ? "desktop-candidate" : "inactive";
     const result = await next(event);
-    if (!interactiveSession) return result;
-    // Lets the person at the computer take back interactions that were sent to a phone.
-    void $.command.register({ name: "orbis-local", description: "把已发到手机的权限请求和问题收回到电脑上回答",
-      immediate: true }).catch(() => undefined);
-    void poll($);
-    if (pollingTimer === undefined) pollingTimer = $.clock.every(750, () => { void poll($); });
+    if (epoch !== sessionEpoch) return result;
+    if (bridgeMode === "terminal") {
+      activateBridgePolling($, epoch);
+    } else if (bridgeMode === "desktop-candidate") {
+      void probeDesktopSession($, epoch, 0);
+    }
     return result;
   });
 
@@ -148,18 +220,29 @@ export const register: Register = on => {
     // while its streaming twin is still live. The UUID is pinned by the public append contract.
     if (step?.target !== undefined) {
       const reservation = { type: "turn.step.row", turnId: step.turnId, stepIndex: step.stepIndex, uuid: event.uuid } as const;
+      const wasActiveTarget = connection === step.target;
       let reserved = await postEvent($, step.target, reservation);
-      if (!reserved && connection === step.target) {
+      if (!reserved && (wasActiveTarget || connection === undefined)) {
         // Reconnect before storage is announced; an unacknowledged reservation cannot safely
         // share a generation with the canonical append. Keep old-step chunks on their target.
         connection = undefined;
-        const replacement = await connect($);
+        const replacement = await resolveSessionConnection($);
         if (replacement !== undefined) {
           step.target = replacement;
           reserved = await postEvent($, replacement, reservation);
+        } else if (bridgeMode !== "terminal") {
+          // Desktop Host went offline or disabled Desktop opt-in: no remote streaming twin
+          // exists anymore, so detach remote step projection without blocking native storage.
+          step.target = undefined;
         }
       }
-      if (!reserved) throw new Error("Orbis Host 未确认 Claude 步骤身份，已阻止无身份交接。");
+      if (!reserved && step.target !== undefined) {
+        if (bridgeMode !== "terminal" && connection === undefined) {
+          step.target = undefined;
+        } else {
+          throw new Error("Orbis Host 未确认 Claude 步骤身份，已阻止无身份交接。");
+        }
+      }
     }
     const stored = await next(event);
     if (!("message" in stored) || stored.message === undefined || stored.uuid === undefined) return stored;
@@ -171,7 +254,7 @@ export const register: Register = on => {
   on("session.compact", async ($, event, next) => {
     const owner = Symbol("compaction");
     activeCompactions.add(owner);
-    const target = connection ?? await connect($);
+    const target = await resolveSessionConnection($);
     if (target) await postEvent($, target, { type: "compaction", phase: "running" });
     try {
       const result = await next(event);
@@ -187,11 +270,39 @@ export const register: Register = on => {
     if (event.agentId === undefined) {
       const workerCommandId = [...workerPrompts].find(([, text]) => text === event.text)?.[0];
       if (workerCommandId) workerPrompts.delete(workerCommandId);
+      const [sessionId, startedAt] = await Promise.all([
+        $.session.id().catch(() => ""),
+        $.clock.now(),
+      ]);
       activeTurnId = event.turnId;
+      activeTurnMeta = {
+        turnId: event.turnId,
+        sessionId,
+        startedAt,
+        ...(workerCommandId ? { workerCommandId } : {}),
+        announcedGenerations: new Set(),
+      };
       currentTurnConfiguration = { turnId: event.turnId };
       turnSelection = { turnId: event.turnId, ...(selectedEffort === undefined ? {} : { effort: selectedEffort }), captured: false };
-      // The authenticated HTTP acknowledgement is the capture barrier. Never replay next().
-      await emit($, { type: "turn.start", turnId: event.turnId, ...(workerCommandId ? { workerCommandId } : {}), startedAt: await $.clock.now() }).catch(() => false);
+      // Resolve the live session connection first (handling `/clear` rotation and
+      // late-starting Desktop Hosts); `connectOnce` also announces `activeTurnMeta`
+      // on newly established generations.
+      const target = await resolveSessionConnection($, { allowCandidate: true }).catch(() => undefined);
+      if (
+        target !== undefined
+        && activeTurnMeta?.turnId === event.turnId
+        && !activeTurnMeta.announcedGenerations.has(target.generation)
+      ) {
+        const delivered = await postEvent($, target, {
+          type: "turn.start",
+          turnId: event.turnId,
+          ...(workerCommandId ? { workerCommandId } : {}),
+          startedAt,
+        }).catch(() => false);
+        if (delivered && activeTurnMeta?.turnId === event.turnId) {
+          activeTurnMeta.announcedGenerations.add(target.generation);
+        }
+      }
     }
     return await next(event);
   });
@@ -199,7 +310,18 @@ export const register: Register = on => {
   on("turn.step", async function* ($, event, next) {
     if (event.agentId === undefined) {
       await finishStep($);
-      activeStep = { turnId: event.turnId, stepIndex: event.index, uuids: [], target: connection ?? await connect($) };
+      const initialTarget = await resolveSessionConnection($);
+      const stepSessionId = activeTurnMeta?.turnId === event.turnId
+        ? activeTurnMeta.sessionId
+        : await $.session.id().catch(() => "");
+      activeStep = {
+        turnId: event.turnId,
+        sessionId: stepSessionId,
+        stepIndex: event.index,
+        uuids: [],
+        target: initialTarget,
+        hadTarget: initialTarget !== undefined,
+      };
     }
     const step = event.agentId === undefined ? activeStep : undefined;
     if (event.agentId === undefined && turnSelection?.turnId === event.turnId) {
@@ -233,22 +355,55 @@ export const register: Register = on => {
     let pendingChars = 0;
     const flush = async (): Promise<void> => {
       if (pending.length === 0 || event.agentId !== undefined) return;
-      const chunks = pending;
-      pending = [];
-      pendingChars = 0;
-      if (step?.target !== undefined) await postEvent($, step.target,
-        { type: "turn.step.chunks", turnId: event.turnId, stepIndex: event.index, chunks });
-    };
-    for await (const chunk of stream) {
-      if (event.agentId === undefined && (chunk.kind === "text" || chunk.kind === "thinking")) {
-        pending.push({ blockIndex: chunk.index, contentType: chunk.kind, delta: chunk.text });
-        pendingChars += chunk.text.length;
-        if (pending.length >= 8 || pendingChars >= 768) await flush();
+      if (step?.target !== undefined) {
+        const chunks = pending;
+        pending = [];
+        pendingChars = 0;
+        for (let offset = 0; offset < chunks.length; offset += 64) {
+          if (step.target === undefined) break;
+          await postEvent($, step.target, {
+            type: "turn.step.chunks",
+            turnId: event.turnId,
+            stepIndex: event.index,
+            chunks: chunks.slice(offset, offset + 64),
+          });
+        }
+        return;
       }
-      yield chunk;
+      // Retain up to 64 KB of pre-handshake prefix only while a delayed Desktop
+      // session has never bound a remote source yet; drop immediately once a
+      // previously bound source disconnects.
+      if (step === undefined || step.hadTarget || pendingChars > 65_536) {
+        pending = [];
+        pendingChars = 0;
+      }
+    };
+    if (step !== undefined) step.flushPending = flush;
+    try {
+      for await (const chunk of stream) {
+        if (event.agentId === undefined && (chunk.kind === "text" || chunk.kind === "thinking")) {
+          const last = pending.at(-1);
+          if (
+            step?.target === undefined
+            && last !== undefined
+            && last.blockIndex === chunk.index
+            && last.contentType === chunk.kind
+            && last.delta.length + chunk.text.length <= 8_192
+          ) {
+            last.delta += chunk.text;
+          } else {
+            pending.push({ blockIndex: chunk.index, contentType: chunk.kind, delta: chunk.text });
+          }
+          pendingChars += chunk.text.length;
+          if (pending.length >= 8 || pendingChars >= 768) await flush();
+        }
+        yield chunk;
+      }
+      await flush();
+      return await stream.result;
+    } finally {
+      if (step !== undefined && step.flushPending === flush) step.flushPending = undefined;
     }
-    await flush();
-    return await stream.result;
   });
 
   on("turn.complete", async ($, event, next) => {
@@ -259,17 +414,24 @@ export const register: Register = on => {
       await postEvent($, childTarget, { type: "task.turn.finished", agentId: event.agentId });
     }
     if (event.agentId === undefined) {
-      const nativeEvent = { type: "turn.complete", turnId: event.turnId, durationMs: event.durationMs,
-        answer: clipText(event.answer, 64_000), reason: event.reason, isAborted: event.isAborted } satisfies BridgeEvent;
-      const stopCommandIds = [...commands].flatMap(([commandId, cached]) =>
-        cached.state === "running" && cached.commandType === "stop" && cached.turnId === event.turnId ? [commandId] : []);
-      const delivered = await emit($, nativeEvent);
-      for (const commandId of stopCommandIds) {
-        if (delivered) commands.delete(commandId);
-        else commands.set(commandId, { state: "result", event: nativeEvent });
+      try {
+        const nativeEvent = { type: "turn.complete", turnId: event.turnId, durationMs: event.durationMs,
+          answer: clipText(event.answer, 64_000), reason: event.reason, isAborted: event.isAborted } satisfies BridgeEvent;
+        const stopCommandIds = [...commands].flatMap(([commandId, cached]) =>
+          cached.state === "running" && cached.commandType === "stop" && cached.turnId === event.turnId ? [commandId] : []);
+        const delivered = await emit($, nativeEvent);
+        for (const commandId of stopCommandIds) {
+          if (delivered) commands.delete(commandId);
+          else commands.set(commandId, { state: "result", event: nativeEvent });
+        }
+      } finally {
+        // Native completion always settles local turn state, even if Host is unreachable.
+        if (activeTurnId === event.turnId) {
+          activeTurnId = undefined;
+          activeTurnMeta = undefined;
+          currentTurnConfiguration = null;
+        }
       }
-      // Keep submissions deferred through the completion acknowledgement/capture barrier.
-      if (activeTurnId === event.turnId) { activeTurnId = undefined; currentTurnConfiguration = null; }
       // Context fill and the model can change with every turn.
       void reportState($, true);
     }
@@ -277,10 +439,17 @@ export const register: Register = on => {
   });
 
   on("tool.call", async ($, event, next) => {
+    const desktopSurface = bridgeMode === "desktop" || bridgeMode === "desktop-candidate";
+    // Re-verify Desktop opt-in before emitting any event carrying AskUserQuestion text.
+    const verifiedQuestionTarget = event.tool === "AskUserQuestion" && desktopSurface
+      ? await resolveSessionConnection($, { allowCandidate: true, reverifyDesktop: true }).catch(() => undefined)
+      : undefined;
     // Children have their own task identity. Their tool output is not a main-loop reply.
     if (event.agentId !== undefined) {
-      const target = connection;
-      const result = await runTool($, event, next);
+      const target = event.tool === "AskUserQuestion" && desktopSurface
+        ? verifiedQuestionTarget
+        : connection;
+      const result = await runTool($, event, next, verifiedQuestionTarget);
       await noteBackgroundWork($, event, result).catch(() => undefined);
       if (target) await postEvent($, target, { type: "task.tool.finished", agentId: event.agentId,
         toolName: event.tool, toolCallId: event.tool_use_id,
@@ -291,13 +460,18 @@ export const register: Register = on => {
     const toolCallId = event.tool_use_id;
     // The tool's own input, as a Hook's `tool_input` carries it: the engine's reserved fields left out.
     const argumentsValue = Object.fromEntries(Object.entries(event).filter(([key]) => !RESERVED_TOOL_FIELDS.has(key)));
-    await emit($, { type: "tool.started", toolCallId, toolName, arguments: boundedValue(argumentsValue, 24_000) });
-    const result = await runTool($, event, next);
+    const skipRemoteQuestion = event.tool === "AskUserQuestion" && desktopSurface && verifiedQuestionTarget === undefined;
+    if (!skipRemoteQuestion) {
+      await emit($, { type: "tool.started", toolCallId, toolName, arguments: boundedValue(argumentsValue, 24_000) });
+    }
+    const result = await runTool($, event, next, verifiedQuestionTarget);
     await noteBackgroundWork($, event, result).catch(() => undefined);
     const resultRecord = result as { deny?: unknown; result?: unknown; text?: unknown; isError?: unknown };
-    await emit($, { type: "tool.finished", toolCallId, toolName,
-      result: boundedValue(withoutToolMedia(resultRecord.result ?? resultRecord.text ?? resultRecord.deny ?? null), 24_000),
-      isError: resultRecord.isError === true || typeof resultRecord.deny === "string" });
+    if (!skipRemoteQuestion) {
+      await emit($, { type: "tool.finished", toolCallId, toolName,
+        result: boundedValue(withoutToolMedia(resultRecord.result ?? resultRecord.text ?? resultRecord.deny ?? null), 24_000),
+        isError: resultRecord.isError === true || typeof resultRecord.deny === "string" });
+    }
     return result;
   }).catch(($, event, next) => next(event));
 };
@@ -307,10 +481,19 @@ export const register: Register = on => {
  * then the native dialog opens; the first answer wins, and returning while the dialog is open
  * closes it. Without that acknowledgement (no Host, or an older one) only the native call runs.
  */
-async function runTool($: Api, event: ToolCall, next: ToolNext): ReturnType<ToolNext> {
-  if (event.tool !== "AskUserQuestion" || !interactiveSession || event.tool_use_id === undefined) return await next(event);
+async function runTool(
+  $: Api,
+  event: ToolCall,
+  next: ToolNext,
+  preverifiedDesktopTarget?: Connection,
+): ReturnType<ToolNext> {
+  if (event.tool !== "AskUserQuestion" || bridgeMode === "inactive" || event.tool_use_id === undefined) {
+    return await next(event);
+  }
   const toolCallId = event.tool_use_id;
-  const target = connection ?? await connect($);
+  const target = bridgeMode === "desktop" || bridgeMode === "desktop-candidate"
+    ? preverifiedDesktopTarget
+    : await resolveSessionConnection($);
   const shown = target !== undefined && await postEvent($, target, { type: "question.requested", toolCallId,
     ...(event.agentId === undefined ? {} : { agentId: event.agentId }), questions: event.questions });
   if (!shown) return await next(event);
@@ -328,6 +511,86 @@ async function runTool($: Api, event: ToolCall, next: ToolNext): ReturnType<Tool
   } finally { questionWaiters.delete(toolCallId); }
 }
 
+function isBridgeActive(): boolean {
+  return bridgeMode === "terminal" || bridgeMode === "desktop";
+}
+
+function activateBridgePolling($: Api, epoch: number): void {
+  if (epoch !== sessionEpoch || !isBridgeActive()) return;
+  // Lets the person at the computer take back interactions that were sent to a phone.
+  void $.command.register({
+    name: "orbis-local",
+    description: "把已发到手机的权限请求和问题收回到电脑上回答",
+    immediate: true,
+  }).catch(() => undefined);
+  void poll($);
+  if (pollingTimer === undefined) {
+    pollingTimer = $.clock.every(750, () => {
+      void poll($);
+    });
+  }
+}
+
+async function isLocalDesktopCandidate($: Api): Promise<boolean> {
+  if (
+    await $.env.get("ORBIS_CLAUDE_LAUNCH_ID")
+    || await $.env.get("SSH_CONNECTION")
+    || await $.env.get("WSL_DISTRO_NAME")
+    || await $.env.get("CLAUDE_CODE_REMOTE")
+  ) {
+    return false;
+  }
+  const userProfile = await $.env.get("USERPROFILE");
+  const home = await $.env.get("HOME");
+  const hasLocalHome = (userProfile !== undefined && /^[a-z]:[\\/]/iu.test(userProfile))
+    || (home !== undefined && home.startsWith("/"));
+  if (!hasLocalHome) return false;
+  const entrypoint = await $.env.get("CLAUDE_CODE_ENTRYPOINT");
+  if (entrypoint && !DESKTOP_ENTRYPOINTS.has(entrypoint)) return false;
+  const info = await $.session.info().catch(() => undefined) as {
+    isWorkspaceRemote?: boolean;
+    isHosted?: boolean;
+    platform?: string;
+  } | undefined;
+  if (info?.isWorkspaceRemote || info?.isHosted) return false;
+  if (info?.platform && !["windows", "darwin", "macos", "unknown"].includes(info.platform)) {
+    return false;
+  }
+  return true;
+}
+
+// SDK-hosted local Code engines inside Claude Desktop can report `surface: null`
+// at startup. Treat them strictly as unverified candidates until the local Host
+// confirms both the live engine registration and the matching Desktop Code record.
+async function probeDesktopSession($: Api, epoch: number, attempt: number): Promise<void> {
+  if (epoch !== sessionEpoch || bridgeMode !== "desktop-candidate") return;
+  try {
+    const eligible = await isLocalDesktopCandidate($);
+    if (epoch !== sessionEpoch || bridgeMode !== "desktop-candidate") return;
+    if (!eligible) {
+      bridgeMode = "inactive";
+      return;
+    }
+    const linked = await connect($, true);
+    if (epoch !== sessionEpoch || bridgeMode !== "desktop-candidate") return;
+    if (linked !== undefined) {
+      bridgeMode = "desktop";
+      activateBridgePolling($, epoch);
+      return;
+    }
+    if (unsupportedDesktopHost !== undefined) return;
+  } catch {
+    // Host or native session registration file may settle right after engine startup.
+  }
+  const delayMs = DESKTOP_RETRY_DELAYS_MS[attempt];
+  if (delayMs !== undefined && epoch === sessionEpoch && bridgeMode === "desktop-candidate") {
+    probeTimer = $.clock.after(delayMs, () => {
+      probeTimer = undefined;
+      void probeDesktopSession($, epoch, attempt + 1);
+    });
+  }
+}
+
 async function poll($: Api): Promise<void> {
   if (polling) return;
   polling = true;
@@ -341,13 +604,13 @@ async function poll($: Api): Promise<void> {
     const response = await request<PollReply>($, "/v1/claude/mods/poll", {
       runtimeId: current.runtimeId, generation: current.generation,
     }, current.descriptor);
-    if (connection !== current) return;
+    if (!await isLiveConnection($, current)) return;
     const body = response.body;
     if (!response.ok || body === undefined || body.ok !== true) {
       const error = body !== undefined && "error" in body ? body.error : undefined;
       if (connection === current && (response.status === 401 || error === "stale_generation" || error === "bridge_offline")) {
         connection = undefined;
-        showStatus($, "Orbis：Host 连接已断开，正在自动重连…");
+        showStatus($, bridgeMode === "desktop" ? undefined : "Orbis：Host 连接已断开，正在自动重连…");
       }
       return;
     }
@@ -468,43 +731,163 @@ function validTaskId(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "" && value.length <= 256;
 }
 
-async function connect($: Api): Promise<Connection | undefined> {
-  if (connecting !== undefined) return connecting;
-  const pending = connectOnce($);
-  connecting = pending;
-  try { return await pending; }
-  finally { if (connecting === pending) connecting = undefined; }
+async function isLiveConnection($: Api, target: Connection): Promise<boolean> {
+  if (connection !== target) return false;
+  const liveSessionId = await $.session.id().catch(() => undefined);
+  if (liveSessionId !== target.sessionId) {
+    if (connection === target) {
+      connection = undefined;
+      if (activeStep?.target === target) activeStep.target = undefined;
+    }
+    return false;
+  }
+  return true;
 }
 
-async function connectOnce($: Api): Promise<Connection | undefined> {
-  if (!interactiveSession) return undefined;
-  const sessionId = await $.session.id();
+async function resolveSessionConnection(
+  $: Api,
+  options?: { allowCandidate?: boolean; reverifyDesktop?: boolean },
+): Promise<Connection | undefined> {
+  if (bridgeMode === "inactive") return undefined;
+  const epoch = sessionEpoch;
+  // Serialize lifecycle events (such as `turn.complete`) behind an in-flight
+  // handshake so `turn.start` announcement finishes before `turn.complete` reads `bridgeMode`.
+  if (!options?.reverifyDesktop && connecting !== undefined && connecting.epoch === epoch) {
+    await connecting.promise.catch(() => undefined);
+    if (epoch !== sessionEpoch) return undefined;
+  }
+  const allowCandidate = options?.allowCandidate === true;
+  if (bridgeMode === "desktop-candidate" && !allowCandidate) return undefined;
+  const currentSessionId = await $.session.id().catch(() => undefined);
+  if (!currentSessionId) return undefined;
+  if (connection !== undefined && connection.sessionId !== currentSessionId) {
+    connection = undefined;
+    if (activeStep) activeStep.target = undefined;
+  }
+  if (connection !== undefined && !options?.reverifyDesktop) {
+    return connection;
+  }
+  return await connect($, allowCandidate, options?.reverifyDesktop === true);
+}
+
+async function connect($: Api, allowDesktopCandidate = false, reverifyDesktop = false): Promise<Connection | undefined> {
+  const epoch = sessionEpoch;
+  if (!reverifyDesktop && connecting !== undefined && connecting.epoch === epoch) return connecting.promise;
+  const promise = connectOnce($, epoch, allowDesktopCandidate, reverifyDesktop);
+  const current = { epoch, promise };
+  connecting = current;
+  try { return await promise; }
+  finally { if (connecting === current) connecting = undefined; }
+}
+
+async function connectOnce(
+  $: Api,
+  epoch: number,
+  allowDesktopCandidate = false,
+  reverifyDesktop = false,
+): Promise<Connection | undefined> {
+  const desktopTransport = bridgeMode === "desktop" || (allowDesktopCandidate && bridgeMode === "desktop-candidate");
+  if (!desktopTransport && bridgeMode !== "terminal") return undefined;
+  if (bridgeMode === "desktop-candidate") {
+    const eligible = await isLocalDesktopCandidate($);
+    if (epoch !== sessionEpoch) return undefined;
+    if (!eligible) {
+      if (bridgeMode === "desktop-candidate") bridgeMode = "inactive";
+      return undefined;
+    }
+  }
+  const sessionId = await $.session.id().catch(() => "");
+  if (!sessionId || epoch !== sessionEpoch) return undefined;
   // A cached endpoint can stay unreachable forever: Host restarts on a random
   // port and with a new token. Read discovery even while we have a generation.
   const descriptor = await readDescriptor($);
+  if (epoch !== sessionEpoch) return undefined;
   if (descriptor === undefined) {
-    showStatus($, "Orbis：正在等待本机 Host，启动后会自动连接…");
+    if (desktopTransport) {
+      connection = undefined;
+      if (activeStep) activeStep.target = undefined;
+      showStatus($, undefined);
+    } else {
+      showStatus($, "Orbis：正在等待本机 Host，启动后会自动连接…");
+    }
     return undefined;
   }
-  if (connection?.sessionId === sessionId && sameDescriptor(connection.descriptor, descriptor)) return connection;
-  if (rejected !== undefined && sameDescriptor(rejected.descriptor, descriptor) && rejected.until > Date.now()) return undefined;
+  const matchingExisting = connection?.sessionId === sessionId && sameDescriptor(connection.descriptor, descriptor)
+    ? connection
+    : undefined;
+  if (matchingExisting !== undefined && (!desktopTransport || !reverifyDesktop)) {
+    return matchingExisting;
+  }
+  if (desktopTransport) {
+    if (unsupportedDesktopHost !== undefined && sameDescriptor(unsupportedDesktopHost, descriptor)) {
+      connection = undefined;
+      if (activeStep) activeStep.target = undefined;
+      showStatus($, undefined);
+      return undefined;
+    }
+    // Probe capability without any session payload so a default or legacy Host
+    // never receives Desktop session metadata. 404/503 are fixed per Host lifetime.
+    let probe: { ok: boolean; status: number; body?: { desktop?: boolean } };
+    try {
+      probe = await request<{ desktop?: boolean }>($, DESKTOP_HELLO_PATH, { type: "probe" }, descriptor);
+    } catch {
+      connection = undefined;
+      if (activeStep) activeStep.target = undefined;
+      showStatus($, undefined);
+      return undefined;
+    }
+    if (epoch !== sessionEpoch) return undefined;
+    if (!probe.ok || probe.body?.desktop !== true) {
+      connection = undefined;
+      if (activeStep) activeStep.target = undefined;
+      if (probe.status === 404 || probe.status === 503) {
+        unsupportedDesktopHost = descriptor;
+      }
+      showStatus($, undefined);
+      return undefined;
+    }
+    unsupportedDesktopHost = undefined;
+    if (matchingExisting !== undefined && connection === matchingExisting) {
+      return matchingExisting;
+    }
+    connection = undefined;
+    if (activeStep) activeStep.target = undefined;
+  } else if (rejected !== undefined && sameDescriptor(rejected.descriptor, descriptor) && rejected.until > Date.now()) {
+    return undefined;
+  }
   const version = await $.session.version();
   const cwd = await $.session.cwd();
   const configDir = await $.env.get("CLAUDE_CONFIG_DIR");
-  const launchId = await $.env.get("ORBIS_CLAUDE_LAUNCH_ID");
+  const launchId = desktopTransport ? undefined : await $.env.get("ORBIS_CLAUDE_LAUNCH_ID");
   // process.run uses argv without a shell, so this child's parent is the native TUI.
-  // A missing Node helper only disables remote close; the bridge still connects.
-  const processId = await $.process.run(["node", "-e", "process.stdout.write(String(process.ppid))"], { timeoutMs: 3000 })
-    .then(result => result.exitCode === 0 ? Number(result.stdout.trim()) : undefined, () => undefined);
-  const response = await request<HelloReply>($, "/v1/claude/mods/hello", {
-    type: "hello", instanceId: INSTANCE_ID, sessionId, cwd,
-    ...(Number.isSafeInteger(processId) && processId! > 1 ? { processId } : {}),
-    ...(configDir === undefined || configDir.length === 0 ? {} : { configDir }),
-    ...(launchId === undefined || launchId.length === 0 ? {} : { launchId }),
-    interactive: true, claudeVersion: version.version, bridgeVersion: "4",
-    capabilities: ["prompt.submit", "prompt.sendNow", "turn.abort", "session.append", "turn.start", "turn.complete", "turn.step.delta", "tool.call", "turn.step.identity", "agent.list", "configuration.turn", "configuration.observed", "configuration.effort.snapshot"],
-  }, descriptor);
+  // Desktop sessions belong to Claude Desktop and must never expose an app PID to Host.
+  const processId = desktopTransport
+    ? undefined
+    : await $.process.run(["node", "-e", "process.stdout.write(String(process.ppid))"], { timeoutMs: 3000 })
+      .then(result => result.exitCode === 0 ? Number(result.stdout.trim()) : undefined, () => undefined);
+  if (epoch !== sessionEpoch || await $.session.id().catch(() => "") !== sessionId) return undefined;
+  const helloPath = desktopTransport ? DESKTOP_HELLO_PATH : "/v1/claude/mods/hello";
+  let response: { ok: boolean; status: number; body?: HelloReply };
+  try {
+    response = await request<HelloReply>($, helloPath, {
+      type: "hello", instanceId: INSTANCE_ID, sessionId, cwd,
+      ...(Number.isSafeInteger(processId) && processId! > 1 ? { processId } : {}),
+      ...(configDir === undefined || configDir.length === 0 ? {} : { configDir }),
+      ...(launchId === undefined || launchId.length === 0 ? {} : { launchId }),
+      interactive: true, claudeVersion: version.version, bridgeVersion: "4",
+      capabilities: ["prompt.submit", "prompt.sendNow", "turn.abort", "session.append", "turn.start", "turn.complete", "turn.step.delta", "tool.call", "turn.step.identity", "agent.list", "configuration.turn", "configuration.observed", "configuration.effort.snapshot"],
+    }, descriptor);
+  } catch {
+    if (desktopTransport) {
+      showStatus($, undefined);
+    } else {
+      showStatus($, "Orbis：Host 连接已断开，正在自动重连…");
+    }
+    return undefined;
+  }
+  if (epoch !== sessionEpoch || await $.session.id().catch(() => "") !== sessionId) return undefined;
   if (!response.ok || response.body?.ok !== true) {
+    if (desktopTransport) return undefined;
     const error = response.body !== undefined && "error" in response.body ? response.body.error : undefined;
     if (error !== undefined) {
       rejected = { error, until: Date.now() + REJECTED_RETRY_MS, descriptor };
@@ -521,10 +904,55 @@ async function connectOnce($: Api): Promise<Connection | undefined> {
   const next: Connection = { activity, runtimeId: response.body.runtimeId, generation: response.body.generation, sessionId, descriptor };
   if (connection?.generation !== next.generation) { commands.clear(); workerPrompts.clear(); }
   connection = next;
+  const promotedCandidate = desktopTransport && bridgeMode === "desktop-candidate";
+  if (promotedCandidate) {
+    bridgeMode = "desktop";
+    probeTimer?.cancel();
+    probeTimer = undefined;
+  }
   // Only an explicit Host acknowledgement can transfer an in-flight native step. A different
   // Session or a fresh Host must not receive old-generation chunks or command results.
   if (response.body.resumed === true && activeStep?.target?.sessionId === sessionId
-    && activeStep.target.runtimeId === next.runtimeId) activeStep.target = next;
+    && activeStep.target.runtimeId === next.runtimeId) {
+    activeStep.target = next;
+    activeStep.hadTarget = true;
+  }
+  // If a native main turn began while this Desktop candidate was still probing,
+  // announce `turn.start` on the newly established generation so streaming & stop work.
+  if (
+    desktopTransport
+    && response.body.resumed !== true
+    && activeTurnMeta !== undefined
+    && activeTurnMeta.sessionId === sessionId
+    && activeTurnId === activeTurnMeta.turnId
+    && !activeTurnMeta.announcedGenerations.has(next.generation)
+  ) {
+    const turnToAnnounce = activeTurnMeta;
+    const delivered = await postEvent($, next, {
+      type: "turn.start",
+      turnId: turnToAnnounce.turnId,
+      ...(turnToAnnounce.workerCommandId ? { workerCommandId: turnToAnnounce.workerCommandId } : {}),
+      startedAt: turnToAnnounce.startedAt,
+    }).catch(() => false);
+    if (delivered && activeTurnMeta === turnToAnnounce) {
+      turnToAnnounce.announcedGenerations.add(next.generation);
+      if (
+        activeStep !== undefined
+        && !activeStep.hadTarget
+        && activeStep.target === undefined
+        && activeStep.turnId === turnToAnnounce.turnId
+        && activeStep.sessionId === sessionId
+        && activeStep.uuids.length === 0
+      ) {
+        activeStep.target = next;
+        activeStep.hadTarget = true;
+        await activeStep.flushPending?.();
+      }
+    }
+  }
+  if (promotedCandidate) {
+    activateBridgePolling($, epoch);
+  }
   void reportState($, true);
   return next;
 }
@@ -618,7 +1046,7 @@ async function readDescriptor($: Api): Promise<Descriptor | undefined> {
 
 async function runCommand($: Api, target: Connection, commandId: string,
   command: RemoteCommand): Promise<void> {
-  if (connection !== target) return;
+  if (!await isLiveConnection($, target)) return;
   const cached = commands.get(commandId);
   if (cached?.state === "result") {
     if (await postEvent($, target, cached.event)) commands.delete(commandId);
@@ -691,8 +1119,8 @@ async function runCommand($: Api, target: Connection, commandId: string,
 }
 
 async function finishCommand($: Api, target: Connection, commandId: string, event: BridgeEvent): Promise<void> {
-  // A result from the previous Host must not enter the new generation's cache.
-  if (connection !== target) return;
+  // A result from the previous Host or rotated native session must not enter the new cache.
+  if (!await isLiveConnection($, target)) return;
   commands.set(commandId, { state: "result", event });
   trimCommands();
   await postEvent($, target, event);
@@ -700,6 +1128,7 @@ async function finishCommand($: Api, target: Connection, commandId: string, even
 
 async function submitNativePrompt($: Api, target: Connection, commandId: string,
   command: Extract<RemoteCommand, { type: "user_message" }>): Promise<void> {
+  if (!await isLiveConnection($, target)) return;
   if (command.text.trim().length === 0) {
     await finishCommand($, target, commandId, {
       type: "command.result", commandId, ok: false, status: "failure", error: "prompt_empty",
@@ -719,6 +1148,7 @@ async function submitNativePrompt($: Api, target: Connection, commandId: string,
         return;
       }
     }
+    if (!await isLiveConnection($, target)) return;
   }
   try {
     if (commandId.startsWith("bot:")) {
@@ -751,7 +1181,7 @@ async function finishStep($: Api): Promise<void> {
 }
 
 async function emit($: Api, event: BridgeEvent): Promise<boolean> {
-  const target = connection ?? await connect($);
+  const target = await resolveSessionConnection($);
   if (target === undefined) return false;
   return await postEvent($, target, event);
 }

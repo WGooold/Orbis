@@ -108,6 +108,7 @@ import { resolvePiCommand, defaultExtensionPath } from "./spawner.js";
 import { openWindowsConsole, WindowsConsoleLaunchError } from "./windows-console.js";
 import { updatePiIntegration } from "./pi-integration-install.js";
 import { findClaudeExecutable, updateClaudeIntegration } from "./claude-integration-install.js";
+import { ClaudeDesktopLocalLauncher } from "./claude-desktop-local.js";
 import { TerminalClaudeLauncher, type ClaudeLauncher } from "./claude-launcher.js";
 import { CLAUDE_MIN_VERSION, claudeVersionRequirement, readClaudeVersion } from "./claude-version.js";
 import { fetchClaudeLatestVersion, updateClaudeCode } from "./claude-update.js";
@@ -1441,18 +1442,28 @@ export class DesktopRuntime {
    * run the same `claude plugin` commands, which must not interleave.
    */
   async configureClaudeIntegration(enabled: boolean): Promise<void> {
-    this.#claudeIntegrationPreference = { claudeIntegrationEnabled: enabled };
-    if (enabled) {
-      await this.#requireAgentEnabled("claude");
-      await this.#claudeIntegrationTask;
-      if (this.#claudeIntegrationInstalled) return;
-    } else {
-      this.#claudeIntegrationAbort?.abort();
-      await this.#claudeIntegrationTask;
+    if (!enabled) {
+      this.#claudeIntegrationPreference = { claudeIntegrationEnabled: false };
+      await this.#service?.refreshLocalAgentAvailability("claude");
     }
-    await this.setClaudeIntegration(enabled);
-    // An explicit choice that succeeded replaces whatever the automatic run last reported (such as a failure).
-    this.#emit({ event: "preparation", kind: "claude", state: "idle" });
+    try {
+      if (enabled) {
+        await this.#requireAgentEnabled("claude");
+        await this.#claudeIntegrationTask;
+        if (!this.#claudeIntegrationInstalled) {
+          await this.setClaudeIntegration(true);
+        }
+        this.#claudeIntegrationPreference = { claudeIntegrationEnabled: true };
+      } else {
+        this.#claudeIntegrationAbort?.abort();
+        await this.#claudeIntegrationTask;
+        await this.setClaudeIntegration(false);
+      }
+      // An explicit choice that succeeded replaces whatever the automatic run last reported (such as a failure).
+      this.#emit({ event: "preparation", kind: "claude", state: "idle" });
+    } finally {
+      await this.#service?.refreshLocalAgentAvailability("claude");
+    }
   }
 
   /**
@@ -1473,6 +1484,7 @@ export class DesktopRuntime {
     }).finally(() => {
       if (this.#claudeIntegrationTask === task) this.#claudeIntegrationTask = undefined;
       if (this.#claudeIntegrationAbort === abort) this.#claudeIntegrationAbort = undefined;
+      void this.#service?.refreshLocalAgentAvailability("claude");
     });
     this.#claudeIntegrationTask = task;
   }
@@ -1482,6 +1494,27 @@ export class DesktopRuntime {
    * a one-off `--plugin-dir` while the installed plugin appears underneath: one TUI, two bridges.
    */
   async #claudeIntegrationSettled(): Promise<void> { await this.#claudeIntegrationTask; }
+
+  #claudeServiceOptions() {
+    const launcher = this.#claudeLauncher();
+    if (this.#qa) {
+      return { launcher, configDir: join(this.#qa.home, ".claude") };
+    }
+    const desktopOptIn = (process.platform === "win32" || process.platform === "darwin")
+      && orbisEnvironment(process.env, "CLAUDE_DESKTOP") === "1";
+    if (!desktopOptIn) {
+      return { launcher };
+    }
+    return {
+      launcher,
+      desktopLauncher: new ClaudeDesktopLocalLauncher({
+        activeConfigDir: () => this.#providers.activeClaudeConfigDir(),
+        enabled: () => this.#claudeIntegrationPreference.claudeIntegrationEnabled !== false
+          && this.#agentEnablement.allows("claude"),
+        prepare: () => this.#claudeIntegrationSettled(),
+      }),
+    };
+  }
 
   #claudeLauncher(): ClaudeLauncher {
     const terminal = new TerminalClaudeLauncher({ stateDir: this.#stateDir, configDir: () => this.#providers.activeClaudeConfigDir() });
@@ -1922,7 +1955,7 @@ export class DesktopRuntime {
         ensureDshDesktopRuntime: () => connectDshDesktop(),
         recoverDshDesktopRuntime: () => connectDshDesktop(true),
         onDshDesktopOffline: reason => this.#dshDesktopLifecycle?.noteOffline(reason),
-        claude: { launcher: this.#claudeLauncher(), ...(this.#qa ? { configDir: join(this.#qa.home, ".claude") } : {}) },
+        claude: this.#claudeServiceOptions(),
         log: line => this.log(line),
         // 只有“当前这次连接”的链路状态才会到界面：暂停或重启后被作废的尝试还在收尾巴，
         // 它事后发出的 closed/reconnecting 会盖掉“已暂停”，把界面卡在“连接已断开”。

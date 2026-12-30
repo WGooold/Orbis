@@ -1,25 +1,37 @@
 import type { On } from "claude-code";
 import { expect, mock } from "claude-code/testing";
 
-/** The engine resolves mod file paths onto the current drive on Windows ("/x" becomes "D:/x"). */
+/**
+ * The engine resolves mod file paths on the runner's OS ("/x" becomes "D:/x" on Windows,
+ * while "C:\\x" becomes "/workspace/C:\\x" on POSIX). Normalize both directions for fixtures.
+ */
 function sameFile(actual: string, expected: string): boolean {
-  const slashed = (path: string): string => path.replaceAll("\\", "/").replace(/^[A-Za-z]:/u, "");
+  const slashed = (path: string): string =>
+    path.replaceAll("\\", "/").replace(/^.*?(?=[A-Za-z]:\/)/u, "").replace(/^[A-Za-z]:/u, "");
   return slashed(actual) === slashed(expected);
 }
 
 /** Shared isolated Host discovery, clock and HTTP boundary; model submissions stay mocked. */
-export function setup(on: On, options: { home?: string } = {}) {
+export function setup(on: On, options: { home?: string; env?: Record<string, string> } = {}) {
   const clock = mock.clock(on);
   const home = options.home;
   // A Host-launched Claude Code receives ORBIS_STATE_DIR; a hand-started session resolves the
   // state directory from the user profile, where an upgraded Host may still use the legacy name.
-  mock.env(on, home === undefined ? { ORBIS_STATE_DIR: "/orbis-test" } : { USERPROFILE: home });
+  const baseEnv: Record<string, string> = home === undefined
+    ? { ORBIS_STATE_DIR: "/orbis-test" }
+    : home.startsWith("/")
+      ? { HOME: home }
+      : { USERPROFILE: home };
+  mock.env(on, { ...baseEnv, ...options.env });
   const roots = home === undefined ? ["/orbis-test"]
     : [`${home}${home.includes("\\") ? "\\" : "/"}.orbis`, `${home}${home.includes("\\") ? "\\" : "/"}.pi-remote`];
   const discoveryPaths = roots.map(root => `${root.replace(/[\\/]+$/u, "")}${root.includes("\\") ? "\\" : "/"}loopback.json`);
   const discovery = discoveryPaths.at(-1);
   const world = {
     descriptor: { url: "ws://127.0.0.1:41001", token: "first-host-token-for-test" },
+    desktopEnabled: false,
+    desktopProbeStatus: 503,
+    processRuns: 0,
     descriptorPresent: true,
     sessionId: "same-native-session",
     model: "test-model",
@@ -30,6 +42,7 @@ export function setup(on: On, options: { home?: string } = {}) {
     resumed: false,
     rejection: "",
     pollError: "",
+    onPoll: undefined as (() => Promise<void> | void) | undefined,
     commands: [] as {
       commandId: string;
       command: { type: "user_message"; text: string; messageId?: string; delivery?: "steer" | "followUp" }
@@ -50,6 +63,7 @@ export function setup(on: On, options: { home?: string } = {}) {
     hookReplies: [] as unknown[],
     submitError: "",
     completionDelay: 0,
+    turnStartDelay: 0,
     aborts: [] as string[],
     requests: [] as { url: string; authorization: string | undefined; body: Record<string, unknown> }[],
     statuses: [] as (string | undefined)[],
@@ -67,6 +81,7 @@ export function setup(on: On, options: { home?: string } = {}) {
   on("session.version", () => ({ value: { version: "2.1.312", base: "2.1.312", builtAt: "2026-10-29" } }));
   on("session.cwd", () => ({ value: "/workspace" }));
   on("process.run", (_$, event) => {
+    world.processRuns++;
     expect(event.argv).toEqual(["node", "-e", "process.stdout.write(String(process.ppid))"]);
     return { value: { exitCode: 0, stdout: "4242", stderr: "", isStdoutTruncated: false, isStderrTruncated: false } };
   });
@@ -113,22 +128,38 @@ export function setup(on: On, options: { home?: string } = {}) {
     expect(event.url.startsWith(world.descriptor.url.replace(/^ws:/u, "http:"))).toBe(true);
     expect(event.init?.headers?.authorization).toBe(`Bearer ${world.descriptor.token}`);
     const reply = (status: number, value: unknown) => ({ value: { status, ok: status < 300, headers: {}, text: JSON.stringify(value) } });
+    if (event.url.endsWith("/desktop/hello") && body.type === "probe") {
+      return world.desktopEnabled
+        ? reply(200, { ok: true, desktop: true })
+        : reply(world.desktopProbeStatus, { ok: false, error: "claude_mods_unavailable" });
+    }
     if (event.url.endsWith("/hello")) return world.rejection
       ? reply(409, { ok: false, error: world.rejection })
       : reply(200, { ok: true, runtimeId: `claude:${body.sessionId}`, generation: world.generation, ...(world.resumed ? { resumed: true } : {}) });
     if (event.url.endsWith("/v1/claude/hook")) {
       return reply(200, world.hookReplies.shift() ?? {});
     }
-    if (event.url.endsWith("/poll")) return world.pollError
-      ? reply(world.pollError === "unauthorized" ? 401 : 409, { ok: false, error: world.pollError })
-      : reply(200, { ok: true, commands: world.commands, ...(world.questionAnswers.length > 0 ? { questionAnswers: world.questionAnswers } : {}) });
+    if (event.url.endsWith("/poll")) {
+      const commands = world.commands;
+      await world.onPoll?.();
+      return world.pollError
+        ? reply(world.pollError === "unauthorized" ? 401 : 409, { ok: false, error: world.pollError })
+        : reply(200, { ok: true, commands, ...(world.questionAnswers.length > 0 ? { questionAnswers: world.questionAnswers } : {}) });
+    }
     if ((body.event as { type?: string } | undefined)?.type === "question.requested" && world.questionRefused) {
       return reply(400, { result: "invalid" });
+    }
+    if ((body.event as { type?: string } | undefined)?.type === "turn.start" && world.turnStartDelay > 0) {
+      await clock.sleep(world.turnStartDelay);
     }
     if ((body.event as { type?: string } | undefined)?.type === "turn.complete" && world.completionDelay > 0) {
       await clock.sleep(world.completionDelay);
     }
     return reply(202, { result: "accepted" });
   });
-  return { clock, world, hellos: () => world.requests.filter(request => request.url.endsWith("/hello")) };
+  return {
+    clock,
+    world,
+    hellos: () => world.requests.filter(request => request.url.endsWith("/hello") && request.body.type === "hello"),
+  };
 }
