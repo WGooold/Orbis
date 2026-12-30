@@ -1,7 +1,11 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { extname, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { agentEnablementCatalog } from "../../host/src/agent-enablement.js";
+import { createWebHandler } from "./web.js";
 
 const cinemaSource = readFileSync(new URL("./web/cinema.js", import.meta.url), "utf8");
 const filmMarkupSource = readFileSync(new URL("./web/film-markup.js", import.meta.url), "utf8");
@@ -19,6 +23,53 @@ function featuredAgents() {
 }
 
 describe("public website content", () => {
+  it("leads with the native desktop demo, then downloads and the existing sections", () => {
+    const html = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
+    expect(html.match(/<header\b/g)).toHaveLength(1);
+    expect(html.match(/<h1\b/g)).toHaveLength(1);
+    expect(html).toMatch(/<main id="main">\s*<section class="stage-section" id="stage" aria-labelledby="stage-title">/);
+    expect(html).toContain('<h1 id="stage-title">');
+    expect(html).toContain('<h2 id="hero-title">');
+    expect(html).toContain('href="assets/stage/stage.css"');
+    expect(html).toContain('src="assets/stage/demo.js"');
+    const nav = html.match(/<nav aria-label="主导航">(.*?)<\/nav>/s)?.[1] ?? "";
+    expect([...nav.matchAll(/href="([^"]+)"/g)].map(match => match[1])).toEqual([
+      "#stage", "#agents", "#experience", "#mcp", "#bot", "https://github.com/WGooold/Orbis",
+    ]);
+    const sections = ["stage", "download", "agents", "experience", "mcp", "bot"];
+    expect([...html.matchAll(/id="(stage|download|agents|experience|mcp|bot)"/g)].map(match => match[1])).toEqual(sections);
+  });
+
+  // Relay serves only explicitly registered files, including indirect module imports and in-panel images.
+  it("serves every stage asset from the allowlist with the right content type and bytes", async () => {
+    const dir = new URL("./web/stage/", import.meta.url);
+    const files = readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile())
+      .map(entry => relative(fileURLToPath(dir), `${entry.parentPath}/${entry.name}`).replaceAll("\\", "/"));
+    const registered = [...relayAssetsSource.matchAll(/"\/assets\/stage\/([^"]+)"/g)].map(match => match[1]);
+    expect(registered.sort()).toEqual(files.sort());
+    const types: Record<string, string> = {
+      ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+      ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg",
+    };
+    const serve = await createWebHandler();
+    for (const file of files) {
+      const path = `/assets/stage/${file}`;
+      let statusCode: number | undefined;
+      let body: Buffer | undefined;
+      const response = {
+        writeHead(status: number, headers: Record<string, string>) {
+          statusCode = status;
+          expect(headers["content-type"], path).toBe(types[extname(file)]);
+        },
+        end(data: Buffer) { body = data; },
+      };
+      expect(await serve({ method: "GET" } as IncomingMessage, response as unknown as ServerResponse, path), path).toBe(true);
+      expect(statusCode, path).toBe(200);
+      expect(body?.equals(readFileSync(new URL(file, dir))), path).toBe(true);
+    }
+  });
+
   it("keeps the website agent carousel aligned with the current Host catalog", () => {
     const agents = featuredAgents();
     // Gemini Web is intentionally not a public carousel entry; it is a logged-in local Chrome bridge.

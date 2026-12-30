@@ -21,7 +21,7 @@ class Element {
   closest() { return this; }
   focus() { this.focused = true; }
 }
-function harness(stored: string | null = null, storageDenied = false, reducedMotion = false) {
+function harness(stored: string | null = null, storageDenied = false, reducedMotion = false, search = "") {
   const root = new Element(), menu = new Element(), summary = new Element(), follow = new Element(), systemLabel = new Element(), meta = new Element();
   const modes = ["light", "dark"].map(mode => { const el = new Element(); el.dataset.mode = mode; el.preview = new Element(); return el; });
   const materials = ["mist", "sage"].map(material => { const el = new Element(); el.dataset.material = material; el.preview = new Element(); return el; });
@@ -41,8 +41,9 @@ function harness(stored: string | null = null, storageDenied = false, reducedMot
     contains(target: Element) { return target === menu || modes.includes(target) || materials.includes(target); },
   });
   runInNewContext(source, {
-    document,
+    document, URLSearchParams,
     window: {
+      location: { search },
       matchMedia: (query: string) => query.includes("reduced") ? { matches: reducedMotion } : scheme,
       localStorage: {
       getItem() { if (storageDenied) throw new Error("denied"); return stored; },
@@ -55,6 +56,14 @@ function harness(stored: string | null = null, storageDenied = false, reducedMot
 }
 
 describe("public site appearance", () => {
+  it("previews a URL theme without persisting it or locking the appearance menu", () => {
+    const stored = '{"material":"sage","mode":"light"}';
+    const app = harness(stored, false, false, "?theme=dark");
+    expect(app.root.dataset.ob).toBe("sage-dark");
+    expect(app.stored()).toBe(stored);
+    app.menu.events.click!({ target: app.modes[0] });
+    expect(app.root.dataset.ob).toBe("sage-light");
+  });
   it("follows live system changes until an explicit preview is selected", () => {
     const app = harness();
     expect(app.root.dataset.ob).toBe("light");

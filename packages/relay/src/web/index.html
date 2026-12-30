@@ -17,6 +17,7 @@
   <link rel="stylesheet" href="assets/feature-demos.css">
   <link rel="stylesheet" href="assets/mcp-section.css">
   <link rel="stylesheet" href="assets/bot-section.css">
+  <link rel="stylesheet" href="assets/stage/stage.css">
   <script src="assets/vendor/gsap.min.js" defer></script>
   <script src="assets/phone3d.js" defer></script>
   <script src="assets/film-markup.js" defer></script>
@@ -28,12 +29,13 @@
   <script src="assets/mcp-section.js" defer></script>
   <script src="assets/bot-section.js" defer></script>
   <script src="assets/site.js" defer></script>
+  <script type="module" src="assets/stage/demo.js"></script>
 </head>
 <body class="cinema-site">
   <a class="skip-link" href="#main">跳到内容</a>
   <header class="site-header shell">
     <a class="brand" href="./" aria-label="Orbis 首页"><img src="assets/promo/orbis-symbol-2048.png" width="44" height="44" alt=""><span>Orbis</span></a>
-    <nav aria-label="主导航"><a href="#experience">体验交互</a><a href="#mcp">Gemini MCP</a><a href="#bot">Orbis Bot</a><a href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer">GitHub <i class="ico i-arrow-right" aria-hidden="true"></i></a></nav>
+    <nav aria-label="主导航"><a href="#stage">原生桌面</a><a href="#agents">多端 Agent</a><a href="#experience">体验交互</a><a href="#mcp">Gemini MCP</a><a href="#bot">Orbis Bot</a><a href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer">GitHub <i class="ico i-arrow-right" aria-hidden="true"></i></a></nav>
     <details class="appearance-menu" id="appearance-menu">
       <summary aria-label="外观"><i class="ico i-palette" aria-hidden="true"></i></summary>
       <div class="appearance-popover" role="group" aria-label="外观设置">
@@ -52,38 +54,96 @@
     <a class="button small" href="#download">下载 <i class="ico i-arrow-right" aria-hidden="true"></i></a>
   </header>
   <main id="main">
+    <section class="stage-section" id="stage" aria-labelledby="stage-title">
+      <section class="intro">
+        <h1 id="stage-title">彻底打通<span>手机与电脑的界限</span></h1>
+        <p>用一只手，在手机上操作电脑里的专业软件。</p>
+      </section>
+      <div id="device">
+        <div class="device-frame">
+          <div class="phone">
+            <i class="side"></i><i class="side"></i><i class="side"></i><i class="side"></i>
+            <div class="glass">
+              <div class="screen">
+                <div id="status">
+                  <b>9:41</b>
+                  <div class="island"></div>
+                  <svg viewBox="0 0 68 14" fill="currentColor" aria-hidden="true">
+                    <path
+                      d="M0 12V9h3v3zm5 0V7h3v5zm5 0V4h3v8zm5 0V1h3v11zM23 4q8-7 16 0l-1.8 2q-6.2-5.6-12.4 0zm3 3q5-4.6 10 0l-1.9 2q-3.1-2.8-6.2 0zm3 3q2-2 4 0l-2 2.5z"
+                    />
+                    <rect
+                      x="44"
+                      y="1.5"
+                      width="21"
+                      height="11"
+                      rx="3"
+                      fill="none"
+                      stroke="currentColor"
+                      opacity=".5"
+                    />
+                    <rect x="46" y="3.5" rx="1.5" width="17" height="7" />
+                    <path d="M66 5q3 2 0 4" />
+                  </svg>
+                </div>
+                <div class="viewport">
+                  <canvas id="desktop" width="792" height="1168"></canvas><button id="menu"></button>
+                </div>
+                <div id="tools"></div>
+                <div id="overlay"></div>
+                <div class="indicator"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="controls">
+          <button id="play"></button><button id="again"></button><button id="compare"></button>
+        </div>
+      </div>
+      <section id="guide">
+        <div class="headline">
+          <span class="pulse"><i></i><i></i><i></i><i></i><i></i></span>
+          <h2></h2>
+          <output></output>
+          <button type="button" id="lang"></button>
+        </div>
+        <p id="explain"></p>
+        <div id="steps" role="group"></div>
+      </section>
+      <div id="apps" role="group"></div>
+    </section>
+    <div class="hero-download shell" id="download" aria-label="下载 Orbis">
+      <div class="hero-actions">
+        <a class="button hero-download-primary" id="primary-download" href="https://github.com/WGooold/Orbis/releases" aria-busy="true"><i class="ico i-download" aria-hidden="true"></i><span id="primary-download-label">正在读取下载…</span></a>
+        <a class="button hero-github-link" href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer"><i class="ico i-github" aria-hidden="true"></i><span>查看 GitHub 仓库</span></a>
+      </div>
+      <button class="download-more-toggle" type="button" id="download-more-toggle" aria-expanded="false" aria-controls="download-drawer"><span id="download-more-text">也支持 Windows / macOS / Linux CLI / Android / iOS</span><i class="ico i-chevron-down" aria-hidden="true"></i></button>
+      <div class="download-drawer" id="download-drawer" hidden>
+        <p class="device-recommendation" id="device-recommendation" role="status" hidden></p>
+        <div class="download-grid">
+          <article class="download-card" id="host-card" aria-labelledby="host-title">
+            <div class="download-heading"><div><p class="download-kind">在电脑上 <span class="recommend-tag" id="host-recommend" hidden>当前设备推荐</span></p><h3 id="host-title">Orbis Host</h3></div><span class="download-symbol" aria-hidden="true"><i class="ico i-desktop"></i></span></div>
+            <label class="platform-select"><span>平台</span><select id="host-platform"><option value="windows">Windows</option><option value="macos-arm64">macOS（Apple Silicon）</option><option value="macos-x64">macOS（Intel）</option><option value="linux-x64">Linux CLI（x64）</option><option value="linux-arm64">Linux CLI（ARM64）</option></select></label>
+            <div class="download-meta"><p id="host-requirement">Windows 10 / 11（x64）</p><span class="version-tag" id="host-version">正在读取版本…</span></div>
+            <div class="platform-downloads" id="host-downloads" role="status" aria-busy="true">正在读取下载信息…</div>
+          </article>
+          <article class="download-card" id="app-card" aria-labelledby="app-title">
+            <div class="download-heading"><div><p class="download-kind">在手机上 <span class="recommend-tag" id="app-recommend" hidden>当前设备推荐</span></p><h3 id="app-title">Orbis App</h3></div><span class="download-symbol" aria-hidden="true"><i class="ico i-iphone"></i></span></div>
+            <label class="platform-select"><span>平台</span><select id="app-platform"><option value="android">Android</option><option value="ios">iOS</option></select></label>
+            <div class="download-meta"><p id="app-requirement">Android 手机（APK）</p><span class="version-tag" id="app-version">正在读取版本…</span></div>
+            <div class="platform-downloads" id="app-downloads" role="status" aria-busy="true">正在读取下载信息…</div>
+          </article>
+        </div>
+        <p class="registration-status" id="registration-status" role="status">正在读取激活状态…</p>
+        <a class="release-link" href="https://github.com/WGooold/Orbis/releases" target="_blank" rel="noopener noreferrer">所有版本 <i class="ico i-arrow-right" aria-hidden="true"></i></a>
+      </div>
+      <noscript><p class="noscript-note">开启 JavaScript 可体验转盘和功能演示。也可以直接前往 <a href="https://github.com/WGooold/Orbis/releases">GitHub 版本页</a>。</p></noscript>
+    </div>
     <section class="agent-section" id="agents" aria-labelledby="hero-title">
       <div class="hero-heading shell">
         <p class="eyebrow">NOTHING BUT THE REMOTE</p>
-        <h1 id="hero-title">其实，你只缺<span class="hero-tail">一个远控<span class="full-stop">。</span></span></h1>
+        <h2 id="hero-title">其实，你只缺<span class="hero-tail">一个远控<span class="full-stop">。</span></span></h2>
         <p class="hero-lead">电脑上的 Agent，在手机上继续。</p>
-        <div class="hero-download" id="download" aria-label="下载 Orbis">
-          <div class="hero-actions">
-            <a class="button hero-download-primary" id="primary-download" href="https://github.com/WGooold/Orbis/releases" aria-busy="true"><i class="ico i-download" aria-hidden="true"></i><span id="primary-download-label">正在读取下载…</span></a>
-            <a class="button hero-github-link" href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer"><i class="ico i-github" aria-hidden="true"></i><span>查看 GitHub 仓库</span></a>
-          </div>
-          <button class="download-more-toggle" type="button" id="download-more-toggle" aria-expanded="false" aria-controls="download-drawer"><span id="download-more-text">也支持 Windows / macOS / Linux CLI / Android / iOS</span><i class="ico i-chevron-down" aria-hidden="true"></i></button>
-          <div class="download-drawer" id="download-drawer" hidden>
-            <p class="device-recommendation" id="device-recommendation" role="status" hidden></p>
-            <div class="download-grid">
-              <article class="download-card" id="host-card" aria-labelledby="host-title">
-                <div class="download-heading"><div><p class="download-kind">在电脑上 <span class="recommend-tag" id="host-recommend" hidden>当前设备推荐</span></p><h3 id="host-title">Orbis Host</h3></div><span class="download-symbol" aria-hidden="true"><i class="ico i-desktop"></i></span></div>
-                <label class="platform-select"><span>平台</span><select id="host-platform"><option value="windows">Windows</option><option value="macos-arm64">macOS（Apple Silicon）</option><option value="macos-x64">macOS（Intel）</option><option value="linux-x64">Linux CLI（x64）</option><option value="linux-arm64">Linux CLI（ARM64）</option></select></label>
-                <div class="download-meta"><p id="host-requirement">Windows 10 / 11（x64）</p><span class="version-tag" id="host-version">正在读取版本…</span></div>
-                <div class="platform-downloads" id="host-downloads" role="status" aria-busy="true">正在读取下载信息…</div>
-              </article>
-              <article class="download-card" id="app-card" aria-labelledby="app-title">
-                <div class="download-heading"><div><p class="download-kind">在手机上 <span class="recommend-tag" id="app-recommend" hidden>当前设备推荐</span></p><h3 id="app-title">Orbis App</h3></div><span class="download-symbol" aria-hidden="true"><i class="ico i-iphone"></i></span></div>
-                <label class="platform-select"><span>平台</span><select id="app-platform"><option value="android">Android</option><option value="ios">iOS</option></select></label>
-                <div class="download-meta"><p id="app-requirement">Android 手机（APK）</p><span class="version-tag" id="app-version">正在读取版本…</span></div>
-                <div class="platform-downloads" id="app-downloads" role="status" aria-busy="true">正在读取下载信息…</div>
-              </article>
-            </div>
-            <p class="registration-status" id="registration-status" role="status">正在读取激活状态…</p>
-            <a class="release-link" href="https://github.com/WGooold/Orbis/releases" target="_blank" rel="noopener noreferrer">所有版本 <i class="ico i-arrow-right" aria-hidden="true"></i></a>
-          </div>
-          <noscript><p class="noscript-note">开启 JavaScript 可体验转盘和功能演示。也可以直接前往 <a href="https://github.com/WGooold/Orbis/releases">GitHub 版本页</a>。</p></noscript>
-        </div>
       </div>
       <div class="agent-theatre" aria-label="Agent 环形选择器">
         <div class="orbit-shadow" aria-hidden="true"></div>

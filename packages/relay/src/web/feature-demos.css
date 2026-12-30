@@ -478,6 +478,8 @@
   font: 600 12px/18px var(--font-sans);
   color: var(--ink-faint);
 }
+.ext-agent-btn[data-ext-toggle$=":claude"] { --ext-color: var(--agent-claude); }
+.ext-agent-btn[data-ext-toggle$=":codex"] { --ext-color: var(--agent-codex); }
 .ext-agent-btn[aria-pressed="true"] {
   box-shadow: var(--inset-sm);
   color: var(--ext-color, var(--accent));

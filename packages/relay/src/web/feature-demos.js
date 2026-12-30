@@ -279,15 +279,15 @@
             <div class="usage-bars">
               <div class="usage-bar-row">
                 <div class="usage-bar-meta"><strong class="agent-claude">Claude Code</strong><span>${data.claude}%</span></div>
-                <div class="usage-track is-claude"><i style="width:${data.claude}%"></i></div>
+                <div class="usage-track is-claude"><i></i></div>
               </div>
               <div class="usage-bar-row">
                 <div class="usage-bar-meta"><strong class="agent-codex">Codex</strong><span>${data.codex}%</span></div>
-                <div class="usage-track is-codex"><i style="width:${data.codex}%"></i></div>
+                <div class="usage-track is-codex"><i></i></div>
               </div>
               <div class="usage-bar-row">
                 <div class="usage-bar-meta"><strong class="agent-agy">Antigravity</strong><span>${data.agy}%</span></div>
-                <div class="usage-track is-agy"><i style="width:${data.agy}%"></i></div>
+                <div class="usage-track is-agy"><i></i></div>
               </div>
             </div>
           </section>
@@ -301,6 +301,9 @@
           </section>
         </div>
       </div>`;
+      for (const agent of ["claude", "codex", "agy"]) {
+        root.querySelector(`.usage-track.is-${agent} i`).style.width = `${data[agent]}%`;
+      }
       onPage("usage");
     }
 
@@ -373,9 +376,9 @@
             ${skills.map(s => `<div class="ext-row">
               <div class="ext-meta"><strong>${esc(s.name)}</strong><small>${esc(s.kind)}</small></div>
               <div class="ext-toggles" role="group" aria-label="${esc(s.name)} 启用范围">
-                <button type="button" class="ext-agent-btn" style="--ext-color:var(--agent-claude)" data-ext-toggle="${esc(s.id)}:claude" aria-pressed="${s.agents.claude}">CC</button>
-                <button type="button" class="ext-agent-btn" style="--ext-color:var(--agent-codex)" data-ext-toggle="${esc(s.id)}:codex" aria-pressed="${s.agents.codex}">CX</button>
-                <button type="button" class="ext-agent-btn" style="--ext-color:var(--accent)" data-ext-toggle="${esc(s.id)}:bot" aria-pressed="${s.agents.bot}">Bot</button>
+                <button type="button" class="ext-agent-btn" data-ext-toggle="${esc(s.id)}:claude" aria-pressed="${s.agents.claude}">CC</button>
+                <button type="button" class="ext-agent-btn" data-ext-toggle="${esc(s.id)}:codex" aria-pressed="${s.agents.codex}">CX</button>
+                <button type="button" class="ext-agent-btn" data-ext-toggle="${esc(s.id)}:bot" aria-pressed="${s.agents.bot}">Bot</button>
               </div>
             </div>`).join("")}
           </section>` : `<section class="fd-card">

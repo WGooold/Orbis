@@ -33,9 +33,9 @@
 .cinema-site :is(.card-heading h2,.agent-face>h2,.download-heading h3) { font: 600 15px/24px var(--font-sans); }
 .cinema-site :is(.brand,.agent-current,.agent-face.is-preview h2,.outro-tagline) { font: 600 20px/28px var(--font-sans); }
 .cinema-site .site-header nav { font-size: 13px; }
-.cinema-site .hero-heading h1 { font: 600 28px/34px var(--font-sans); letter-spacing: 0; }
+.cinema-site .hero-heading h2 { font: 600 28px/34px var(--font-sans); letter-spacing: 0; }
 .cinema-site :is(.experience-heading h2,.download-intro h2) { font: 600 20px/28px var(--font-sans); letter-spacing: 0; }
-.cinema-site .hero-heading h1>.hero-tail { color: var(--accent); }
+.cinema-site .hero-heading h2>.hero-tail { color: var(--accent); }
 .cinema-site .agent-face,.cinema-site .agent-back { border-radius: var(--radius-lg); background: var(--surface-base); box-shadow: var(--raised-md); }
 .cinema-site .agent-card:not(.is-front) :is(.agent-face,.agent-back) { color: var(--ink-muted); background: var(--surface-base); }
 .cinema-site .card-prompt { background: var(--surface-base); box-shadow: var(--inset-md); border-radius: var(--radius-sm); }
@@ -45,7 +45,7 @@
 .cinema-site :is(.status-dot,.card-status) { width: var(--dot); height: var(--dot); background: var(--success); box-shadow: none; }
 .cinema-site .agent-current.is-preview .status-dot { background: transparent; border: 1.5px solid var(--ink-faint); }
 .cinema-site .agent-availability { border-radius: var(--radius-full); background: var(--surface-base); box-shadow: none; }
-.cinema-site .hero-download { margin: 24px auto 0; max-width: 880px; scroll-margin-top: 24px; }
+.cinema-site .hero-download { margin: 24px auto 0; max-width: 880px; text-align: center; scroll-margin-top: 24px; }
 .cinema-site .hero-actions { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 14px; }
 .cinema-site .button.hero-download-primary { min-height: 48px; padding: 12px 24px; gap: 10px; border-radius: var(--radius-md); background: var(--accent); color: var(--on-accent); box-shadow: var(--raised-md); }
 .cinema-site .button.hero-download-primary:hover { background-color: var(--accent); color: var(--on-accent); filter: brightness(1.07); }
@@ -152,10 +152,25 @@
 ::view-transition-new(root) { animation-duration: var(--dur-state); }
 /* The embedded film retains its authored scenes, while its material follows the site. */
 .cinema-site .film-source .ui { --base: var(--surface-base); --well: var(--surface-base); --lift: var(--surface-lift); --top: var(--surface-top); --light: var(--highlight); --shadow: var(--shade); --text: var(--ink); --secondary: var(--ink-muted); --accent: var(--orbis-accent); --error: var(--danger); --outline: var(--hairline); --claude: var(--agent-claude); --codex: var(--agent-codex); --dsh: var(--agent-deepseek); --pi: var(--agent-pi); }
+@media(max-width:1000px) {
+  .cinema-site .site-header { gap: 14px; }
+  .cinema-site .site-header nav { gap: 16px; white-space: nowrap; }
+}
+@media(max-width:840px) {
+  .cinema-site .site-header { flex-wrap: wrap; height: auto; padding-top: 12px; row-gap: 0; }
+  .cinema-site .site-header .brand { margin-right: auto; }
+  .cinema-site .site-header nav { order: 1; width: 100%; justify-content: space-between; overflow-x: auto; gap: 12px; }
+}
 @media(max-width:700px) {
   .cinema-site .shell { padding-inline: var(--space-20); }
-  .cinema-site .site-header { height: auto; min-height: 80px; gap: 8px; flex-wrap: wrap; }
-  .cinema-site .site-header nav { margin-left: auto; }
+  .cinema-site .site-header { column-gap: 8px; }
+  .cinema-site .site-header nav { gap: 8px; font-size: 11px; }
+  .cinema-site .site-header nav .ico { display: none; }
+  /* Dock the community shortcut beside appearance while the six-step guide is on screen. */
+  .cinema-site:has(#stage[data-in-view]) .wechat-fab { position: absolute; top: 12px; right: 168px; bottom: auto; }
+  .cinema-site:has(#stage[data-in-view]) .wechat-trigger { width: 48px; justify-content: center; padding: 0; box-shadow: none; background: none; border: none; }
+  .cinema-site:has(#stage[data-in-view]) .wechat-trigger span { display: none; }
+  .cinema-site:has(#stage[data-in-view]) .wechat-popover { top: 56px; right: -152px; bottom: auto; transform-origin: top right; }
   .cinema-site .site-header .button.small { font-size: 12px; padding-inline: 12px; }
   .cinema-site .hero-download { margin-top: 20px; }
   .cinema-site .hero-actions { gap: 10px; }

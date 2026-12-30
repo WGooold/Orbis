@@ -442,6 +442,9 @@ function initAppearance() {
     const stored = JSON.parse(window.localStorage.getItem("orbis.appearance") || "null");
     if (stored && ["mist", "sage"].includes(stored.material) && ["system", "light", "dark"].includes(stored.mode)) preference = stored;
   } catch { /* A storage-disabled browser still supports appearance for this visit. */ }
+  // A preview URL overrides only this visit, without saving a new preference.
+  const theme = new URLSearchParams(window.location.search).get("theme");
+  if (theme === "light" || theme === "dark") preference.mode = theme;
   function apply() {
     const dark = preference.mode === "dark" || preference.mode === "system" && system.matches;
     root.dataset.ob = `${preference.material === "sage" ? "sage-" : ""}${dark ? "dark" : "light"}`;
