@@ -132,6 +132,8 @@ ApplicationWindow {
     // HOST-GUIDE-01: the overview carries one next step; only that step's controls take the accent.
     readonly property bool hostOnline: host.state === "connected"
     readonly property bool hostLinking: host.resumePending || host.state === "connecting" || host.state === "reconnecting"
+    readonly property bool statusActivatedOnline: host.activated && hostOnline
+    readonly property bool statusActivatedLinking: host.activated && hostLinking
     readonly property int onlineDevices: host.devices.filter(function(device) { return device.path === "lan" || device.path === "p2p" || device.path === "relay" }).length
     readonly property var overviewAgents: {
         function agent(kind) { return host.agents.find(a => a.kind === kind) }
@@ -1355,18 +1357,41 @@ ApplicationWindow {
             }
             Label { text: "已用 " + elapsedSeconds + " 秒"; color: Theme.inkMuted; font.pixelSize: Theme.caption }
         }
-        Rectangle {
+        Item {
             id: track
-            Layout.fillWidth: true; Layout.preferredHeight: 6; radius: 3; color: Theme.surfaceBase
-            Rectangle { visible: total > 0; width: track.width * ratio; height: track.height; radius: 3; color: Theme.accent; Behavior on width { NumberAnimation { duration: window.motionEnabled ? Theme.durState : 0; easing.type: Easing.OutCubic } } }
-            Rectangle {
-                visible: total <= 0
-                width: track.width * 0.3; height: track.height; radius: 3; color: Theme.accent
-                SequentialAnimation on x {
-                    running: visible && window.motionEnabled
-                    loops: Animation.Infinite
-                    NumberAnimation { from: 0; to: track.width * 0.7; duration: Theme.durLoop; easing.type: Easing.Linear }
-                    NumberAnimation { from: track.width * 0.7; to: 0; duration: Theme.durLoop; easing.type: Easing.Linear }
+            Layout.fillWidth: true
+            Layout.preferredHeight: 8
+            Surface {
+                anchors.fill: parent
+                anchors.margins: -4
+                margin: 4
+                cornerRadius: 4
+                inset: true
+                shadowScale: 0.35
+            }
+            Item {
+                anchors.fill: parent
+                clip: true
+                Rectangle {
+                    visible: total > 0
+                    width: track.width * ratio
+                    height: track.height
+                    radius: 4
+                    color: Theme.accent
+                    Behavior on width { NumberAnimation { duration: window.motionEnabled ? Theme.durState : 0; easing.type: Easing.OutCubic } }
+                }
+                Rectangle {
+                    visible: total <= 0
+                    width: track.width * 0.3
+                    height: track.height
+                    radius: 4
+                    color: Theme.accent
+                    SequentialAnimation on x {
+                        running: visible && window.motionEnabled
+                        loops: Animation.Infinite
+                        NumberAnimation { from: 0; to: track.width * 0.7; duration: Theme.durLoop; easing.type: Easing.Linear }
+                        NumberAnimation { from: track.width * 0.7; to: 0; duration: Theme.durLoop; easing.type: Easing.Linear }
+                    }
                 }
             }
         }
@@ -1568,23 +1593,84 @@ ApplicationWindow {
         property bool marksProviderDirty: true
         property string agentKind: ""
         readonly property string stateLabel: checked ? "开" : "关"
+        readonly property color latchTint: agentKind.length > 0 ? Theme.agent(agentKind) : Theme.accent
+        readonly property real latchNudge: hovered && enabled && !down ? (checked ? -5 : 5) : 0
         Accessible.name: (text || "开关") + "，当前状态：" + stateLabel
         onToggled: if (marksProviderDirty && providerDialog.visible && !window.loadingProviderDraft) window.providerFormDirty = true
         spacing: 12
         implicitHeight: Theme.touchTarget
-        // Design .mini: 44x24 inset pill, 18 knob 3 px in, accent knob when on; the switch trails its label.
+        hoverEnabled: true
+        // ADR-0109: unified 60x30 mechanical latch switch (24px bolt, 22px porcelain face, 20px target socket, 6px status dot).
         Layout.fillWidth: true
         indicator: Item {
-            implicitWidth: 44; implicitHeight: 24
-            x: softSwitch.width - width - softSwitch.rightPadding; y: (softSwitch.height - height) / 2
-            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: 12; inset: true; shadowScale: 0.4; disabled: !softSwitch.enabled; focused: softSwitch.activeFocus }
+            implicitWidth: 60
+            implicitHeight: 30
+            x: softSwitch.width - width - softSwitch.rightPadding
+            y: (softSwitch.height - height) / 2
+            Surface {
+                anchors.fill: parent
+                margin: 3
+                cornerRadius: height / 2
+                inset: true
+                shadowScale: 0.4
+                hovered: softSwitch.hovered && softSwitch.enabled
+                disabled: !softSwitch.enabled
+                focused: softSwitch.activeFocus
+            }
             Rectangle {
-                width: 18; height: 18; radius: 9
-                x: softSwitch.checked ? 23 : 3; y: 3
-                color: softSwitch.checked && softSwitch.enabled ? Theme.accent : softSwitch.enabled ? Theme.surfaceLift : Theme.surfaceBase
-                border.width: softSwitch.enabled ? 0 : 1; border.color: Theme.hairline
-                Behavior on x { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durState; easing.type: Easing.OutCubic } }
-                Behavior on color { enabled: window.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                x: parent.width - 12 - 3 - width / 2
+                y: (parent.height - height) / 2
+                width: 20
+                height: 20
+                radius: 10
+                color: "transparent"
+                border.width: softSwitch.checked ? 1.5 : 1
+                border.color: softSwitch.checked && softSwitch.enabled ? softSwitch.latchTint : Theme.hairline
+            }
+            Item {
+                id: switchBolt
+                x: (softSwitch.checked ? (parent.width - width - 3) : 3) + softSwitch.latchNudge
+                y: (parent.height - height) / 2
+                width: 24
+                height: 24
+                Behavior on x {
+                    enabled: window.motionEnabled
+                    NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
+                }
+                Rectangle {
+                    x: (switchBolt.width - width) / 2 + (softSwitch.down ? 2 : -2)
+                    y: (switchBolt.height - height) / 2 + (softSwitch.down ? 2 : -2)
+                    width: 22
+                    height: 22
+                    radius: 11
+                    color: Theme.highlight
+                    opacity: softSwitch.enabled ? 0.9 : 0.5
+                }
+                Rectangle {
+                    x: (switchBolt.width - width) / 2 + (softSwitch.down ? -2 : 2)
+                    y: (switchBolt.height - height) / 2 + (softSwitch.down ? -2 : 2)
+                    width: 22
+                    height: 22
+                    radius: 11
+                    color: Theme.shade
+                    opacity: softSwitch.enabled ? 0.78 : 0.42
+                }
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 22
+                    height: 22
+                    radius: 11
+                    color: Theme.surfaceBase
+                    border.width: 1
+                    border.color: Theme.hairline
+                }
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 6
+                    height: 6
+                    radius: 3
+                    color: softSwitch.checked && softSwitch.enabled ? softSwitch.latchTint : Theme.inkFaint
+                }
             }
         }
         contentItem: Label {
@@ -1705,16 +1791,27 @@ ApplicationWindow {
     component SoftToolButton: ToolButton {
         id: softTool
         property string symbol: "more_horiz"
+        readonly property int iconSize: Math.min(width, height) >= 40 ? Theme.iconSm : Theme.iconXs
         Accessible.name: text || ({close:"关闭",arrow_upward:"上移",arrow_downward:"下移",more_horiz:"更多",info:"说明"})[symbol] || "操作"
+        padding: 0
+        leftPadding: 0
+        rightPadding: 0
+        topPadding: 0
+        bottomPadding: 0
         implicitWidth: Theme.touchTarget
         implicitHeight: Theme.touchTarget
         hoverEnabled: true
-        contentItem: SymbolIcon {
-            name: softTool.symbol
-            color: !softTool.enabled ? Theme.inkFaint : softTool.checked ? Theme.accent : Theme.inkMuted
-            scale: softTool.down ? 0.94 : 1
-            opacity: softTool.down ? 0.82 : 1
-            Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: softTool.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+        contentItem: Item {
+            SymbolIcon {
+                anchors.centerIn: parent
+                width: softTool.iconSize
+                height: softTool.iconSize
+                name: softTool.symbol
+                color: !softTool.enabled ? Theme.inkFaint : softTool.checked ? Theme.accent : softTool.hovered ? Theme.ink : Theme.inkMuted
+                scale: softTool.down ? 0.94 : 1
+                opacity: softTool.down ? 0.82 : 1
+                Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: softTool.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+            }
         }
         background: Surface {
             readonly property real pad: Math.min(4, Math.max(0, (Math.min(softTool.width, softTool.height) - 24) / 2))
@@ -1848,15 +1945,21 @@ ApplicationWindow {
                             Text {
                                 id: optionLabel
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: option.text; font: option.font
+                                text: option.text
+                                font.family: option.font.family
+                                font.pixelSize: option.font.pixelSize
+                                font.weight: option.checked ? Font.DemiBold : Font.Normal
                                 color: !option.enabled ? Theme.inkFaint : option.checked ? Theme.accent : Theme.ink
                             }
                         }
                     }
                     background: Rectangle {
                         radius: Theme.radiusSm
-                        color: option.checked || option.down ? Theme.accentSoft
-                            : option.enabled && option.hovered ? Theme.surfaceLift : "transparent"
+                        color: option.checked || option.down
+                            ? Theme.surfaceTop
+                            : option.enabled && option.hovered
+                                ? Qt.alpha(Theme.surfaceTop, 0.55)
+                                : "transparent"
                         border.width: option.visualFocus ? 1 : 0
                         border.color: Theme.accent
                         Behavior on color { enabled: window.motionEnabled; ColorAnimation { duration: Theme.durState } }
@@ -2159,9 +2262,15 @@ ApplicationWindow {
                             objectName: "hostConnectionStatus"
                             Layout.fillWidth: true
                             text: window.stateText(); font.pixelSize: Theme.caption
-                            dotColor: window.hostOnline ? Theme.success : window.hostLinking ? Theme.warning : Theme.inkFaint
-                            idle: host.state === "stopped" && !host.resumePending
-                            syncing: window.hostLinking
+                            dotColor: window.statusActivatedOnline
+                                ? Theme.success
+                                : window.statusActivatedLinking
+                                    ? Theme.warning
+                                    : window.connectionError
+                                        ? Theme.danger
+                                        : Theme.inkFaint
+                            idle: !window.statusActivatedOnline && !window.statusActivatedLinking && !window.connectionError
+                            syncing: window.statusActivatedLinking
                         }
                         AbstractButton {
                             id: sidebarVersionButton
@@ -2402,21 +2511,94 @@ ApplicationWindow {
                             shadowScale: githubStarButton.starred ? 0.35 : 0.7
                         }
                     }
-                    Rectangle {
-                        implicitWidth: Theme.capsuleWidth(32, statusLabel.implicitWidth, false, false, 0, 0); implicitHeight: 32; radius: 16
-                        color: host.state === "connected" ? Theme.surfaceBase : Theme.surfaceBase
-                        MotionText { id: statusLabel; anchors.centerIn: parent; text: stateText(); color: host.state === "connected" ? Theme.success : Theme.inkMuted; font.pixelSize: Theme.caption }
+                    Item {
+                        objectName: "headerConnectionStatusPill"
+                        implicitHeight: 32
+                        implicitWidth: 7 + headerStatusRow.implicitWidth + 14
+                        Surface {
+                            anchors.fill: parent
+                            anchors.margins: -6
+                            margin: 6
+                            cornerRadius: 16
+                            shadowScale: 0.4
+                        }
+                        Row {
+                            id: headerStatusRow
+                            x: 7
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 2
+                            StatusDot {
+                                anchors.verticalCenter: parent.verticalCenter
+                                diameter: 7
+                                color: window.statusActivatedOnline
+                                    ? Theme.success
+                                    : window.statusActivatedLinking
+                                        ? Theme.warning
+                                        : window.connectionError
+                                            ? Theme.danger
+                                            : Theme.inkFaint
+                                idle: !window.statusActivatedOnline && !window.statusActivatedLinking && !window.connectionError
+                                syncing: window.statusActivatedLinking
+                            }
+                            MotionText {
+                                id: statusLabel
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: stateText()
+                                color: window.statusActivatedOnline
+                                    ? Theme.success
+                                    : window.statusActivatedLinking
+                                        ? Theme.warning
+                                        : window.connectionError
+                                            ? Theme.danger
+                                            : Theme.inkMuted
+                                font.pixelSize: Theme.caption
+                                font.weight: window.statusActivatedOnline ? Font.DemiBold : Font.Medium
+                            }
+                        }
                     }
                 }
             }
-            Rectangle {
+            Item {
                 visible: host.message.length > 0 && !(window.page === 0 && window.connectionError && host.activated)
-                Layout.fillWidth: true; Layout.leftMargin: 40; Layout.rightMargin: 40; Layout.bottomMargin: 16
-                implicitHeight: messageLabel.implicitHeight + 24; radius: Theme.radiusMd; color: Theme.surfaceBase
+                Layout.fillWidth: true; Layout.leftMargin: 40; Layout.rightMargin: 40; Layout.bottomMargin: 14
+                implicitHeight: Math.max(52, messageRow.implicitHeight + 16)
+                Surface {
+                    anchors.fill: parent
+                    anchors.margins: -8
+                    margin: 8
+                    cornerRadius: Theme.radiusMd
+                    inset: true
+                    shadowScale: 0.35
+                }
                 RowLayout {
-                    anchors.fill: parent; anchors.margins: 12
-                    MotionText { id: messageLabel; text: host.message; Layout.fillWidth: true; wrapMode: Text.WordWrap; color: Theme.inkMuted; font.pixelSize: Theme.label }
-                    SoftToolButton { symbol: "close"; onClicked: host.clearMessage(); implicitWidth: Theme.touchTarget; implicitHeight: Theme.touchTarget; Accessible.name: "关闭提示" }
+                    id: messageRow
+                    anchors.fill: parent
+                    anchors.leftMargin: 20
+                    anchors.rightMargin: 6
+                    anchors.topMargin: 6
+                    anchors.bottomMargin: 6
+                    spacing: 12
+                    SymbolIcon {
+                        name: "info"
+                        color: Theme.inkMuted
+                        Layout.preferredWidth: 20
+                        Layout.preferredHeight: 20
+                    }
+                    MotionText {
+                        id: messageLabel
+                        text: host.message
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        color: Theme.inkMuted
+                        font.pixelSize: Theme.label
+                    }
+                    SoftToolButton {
+                        symbol: "close"
+                        onClicked: host.clearMessage()
+                        implicitWidth: Theme.touchTarget
+                        implicitHeight: Theme.touchTarget
+                        Accessible.name: "关闭提示"
+                    }
                 }
             }
             Item {
@@ -2619,28 +2801,33 @@ ApplicationWindow {
                                             objectName: "overviewDevice-" + modelData
                                             readonly property string path: window.hostOnline ? (device.path || "offline") : "offline"
                                             readonly property string pathLabel: path === "lan" ? "局域网" : path === "p2p" ? "P2P" : path === "relay" ? "中继" : device.lastSeen ? "离线 · " + new Date(device.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "离线"
+                                            padding: 0
                                             implicitHeight: 32
-                                            implicitWidth: Theme.capsuleWidth(32, chipRow.implicitWidth, true, false, 6, 0)
+                                            implicitWidth: 6 + chipRow.implicitWidth + 14
                                             hoverEnabled: true
                                             Accessible.name: (device.label || "手机") + "，" + pathLabel
+                                            HoverHandler { cursorShape: Qt.PointingHandCursor }
                                             onClicked: window.selectPage(1)
                                             background: Rectangle {
                                                 radius: 16
-                                                color: Theme.surfaceLift
+                                                color: deviceChip.hovered ? Theme.surfaceTop : Theme.surfaceLift
                                                 border.width: deviceChip.activeFocus ? 1.5 : 0
                                                 border.color: Theme.accent
                                             }
-                                            contentItem: RowLayout {
-                                                id: chipRow
-                                                anchors.centerIn: parent
-                                                anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(32, true, false)
-                                                spacing: 8
-                                                StatusLabel {
-                                                    objectName: "overviewDeviceStatus"
-                                                    text: deviceChip.device.label || "手机"; color: Theme.ink; font.pixelSize: Theme.caption
-                                                    dotDiameter: 6; dotColor: deviceChip.path === "offline" ? Theme.inkFaint : Theme.success
+                                            contentItem: Item {
+                                                RowLayout {
+                                                    id: chipRow
+                                                    x: 6
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    spacing: 8
+                                                    StatusLabel {
+                                                        objectName: "overviewDeviceStatus"
+                                                        text: deviceChip.device.label || "手机"; color: Theme.ink; font.pixelSize: Theme.caption
+                                                        dotDiameter: 6; dotColor: deviceChip.path === "offline" ? Theme.inkFaint : Theme.success
+                                                        idle: deviceChip.path === "offline"
+                                                    }
+                                                    Label { text: deviceChip.pathLabel; color: Theme.inkMuted; font.pixelSize: Theme.caption }
                                                 }
-                                                Label { text: deviceChip.pathLabel; color: Theme.inkMuted; font.pixelSize: Theme.caption }
                                             }
                                         }
                                     }
@@ -2698,7 +2885,7 @@ ApplicationWindow {
                                 Rectangle {
                                     visible: overviewResourceStrip.summary !== null
                                     Layout.preferredWidth: 108; Layout.preferredHeight: 6; radius: 3
-                                    color: Theme.surfaceBase; clip: true
+                                    color: Qt.alpha(Theme.hairline, 0.75); clip: true
                                     HoverHandler { id: ownerBarHover }
                                     ToolTip {
                                         visible: ownerBarHover.hovered && overviewResourceStrip.summary !== null
@@ -2732,7 +2919,7 @@ ApplicationWindow {
                                 Rectangle {
                                     visible: overviewResourceStrip.orphanCount > 0
                                     implicitHeight: 24; implicitWidth: Theme.capsuleWidth(24, orphanPillLabel.implicitWidth, false, false, 0, 0); radius: 12
-                                    color: Qt.alpha(Theme.warning, 0.14)
+                                    color: Theme.surfaceLift
                                     Label {
                                         id: orphanPillLabel; anchors.centerIn: parent
                                         text: overviewResourceStrip.orphanCount + " 个孤儿"
@@ -2850,6 +3037,7 @@ ApplicationWindow {
                                                     id: overviewAgentResourceChip
                                                     objectName: "overviewAgentResource-" + agentRow.agent.kind
                                                     visible: agentRowWrapper.hasResourceChip
+                                                    padding: 0
                                                     implicitHeight: 28
                                                     implicitWidth: Theme.capsuleWidth(28, resChipRow.implicitWidth, false, agentRowWrapper.canExpandResource, 0, 14)
                                                     hoverEnabled: true
@@ -2861,30 +3049,32 @@ ApplicationWindow {
                                                     HoverHandler { cursorShape: Qt.PointingHandCursor }
                                                     background: Rectangle {
                                                         radius: 14
-                                                        color: overviewAgentResourceChip.hovered || agentRowWrapper.resExpanded ? Theme.surfaceTop : Qt.alpha(Theme.surfaceBase, 0.7)
+                                                        color: overviewAgentResourceChip.hovered || agentRowWrapper.resExpanded ? Theme.surfaceTop : Theme.surfaceLift
                                                         border.width: overviewAgentResourceChip.activeFocus ? 1 : 0
                                                         border.color: Theme.accent
                                                     }
-                                                    contentItem: RowLayout {
-                                                        id: resChipRow
-                                                        anchors.centerIn: parent
-                                                        anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(28, false, agentRowWrapper.canExpandResource)
-                                                        spacing: 4
-                                                        Label {
-                                                            text: agentRowWrapper.hasLocalMetrics
-                                                                ? (window.formatResourceBytes(agentRowWrapper.resGroup.memoryBytes)
-                                                                    + ((agentRowWrapper.resGroup.cpuPercent || 0) >= 1.0 ? (" · " + window.formatResourceCpu(agentRowWrapper.resGroup.cpuPercent)) : ""))
-                                                                : (agentRowWrapper.resSessions.length > 0 ? (agentRowWrapper.resSessions.length + " 会话") : "已运行")
-                                                            font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 })
-                                                            color: Theme.inkMuted
-                                                        }
-                                                        SymbolIcon {
-                                                            visible: agentRowWrapper.canExpandResource
-                                                            name: "keyboard_arrow_down"
-                                                            color: Theme.inkMuted
-                                                            Layout.preferredWidth: 14; Layout.preferredHeight: 14
-                                                            rotation: agentRowWrapper.resExpanded ? 180 : 0
-                                                            Behavior on rotation { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durPanel; easing.type: Easing.OutCubic } }
+                                                    contentItem: Item {
+                                                        RowLayout {
+                                                            id: resChipRow
+                                                            anchors.centerIn: parent
+                                                            anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(28, false, agentRowWrapper.canExpandResource)
+                                                            spacing: 4
+                                                            Label {
+                                                                text: agentRowWrapper.hasLocalMetrics
+                                                                    ? (window.formatResourceBytes(agentRowWrapper.resGroup.memoryBytes)
+                                                                        + ((agentRowWrapper.resGroup.cpuPercent || 0) >= 1.0 ? (" · " + window.formatResourceCpu(agentRowWrapper.resGroup.cpuPercent)) : ""))
+                                                                    : (agentRowWrapper.resSessions.length > 0 ? (agentRowWrapper.resSessions.length + " 会话") : "已运行")
+                                                                font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 })
+                                                                color: Theme.inkMuted
+                                                            }
+                                                            SymbolIcon {
+                                                                visible: agentRowWrapper.canExpandResource
+                                                                name: "keyboard_arrow_down"
+                                                                color: Theme.inkMuted
+                                                                Layout.preferredWidth: 14; Layout.preferredHeight: 14
+                                                                rotation: agentRowWrapper.resExpanded ? 180 : 0
+                                                                Behavior on rotation { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durPanel; easing.type: Easing.OutCubic } }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -3669,60 +3859,65 @@ ApplicationWindow {
                                             readonly property color pillAccent: Theme.agent(window.detailKind)
                                             visible: accountKind.length > 0 && accountList.length > 0
                                             enabled: host.bridgeReady && !host.accountSwitching
-                                            Layout.maximumWidth: 96
+                                            padding: 0
+                                            Layout.maximumWidth: 112
                                             implicitHeight: 34
-                                            implicitWidth: headerPillRow.implicitWidth + 18
+                                            implicitWidth: 8 + headerPillRow.implicitWidth + 10
                                             hoverEnabled: true
                                             Accessible.name: "快速切换账号"
                                             ToolTip.visible: hovered
                                             ToolTip.delay: 350
                                             ToolTip.text: activeItem ? activeItem.label : "切换账号"
+                                            HoverHandler { cursorShape: headerAccountPill.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
                                             onClicked: headerAccountMenu.popup(headerAccountPill, headerAccountPill.width - headerAccountMenu.width, headerAccountPill.height + 4)
                                             background: Surface {
                                                 anchors.fill: parent; anchors.margins: -6; margin: 6
                                                 cornerRadius: 17; shadowScale: 0.35
-                                                inset: headerAccountPill.down
-                                                hovered: headerAccountPill.hovered
+                                                inset: headerAccountPill.down || headerAccountMenu.visible
+                                                hovered: headerAccountPill.hovered && !headerAccountMenu.visible
                                                 focused: headerAccountPill.activeFocus
                                             }
-                                            contentItem: Row {
-                                                id: headerPillRow
-                                                anchors.centerIn: parent
-                                                spacing: 6
-                                                Item {
-                                                    readonly property var dots: headerAccountPill.accountList.slice(0, 3)
-                                                    readonly property int totalDots: dots.length + (dots.length <= 1 ? 1 : 0)
-                                                    width: totalDots > 0 ? 18 + (totalDots - 1) * 11 : 0
-                                                    height: 18
+                                            contentItem: Item {
+                                                Row {
+                                                    id: headerPillRow
+                                                    x: 8
                                                     anchors.verticalCenter: parent.verticalCenter
-                                                    Repeater {
-                                                        model: parent.dots
-                                                        delegate: Rectangle {
-                                                            required property var modelData
-                                                            required property int index
-                                                            x: index * 11; width: 18; height: 18; radius: 9; z: 10 - index
-                                                            color: modelData.active ? headerAccountPill.pillAccent : Theme.inkMuted
-                                                            border.width: 1.5; border.color: Theme.surfaceBase
-                                                            Label {
-                                                                anchors.centerIn: parent
-                                                                text: String(modelData.label || "?").trim().charAt(0).toUpperCase()
-                                                                font.pixelSize: 10; font.weight: Font.Bold
-                                                                color: Theme.dark ? "#16202a" : "#ffffff"
+                                                    spacing: 6
+                                                    Item {
+                                                        readonly property var dots: headerAccountPill.accountList.slice(0, 3)
+                                                        readonly property int totalDots: dots.length + (dots.length <= 1 ? 1 : 0)
+                                                        width: totalDots > 0 ? 18 + (totalDots - 1) * 11 : 0
+                                                        height: 18
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        Repeater {
+                                                            model: parent.dots
+                                                            delegate: Rectangle {
+                                                                required property var modelData
+                                                                required property int index
+                                                                x: index * 11; width: 18; height: 18; radius: 9; z: 10 - index
+                                                                color: modelData.active ? headerAccountPill.pillAccent : Theme.inkMuted
+                                                                border.width: 1.5; border.color: Theme.surfaceBase
+                                                                Label {
+                                                                    anchors.centerIn: parent
+                                                                    text: String(modelData.label || "?").trim().charAt(0).toUpperCase()
+                                                                    font.pixelSize: 10; font.weight: Font.Bold
+                                                                    color: Theme.dark ? "#16202a" : "#ffffff"
+                                                                }
                                                             }
                                                         }
+                                                        Rectangle {
+                                                            visible: parent.dots.length <= 1
+                                                            x: parent.dots.length * 11; width: 18; height: 18; radius: 9; z: 2
+                                                            color: Theme.surfaceLift; border.width: 1.2; border.color: Theme.hairline
+                                                            SymbolIcon { anchors.centerIn: parent; width: 11; height: 11; name: "add"; color: Theme.inkMuted }
+                                                        }
                                                     }
-                                                    Rectangle {
-                                                        visible: parent.dots.length <= 1
-                                                        x: parent.dots.length * 11; width: 18; height: 18; radius: 9; z: 2
-                                                        color: Theme.surfaceLift; border.width: 1.2; border.color: Theme.hairline
-                                                        SymbolIcon { anchors.centerIn: parent; width: 11; height: 11; name: "add"; color: Theme.inkMuted }
+                                                    SymbolIcon {
+                                                        width: 14; height: 14
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        name: "swap_horiz"
+                                                        color: headerAccountPill.hovered ? headerAccountPill.pillAccent : Theme.inkMuted
                                                     }
-                                                }
-                                                SymbolIcon {
-                                                    width: 14; height: 14
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    name: "swap_horiz"
-                                                    color: headerAccountPill.hovered ? headerAccountPill.pillAccent : Theme.inkMuted
                                                 }
                                             }
                                             Menu {
@@ -4455,9 +4650,9 @@ ApplicationWindow {
                                                             Keys.onReturnPressed: window.askProvider(modelData)
                                                             Rectangle {
                                                                 anchors.fill: parent; radius: Theme.radiusSm
-                                                                color: providerRow.engaged ? Theme.surfaceLift : providerRow.modelData.enabled && !providerRow.additive ? Qt.alpha(Theme.agent(window.detailKind), 0.08) : "transparent"
-                                                                border.width: inlineProviderColumn.dragTarget === providerRow.modelData.id ? 2 : providerRow.activeFocus || (providerRow.modelData.enabled && !providerRow.additive) ? 1 : 0
-                                                                border.color: inlineProviderColumn.dragTarget === providerRow.modelData.id || providerRow.activeFocus ? Theme.accent : Qt.alpha(Theme.agent(window.detailKind), 0.32)
+                                                                color: providerRow.engaged ? Theme.surfaceTop : providerRow.modelData.enabled && !providerRow.additive ? Theme.surfaceLift : "transparent"
+                                                                border.width: inlineProviderColumn.dragTarget === providerRow.modelData.id ? 2 : providerRow.activeFocus ? 1 : 0
+                                                                border.color: Theme.accent
                                                             }
                                                             HoverHandler { id: providerHover }
                                                             TapHandler { onTapped: window.previewProviderId = providerRow.modelData.id; onDoubleTapped: window.askProvider(providerRow.modelData) }
@@ -4531,7 +4726,7 @@ ApplicationWindow {
                                                                     Item {
                                                                         id: providerSlot
                                                                         readonly property bool offersAction: providerRow.engaged && (!providerRow.modelData.enabled || (providerRow.multi ? providerRow.modelData.canSetDefault === true : providerRow.additive))
-                                                                        Layout.preferredWidth: providerRow.multi ? 76 : 64; Layout.preferredHeight: 36; Layout.leftMargin: 4
+                                                                        Layout.preferredWidth: providerRow.multi ? 88 : 68; Layout.preferredHeight: 34; Layout.leftMargin: 4
                                                                         Label {
                                                                             anchors.right: parent.right; anchors.rightMargin: 6; anchors.verticalCenter: parent.verticalCenter
                                                                             visible: !providerSlot.offersAction
@@ -4540,7 +4735,11 @@ ApplicationWindow {
                                                                         }
                                                                         ActionButton {
                                                                             objectName: "providerSwitch-" + providerRow.modelData.id
-                                                                            anchors.fill: parent; font.pixelSize: Theme.label
+                                                                            anchors.fill: parent
+                                                                            implicitHeight: 34
+                                                                            compact: true
+                                                                            pill: true
+                                                                            font.pixelSize: Theme.caption
                                                                             visible: providerSlot.offersAction
                                                                             text: providerRow.modelData.enabled ? (providerRow.multi ? "设为默认" : "移出") : providerRow.additive ? "启用" : "切换"
                                                                             primary: !providerRow.modelData.enabled || providerRow.multi
@@ -5197,24 +5396,28 @@ ApplicationWindow {
                                             AbstractButton {
                                                 id: twinChip
                                                 objectName: "twinAgentChip"
+                                                padding: 0
                                                 implicitHeight: 36
                                                 implicitWidth: Theme.capsuleWidth(36, twinChipRow.implicitWidth, true, false, 16, 0)
                                                 hoverEnabled: true
                                                 Accessible.name: (twinSection.twinRow ? twinSection.twinRow.label : "") + "，" + twinSection.twinState.text
+                                                HoverHandler { cursorShape: Qt.PointingHandCursor }
                                                 onClicked: if (twinSection.twin) window.chooseAgent(twinSection.twin, 0)
                                                 background: Surface {
                                                     anchors.fill: parent; anchors.margins: -6; margin: 6
                                                     cornerRadius: 18; shadowScale: 0.35
                                                     inset: twinChip.down; focused: twinChip.activeFocus; hovered: twinChip.hovered
                                                 }
-                                                contentItem: RowLayout {
-                                                    id: twinChipRow
-                                                    anchors.centerIn: parent
-                                                    anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(36, true, false)
-                                                    spacing: 8
-                                                    AgentMark { kind: twinSection.twin; width: 16; height: 16; visible: hasMark }
-                                                    Label { text: twinSection.twinRow ? twinSection.twinRow.label : ""; color: Theme.ink; font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
-                                                    Label { text: twinSection.twinState.text; color: twinSection.twinState.color; font.pixelSize: Theme.caption }
+                                                contentItem: Item {
+                                                    RowLayout {
+                                                        id: twinChipRow
+                                                        anchors.centerIn: parent
+                                                        anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(36, true, false)
+                                                        spacing: 8
+                                                        AgentMark { kind: twinSection.twin; Layout.preferredWidth: 16; Layout.preferredHeight: 16; visible: hasMark }
+                                                        Label { text: twinSection.twinRow ? twinSection.twinRow.label : ""; color: Theme.ink; font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
+                                                        Label { text: twinSection.twinState.text; color: twinSection.twinState.color; font.pixelSize: Theme.caption }
+                                                    }
                                                 }
                                             }
                                         }
@@ -5287,16 +5490,42 @@ ApplicationWindow {
                                         id: materialOption
                                         required property string modelData
                                         readonly property bool chosen: Theme.preferences.material === modelData
+                                        padding: 0
                                         implicitHeight: Theme.controlHeight; implicitWidth: 112
+                                        hoverEnabled: true
                                         Accessible.name: modelData === "sage" ? "灰绿" : "雾蓝"
                                         Accessible.selected: chosen
+                                        HoverHandler { cursorShape: Qt.PointingHandCursor }
                                         onClicked: window.applyAppearance(modelData, Theme.preferences.mode)
-                                        contentItem: RowLayout {
-                                            spacing: 8
-                                            Rectangle { width: 28; height: 28; radius: 14; color: Theme.colorFor("surface-base", materialOption.modelData === "sage", Theme.dark); border.width: 0; SymbolIcon { anchors.centerIn: parent; width: 16; height: 16; visible: materialOption.chosen; name: "check"; color: Theme.colorFor("accent", materialOption.modelData === "sage", Theme.dark) } }
-                                            Label { text: materialOption.modelData === "sage" ? "灰绿" : "雾蓝"; color: materialOption.chosen ? Theme.accent : Theme.inkMuted; font.pixelSize: Theme.label; font.weight: materialOption.chosen ? Font.DemiBold : Font.Normal }
+                                        contentItem: Item {
+                                            Row {
+                                                anchors.centerIn: parent
+                                                anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(48, true, false)
+                                                spacing: 8
+                                                Rectangle {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    width: 26; height: 26; radius: 13
+                                                    color: Theme.colorFor("surface-base", materialOption.modelData === "sage", Theme.dark)
+                                                    border.width: 1
+                                                    border.color: Theme.hairline
+                                                    SymbolIcon {
+                                                        anchors.centerIn: parent
+                                                        width: 15; height: 15
+                                                        visible: materialOption.chosen
+                                                        name: "check"
+                                                        color: Theme.colorFor("accent", materialOption.modelData === "sage", Theme.dark)
+                                                    }
+                                                }
+                                                Label {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: materialOption.modelData === "sage" ? "灰绿" : "雾蓝"
+                                                    color: materialOption.chosen ? Theme.accent : Theme.inkMuted
+                                                    font.pixelSize: Theme.label
+                                                    font.weight: materialOption.chosen ? Font.DemiBold : Font.Normal
+                                                }
+                                            }
                                         }
-                                        background: Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusSm; shadowScale: 0.4; inset: materialOption.chosen || materialOption.down; focused: materialOption.activeFocus; hovered: materialOption.hovered }
+                                        background: Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: 24; shadowScale: 0.4; inset: materialOption.chosen || materialOption.down; focused: materialOption.activeFocus; hovered: materialOption.hovered && !materialOption.chosen }
                                     }
                                 }
                             }
@@ -5715,30 +5944,33 @@ ApplicationWindow {
                                             Layout.fillWidth: true; spacing: 10
                                             Heading { text: "远程连接" }
                                             Rectangle {
-                                                implicitHeight: 24
-                                                implicitWidth: Theme.capsuleWidth(24, mcpStatePillRow.implicitWidth, true, false, 4, 0)
-                                                radius: 12
-                                                color: host.geminiMcpState === "ready"
-                                                    ? Qt.alpha(Theme.success, Theme.dark ? 0.2 : 0.12)
-                                                    : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert")
-                                                        ? Qt.alpha(Theme.danger, Theme.dark ? 0.2 : 0.12)
-                                                        : (host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert")
-                                                            ? Qt.alpha(Theme.accent, Theme.dark ? 0.2 : 0.12)
-                                                            : Qt.alpha(Theme.ink, Theme.dark ? 0.1 : 0.06)
-                                                RowLayout {
+                                                implicitHeight: 26
+                                                implicitWidth: 5 + mcpStatePillRow.implicitWidth + 12
+                                                radius: 13
+                                                color: Theme.surfaceLift
+                                                Row {
                                                     id: mcpStatePillRow
-                                                    anchors.centerIn: parent; spacing: 6
+                                                    x: 5
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    spacing: 2
                                                     StatusDot {
+                                                        anchors.verticalCenter: parent.verticalCenter
                                                         diameter: 7
                                                         color: host.geminiMcpState === "ready" ? Theme.success
                                                             : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert") ? Theme.danger
                                                             : (host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert") ? Theme.accent
                                                             : Theme.inkFaint
+                                                        idle: host.geminiMcpState !== "ready"
+                                                            && host.geminiMcpState !== "error"
+                                                            && host.geminiMcpState !== "ct_alert"
+                                                            && host.geminiMcpState !== "connecting"
+                                                            && host.geminiMcpState !== "issuing_cert"
                                                         syncing: host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert"
                                                     }
                                                     Label {
+                                                        anchors.verticalCenter: parent.verticalCenter
                                                         font.pixelSize: 12
-                                                        font.weight: Font.Medium
+                                                        font.weight: host.geminiMcpState === "ready" ? Font.DemiBold : Font.Medium
                                                         color: host.geminiMcpState === "ready" ? Theme.success
                                                             : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert") ? Theme.danger
                                                             : (host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert") ? Theme.accent
@@ -6149,31 +6381,30 @@ ApplicationWindow {
                                     Heading { text: "MCP 编排任务" }
                                     Rectangle {
                                         objectName: "geminiMcpOrchestrationSummaryPill"
-                                        implicitHeight: 24
-                                        implicitWidth: Theme.capsuleWidth(24, mcpOrchPillRow.implicitWidth, true, false, 4, 0)
-                                        radius: 12
-                                        color: geminiMcpPage.mcpNeedsYouCount > 0
-                                            ? Qt.alpha(Theme.warning, Theme.dark ? 0.2 : 0.12)
-                                            : geminiMcpPage.mcpRunningCount > 0
-                                                ? Qt.alpha(Theme.success, Theme.dark ? 0.2 : 0.12)
-                                                : geminiMcpPage.mcpTotalCount > 0
-                                                    ? Qt.alpha(Theme.accent, Theme.dark ? 0.18 : 0.10)
-                                                    : Qt.alpha(Theme.ink, Theme.dark ? 0.1 : 0.06)
-                                        RowLayout {
+                                        implicitHeight: 26
+                                        implicitWidth: 5 + mcpOrchPillRow.implicitWidth + 12
+                                        radius: 13
+                                        color: Theme.surfaceLift
+                                        Row {
                                             id: mcpOrchPillRow
-                                            anchors.centerIn: parent; spacing: 6
+                                            x: 5
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            spacing: 2
                                             StatusDot {
+                                                anchors.verticalCenter: parent.verticalCenter
                                                 diameter: 7
                                                 color: geminiMcpPage.mcpNeedsYouCount > 0 ? Theme.warning
                                                     : geminiMcpPage.mcpRunningCount > 0 ? Theme.success
                                                     : geminiMcpPage.mcpTotalCount > 0 ? Theme.accent
                                                     : Theme.inkFaint
+                                                idle: geminiMcpPage.mcpTotalCount === 0
                                                 syncing: geminiMcpPage.mcpNeedsYouCount === 0 && geminiMcpPage.mcpRunningCount > 0
                                             }
                                             Label {
                                                 objectName: "geminiMcpOrchestrationSummaryText"
+                                                anchors.verticalCenter: parent.verticalCenter
                                                 font.pixelSize: 12
-                                                font.weight: Font.Medium
+                                                font.weight: geminiMcpPage.mcpTotalCount > 0 ? Font.DemiBold : Font.Medium
                                                 font.features: ({ "tnum": 1 })
                                                 color: geminiMcpPage.mcpNeedsYouCount > 0 ? Theme.warning
                                                     : geminiMcpPage.mcpRunningCount > 0 ? Theme.success
@@ -6229,9 +6460,7 @@ ApplicationWindow {
                                             radius: Theme.radiusSm
                                             color: Theme.surfaceLift
                                             border.width: 1
-                                            border.color: modelData.status === "needs_you"
-                                                ? Qt.alpha(Theme.warning, 0.45)
-                                                : Qt.alpha(Theme.hairline, 0.75)
+                                            border.color: Qt.alpha(Theme.hairline, 0.7)
 
                                             RowLayout {
                                                 id: mcpTaskRowLayout
@@ -6295,7 +6524,7 @@ ApplicationWindow {
                                                             text: String(mcpTaskRow.modelData.branch || geminiMcpPage.mcpShortPath(mcpTaskRow.modelData.cwd || ""))
                                                             visible: text.length > 0
                                                             color: Theme.inkMuted
-                                                            font.family: "monospace"
+                                                            font.family: Theme.monoFont
                                                             font.pixelSize: Theme.caption
                                                             elide: Text.ElideMiddle
                                                         }
@@ -6303,7 +6532,7 @@ ApplicationWindow {
                                                             visible: mcpTaskRow.hasDiff
                                                             text: "+" + (mcpTaskRow.modelData.diffAdditions || 0) + " / -" + (mcpTaskRow.modelData.diffDeletions || 0)
                                                             color: Theme.accent
-                                                            font.family: "monospace"
+                                                            font.family: Theme.monoFont
                                                             font.pixelSize: Theme.caption
                                                             font.weight: Font.DemiBold
                                                             font.features: ({ "tnum": 1 })
@@ -6405,9 +6634,7 @@ ApplicationWindow {
                                                     implicitHeight: 26
                                                     implicitWidth: Theme.capsuleWidth(26, prereqLbl.implicitWidth, false, false, 0, 0)
                                                     radius: 13
-                                                    color: Qt.alpha(Theme.ink, Theme.dark ? 0.08 : 0.05)
-                                                    border.width: 1
-                                                    border.color: Qt.alpha(Theme.hairline, 0.9)
+                                                    color: Theme.surfaceLift
                                                     Label {
                                                         id: prereqLbl
                                                         anchors.centerIn: parent

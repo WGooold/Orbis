@@ -267,9 +267,11 @@ ColumnLayout {
                                 required property var modelData
                                 readonly property bool selected: root.selectedRange === modelData.id
                                 objectName: "usage-range-" + modelData.id
+                                padding: 0
                                 implicitHeight: 30
-                                implicitWidth: Math.max(48, Theme.capsuleWidth(30, rangeLbl.implicitWidth, false, false, 0, 0))
+                                implicitWidth: Math.max(52, Theme.capsuleWidth(30, rangeLbl.implicitWidth, false, false, 0, 0))
                                 hoverEnabled: true
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
                                 onClicked: {
                                     if (root.selectedRange !== modelData.id) {
                                         root.selectedRange = modelData.id
@@ -279,8 +281,8 @@ ColumnLayout {
                                 background: Rectangle {
                                     radius: 15
                                     color: rangeBtn.selected
-                                        ? Theme.accent
-                                        : (rangeBtn.hovered ? Qt.alpha(Theme.ink, 0.06) : "transparent")
+                                        ? Theme.surfaceTop
+                                        : (rangeBtn.hovered ? Qt.alpha(Theme.surfaceTop, 0.55) : "transparent")
                                     Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
                                 }
                                 contentItem: Label {
@@ -288,7 +290,7 @@ ColumnLayout {
                                     text: rangeBtn.modelData.label
                                     font.pixelSize: Theme.caption
                                     font.weight: rangeBtn.selected ? Font.DemiBold : Font.Medium
-                                    color: rangeBtn.selected ? root.onAccentColor : Theme.inkMuted
+                                    color: rangeBtn.selected ? Theme.accent : (rangeBtn.hovered ? Theme.ink : Theme.inkMuted)
                                     verticalAlignment: Text.AlignVCenter
                                     horizontalAlignment: Text.AlignHCenter
                                 }
@@ -310,25 +312,29 @@ ColumnLayout {
                 AbstractButton {
                     id: infoButton
                     objectName: "usageInfoButton"
+                    padding: 0
                     implicitWidth: 34; implicitHeight: 34
                     hoverEnabled: true
                     Accessible.name: "统计说明"
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
                     onClicked: root.infoExpanded = !root.infoExpanded
                     contentItem: Item {
                         SymbolIcon {
                             anchors.centerIn: parent
                             name: "info"
                             color: root.infoExpanded || infoButton.hovered ? Theme.accent : Theme.inkMuted
-                            width: 18; height: 18
+                            width: 17; height: 17
                         }
                     }
                     background: Surface {
                         anchors.fill: parent
                         anchors.margins: -6
                         margin: 6
-                        cornerRadius: Theme.radiusSm
+                        cornerRadius: 17
+                        shadowScale: 0.4
                         inset: root.infoExpanded || infoButton.down
-                        opacity: root.infoExpanded || infoButton.hovered ? 1 : 0.7
+                        hovered: infoButton.hovered && !root.infoExpanded
+                        focused: infoButton.activeFocus
                     }
                 }
 
@@ -379,9 +385,11 @@ ColumnLayout {
                     objectName: "usageAgentSelector"
                     readonly property bool active: root.selectedAgent !== "all"
                     visible: root.effectiveAgents.length > 0
+                    padding: 0
                     implicitHeight: 34
-                    leftPadding: 11; rightPadding: 9
+                    implicitWidth: Theme.capsuleWidth(34, agentSelectorRow.implicitWidth, true, true, 16, 16)
                     hoverEnabled: true
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
                     onClicked: {
                         if (agentPopup.opened) {
                             agentPopup.close()
@@ -390,41 +398,47 @@ ColumnLayout {
                             root.openPopupBelow(agentPopup, agentSelectorBtn)
                         }
                     }
-                    contentItem: RowLayout {
-                        spacing: 7
-                        AgentMark {
-                            visible: agentSelectorBtn.active
-                            kind: root.selectedAgent
-                            Layout.preferredWidth: 16; Layout.preferredHeight: 16
-                        }
-                        SymbolIcon {
-                            visible: !agentSelectorBtn.active
-                            name: "bot"
-                            color: Theme.inkMuted
-                            width: 15; height: 15
-                        }
-                        Label {
-                            text: agentSelectorBtn.active
-                                ? root.agentLabel(root.selectedAgent)
-                                : ("全部 Agent (" + root.effectiveAgents.length + ")")
-                            font.pixelSize: Theme.caption
-                            font.weight: agentSelectorBtn.active ? Font.DemiBold : Font.Medium
-                            color: agentSelectorBtn.active ? Theme.agent(root.selectedAgent) : Theme.ink
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        SymbolIcon {
-                            name: "keyboard_arrow_down"
-                            color: agentSelectorBtn.active ? Theme.accent : Theme.inkFaint
-                            width: 16; height: 16
+                    contentItem: Item {
+                        RowLayout {
+                            id: agentSelectorRow
+                            anchors.centerIn: parent
+                            spacing: 7
+                            AgentMark {
+                                visible: agentSelectorBtn.active
+                                kind: root.selectedAgent
+                                Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                            }
+                            SymbolIcon {
+                                visible: !agentSelectorBtn.active
+                                name: "bot"
+                                color: Theme.inkMuted
+                                Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                            }
+                            Label {
+                                text: agentSelectorBtn.active
+                                    ? root.agentLabel(root.selectedAgent)
+                                    : ("全部 Agent (" + root.effectiveAgents.length + ")")
+                                font.pixelSize: Theme.caption
+                                font.weight: agentSelectorBtn.active ? Font.DemiBold : Font.Medium
+                                color: agentSelectorBtn.active ? Theme.agent(root.selectedAgent) : Theme.ink
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            SymbolIcon {
+                                name: "keyboard_arrow_down"
+                                color: agentSelectorBtn.active ? Theme.accent : Theme.inkFaint
+                                Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                            }
                         }
                     }
                     background: Surface {
                         anchors.fill: parent
                         anchors.margins: -6
                         margin: 6
-                        cornerRadius: Theme.radiusSm
-                        inset: agentPopup.opened || agentSelectorBtn.down
-                        hovered: agentSelectorBtn.hovered
+                        cornerRadius: 17
+                        shadowScale: 0.38
+                        inset: agentPopup.opened || agentSelectorBtn.down || agentSelectorBtn.active
+                        hovered: agentSelectorBtn.hovered && !agentSelectorBtn.active
+                        focused: agentSelectorBtn.activeFocus
                     }
                 }
 
@@ -434,10 +448,12 @@ ColumnLayout {
                     objectName: "usageModelSelector"
                     readonly property bool active: root.selectedModel !== "all"
                     visible: root.effectiveModels.length > 0
+                    padding: 0
                     implicitHeight: 34
+                    implicitWidth: Math.min(320, Theme.capsuleWidth(34, modelSelectorRow.implicitWidth, true, true, 16, 16))
                     Layout.maximumWidth: 320
-                    leftPadding: 11; rightPadding: 9
                     hoverEnabled: true
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
                     onClicked: {
                         if (modelPopup.opened) {
                             modelPopup.close()
@@ -447,37 +463,46 @@ ColumnLayout {
                             root.openPopupBelow(modelPopup, modelSelectorBtn)
                         }
                     }
-                    contentItem: RowLayout {
-                        spacing: 7
-                        SymbolIcon {
-                            name: "memory"
-                            color: modelSelectorBtn.active ? Theme.accent : Theme.inkMuted
-                            width: 15; height: 15
-                        }
-                        Label {
-                            text: modelSelectorBtn.active
-                                ? root.selectedModel
-                                : ("全部模型 (" + root.effectiveModels.length + ")")
-                            font.pixelSize: Theme.caption
-                            font.weight: modelSelectorBtn.active ? Font.DemiBold : Font.Medium
-                            color: modelSelectorBtn.active ? Theme.accent : Theme.ink
-                            elide: Text.ElideMiddle
-                            Layout.maximumWidth: 240
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        SymbolIcon {
-                            name: "keyboard_arrow_down"
-                            color: modelSelectorBtn.active ? Theme.accent : Theme.inkFaint
-                            width: 16; height: 16
+                    contentItem: Item {
+                        RowLayout {
+                            id: modelSelectorRow
+                            anchors.fill: parent
+                            anchors.leftMargin: Theme.capsuleIconPadding(34, 16)
+                            anchors.rightMargin: Theme.capsuleIconPadding(34, 16)
+                            spacing: 7
+                            SymbolIcon {
+                                name: "memory"
+                                color: modelSelectorBtn.active ? Theme.accent : Theme.inkMuted
+                                Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                            }
+                            Label {
+                                text: modelSelectorBtn.active
+                                    ? root.selectedModel
+                                    : ("全部模型 (" + root.effectiveModels.length + ")")
+                                font.pixelSize: Theme.caption
+                                font.weight: modelSelectorBtn.active ? Font.DemiBold : Font.Medium
+                                color: modelSelectorBtn.active ? Theme.accent : Theme.ink
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
+                                Layout.maximumWidth: 240
+                                verticalAlignment: Text.AlignVCenter
+                            }
+                            SymbolIcon {
+                                name: "keyboard_arrow_down"
+                                color: modelSelectorBtn.active ? Theme.accent : Theme.inkFaint
+                                Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                            }
                         }
                     }
                     background: Surface {
                         anchors.fill: parent
                         anchors.margins: -6
                         margin: 6
-                        cornerRadius: Theme.radiusSm
-                        inset: modelPopup.opened || modelSelectorBtn.down
-                        hovered: modelSelectorBtn.hovered
+                        cornerRadius: 17
+                        shadowScale: 0.38
+                        inset: modelPopup.opened || modelSelectorBtn.down || modelSelectorBtn.active
+                        hovered: modelSelectorBtn.hovered && !modelSelectorBtn.active
+                        focused: modelSelectorBtn.activeFocus
                     }
                 }
 
@@ -486,28 +511,36 @@ ColumnLayout {
                     id: resetFiltersBtn
                     objectName: "usageResetFiltersButton"
                     visible: root.hasActiveFilters
-                    implicitHeight: 32
-                    leftPadding: 10; rightPadding: 10
+                    padding: 0
+                    implicitHeight: 34
+                    implicitWidth: Theme.capsuleWidth(34, resetRow.implicitWidth, true, false, 14, 0)
                     hoverEnabled: true
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
                     onClicked: root.resetFilters()
-                    contentItem: RowLayout {
-                        spacing: 4
-                        SymbolIcon {
-                            name: "close"
-                            color: Theme.accent
-                            width: 14; height: 14
-                        }
-                        Label {
-                            text: "重置筛选"
-                            font.pixelSize: Theme.caption
-                            font.weight: Font.Medium
-                            color: Theme.accent
-                            verticalAlignment: Text.AlignVCenter
+                    contentItem: Item {
+                        Row {
+                            id: resetRow
+                            anchors.centerIn: parent
+                            anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(34, true, false)
+                            spacing: 5
+                            SymbolIcon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: "close"
+                                color: Theme.accent
+                                width: 14; height: 14
+                            }
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "重置筛选"
+                                font.pixelSize: Theme.caption
+                                font.weight: Font.DemiBold
+                                color: Theme.accent
+                            }
                         }
                     }
                     background: Rectangle {
-                        radius: Theme.radiusSm
-                        color: resetFiltersBtn.hovered ? Qt.alpha(Theme.accent, 0.12) : "transparent"
+                        radius: 17
+                        color: resetFiltersBtn.hovered ? Theme.surfaceLift : "transparent"
                     }
                 }
 
@@ -538,6 +571,7 @@ ColumnLayout {
             margin: 14
             cornerRadius: Theme.radiusMd
             floatsOverModal: true
+            frostedFloater: true
         }
         contentItem: ColumnLayout {
             spacing: 4
@@ -651,6 +685,7 @@ ColumnLayout {
             margin: 14
             cornerRadius: Theme.radiusMd
             floatsOverModal: true
+            frostedFloater: true
         }
         contentItem: ColumnLayout {
             spacing: 8
@@ -1191,15 +1226,17 @@ ColumnLayout {
                                 required property var modelData
                                 readonly property bool selected: root.trendMetric === modelData.id
                                 objectName: "usage-metric-" + modelData.id
+                                padding: 0
                                 implicitHeight: 26
-                                implicitWidth: Math.max(48, Theme.capsuleWidth(26, metricLbl.implicitWidth, false, false, 0, 0))
+                                implicitWidth: Math.max(52, Theme.capsuleWidth(26, metricLbl.implicitWidth, false, false, 0, 0))
                                 hoverEnabled: true
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
                                 onClicked: root.trendMetric = modelData.id
                                 background: Rectangle {
                                     radius: 13
                                     color: metricBtn.selected
-                                        ? Theme.accent
-                                        : (metricBtn.hovered ? Qt.alpha(Theme.ink, 0.06) : "transparent")
+                                        ? Theme.surfaceTop
+                                        : (metricBtn.hovered ? Qt.alpha(Theme.surfaceTop, 0.55) : "transparent")
                                     Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
                                 }
                                 contentItem: Label {
@@ -1207,7 +1244,7 @@ ColumnLayout {
                                     text: metricBtn.modelData.label
                                     font.pixelSize: Theme.caption
                                     font.weight: metricBtn.selected ? Font.DemiBold : Font.Medium
-                                    color: metricBtn.selected ? root.onAccentColor : Theme.inkMuted
+                                    color: metricBtn.selected ? Theme.accent : (metricBtn.hovered ? Theme.ink : Theme.inkMuted)
                                     verticalAlignment: Text.AlignVCenter
                                     horizontalAlignment: Text.AlignHCenter
                                 }
@@ -1492,15 +1529,17 @@ ColumnLayout {
                                 required property var modelData
                                 readonly property bool selected: root.detailTab === modelData.id
                                 objectName: "usage-tab-" + modelData.id
+                                padding: 0
                                 implicitHeight: 28
-                                implicitWidth: Math.max(68, Theme.capsuleWidth(28, detailTabLbl.implicitWidth, false, false, 0, 0))
+                                implicitWidth: Math.max(72, Theme.capsuleWidth(28, detailTabLbl.implicitWidth, false, false, 0, 0))
                                 hoverEnabled: true
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
                                 onClicked: root.detailTab = modelData.id
                                 background: Rectangle {
                                     radius: 14
                                     color: detailBtn.selected
-                                        ? Theme.accent
-                                        : (detailBtn.hovered ? Qt.alpha(Theme.ink, 0.06) : "transparent")
+                                        ? Theme.surfaceTop
+                                        : (detailBtn.hovered ? Qt.alpha(Theme.surfaceTop, 0.55) : "transparent")
                                     Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
                                 }
                                 contentItem: Label {
@@ -1508,7 +1547,7 @@ ColumnLayout {
                                     text: detailBtn.modelData.label
                                     font.pixelSize: Theme.caption
                                     font.weight: detailBtn.selected ? Font.DemiBold : Font.Medium
-                                    color: detailBtn.selected ? root.onAccentColor : Theme.inkMuted
+                                    color: detailBtn.selected ? Theme.accent : (detailBtn.hovered ? Theme.ink : Theme.inkMuted)
                                     verticalAlignment: Text.AlignVCenter
                                     horizontalAlignment: Text.AlignHCenter
                                 }

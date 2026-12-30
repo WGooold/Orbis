@@ -96,21 +96,21 @@ ColumnLayout {
             objectName: "accountRosterPill-" + root.kind
             readonly property var previewList: (root.accounts || []).slice(0, 3)
             readonly property int dotCount: previewList.length + (previewList.length <= 1 && root.canAdd ? 1 : 0)
+            readonly property bool hasCount: (root.accounts || []).length >= 2
             visible: dotCount > 0
             implicitHeight: 24
-            implicitWidth: stackRow.implicitWidth + 12
+            implicitWidth: stackRow.implicitWidth + (hasCount ? 14 : 8)
 
             Rectangle {
                 anchors.fill: parent
                 radius: 12
-                color: Qt.alpha(Theme.ink, Theme.dark ? 0.08 : 0.05)
-                border.width: 1
-                border.color: Qt.alpha(Theme.hairline, 0.65)
+                color: Theme.surfaceLift
             }
 
             Row {
                 id: stackRow
-                anchors.centerIn: parent
+                x: 4
+                anchors.verticalCenter: parent.verticalCenter
                 spacing: 6
 
                 Item {
@@ -130,7 +130,7 @@ ColumnLayout {
                             z: 10 - index
                             color: root.avatarTintFor(modelData.label || modelData.id, modelData.active === true)
                             border.width: 1.5
-                            border.color: Theme.surfaceBase
+                            border.color: Theme.surfaceLift
                             Label {
                                 anchors.centerIn: parent
                                 text: root.monogramFor(modelData.label)
@@ -149,7 +149,7 @@ ColumnLayout {
                         height: 16
                         radius: 8
                         z: 2
-                        color: Theme.surfaceLift
+                        color: Theme.surfaceTop
                         border.width: 1.2
                         border.color: Theme.hairline
                         SymbolIcon {
@@ -163,7 +163,7 @@ ColumnLayout {
                 }
 
                 Row {
-                    visible: (root.accounts || []).length >= 2
+                    visible: avatarStackPill.hasCount
                     spacing: 3
                     anchors.verticalCenter: parent.verticalCenter
                     SymbolIcon {
@@ -177,6 +177,7 @@ ColumnLayout {
                         text: String((root.accounts || []).length)
                         font.pixelSize: Theme.caption
                         font.weight: Font.DemiBold
+                        font.features: ({ "tnum": 1 })
                         color: Theme.inkMuted
                         anchors.verticalCenter: parent.verticalCenter
                     }
@@ -197,49 +198,65 @@ ColumnLayout {
             id: autoSwitchBtn
             objectName: "autoSwitchToggle-" + root.kind
             visible: (root.accounts || []).length >= 2 || root.autoSwitchEnabled
+            padding: 0
             implicitHeight: 28
-            implicitWidth: autoSwitchRow.implicitWidth + 18
+            implicitWidth: Theme.capsuleWidth(28, autoSwitchRow.implicitWidth, true, false, 6, 0)
             hoverEnabled: true
             enabled: !root.busy
             Accessible.role: Accessible.CheckBox
             Accessible.name: "自动切号"
             Accessible.checked: root.autoSwitchEnabled
+            HoverHandler { cursorShape: autoSwitchBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
             onClicked: root.autoSwitchToggled(!root.autoSwitchEnabled)
 
-            background: Rectangle {
-                radius: 14
-                color: root.autoSwitchEnabled
-                    ? Qt.alpha(root.accentColor, Theme.dark ? 0.22 : 0.12)
-                    : autoSwitchBtn.hovered
-                        ? Theme.surfaceLift
-                        : Qt.alpha(Theme.ink, Theme.dark ? 0.07 : 0.04)
-                border.width: 1
-                border.color: root.autoSwitchEnabled
-                    ? Qt.alpha(root.accentColor, 0.72)
-                    : Qt.alpha(Theme.hairline, 0.72)
-                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
-                Behavior on border.color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+            background: Surface {
+                anchors.fill: parent
+                anchors.margins: -6
+                margin: 6
+                cornerRadius: 14
+                shadowScale: 0.4
+                inset: root.autoSwitchEnabled || autoSwitchBtn.down
+                hovered: autoSwitchBtn.hovered && !root.autoSwitchEnabled
+                focused: autoSwitchBtn.activeFocus
+                disabled: !autoSwitchBtn.enabled
             }
 
-            contentItem: Row {
-                id: autoSwitchRow
-                anchors.centerIn: parent
-                spacing: 5
-
-                Rectangle {
-                    width: 6
-                    height: 6
-                    radius: 3
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: root.autoSwitchEnabled ? root.accentColor : Theme.inkFaint
+            contentItem: Item {
+                scale: autoSwitchBtn.down ? 0.95 : 1
+                opacity: autoSwitchBtn.down ? 0.84 : 1
+                Behavior on scale {
+                    enabled: Theme.motionEnabled
+                    NumberAnimation { duration: autoSwitchBtn.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic }
                 }
+                Row {
+                    id: autoSwitchRow
+                    anchors.centerIn: parent
+                    anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(28, true, false)
+                    spacing: 6
 
-                Label {
-                    text: "自动切号"
-                    font.pixelSize: Theme.caption
-                    font.weight: root.autoSwitchEnabled ? Font.DemiBold : Font.Medium
-                    color: root.autoSwitchEnabled ? root.accentColor : Theme.inkMuted
-                    anchors.verticalCenter: parent.verticalCenter
+                    Rectangle {
+                        width: 6
+                        height: 6
+                        radius: 3
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: root.autoSwitchEnabled ? root.accentColor : "transparent"
+                        border.width: root.autoSwitchEnabled ? 0 : 1.5
+                        border.color: Theme.inkFaint
+                    }
+
+                    Label {
+                        text: "自动切号"
+                        font.pixelSize: Theme.caption
+                        font.weight: root.autoSwitchEnabled ? Font.DemiBold : Font.Medium
+                        color: !autoSwitchBtn.enabled
+                            ? Theme.inkFaint
+                            : root.autoSwitchEnabled
+                                ? root.accentColor
+                                : autoSwitchBtn.hovered
+                                    ? Theme.ink
+                                    : Theme.inkMuted
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
                 }
             }
         }
@@ -261,6 +278,7 @@ ColumnLayout {
             id: refreshBtn
             objectName: "refreshAccounts-" + root.kind
             visible: root.showRefresh
+            padding: 0
             implicitWidth: 32
             implicitHeight: 32
             hoverEnabled: true
@@ -269,17 +287,32 @@ ColumnLayout {
             ToolTip.visible: hovered
             ToolTip.text: "刷新"
             ToolTip.delay: 450
+            HoverHandler { cursorShape: refreshBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
             onClicked: root.refreshRequested()
-            background: Rectangle {
-                radius: 16
-                color: refreshBtn.hovered ? Theme.surfaceLift : "transparent"
+            background: Surface {
+                anchors.fill: parent
+                anchors.margins: -6
+                margin: 6
+                cornerRadius: 16
+                shadowScale: 0.35
+                inset: refreshBtn.down
+                hovered: refreshBtn.hovered
+                focused: refreshBtn.activeFocus
+                disabled: !refreshBtn.enabled
             }
-            contentItem: SymbolIcon {
-                anchors.centerIn: parent
-                width: Theme.iconXs
-                height: Theme.iconXs
-                name: "refresh"
-                color: refreshBtn.enabled ? Theme.inkMuted : Theme.inkFaint
+            contentItem: Item {
+                SymbolIcon {
+                    anchors.centerIn: parent
+                    width: Theme.iconXs
+                    height: Theme.iconXs
+                    name: "refresh"
+                    color: !refreshBtn.enabled ? Theme.inkFaint : refreshBtn.hovered ? Theme.ink : Theme.inkMuted
+                    scale: refreshBtn.down ? 0.92 : 1
+                    Behavior on scale {
+                        enabled: Theme.motionEnabled
+                        NumberAnimation { duration: refreshBtn.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic }
+                    }
+                }
             }
         }
     }
@@ -333,31 +366,19 @@ ColumnLayout {
                     anchors.margins: -6
                     margin: 6
                     cornerRadius: Theme.radiusMd
-                    surface: slotCard.isActive ? Theme.surfaceTop : slotCard.hovered ? Theme.surfaceLift : Theme.surfaceBase
-                    inset: cardTap.pressed && slotCard.clickable
-                    hovered: slotCard.hovered
+                    surface: !slotCard.isActive && slotCard.hovered ? Theme.surfaceLift : Theme.surfaceBase
+                    inset: slotCard.isActive || (cardTap.pressed && slotCard.clickable)
+                    hovered: slotCard.hovered && !slotCard.isActive
                     focused: slotCard.activeFocus
-                    shadowScale: slotCard.isActive ? 0.5 : slotCard.hovered ? 0.42 : 0.25
+                    shadowScale: slotCard.isActive ? 0.42 : slotCard.hovered ? 0.42 : 0.3
                 }
 
                 Rectangle {
                     anchors.fill: parent
                     radius: Theme.radiusMd
-                    color: slotCard.isActive
-                        ? Qt.alpha(root.accentColor, Theme.dark ? 0.14 : 0.08)
-                        : slotCard.hovered && slotCard.clickable
-                            ? Qt.alpha(root.accentColor, Theme.dark ? 0.06 : 0.04)
-                            : "transparent"
-                    border.width: slotCard.isActive ? 1.5 : 1
-                    border.color: slotCard.needsSignIn
-                        ? Qt.alpha(Theme.warning, 0.65)
-                        : slotCard.isActive
-                            ? root.accentColor
-                            : slotCard.hovered && slotCard.clickable
-                                ? Qt.alpha(root.accentColor, 0.48)
-                                : Qt.alpha(Theme.hairline, 0.72)
-                    Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
-                    Behavior on border.color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                    color: "transparent"
+                    border.width: slotCard.needsSignIn ? 1 : 0
+                    border.color: Qt.alpha(Theme.warning, 0.55)
                 }
 
                 HoverHandler {
@@ -422,7 +443,7 @@ ColumnLayout {
                                 anchors.bottom: parent.bottom
                                 color: Theme.success
                                 border.width: 2
-                                border.color: Theme.surfaceTop
+                                border.color: Theme.surfaceBase
                             }
                         }
 
@@ -430,7 +451,7 @@ ColumnLayout {
                         ColumnLayout {
                             Layout.fillWidth: true
                             Layout.preferredWidth: 1
-                            spacing: 3
+                            spacing: 4
 
                             Label {
                                 objectName: "accountLabel-" + root.kind + "-" + slotCard.modelData.id
@@ -445,45 +466,43 @@ ColumnLayout {
 
                             RowLayout {
                                 Layout.fillWidth: true
-                                spacing: 5
+                                spacing: 6
 
                                 Rectangle {
                                     visible: Boolean(slotCard.modelData.badge)
-                                    radius: 6
-                                    implicitHeight: 18
-                                    implicitWidth: badgeText.implicitWidth + 10
-                                    color: slotCard.needsSignIn
-                                        ? Qt.alpha(Theme.warning, 0.16)
-                                        : slotCard.isActive
-                                            ? Qt.alpha(root.accentColor, Theme.dark ? 0.24 : 0.14)
-                                            : Qt.alpha(Theme.ink, Theme.dark ? 0.10 : 0.06)
+                                    radius: 10
+                                    implicitHeight: 20
+                                    implicitWidth: badgeText.implicitWidth + 14
+                                    color: slotCard.isActive ? Theme.surfaceTop : Theme.surfaceLift
 
                                     Label {
                                         id: badgeText
                                         anchors.centerIn: parent
                                         text: slotCard.needsSignIn ? "需重新登录" : (slotCard.modelData.badge || "")
                                         font.pixelSize: Theme.caption
-                                        font.weight: Font.Medium
-                                        color: slotCard.needsSignIn ? Theme.warning : slotCard.isActive ? root.accentColor : Theme.inkMuted
+                                        font.weight: slotCard.isActive || slotCard.needsSignIn ? Font.DemiBold : Font.Medium
+                                        color: slotCard.needsSignIn
+                                            ? Theme.warning
+                                            : slotCard.isActive
+                                                ? root.accentColor
+                                                : Theme.inkMuted
                                     }
                                 }
 
                                 Rectangle {
                                     visible: slotCard.isPaused || slotCard.isCooling
                                     objectName: "accountAutoSwitchBadge-" + root.kind + "-" + slotCard.modelData.id
-                                    radius: 6
-                                    implicitHeight: 18
-                                    implicitWidth: autoBadgeLabel.implicitWidth + 10
-                                    color: slotCard.isCooling
-                                        ? Qt.alpha(Theme.warning, 0.14)
-                                        : Qt.alpha(Theme.ink, Theme.dark ? 0.12 : 0.07)
+                                    radius: 10
+                                    implicitHeight: 20
+                                    implicitWidth: autoBadgeLabel.implicitWidth + 14
+                                    color: slotCard.isActive ? Theme.surfaceTop : Theme.surfaceLift
 
                                     Label {
                                         id: autoBadgeLabel
                                         anchors.centerIn: parent
                                         text: slotCard.isPaused ? "暂停切号" : "冷却中"
                                         font.pixelSize: Theme.caption
-                                        font.weight: Font.Medium
+                                        font.weight: slotCard.isCooling ? Font.DemiBold : Font.Medium
                                         color: slotCard.isCooling ? Theme.warning : Theme.inkMuted
                                     }
                                 }
@@ -506,22 +525,26 @@ ColumnLayout {
                             objectName: "accountMore-" + root.kind + "-" + slotCard.modelData.id
                             visible: slotCard.hasMenuActions
                             opacity: slotCard.hovered || slotCard.activeFocus ? 1 : 0
+                            padding: 0
                             implicitWidth: 26
                             implicitHeight: 26
                             hoverEnabled: true
                             Accessible.name: slotCard.modelData.label + " 操作"
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
                             onClicked: accountMenu.openFor(slotCard.modelData, moreBtn)
                             Behavior on opacity { enabled: Theme.motionEnabled; NumberAnimation { duration: Theme.durState } }
                             background: Rectangle {
                                 radius: 13
-                                color: moreBtn.hovered ? Qt.alpha(Theme.ink, Theme.dark ? 0.14 : 0.08) : "transparent"
+                                color: moreBtn.hovered ? Theme.surfaceTop : "transparent"
                             }
-                            contentItem: SymbolIcon {
-                                anchors.centerIn: parent
-                                width: 15
-                                height: 15
-                                name: "more_horiz"
-                                color: Theme.inkMuted
+                            contentItem: Item {
+                                SymbolIcon {
+                                    anchors.centerIn: parent
+                                    width: 15
+                                    height: 15
+                                    name: "more_horiz"
+                                    color: moreBtn.hovered ? Theme.ink : Theme.inkMuted
+                                }
                             }
                         }
 
@@ -600,7 +623,7 @@ ColumnLayout {
                                     Layout.fillWidth: true
                                     height: 5
                                     radius: 2.5
-                                    color: Qt.alpha(Theme.ink, Theme.dark ? 0.14 : 0.08)
+                                    color: Theme.hairline
                                     Rectangle {
                                         height: parent.height
                                         radius: parent.radius
@@ -611,6 +634,7 @@ ColumnLayout {
                                 Label {
                                     text: hasPct ? (Math.round(pct) + "%") : "—"
                                     font.pixelSize: Theme.caption
+                                    font.features: ({ "tnum": 1 })
                                     color: Theme.inkMuted
                                 }
                             }
@@ -619,6 +643,7 @@ ColumnLayout {
                         AbstractButton {
                             id: quotaBtn
                             objectName: "accountQuotaRefresh-" + root.kind + "-" + slotCard.modelData.id
+                            padding: 0
                             implicitWidth: 22
                             implicitHeight: 22
                             hoverEnabled: true
@@ -627,17 +652,20 @@ ColumnLayout {
                             ToolTip.visible: hovered
                             ToolTip.text: "刷新配额"
                             ToolTip.delay: 400
+                            HoverHandler { cursorShape: quotaBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
                             onClicked: root.quotaRefreshRequested(slotCard.modelData.providerId)
                             background: Rectangle {
                                 radius: 11
-                                color: quotaBtn.hovered ? Qt.alpha(Theme.ink, Theme.dark ? 0.14 : 0.08) : "transparent"
+                                color: quotaBtn.hovered ? Theme.surfaceTop : "transparent"
                             }
-                            contentItem: SymbolIcon {
-                                anchors.centerIn: parent
-                                width: 13
-                                height: 13
-                                name: "refresh"
-                                color: Theme.inkMuted
+                            contentItem: Item {
+                                SymbolIcon {
+                                    anchors.centerIn: parent
+                                    width: 13
+                                    height: 13
+                                    name: "refresh"
+                                    color: quotaBtn.hovered ? Theme.ink : Theme.inkMuted
+                                }
                             }
                         }
                     }
@@ -792,6 +820,29 @@ ColumnLayout {
         }
     }
 
+    component AccountMenuItem: MenuItem {
+        id: menuItem
+        property bool danger: false
+        implicitHeight: visible ? 38 : 0
+        height: visible ? implicitHeight : 0
+        leftPadding: 14
+        rightPadding: 14
+        contentItem: Label {
+            text: menuItem.text
+            verticalAlignment: Text.AlignVCenter
+            font.pixelSize: Theme.label
+            color: !menuItem.enabled
+                ? Theme.inkFaint
+                : menuItem.danger
+                    ? Theme.danger
+                    : Theme.ink
+        }
+        background: Rectangle {
+            radius: Theme.radiusXs
+            color: menuItem.highlighted && menuItem.enabled ? Theme.surfaceTop : "transparent"
+        }
+    }
+
     // Shared Overflow Menu for Account Cards
     Menu {
         id: accountMenu
@@ -799,62 +850,58 @@ ColumnLayout {
         property var target: ({})
         function openFor(data, anchor) {
             target = data || ({})
-            if (anchor) popup(anchor, anchor.width - width, anchor.height)
+            if (anchor) popup(anchor, anchor.width - width, anchor.height + 4)
             else popup()
         }
         padding: 6
         background: Surface {
-            implicitWidth: 164
+            implicitWidth: 168
             anchors.fill: parent
             anchors.margins: -14
             margin: 14
             cornerRadius: Theme.radiusMd
             surface: Theme.surfaceBase
-            shadowScale: 0.75
+            shadowScale: 0.8
             floatsOverModal: true
+            frostedFloater: true
         }
-        MenuItem {
+        AccountMenuItem {
             objectName: "accountPauseItem-" + root.kind
             text: accountMenu.target.paused === true ? "恢复自动切号" : "暂停自动切号"
             visible: (root.accounts || []).length >= 2 || accountMenu.target.paused === true
-            height: visible ? implicitHeight : 0
             enabled: !root.busy
             onTriggered: root.pauseToggled(accountMenu.target.autoSwitchId || accountMenu.target.id, accountMenu.target.paused !== true)
         }
-        MenuItem {
+        AccountMenuItem {
             objectName: "accountMoveUpItem-" + root.kind
             text: "上移切号顺位"
             visible: (root.accounts || []).length >= 2
-            height: visible ? implicitHeight : 0
             enabled: !root.busy && (accountMenu.target.orderIndex || 0) > 0
             onTriggered: root.moveOrderRequested(accountMenu.target.autoSwitchId || accountMenu.target.id, -1, root.currentAutoSwitchIds())
         }
-        MenuItem {
+        AccountMenuItem {
             objectName: "accountMoveDownItem-" + root.kind
             text: "下移切号顺位"
             visible: (root.accounts || []).length >= 2
-            height: visible ? implicitHeight : 0
             enabled: !root.busy && (accountMenu.target.orderIndex || 0) < (root.accounts || []).length - 1
             onTriggered: root.moveOrderRequested(accountMenu.target.autoSwitchId || accountMenu.target.id, 1, root.currentAutoSwitchIds())
         }
-        MenuItem {
+        AccountMenuItem {
             text: "重命名"
             visible: accountMenu.target.canRename === true
-            height: visible ? implicitHeight : 0
             enabled: !root.busy
             onTriggered: root.renameRequested(accountMenu.target.id, accountMenu.target.label || "")
         }
-        MenuItem {
+        AccountMenuItem {
             text: "重新登录"
             visible: accountMenu.target.canReauth === true
-            height: visible ? implicitHeight : 0
             enabled: !root.busy
             onTriggered: root.reauthRequested(accountMenu.target.id)
         }
-        MenuItem {
+        AccountMenuItem {
             text: "移除账号"
+            danger: true
             visible: accountMenu.target.canRemove === true
-            height: visible ? implicitHeight : 0
             enabled: !root.busy && (accountMenu.target.active !== true || (root.accounts || []).length <= 1)
             onTriggered: root.removeRequested(accountMenu.target.id, accountMenu.target.label || "")
         }

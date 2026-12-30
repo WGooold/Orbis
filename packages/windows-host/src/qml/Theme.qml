@@ -69,6 +69,11 @@ QtObject {
     readonly property int iconXs: 16
     readonly property int hostSidebar: 232
     readonly property int contentWidth: 880
+    readonly property string monoFont: Qt.platform.os === "osx"
+        ? "Menlo"
+        : Qt.platform.os === "windows"
+            ? "Consolas"
+            : "DejaVu Sans Mono"
     readonly property int durPress: 80
     readonly property int durRelease: 160
     readonly property int durState: 160

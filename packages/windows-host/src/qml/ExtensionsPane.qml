@@ -185,10 +185,11 @@ ColumnLayout {
     component OriginBadge: Rectangle {
         id: badge
         property bool builtin: false
+        property bool onTopSurface: false
         implicitHeight: 22
         implicitWidth: Theme.capsuleWidth(22, badgeLabel.implicitWidth, false, false, 0, 0)
         radius: 11
-        color: builtin ? Qt.alpha(Theme.warning, 0.16) : Theme.surfaceLift
+        color: badge.onTopSurface ? Theme.surfaceBase : Theme.surfaceTop
         Label {
             id: badgeLabel
             anchors.centerIn: parent
@@ -205,6 +206,7 @@ ColumnLayout {
         property bool loading: false
         property bool active: false
         property string tipText: ""
+        padding: 0
         implicitWidth: 38; implicitHeight: 38
         hoverEnabled: true
         Accessible.role: Accessible.Button
@@ -212,11 +214,17 @@ ColumnLayout {
         ToolTip.visible: hovered && tipText.length > 0
         ToolTip.delay: 350
         ToolTip.text: tipText
-        background: Rectangle {
-            radius: Theme.radiusSm
-            color: iconBtn.active ? Theme.accentSoft : (iconBtn.hovered && iconBtn.enabled ? Theme.surfaceLift : "transparent")
-            border.width: iconBtn.visualFocus ? 1 : 0
-            border.color: Theme.accent
+        HoverHandler { cursorShape: iconBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+        background: Surface {
+            anchors.fill: parent
+            anchors.margins: -6
+            margin: 6
+            cornerRadius: 19
+            shadowScale: 0.38
+            inset: iconBtn.active || iconBtn.down
+            hovered: iconBtn.hovered && !iconBtn.active
+            focused: iconBtn.activeFocus
+            disabled: !iconBtn.enabled && !iconBtn.loading
         }
         contentItem: Item {
             SymbolIcon {
@@ -255,45 +263,96 @@ ColumnLayout {
         property string botAvatarId: ""
         property bool useBotEntryIcon: false
         property bool active: false
+        property bool inTrack: false
         property string tipText: ""
+        readonly property bool showsBotGlyph: useBotEntryIcon || botAvatarId.length > 0
+        readonly property bool showsAgentGlyph: !showsBotGlyph && mark.length > 0
+        readonly property bool showsGlyph: showsBotGlyph || showsAgentGlyph
+        readonly property bool showsText: text.length > 0
         padding: 0
+        leftPadding: 0
+        rightPadding: 0
+        topPadding: 0
+        bottomPadding: 0
         implicitHeight: 32
-        implicitWidth: pillRow.implicitWidth + (text.length > 0 ? 18 : 14)
+        implicitWidth: showsGlyph && !showsText
+            ? implicitHeight
+            : Theme.capsuleWidth(implicitHeight, pillRow.implicitWidth, showsGlyph, false, 16, 0)
         hoverEnabled: true
         Accessible.role: Accessible.Button
-        Accessible.name: text.length > 0 ? text : tipText
+        Accessible.name: showsText ? text : tipText
         Accessible.checked: active
         ToolTip.visible: hovered && tipText.length > 0
         ToolTip.delay: 300
         ToolTip.text: tipText
-        background: Rectangle {
-            radius: Theme.radiusSm
-            color: pill.active ? Theme.accentSoft : pill.hovered ? Theme.surfaceLift : "transparent"
-            border.width: pill.active ? 1 : pill.visualFocus ? 1 : 0
-            border.color: pill.active ? Qt.alpha(Theme.accent, 0.45) : Theme.accent
+        HoverHandler { cursorShape: pill.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+        background: Item {
+            Rectangle {
+                visible: pill.inTrack
+                anchors.fill: parent
+                radius: Math.round(pill.height / 2)
+                color: pill.active
+                    ? Theme.surfaceTop
+                    : (pill.hovered && pill.enabled ? Qt.alpha(Theme.surfaceTop, 0.55) : "transparent")
+                border.width: pill.visualFocus ? 1 : 0
+                border.color: Theme.accent
+            }
+            Surface {
+                visible: !pill.inTrack
+                anchors.fill: parent
+                anchors.margins: -6
+                margin: 6
+                cornerRadius: Math.round(pill.height / 2)
+                shadowScale: 0.38
+                inset: pill.active || pill.down
+                hovered: pill.hovered && !pill.active
+                focused: pill.activeFocus
+                disabled: !pill.enabled
+            }
         }
-        contentItem: RowLayout {
-            id: pillRow
-            anchors.centerIn: parent; spacing: 5
-            OrbisBotAvatar {
-                visible: pill.useBotEntryIcon || pill.botAvatarId.length > 0
-                useEntryIcon: pill.useBotEntryIcon
-                avatarId: pill.botAvatarId.length > 0 ? pill.botAvatarId : "mochi"
-                Layout.preferredWidth: 16; Layout.preferredHeight: 16
-                opacity: pill.active || pill.hovered ? 1 : 0.76
+        contentItem: Item {
+            scale: pill.down ? 0.95 : 1
+            opacity: pill.down ? 0.84 : 1
+            Behavior on scale {
+                enabled: Theme.motionEnabled
+                NumberAnimation { duration: pill.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic }
             }
-            AgentMark {
-                visible: !pill.useBotEntryIcon && pill.botAvatarId.length === 0 && pill.mark.length > 0
-                kind: pill.mark
-                Layout.preferredWidth: 15; Layout.preferredHeight: 15
-                opacity: pill.active || pill.hovered ? 1 : 0.7
-            }
-            Label {
-                visible: pill.text.length > 0
-                text: pill.text
-                color: pill.active ? Theme.accent : pill.hovered ? Theme.ink : Theme.inkMuted
-                font.pixelSize: Theme.caption
-                font.weight: pill.active ? Font.DemiBold : Font.Normal
+            Row {
+                id: pillRow
+                anchors.centerIn: parent
+                anchors.horizontalCenterOffset: pill.showsText
+                    ? Theme.capsuleOpticalShift(pill.height, pill.showsGlyph, false)
+                    : 0
+                spacing: 6
+                OrbisBotAvatar {
+                    visible: pill.showsBotGlyph
+                    anchors.verticalCenter: parent.verticalCenter
+                    useEntryIcon: pill.useBotEntryIcon
+                    avatarId: pill.botAvatarId.length > 0 ? pill.botAvatarId : "mochi"
+                    width: 16; height: 16
+                    opacity: pill.active || pill.hovered ? 1 : 0.78
+                }
+                AgentMark {
+                    visible: pill.showsAgentGlyph
+                    anchors.verticalCenter: parent.verticalCenter
+                    kind: pill.mark
+                    width: 16; height: 16
+                    opacity: pill.active || pill.hovered ? 1 : 0.72
+                }
+                Label {
+                    visible: pill.showsText
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: pill.text
+                    color: !pill.enabled
+                        ? Theme.inkFaint
+                        : pill.active
+                            ? Theme.accent
+                            : pill.hovered
+                                ? Theme.ink
+                                : Theme.inkMuted
+                    font.pixelSize: Theme.caption
+                    font.weight: pill.active ? Font.DemiBold : Font.Medium
+                }
             }
         }
     }
@@ -309,7 +368,7 @@ ColumnLayout {
         property string detailText: ""
         property bool pending: false
         padding: 0
-        implicitWidth: countValue > 0 && useEntryIcon ? 40 : 28
+        implicitWidth: countValue > 0 && useEntryIcon ? 46 : 28
         implicitHeight: 28
         hoverEnabled: true
         Accessible.role: Accessible.Button
@@ -320,31 +379,36 @@ ColumnLayout {
         ToolTip.text: detailText.length > 0
             ? detailText
             : (labelText + "，" + root.stateText(syncState) + "（立即生效）")
+        HoverHandler { cursorShape: botCell.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
         background: Rectangle {
-            radius: Theme.radiusXs
-            color: botCell.activeState
-                ? Theme.accentSoft
-                : (botCell.hovered && botCell.enabled ? Theme.surfaceTop : "transparent")
-            border.width: botCell.activeState ? 1 : (botCell.visualFocus ? 1 : 0)
-            border.color: botCell.activeState ? Qt.alpha(Theme.accent, 0.35) : Theme.accent
+            radius: botCell.width > 32 ? 14 : Theme.radiusXs
+            color: botCell.activeState || (botCell.hovered && botCell.enabled)
+                ? Theme.surfaceTop
+                : "transparent"
+            border.width: botCell.visualFocus ? 1 : (botCell.activeState ? 1 : 0)
+            border.color: botCell.visualFocus ? Theme.accent : Qt.alpha(Theme.hairline, 0.75)
         }
         contentItem: Item {
-            RowLayout {
+            Row {
                 anchors.centerIn: parent
-                spacing: 3
+                anchors.horizontalCenterOffset: botCell.useEntryIcon && botCell.countValue > 0 ? -1 : 0
+                spacing: 4
                 visible: !botCell.pending
                 OrbisBotAvatar {
+                    anchors.verticalCenter: parent.verticalCenter
                     useEntryIcon: botCell.useEntryIcon
                     avatarId: botCell.botAvatarId.length > 0 ? botCell.botAvatarId : "mochi"
-                    Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                    width: 16; height: 16
                     opacity: botCell.activeState ? 1 : (botCell.hovered && botCell.enabled ? 0.75 : 0.36)
                 }
                 Label {
                     visible: botCell.useEntryIcon && botCell.countValue > 0
+                    anchors.verticalCenter: parent.verticalCenter
                     text: String(botCell.countValue)
                     color: Theme.accent
                     font.pixelSize: Theme.caption
                     font.weight: Font.DemiBold
+                    font.features: ({ "tnum": 1 })
                 }
             }
             Rectangle {
@@ -397,11 +461,11 @@ ColumnLayout {
             + (reloadHint.length > 0 ? "（" + reloadHint + "）" : "")
         background: Rectangle {
             radius: Theme.radiusXs
-            color: cell.activeState
-                ? Theme.accentSoft
-                : (cell.hovered && cell.enabled ? Theme.surfaceTop : "transparent")
-            border.width: cell.activeState ? 1 : (cell.visualFocus ? 1 : 0)
-            border.color: cell.activeState ? Qt.alpha(Theme.accent, 0.35) : Theme.accent
+            color: cell.activeState || (cell.hovered && cell.enabled)
+                ? Theme.surfaceTop
+                : "transparent"
+            border.width: cell.visualFocus ? 1 : (cell.activeState ? 1 : 0)
+            border.color: cell.visualFocus ? Theme.accent : Qt.alpha(Theme.hairline, 0.75)
         }
         contentItem: Item {
             AgentMark {
@@ -629,10 +693,20 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true; spacing: 8
         Item {
-            implicitHeight: Theme.controlHeight; implicitWidth: tabRow.implicitWidth + 12
-            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.4 }
+            implicitHeight: 44
+            implicitWidth: tabRow.implicitWidth + 8
+            Surface {
+                anchors.fill: parent
+                anchors.margins: -6
+                margin: 6
+                cornerRadius: 22
+                inset: true
+                shadowScale: 0.4
+            }
             RowLayout {
-                id: tabRow; anchors.centerIn: parent; spacing: 4
+                id: tabRow
+                anchors.centerIn: parent
+                spacing: 2
                 Repeater {
                     model: [
                         { label: "MCP（" + root.visibleMcpRows.length + "）", idx: 0 },
@@ -640,12 +714,31 @@ ColumnLayout {
                         { label: "未纳管（" + root.visibleUnmanagedRows.length + "）", idx: 2 }
                     ]
                     delegate: AbstractButton {
+                        id: segTabBtn
                         required property var modelData
+                        readonly property bool selected: root.sectionIndex === modelData.idx
                         objectName: "extensionsTab-" + modelData.idx
-                        implicitHeight: 38; implicitWidth: tabText.implicitWidth + 24
-                        hoverEnabled: true; onClicked: root.sectionIndex = modelData.idx
-                        background: Rectangle { radius: Theme.radiusSm; color: root.sectionIndex === modelData.idx ? Theme.accentSoft : parent.hovered ? Theme.surfaceLift : "transparent" }
-                        contentItem: Label { id: tabText; text: modelData.label; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; color: root.sectionIndex === modelData.idx ? Theme.accent : Theme.inkMuted; font.pixelSize: Theme.body; font.weight: root.sectionIndex === modelData.idx ? Font.DemiBold : Font.Normal }
+                        padding: 0
+                        implicitHeight: 36
+                        implicitWidth: Theme.capsuleWidth(36, tabText.implicitWidth, false, false, 0, 0)
+                        hoverEnabled: true
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        onClicked: root.sectionIndex = modelData.idx
+                        background: Rectangle {
+                            radius: 18
+                            color: segTabBtn.selected
+                                ? Theme.surfaceTop
+                                : (segTabBtn.hovered ? Qt.alpha(Theme.surfaceTop, 0.55) : "transparent")
+                        }
+                        contentItem: Label {
+                            id: tabText
+                            text: segTabBtn.modelData.label
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            color: segTabBtn.selected ? Theme.accent : (segTabBtn.hovered ? Theme.ink : Theme.inkMuted)
+                            font.pixelSize: Theme.label
+                            font.weight: segTabBtn.selected ? Font.DemiBold : Font.Medium
+                        }
                     }
                 }
             }
@@ -697,6 +790,7 @@ ColumnLayout {
                 implicitWidth: 204
                 anchors.fill: parent; anchors.margins: -16; margin: 16
                 cornerRadius: Theme.radiusMd; surface: Theme.surfaceBase; shadowScale: 0.85
+                frostedFloater: true
             }
             ExtMenuItem {
                 objectName: "importExtensionsBtn"
@@ -753,13 +847,14 @@ ColumnLayout {
             onTextChanged: root.searchQuery = text
         }
         Item {
-            implicitHeight: 40; implicitWidth: filterStripRow.implicitWidth + 10
-            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35 }
+            implicitHeight: 40; implicitWidth: filterStripRow.implicitWidth + 8
+            Surface { anchors.fill: parent; anchors.margins: -6; margin: 6; cornerRadius: 20; inset: true; shadowScale: 0.35 }
             RowLayout {
                 id: filterStripRow
                 anchors.centerIn: parent; spacing: 2
                 FilterPill {
                     objectName: "targetFilter-all"
+                    inTrack: true
                     text: "全部"
                     active: root.targetFilter === ""
                     tipText: "显示全部目标 Agent"
@@ -770,6 +865,7 @@ ColumnLayout {
                     delegate: FilterPill {
                         required property var modelData
                         objectName: "targetFilter-" + modelData.id
+                        inTrack: true
                         mark: modelData.mark
                         text: root.targetFilter === modelData.id ? modelData.shortLabel : ""
                         active: root.targetFilter === modelData.id
@@ -787,6 +883,7 @@ ColumnLayout {
                     delegate: FilterPill {
                         required property var modelData
                         objectName: "targetFilter-" + modelData.target
+                        inTrack: true
                         botAvatarId: modelData.avatarId || "mochi"
                         text: root.targetFilter === modelData.target ? modelData.name : ""
                         active: root.targetFilter === modelData.target
@@ -798,6 +895,7 @@ ColumnLayout {
                     id: botFilterMenuBtn
                     visible: root.sectionIndex !== 0 && root.botTargets.length > 3
                     objectName: "targetFilter-botMenu"
+                    inTrack: true
                     readonly property var activeBot: root.isBotTarget(root.targetFilter) ? root.botTargetFor(root.targetFilter) : null
                     useBotEntryIcon: activeBot === null
                     botAvatarId: activeBot ? (activeBot.avatarId || "mochi") : ""
@@ -814,6 +912,7 @@ ColumnLayout {
                         implicitWidth: 210
                         anchors.fill: parent; anchors.margins: -16; margin: 16
                         cornerRadius: Theme.radiusMd; surface: Theme.surfaceBase; shadowScale: 0.85
+                        frostedFloater: true
                     }
                     Repeater {
                         model: root.botTargets
@@ -886,9 +985,7 @@ ColumnLayout {
 
                         Rectangle {
                             anchors.fill: parent; radius: Theme.radiusSm
-                            color: mcpRow.isSelected ? Theme.surfaceLift : (mcpRowHover.hovered ? Theme.surfaceTop : "transparent")
-                            border.width: mcpRow.isSelected ? 1 : 0
-                            border.color: Qt.alpha(Theme.accent, 0.35)
+                            color: mcpRow.isSelected ? Theme.surfaceTop : (mcpRowHover.hovered ? Theme.surfaceLift : "transparent")
                         }
                         Rectangle {
                             visible: mcpRow.isSelected
@@ -912,10 +1009,10 @@ ColumnLayout {
                                     }
                                     Rectangle {
                                         implicitHeight: 22; implicitWidth: Theme.capsuleWidth(22, transBadgeLbl.implicitWidth, false, false, 0, 0)
-                                        radius: 11; color: Theme.accentSoft
+                                        radius: 11; color: mcpRow.isSelected ? Theme.surfaceBase : Theme.surfaceTop
                                         Label { id: transBadgeLbl; anchors.centerIn: parent; text: String(mcpRow.modelData.transport || "stdio").toUpperCase(); color: Theme.accent; font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
                                     }
-                                    OriginBadge { visible: mcpRow.isBuiltin; builtin: mcpRow.isBuiltin }
+                                    OriginBadge { visible: mcpRow.isBuiltin; builtin: mcpRow.isBuiltin; onTopSurface: mcpRow.isBuiltin && mcpRow.isSelected }
                                 }
                                 Label {
                                     text: (mcpRow.modelData.description && mcpRow.modelData.description.length) ? mcpRow.modelData.description : (mcpRow.modelData.endpointSummary || "")
@@ -1130,9 +1227,7 @@ ColumnLayout {
 
                         Rectangle {
                             anchors.fill: parent; radius: Theme.radiusSm
-                            color: skillRow.isSelected ? Theme.surfaceLift : (skillRowHover.hovered ? Theme.surfaceTop : "transparent")
-                            border.width: skillRow.isSelected ? 1 : 0
-                            border.color: Qt.alpha(Theme.accent, 0.35)
+                            color: skillRow.isSelected ? Theme.surfaceTop : (skillRowHover.hovered ? Theme.surfaceLift : "transparent")
                         }
                         Rectangle {
                             visible: skillRow.isSelected
@@ -1154,7 +1249,7 @@ ColumnLayout {
                                         font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink
                                         elide: Text.ElideRight; Layout.fillWidth: true; Layout.minimumWidth: 60
                                     }
-                                    OriginBadge { visible: skillRow.isBuiltin; builtin: skillRow.isBuiltin }
+                                    OriginBadge { visible: skillRow.isBuiltin; builtin: skillRow.isBuiltin; onTopSurface: skillRow.isBuiltin && skillRow.isSelected }
                                 }
                                 Label {
                                     text: (skillRow.modelData.description && skillRow.modelData.description.length)
@@ -1762,6 +1857,7 @@ ColumnLayout {
         background: Surface {
             anchors.fill: parent; anchors.margins: -16; margin: 16
             cornerRadius: Theme.radiusMd; surface: Theme.surfaceBase; shadowScale: 0.9
+            frostedFloater: true
         }
         contentItem: ColumnLayout {
             spacing: 4
@@ -1788,7 +1884,7 @@ ColumnLayout {
                     }
                     background: Rectangle {
                         radius: Theme.radiusXs
-                        color: popRow.hovered && popRow.enabled ? Theme.surfaceTop : (popRow.binding.enabled ? Qt.alpha(Theme.accentSoft, 0.55) : "transparent")
+                        color: popRow.hovered && popRow.enabled ? Theme.surfaceTop : (popRow.binding.enabled ? Theme.surfaceLift : "transparent")
                     }
                     contentItem: RowLayout {
                         anchors.fill: parent

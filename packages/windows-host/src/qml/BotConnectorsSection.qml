@@ -319,7 +319,9 @@ Item {
                         required property var modelData
                         objectName: "quickAddConnector_" + modelData.id
                         Layout.fillWidth: true; Layout.minimumWidth: 0
+                        padding: 0
                         implicitHeight: 48
+                        hoverEnabled: true
                         enabled: section.controlsEnabled
                         Accessible.name: "接入 " + modelData.label
                         onClicked: section.openAddDialog(modelData.id)
@@ -1021,7 +1023,7 @@ Item {
                     wrapMode: TextEdit.WrapAnywhere
                     text: section.controller ? section.controller.lastGeneratedWebhookSecret : ""
                     color: Theme.ink
-                    font.family: "monospace"
+                    font.family: Theme.monoFont
                     font.pixelSize: Theme.label
                 }
             }

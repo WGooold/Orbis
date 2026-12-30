@@ -660,14 +660,14 @@ Popup {
                         Label {
                             visible: !!root.selectedNode
                             text: root.selectedNode && root.selectedNode.branch ? root.selectedNode.branch : "主目录"
-                            font.family: "monospace"
+                            font.family: Theme.monoFont
                             font.pixelSize: Theme.caption
                             color: Theme.inkMuted
                         }
                         Label {
                             visible: !!root.selectedNode && (root.selectedNode.diffAdditions !== undefined || root.selectedNode.diffDeletions !== undefined)
                             text: "+" + (root.selectedNode ? (root.selectedNode.diffAdditions || 0) : 0) + " / -" + (root.selectedNode ? (root.selectedNode.diffDeletions || 0) : 0)
-                            font.family: "monospace"
+                            font.family: Theme.monoFont
                             font.pixelSize: Theme.caption
                             font.weight: Font.DemiBold
                             font.features: ({ "tnum": 1 })
@@ -756,7 +756,7 @@ Popup {
                                         text: Array.prototype.join.call(parent.parent.lines, "\n")
                                         textFormat: Text.PlainText
                                         color: Theme.inkMuted
-                                        font.family: "monospace"
+                                        font.family: Theme.monoFont
                                         font.pixelSize: Theme.caption
                                         wrapMode: Text.WordWrap
                                     }

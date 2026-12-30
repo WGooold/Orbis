@@ -21,6 +21,11 @@ Button {
     readonly property real naturalContentWidth: (showsGlyph ? glyphSize + glyphGap : 0) + caption.implicitWidth
     implicitHeight: Theme.controlHeight
     implicitWidth: Math.max(compact ? 0 : 100, Math.ceil(naturalContentWidth + leadingPad + trailingPad))
+    padding: 0
+    leftPadding: 0
+    rightPadding: 0
+    topPadding: 0
+    bottomPadding: 0
     font.pixelSize: Theme.body
     font.weight: Font.DemiBold
     hoverEnabled: true

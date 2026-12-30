@@ -1247,6 +1247,8 @@ Item {
                                 required property int index
                                 objectName: "botProjectDirChip_" + index
                                 implicitHeight: 30
+                                topPadding: 0
+                                bottomPadding: 0
                                 leftPadding: Theme.capsuleIconPadding(30, 14)
                                 rightPadding: Theme.capsuleTextPadding(30)
                                 hoverEnabled: true
@@ -1286,6 +1288,8 @@ Item {
                             visible: root.isOrbisEngine
                             implicitHeight: 30
                             width: Math.min(implicitWidth, Math.max(140, heroMetaFlow.width))
+                            topPadding: 0
+                            bottomPadding: 0
                             leftPadding: Theme.capsuleIconPadding(30, 14)
                             rightPadding: Theme.capsuleIconPadding(30, 14)
                             hoverEnabled: true
@@ -1294,9 +1298,7 @@ Item {
                             onClicked: modelPickerPopup.open()
                             background: Rectangle {
                                 radius: 15
-                                color: !root.liveModelReady
-                                    ? Qt.alpha(Theme.warning, Theme.dark ? 0.18 : 0.11)
-                                    : (botModelSelectBtn.down ? Theme.surfaceBase : (botModelSelectBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift))
+                                color: botModelSelectBtn.down ? Theme.surfaceBase : (botModelSelectBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
                                 Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
                             }
                             contentItem: RowLayout {
@@ -1329,6 +1331,8 @@ Item {
                             id: openBotDocsBtn
                             objectName: "openBotDocsBtn"
                             implicitHeight: 30
+                            topPadding: 0
+                            bottomPadding: 0
                             leftPadding: Theme.capsuleIconPadding(30, 14)
                             rightPadding: Theme.capsuleTextPadding(30)
                             hoverEnabled: true
@@ -1364,6 +1368,8 @@ Item {
                             objectName: "openBotSchedulesPillBtn"
                             visible: root.activeSchedulesCount > 0
                             implicitHeight: 30
+                            topPadding: 0
+                            bottomPadding: 0
                             leftPadding: Theme.capsuleIconPadding(30, 14)
                             rightPadding: Theme.capsuleTextPadding(30)
                             hoverEnabled: true
@@ -1559,7 +1565,7 @@ Item {
                             text: botDecisionDockCard.pendingCommand
                             textFormat: Text.PlainText
                             color: Theme.inkMuted
-                            font.family: "monospace"
+                            font.family: Theme.monoFont
                             font.pixelSize: Theme.caption
                             wrapMode: Text.WrapAnywhere
                             maximumLineCount: 3
@@ -2008,7 +2014,7 @@ Item {
                                                 implicitHeight: 24
                                                 implicitWidth: Theme.capsuleWidth(24, modeLbl.implicitWidth, false, false, 0, 0)
                                                 radius: 12
-                                                color: Theme.accentSoft
+                                                color: Theme.surfaceTop
                                                 Label {
                                                     id: modeLbl
                                                     anchors.centerIn: parent
@@ -2538,7 +2544,7 @@ Item {
                                                 Label {
                                                     text: root.agentDisplayName(modelData.agentKind) + "  " + root.shortPath(modelData.cwd || "")
                                                     color: Theme.inkMuted
-                                                    font.family: "monospace"
+                                                    font.family: Theme.monoFont
                                                     font.pixelSize: Theme.caption
                                                     elide: Text.ElideMiddle
                                                     Layout.fillWidth: true
@@ -2695,7 +2701,7 @@ Item {
                                                     return fields.filter(Boolean).join("\n")
                                                 }
                                                 color: Theme.inkMuted
-                                                font.family: "monospace"
+                                                font.family: Theme.monoFont
                                                 font.pixelSize: Theme.caption
                                                 textFormat: Text.PlainText
                                                 wrapMode: Text.Wrap
@@ -2824,7 +2830,7 @@ Item {
                                             Label {
                                                 text: modelData.branch || root.shortPath(modelData.cwd || "")
                                                 color: Theme.inkMuted
-                                                font.family: "monospace"
+                                                font.family: Theme.monoFont
                                                 font.pixelSize: Theme.caption
                                                 elide: Text.ElideMiddle
                                             }
@@ -2833,7 +2839,7 @@ Item {
                                                 visible: hasDiff
                                                 text: "+" + (modelData.diffAdditions || 0) + " / -" + (modelData.diffDeletions || 0)
                                                 color: Theme.accent
-                                                font.family: "monospace"
+                                                font.family: Theme.monoFont
                                                 font.pixelSize: Theme.caption
                                                 font.weight: Font.DemiBold
                                                 font.features: ({ "tnum": 1 })
@@ -2970,7 +2976,7 @@ Item {
                                         text: Array.prototype.join.call(activityToggle.lines, "\n")
                                         textFormat: Text.PlainText
                                         color: Theme.inkMuted
-                                        font.family: "monospace"
+                                        font.family: Theme.monoFont
                                         font.pixelSize: Theme.caption
                                         wrapMode: Text.WordWrap
                                     }
@@ -3473,7 +3479,7 @@ Item {
                             + (itemPreview.itemOrchestrator === "gemini_mcp" ? " · Gemini MCP" : "")
                             + "  " + itemPreview.sessionId
                         color: Theme.inkMuted
-                        font.family: "monospace"
+                        font.family: Theme.monoFont
                         font.pixelSize: Theme.caption
                         elide: Text.ElideMiddle
                         Layout.fillWidth: true
@@ -3687,7 +3693,7 @@ Item {
                                 Layout.fillWidth: true
                                 text: modelData
                                 textFormat: Text.PlainText
-                                font.family: "monospace"
+                                font.family: Theme.monoFont
                                 font.pixelSize: Theme.caption
                                 wrapMode: Text.WrapAnywhere
                                 color: isAdd ? Theme.success : isDel ? Theme.danger : isHunk ? Theme.accent : Theme.ink
@@ -3873,7 +3879,7 @@ Item {
                     implicitHeight: 32
                     implicitWidth: Math.min(dirsEditor.width, selectedChipRow.implicitWidth + selectedChipRow.anchors.leftMargin + selectedChipRow.anchors.rightMargin)
                     radius: 16
-                    color: Theme.accentSoft
+                    color: Theme.surfaceTop
 
                     RowLayout {
                         id: selectedChipRow
@@ -3945,6 +3951,8 @@ Item {
                     required property string modelData
                     objectName: dirsEditor.idPrefix + "KnownDir_" + root.pathBasename(modelData)
                     implicitHeight: 30
+                    topPadding: 0
+                    bottomPadding: 0
                     leftPadding: Theme.capsuleIconPadding(30, 13)
                     rightPadding: Theme.capsuleTextPadding(30)
                     hoverEnabled: true
@@ -4610,7 +4618,7 @@ Item {
                         Layout.fillWidth: true
                         text: (root.liveIsDefault ? "主 Bot 独立目录  " : "项目 Bot 独立目录  ") + root.shortPath(botDocsPopup.homeDir)
                         color: Theme.inkMuted
-                        font.family: "monospace"
+                        font.family: Theme.monoFont
                         font.pixelSize: Theme.caption
                         elide: Text.ElideMiddle
                     }
@@ -4962,7 +4970,7 @@ Item {
                         Layout.fillWidth: true
                         text: root.shortPath(root.liveHomeDir)
                         color: Theme.inkMuted
-                        font.family: "monospace"
+                        font.family: Theme.monoFont
                         font.pixelSize: Theme.caption
                         elide: Text.ElideMiddle
                     }
@@ -5080,6 +5088,8 @@ Item {
                                     objectName: "botSettingsModelBtn"
                                     Layout.fillWidth: true
                                     implicitHeight: 40
+                                    topPadding: 0
+                                    bottomPadding: 0
                                     leftPadding: 14
                                     rightPadding: 10
                                     hoverEnabled: true
@@ -6394,7 +6404,7 @@ Item {
                                                             Layout.fillWidth: true
                                                             text: "前置检查  " + schedRowCard.precheckCmd
                                                             color: Theme.inkMuted
-                                                            font.family: "monospace"
+                                                            font.family: Theme.monoFont
                                                             font.pixelSize: 11
                                                             textFormat: Text.PlainText
                                                             elide: Text.ElideRight
@@ -6539,7 +6549,7 @@ Item {
                                                                             visible: runHistoryRow.hasExitCode
                                                                             text: "退出码 " + (runHistoryRow.hasExitCode ? String(runHistoryRow.modelData.exitCode) : "")
                                                                             color: Theme.inkMuted
-                                                                            font.family: "monospace"
+                                                                            font.family: Theme.monoFont
                                                                             font.pixelSize: 11
                                                                             font.features: ({ "tnum": 1 })
                                                                         }
@@ -7077,7 +7087,7 @@ Item {
                         implicitHeight: 24
                         implicitWidth: previewModeBadgeLbl.implicitWidth + 16
                         radius: 12
-                        color: Qt.alpha(Theme.accent, Theme.dark ? 0.22 : 0.12)
+                        color: Theme.surfaceTop
                         Label {
                             id: previewModeBadgeLbl
                             anchors.centerIn: parent
@@ -7365,7 +7375,7 @@ Item {
                                 placeholderText: "YYYY-MM-DD HH:mm"
                                 color: botScheduleEditorModal.timeValid ? Theme.ink : Theme.warning
                                 placeholderTextColor: Theme.inkFaint
-                                font.family: "monospace"
+                                font.family: Theme.monoFont
                                 font.pixelSize: Theme.body
                                 leftPadding: 14
                                 rightPadding: 14
@@ -7392,7 +7402,7 @@ Item {
                                 placeholderText: "0 9 * * 1-5"
                                 color: Theme.ink
                                 placeholderTextColor: Theme.inkFaint
-                                font.family: "monospace"
+                                font.family: Theme.monoFont
                                 font.pixelSize: Theme.body
                                 leftPadding: 14
                                 rightPadding: 14
@@ -7423,7 +7433,7 @@ Item {
                                     placeholderText: "America/Los_Angeles"
                                     color: Theme.ink
                                     placeholderTextColor: Theme.inkFaint
-                                    font.family: "monospace"
+                                    font.family: Theme.monoFont
                                     font.pixelSize: Theme.label
                                     leftPadding: 12
                                     rightPadding: 12
@@ -7539,6 +7549,8 @@ Item {
                                         readonly property bool selected: botScheduleEditorModal.draftAgentKind === modelData
                                         objectName: "botScheduleWorkerAgent_" + modelData
                                         implicitHeight: 32
+                                        topPadding: 0
+                                        bottomPadding: 0
                                         leftPadding: Theme.capsuleIconPadding(32, 14)
                                         rightPadding: Theme.capsuleTextPadding(32)
                                         hoverEnabled: true
@@ -7673,7 +7685,7 @@ Item {
                                 placeholderText: "pnpm test"
                                 color: Theme.ink
                                 placeholderTextColor: Theme.inkFaint
-                                font.family: "monospace"
+                                font.family: Theme.monoFont
                                 font.pixelSize: Theme.label
                                 leftPadding: 14
                                 rightPadding: 14
@@ -7736,6 +7748,8 @@ Item {
                                         readonly property bool selected: root.expandLocalDirPath(scheduleCwdField.text) === root.expandLocalDirPath(modelData)
                                         objectName: "botScheduleDirChip_" + index
                                         implicitHeight: 30
+                                        topPadding: 0
+                                        bottomPadding: 0
                                         leftPadding: Theme.capsuleIconPadding(30, 13)
                                         rightPadding: Theme.capsuleTextPadding(30)
                                         hoverEnabled: true
@@ -7744,9 +7758,15 @@ Item {
                                         ToolTip.text: root.shortPath(modelData)
                                         HoverHandler { cursorShape: Qt.PointingHandCursor }
                                         onClicked: scheduleCwdField.text = selected ? "" : modelData
-                                        background: Rectangle {
-                                            radius: 15
-                                            color: schedDirChip.selected ? Theme.accentSoft : (schedDirChip.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                                        background: Surface {
+                                            anchors.fill: parent
+                                            anchors.margins: -6
+                                            margin: 6
+                                            cornerRadius: 15
+                                            inset: schedDirChip.selected || schedDirChip.down
+                                            hovered: schedDirChip.hovered && !schedDirChip.selected
+                                            focused: schedDirChip.activeFocus
+                                            shadowScale: 0.38
                                         }
                                         contentItem: Row {
                                             spacing: 5
@@ -7777,7 +7797,7 @@ Item {
                                 placeholderText: root.liveProjectDirs.length > 0 ? root.shortPath(root.liveProjectDirs[0]) : "默认工作目录"
                                 color: Theme.ink
                                 placeholderTextColor: Theme.inkFaint
-                                font.family: "monospace"
+                                font.family: Theme.monoFont
                                 font.pixelSize: Theme.caption
                                 leftPadding: 12
                                 rightPadding: 12
@@ -7854,7 +7874,7 @@ Item {
                                 placeholderText: "git status --porcelain | grep -q ."
                                 color: Theme.ink
                                 placeholderTextColor: Theme.inkFaint
-                                font.family: "monospace"
+                                font.family: Theme.monoFont
                                 font.pixelSize: Theme.caption
                                 leftPadding: 12
                                 rightPadding: 12
