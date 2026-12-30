@@ -775,7 +775,8 @@ private:
     };
     QHash<int, OptimisticBotScheduleToggle> m_optimisticBotScheduleToggles;
     void restoreOptimisticBotScheduleToggle(const OptimisticBotScheduleToggle &entry);
-    int m_nextId = 1, m_busy = 0, m_cooldown = 0, m_runtimeCount = 0, m_crashes = 0;
+    static constexpr int kBridgeHealthyResetTicks = 60;
+    int m_nextId = 1, m_busy = 0, m_cooldown = 0, m_runtimeCount = 0, m_crashes = 0, m_bridgeHealthyTicks = 0;
     qint64 m_downloadReceived = -1, m_downloadTotal = 0;
     qint64 m_hostUpdateReceived = -1, m_hostUpdateTotal = 0;
     QString m_downloadLabel;

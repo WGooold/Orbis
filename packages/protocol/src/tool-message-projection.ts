@@ -1,4 +1,4 @@
-import { createToolSummary, type ToolSummary } from "./tool-activity.js";
+import { createToolSummary, toolSummaryText, type ToolSummary, type ToolSummaryText } from "./tool-activity.js";
 import type { AgentKey } from "./agent-state.js";
 import type { ChatMessage, RemoteContent, RemoteSessionEntry } from "./index.js";
 
@@ -7,16 +7,30 @@ const record = (value: unknown): Record<string, unknown> => value !== null && ty
 export type ToolMessageProjectionContext = { agent: AgentKey; order: number; entryId?: string;
   phase?: ToolSummary["phase"]; readCapability?: "range" | "whole-source" | "none"; contents?: ToolSummary["contents"] };
 
+function withKnownOriginalBytes(value: string, originalBytes: unknown): string | ToolSummaryText {
+  if (typeof originalBytes !== "number" || !Number.isSafeInteger(originalBytes) || originalBytes <= 0) {
+    return value;
+  }
+  const summary = toolSummaryText(value);
+  if (originalBytes <= summary.originalBytes) return summary;
+  return { text: summary.text, omitted: true, originalBytes };
+}
+
 /** Only allowlisted adapter facts; unknown tool inputs never become serialized JSON previews. */
 export function messageToolSummary(context: ToolMessageProjectionContext, callId: string, name: string,
-  args?: unknown, isError?: boolean): ToolSummary {
+  args?: unknown, isError?: boolean, inputOriginalBytes?: Record<string, unknown>): ToolSummary {
   const input = record(args);
-  const path = typeof input.path === "string" ? input.path : typeof input.file_path === "string" ? input.file_path
-    : typeof input.notebook_path === "string" ? input.notebook_path : undefined;
+  const byteHints = record(inputOriginalBytes);
+  const pathKey = typeof input.path === "string" ? "path" : typeof input.file_path === "string" ? "file_path"
+    : typeof input.notebook_path === "string" ? "notebook_path" : undefined;
+  const path = pathKey !== undefined ? (input[pathKey] as string) : undefined;
   // Claude Code names its tools in PascalCase and its paths `file_path`.
-  const inputSummary = ["bash", "shell", "execute", "commandExecution", "Bash"].includes(name) && typeof input.command === "string" ? input.command
-    : ["read", "write", "edit", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit"].includes(name) && path !== undefined ? path
-      : ["Grep", "Glob"].includes(name) && typeof input.pattern === "string" ? input.pattern
+  const inputSummary = ["bash", "shell", "execute", "commandExecution", "Bash"].includes(name) && typeof input.command === "string"
+    ? withKnownOriginalBytes(input.command, byteHints.command)
+    : ["read", "write", "edit", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit"].includes(name) && path !== undefined && pathKey !== undefined
+      ? withKnownOriginalBytes(path, byteHints[pathKey])
+      : ["Grep", "Glob"].includes(name) && typeof input.pattern === "string"
+        ? withKnownOriginalBytes(input.pattern, byteHints.pattern)
         : undefined;
   const phase = context.phase ?? "started", terminal = phase === "finished" || phase === "cancelled";
   const capability = context.readCapability ?? "none";
@@ -52,9 +66,18 @@ export function projectToolEntry(context: ToolMessageProjectionContext, entry: R
   if (!toolResult && !hasCall) return entry;
   const content: RemoteContent[] = toolResult ? [] : raw.content.flatMap<RemoteContent>(value => {
     const part = record(value);
-    if (part.type === "toolCall" || part.type === "tool_call") return [{ type: "tool_call" as const,
-      toolCallId: String(part.toolCallId ?? part.id), toolName: String(part.toolName ?? part.name), arguments: part.arguments,
-      ...(part.summary === undefined ? {} : { summary: part.summary as ToolSummary }) }];
+    if (part.type === "toolCall" || part.type === "tool_call") {
+      const callId = String(part.toolCallId ?? part.id);
+      const toolName = String(part.toolName ?? part.name);
+      const summary = part.summary !== undefined
+        ? (part.summary as ToolSummary)
+        : part.inputOriginalBytes !== undefined
+          ? messageToolSummary({ ...context, entryId: entry.entryId }, callId, toolName, part.arguments, undefined, record(part.inputOriginalBytes))
+          : undefined;
+      return [{ type: "tool_call" as const,
+        toolCallId: callId, toolName, arguments: part.arguments,
+        ...(summary === undefined ? {} : { summary }) }];
+    }
     if (part.type === "thinking") return [{ type: "thinking" as const, text: String(part.thinking ?? part.text ?? "") }];
     if (part.type === "artifact" && part.artifact) return [value as RemoteContent];
     return part.type === "text" ? [{ type: "text" as const, text: String(part.text ?? "") }] : [];

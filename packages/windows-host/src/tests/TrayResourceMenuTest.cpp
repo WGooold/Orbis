@@ -32,8 +32,50 @@ private slots:
         host.m_shutdown = true;
         QVERIFY(host.configureBridge());
         const auto args = host.m_bridge.arguments();
-        QVERIFY(args.contains(QStringLiteral("--max-old-space-size=768")));
+        QVERIFY(args.contains(QStringLiteral("--max-old-space-size=2048")));
         QVERIFY(!host.m_bridge.processEnvironment().value(QStringLiteral("NODE_OPTIONS")).contains(QStringLiteral("--max-old-space-size")));
+
+        // Respect explicit user NODE_OPTIONS including Node's underscore flag alias (--max_old_space_size).
+        qputenv("NODE_OPTIONS", "--max_old_space_size=4096");
+        QVERIFY(host.configureBridge());
+        QVERIFY(!host.m_bridge.arguments().contains(QStringLiteral("--max-old-space-size=2048")));
+        qunsetenv("NODE_OPTIONS");
+    }
+
+    void bridgeCrashCircuitBreakerResetsAfterSustainedHealthyUptime() {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        writeBridgeScript(root.path(), "setInterval(() => {}, 10000);\n");
+
+        HostController host(root.path(), root.path(), root.path(), root.path(), false);
+        host.m_tick.stop();
+        host.m_shutdown = true;
+        QVERIFY(host.configureBridge());
+        host.m_bridge.start();
+        QVERIFY(host.m_bridge.waitForStarted(5000));
+
+        // Simulate two isolated past crashes followed by sustained healthy operation.
+        host.m_crashes = 2;
+        host.m_bridgeReady = true;
+        for (int i = 0; i < HostController::kBridgeHealthyResetTicks - 1; ++i) {
+            host.tick();
+            QCOMPARE(host.m_crashes, 2);
+        }
+        host.tick();
+        QCOMPARE(host.m_crashes, 0);
+        QCOMPARE(host.m_bridgeHealthyTicks, 0);
+
+        // If bridge drops out of ready state mid-window, healthy tick streak resets cleanly.
+        host.m_crashes = 1;
+        for (int i = 0; i < 10; ++i) host.tick();
+        QCOMPARE(host.m_bridgeHealthyTicks, 10);
+        host.m_bridgeReady = false;
+        host.tick();
+        QCOMPARE(host.m_bridgeHealthyTicks, 0);
+        QCOMPARE(host.m_crashes, 1);
+
+        host.m_bridge.kill();
+        host.m_bridge.waitForFinished(3000);
     }
 
     void rendersFootprintWorkingSetAndRssBreakdowns() {

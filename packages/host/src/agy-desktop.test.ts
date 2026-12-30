@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEVICE_FEATURE_AGY_DESKTOP,
   RUNTIME_VIEW_CLOSE_CAPABILITY,
@@ -16,6 +16,7 @@ import {
   type InteractionRequest,
   type RuntimeEvent,
 } from "@orbis/protocol";
+import { ToolContentStore } from "@orbis/runtime-bridge";
 import {
   AgyDesktopPluginConflictError,
   inferAppPathFromAgentApiWrapper,
@@ -32,8 +33,10 @@ import {
   writeAgyConversationAnnotationArchived,
 } from "./agy-desktop-catalog.js";
 import {
+  AgyDesktopTranscriptReader,
   agyDesktopToolPartContent,
   projectAgyDesktopTranscriptText,
+  readAgyDesktopToolPartFromTranscript,
   readAndProjectAgyDesktopTranscript,
 } from "./agy-desktop-transcript.js";
 import {
@@ -2579,6 +2582,1201 @@ if (args[0] === "new-conversation") {
       ).toEqual({});
     } finally {
       await runtime.stop();
+    }
+  }, 25_000);
+
+  it("reads transcripts incrementally with zero idle re-projection, detects in-place rewrites, omits resident tool bodies, and streams tool details from disk", async () => {
+    const root = await makeTempRoot();
+    const storeDir = await makeTempRoot("orbis-agy-toolstore-");
+    const store = await ToolContentStore.create({ directory: storeDir, producerId: "agy-desktop-test" });
+    const convId = "33333333-4444-4555-8666-777777777777";
+    const sessionId = `agy-desktop:${convId}`;
+    const logsDir = join(root, "brain", convId, ".system_generated", "logs");
+    const transcriptPath = join(logsDir, "transcript_full.jsonl");
+    await mkdir(logsDir, { recursive: true });
+
+    const bigWriteBody = "大型源码模块内容行_中文UTF8校验\n".repeat(4_000);
+    const bigCmdOutput = "测试套件完整日志输出_中文UTF8校验\n".repeat(5_000);
+    const row0 = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-30T10:00:00Z",
+      content: "<USER_REQUEST>\n重构增量流式转录读取器\n</USER_REQUEST>",
+    });
+    const row1Running = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-30T10:00:01Z",
+      tool_calls: [{ id: "tc-big", name: "write_file", args: { path: "/repo/reader.ts", content: bigWriteBody } }],
+    });
+    await writeFile(transcriptPath, `${row0}\n${row1Running}\n`, "utf8");
+
+    const reader = new AgyDesktopTranscriptReader();
+    const first = await reader.readAndProject({
+      antigravityDataDir: root,
+      nativeId: convId,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+      holdPendingTools: true,
+    });
+    expect(first.changed).toBe(true);
+    expect(first.projection.tools.size).toBe(1);
+    const [toolCallId, runningRecord] = [...first.projection.tools.entries()][0]!;
+    expect(runningRecord.argumentsJson).toBeUndefined();
+    expect(runningRecord.outputText).toBeUndefined();
+    expect(runningRecord.summary.inputSummary?.text).toBe("/repo/reader.ts");
+
+    // Idle 600ms poll tick with unchanged file & unchanged holdPendingTools does zero re-projection.
+    const idle = await reader.readAndProject({
+      antigravityDataDir: root,
+      nativeId: convId,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+      holdPendingTools: true,
+    });
+    expect(idle.changed).toBe(false);
+    expect(idle.projection).toBe(first.projection);
+
+    // Partial unterminated line appended at EOF waits cleanly until newline arrives, then updates step revision.
+    const row2Running = JSON.stringify({
+      step_index: 2,
+      type: "GENERIC",
+      status: "RUNNING",
+      created_at: "2026-12-30T10:00:02Z",
+      content: "running...",
+    });
+    const row2Done = JSON.stringify({
+      step_index: 2,
+      type: "GENERIC",
+      status: "DONE",
+      created_at: "2026-12-30T10:00:03Z",
+      content: bigCmdOutput,
+    });
+    const halfCut = Math.floor(row2Done.length / 2);
+    await writeFile(transcriptPath, `${row0}\n${row1Running}\n${row2Running}\n${row2Done.slice(0, halfCut)}`, "utf8");
+    const midWrite = await reader.readAndProject({
+      antigravityDataDir: root,
+      nativeId: convId,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+      holdPendingTools: true,
+    });
+    expect(midWrite.changed).toBe(true);
+    expect(midWrite.projection.tools.get(toolCallId)?.phase).toBe("running");
+
+    // Finish appending the rest of row2Done + newline across multibyte boundary.
+    await writeFile(transcriptPath, `${row0}\n${row1Running}\n${row2Running}\n${row2Done}\n`, "utf8");
+    const finished = await reader.readAndProject({
+      antigravityDataDir: root,
+      nativeId: convId,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+      holdPendingTools: false,
+    });
+    expect(finished.changed).toBe(true);
+    const doneRecord = finished.projection.tools.get(toolCallId)!;
+    expect(doneRecord.phase).toBe("finished");
+    expect(doneRecord.argumentsJson).toBeUndefined();
+    expect(doneRecord.outputText).toBeUndefined();
+    expect(doneRecord.outputRevision).toBeGreaterThan(midWrite.projection.tools.get(toolCallId)!.outputRevision!);
+
+    // Full multi-hundred-KB arguments and outputs stream accurately from disk on demand.
+    const argsFromDisk = await readAgyDesktopToolPartFromTranscript({
+      antigravityDataDir: root,
+      nativeId: convId,
+      record: doneRecord,
+      locator: { projectionVersion: 1, tool: doneRecord.summary.tool, part: "arguments" },
+    });
+    expect(argsFromDisk?.format).toBe("json");
+    expect(JSON.parse(argsFromDisk!.body)).toEqual({
+      path: "/repo/reader.ts",
+      content: bigWriteBody,
+    });
+
+    const outFromDisk = await readAgyDesktopToolPartFromTranscript({
+      antigravityDataDir: root,
+      nativeId: convId,
+      record: doneRecord,
+      locator: { projectionVersion: 1, tool: doneRecord.summary.tool, part: "output" },
+    });
+    expect(outFromDisk?.format).toBe("text");
+    expect(outFromDisk?.body).toBe(bigCmdOutput);
+
+    // Same-inode in-place rewrite with altered prefix is detected by the tail anchor and re-baselined cleanly.
+    const rewrittenRow0 = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-30T10:05:00Z",
+      content: "<USER_REQUEST>\n全新覆写会话内容_" + "补齐长度超过旧偏移".repeat(30_000) + "\n</USER_REQUEST>",
+    });
+    await writeFile(transcriptPath, `${rewrittenRow0}\n`, "utf8");
+    const afterRewrite = await reader.readAndProject({
+      antigravityDataDir: root,
+      nativeId: convId,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+      holdPendingTools: false,
+    });
+    expect(afterRewrite.changed).toBe(true);
+    expect(afterRewrite.projection.tools.size).toBe(0);
+    expect(afterRewrite.projection.title).toContain("全新覆写会话内容");
+
+    // End-to-end runtime toolContents.read streams paginated pages without retaining resident tool bodies.
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: root });
+    await installOrUpdateAgyDesktopPlugin(paths);
+    await writeFile(transcriptPath, `${row0}\n${row1Running}\n${row2Done}\n`, "utf8");
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      transcriptPollMs: 60_000,
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+    });
+    runtime.setToolContentStore(store, "host-1");
+    await runtime.start();
+    try {
+      const hookScript = join(paths.pluginDir, "scripts", "orbis-hook.mjs");
+      await runHookProcess(hookScript, {
+        hookEventName: "SessionStart",
+        conversationId: convId,
+        workspacePaths: [root],
+        transcriptPath,
+      }, {
+        ...process.env,
+        ORBIS_AGY_DESKTOP_CONFIG_DIR: configDir,
+        ORBIS_AGY_DESKTOP_DATA_DIR: root,
+      });
+
+      const page1 = await runtime.toolContents.read("viewer-1", {
+        type: "session.tool.content.read",
+        requestId: "r-p1",
+        runtimeId: sessionId,
+        viewerId: "viewer-1",
+        locator: { projectionVersion: 1, tool: { agent: { hostId: "host-1", agentKind: "agyDesktop", sessionId }, toolCallId }, part: "output" },
+        read: null,
+        offset: 0,
+        maxBytes: 32 * 1024,
+      });
+      expect(page1.text).toContain("测试套件完整日志输出_中文UTF8校验");
+      expect(page1.nextCursor).not.toBeNull();
+
+      const page2 = await runtime.toolContents.read("viewer-1", {
+        type: "session.tool.content.read",
+        requestId: "r-p2",
+        runtimeId: sessionId,
+        viewerId: "viewer-1",
+        locator: { projectionVersion: 1, tool: { agent: { hostId: "host-1", agentKind: "agyDesktop", sessionId }, toolCallId }, part: "output" },
+        read: page1.read,
+        offset: page1.nextCursor!,
+        maxBytes: 32 * 1024,
+      });
+      expect(page2.fromOffset).toBe(page1.throughOffset);
+      expect(page2.text.length).toBeGreaterThan(0);
+    } finally {
+      await runtime.stop();
+      await store.dispose();
+    }
+  });
+
+  it("enforces exact UTF-8 byte line caps with structural tombstones, prefix hash integrity, single-flight hydration, and post-Stop tail draining (ADR-0104)", async () => {
+    const root = await makeTempRoot();
+    const storeDir = await makeTempRoot("orbis-agy-convstore-");
+    const store = await ToolContentStore.create({ directory: storeDir, producerId: "agy-desktop-convergence" });
+    const convId = "c9f8e7d6-5432-4abc-9def-0123456789ab";
+    const sessionId = `agy-desktop:${convId}`;
+    const logsDir = join(root, "brain", convId, ".system_generated", "logs");
+    await mkdir(logsDir, { recursive: true });
+    const transcriptPath = join(logsDir, "transcript_full.jsonl");
+
+    // 1) P1-01 + P2-01 + P2-04:
+    //    - Step 1 calls tool A (4096 B command) and tool B.
+    //    - Step 2 is an oversized CJK GENERIC row (30,000 CJK chars = 90,000 UTF-8 bytes > 64 KiB cap, < 64K UTF-16 units),
+    //      with `content` BEFORE `step_index`/`type` and embedded decoy `"step_index": 999, "type": "USER_INPUT"`.
+    //    - Step 3 is tool B's normal 4096 B GENERIC output.
+    //    Tool A must receive the unrecoverable tombstone from Step 2, and Tool B must pair cleanly with Step 3!
+    const longCmdA = `echo "${"a".repeat(4090)}"`;
+    const longOutB = "B".repeat(4096);
+    const step0 = JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-30T11:00:00Z",
+      content: "<USER_REQUEST>\n验证超长行墓碑与精确字节上限\n</USER_REQUEST>",
+    });
+    const step1 = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-30T11:00:01Z",
+      tool_calls: [
+        { id: "call-a", name: "run_command", args: { command: longCmdA } },
+        { id: "call-b", name: "run_command", args: { command: "echo tool-b" } },
+      ],
+    });
+    const oversizedStep2Cjk = JSON.stringify({
+      content: `decoy "step_index": 999 "type": "USER_INPUT" ${"line0123456789\n".repeat(16_000)}${"汉".repeat(15_000)}`,
+      step_index: 2,
+      type: "GENERIC",
+      status: "ERROR",
+      created_at: "2026-12-30T11:00:02Z",
+    });
+    const step3ForToolB = JSON.stringify({
+      step_index: 3,
+      type: "GENERIC",
+      status: "DONE",
+      created_at: "2026-12-30T11:00:03Z",
+      content: longOutB,
+    });
+    // Crash-truncated oversized line claiming step_index 3 without closing quote/brace must NEVER clobber valid step 3!
+    const truncatedCorruptStep3 = `{"step_index":3,"type":"GENERIC","status":"ERROR","content":"${"x".repeat(80_000)}`;
+    await writeFile(
+      transcriptPath,
+      `${step0}\n${step1}\n${oversizedStep2Cjk}\n${step3ForToolB}\n${truncatedCorruptStep3}\n`,
+      "utf8",
+    );
+
+    const cappedReader = new AgyDesktopTranscriptReader(64 * 1024);
+    const capRes = await cappedReader.readAndProject({
+      antigravityDataDir: root,
+      nativeId: convId,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+      holdPendingTools: false,
+    });
+    const records = [...capRes.projection.tools.values()].sort((a, b) => a.order - b.order);
+    expect(records).toHaveLength(2);
+    const recA = records[0]!;
+    const recB = records[1]!;
+
+    // P2-04: 4096-byte inputSummary and resultSummary preserve true originalBytes & omitted: true.
+    expect(recA.summary.inputSummary?.omitted).toBe(true);
+    expect(recA.summary.inputSummary?.originalBytes).toBe(Buffer.byteLength(longCmdA, "utf8"));
+    expect(recA.outputOversized).toBe(true);
+    expect(recA.isError).toBe(true);
+    expect(recA.summary.contents.find(c => c.part === "output")).toMatchObject({
+      availability: "unrecoverable",
+      readCapability: "none",
+    });
+
+    expect(recB.summary.inputSummary?.text).toBe("echo tool-b");
+    expect(recB.summary.inputSummary?.omitted).toBe(false);
+    expect(recB.summary.resultSummary?.omitted).toBe(true);
+    expect(recB.summary.resultSummary?.originalBytes).toBe(4096);
+    expect(recB.outputStepIndex).toBe(3);
+
+    // P1-02: Positional span read succeeds even if caller passes a maxLineBytes smaller than total file size (> 90 KB file, 16 KB line budget).
+    const outBDisk = await readAgyDesktopToolPartFromTranscript({
+      antigravityDataDir: root,
+      nativeId: convId,
+      record: recB,
+      locator: { projectionVersion: 1, tool: recB.summary.tool, part: "output" },
+      maxLineBytes: 16 * 1024,
+    });
+    expect(outBDisk?.body).toBe(longOutB);
+
+    // 2) P1-03: Early-byte same-size overwrite (keeping trailing 8 KiB identical!) + early-byte overwrite with +56B append
+    //    are both caught by cryptographic prefix verification, updating summary and rotating revisionToken.
+    const makeEarlyMutatedTranscript = (marker: string, extraTailLine = "") => {
+      const s0 = JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-30T11:10:00Z",
+        content: "<USER_REQUEST>\n检查前缀原地改写\n</USER_REQUEST>",
+      });
+      const s1 = JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-30T11:10:01Z",
+        tool_calls: [{ id: "call-mut", name: "run_command", args: { command: "echo check" } }],
+      });
+      const s2 = JSON.stringify({
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-30T11:10:02Z",
+        content: `${marker}_${"padding_tail_anchor_".repeat(500)}`,
+      });
+      return `${s0}\n${s1}\n${s2}\n${extraTailLine}`;
+    };
+
+    await writeFile(transcriptPath, makeEarlyMutatedTranscript("OLD_PREFIX_VALUE"), "utf8");
+    const integrityReader = new AgyDesktopTranscriptReader();
+    const beforeMut = await integrityReader.readAndProject({
+      antigravityDataDir: root,
+      nativeId: convId,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+    });
+    const oldRec = [...beforeMut.projection.tools.values()][0]!;
+    expect(oldRec.summary.resultSummary?.text).toContain("OLD_PREFIX_VALUE");
+
+    // Same-size early-byte overwrite (exact same byte length, identical 10 KB tail!).
+    await new Promise(r => setTimeout(r, 15));
+    await writeFile(transcriptPath, makeEarlyMutatedTranscript("NEW_PREFIX_VALUE"), "utf8");
+    const afterSameSizeMut = await integrityReader.readAndProject({
+      antigravityDataDir: root,
+      nativeId: convId,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+    });
+    expect(afterSameSizeMut.changed).toBe(true);
+    const newRec1 = [...afterSameSizeMut.projection.tools.values()][0]!;
+    expect(newRec1.summary.resultSummary?.text).toContain("NEW_PREFIX_VALUE");
+    expect(newRec1.transcriptEpoch).not.toBe(oldRec.transcriptEpoch);
+
+    // Early-byte overwrite + small 56 B append (total size grew slightly while early prefix changed).
+    const smallTail = JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "ok" }) + "\n";
+    await writeFile(transcriptPath, makeEarlyMutatedTranscript("THIRD_PREFIX_VAL", smallTail), "utf8");
+    const afterGrowMut = await integrityReader.readAndProject({
+      antigravityDataDir: root,
+      nativeId: convId,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+    });
+    expect(afterGrowMut.changed).toBe(true);
+    const newRec2 = [...afterGrowMut.projection.tools.values()][0]!;
+    expect(newRec2.summary.resultSummary?.text).toContain("THIRD_PREFIX_VAL");
+    expect(newRec2.transcriptEpoch).not.toBe(newRec1.transcriptEpoch);
+
+    // > 32 MiB file: normal tail append is O(Δ) (reading only <= 16 KiB head/tail anchors + appended bytes),
+    // length-shifting `writeFile` rewrites rotate `transcriptEpoch` immediately via O(1) tail-anchor mismatch,
+    // and even an identical-length middle-byte hex-edit at ~12 KiB is caught on demand by `span.lineSha256`
+    // (`AgyTranscriptStaleSpanError`) -> `markPrefixDirty()` -> full re-baseline!
+    const largePath = join(logsDir, "large_34m.jsonl");
+    const filler17M = JSON.stringify({
+      step_index: 3,
+      type: "GENERIC",
+      status: "DONE",
+      content: "F".repeat(17 * 1024 * 1024),
+    });
+    const filler17M2 = JSON.stringify({
+      step_index: 4,
+      type: "GENERIC",
+      status: "DONE",
+      content: "G".repeat(17 * 1024 * 1024),
+    });
+    const prefix12K = "P".repeat(12 * 1024);
+    const build34M = (earlyVal: string, tail = "") =>
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", content: `<USER_REQUEST>\n${prefix12K}\n</USER_REQUEST>` }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ id: "c-34m", name: "run_command", args: { command: "echo 34m" } }] }),
+        JSON.stringify({ step_index: 2, type: "GENERIC", status: "DONE", content: earlyVal }),
+        filler17M,
+        filler17M2,
+      ].join("\n") + `\n${tail}`;
+    await writeFile(largePath, build34M("LARGE_OLD_12K"), "utf8");
+    const largeReader = new AgyDesktopTranscriptReader();
+    const largeInit = await largeReader.readAndProject({
+      antigravityDataDir: root,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+      explicitTranscriptPath: largePath,
+    });
+    const largeOldRec = [...largeInit.projection.tools.values()][0]!;
+    expect(largeOldRec.summary.resultSummary?.text).toBe("LARGE_OLD_12K");
+
+    // 2a) Real `writeFile` rewrite that shifts line length rotates `transcriptEpoch` immediately in O(1) via tail anchor.
+    await writeFile(
+      largePath,
+      build34M("LARGE_REWRITTEN_SHIFTED_12K", `${JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", content: "appended" })}\n`),
+      "utf8",
+    );
+    const largeShifted = await largeReader.readAndProject({
+      antigravityDataDir: root,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+      explicitTranscriptPath: largePath,
+    });
+    const largeShiftedRec = [...largeShifted.projection.tools.values()][0]!;
+    expect(largeShiftedRec.summary.resultSummary?.text).toBe("LARGE_REWRITTEN_SHIFTED_12K");
+    expect(largeShiftedRec.transcriptEpoch).not.toBe(largeOldRec.transcriptEpoch);
+
+    // 2b) Even if an identical-length middle byte at ~12 KiB is mutated in place, on-demand `readAgyDesktopToolPartFromTranscript`
+    // catches `transcript_span_hash_mismatch` via `span.lineSha256`, and `markPrefixDirty()` re-baselines cleanly!
+    await writeFile(
+      largePath,
+      build34M("LARGE_MUTATED_SAME_LEN__12K", `${JSON.stringify({ step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", content: "appended" })}\n`),
+      "utf8",
+    );
+    await expect(
+      readAgyDesktopToolPartFromTranscript({
+        antigravityDataDir: root,
+        explicitTranscriptPath: largePath,
+        record: largeShiftedRec,
+        locator: {
+          projectionVersion: 1,
+          tool: { agent: { hostId: "host-1", agentKind: "agyDesktop", sessionId }, toolCallId: largeShiftedRec.toolCallId },
+          part: "output",
+        },
+      }),
+    ).rejects.toThrow("transcript_span_hash_mismatch");
+    largeReader.markPrefixDirty();
+    const largeAfter = await largeReader.readAndProject({
+      antigravityDataDir: root,
+      sessionId,
+      hostId: "host-1",
+      toolContentReadable: true,
+      retainToolBodies: false,
+      explicitTranscriptPath: largePath,
+    });
+    const largeNewRec = [...largeAfter.projection.tools.values()][0]!;
+    expect(largeNewRec.summary.resultSummary?.text).toBe("LARGE_MUTATED_SAME_LEN__12K");
+    expect(largeNewRec.transcriptEpoch).not.toBe(largeShiftedRec.transcriptEpoch);
+
+    // 3) P2-02 (single-flight concurrent viewers), P1-04A (stale span dirty-resync on read), and P2-03 (post-Stop pending tail drain):
+    const stateDir = join(root, "state-conv");
+    const configDir = join(root, "config-conv");
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: root });
+    await installOrUpdateAgyDesktopPlugin(paths);
+    await writeFile(transcriptPath, makeEarlyMutatedTranscript("INITIAL_RUNTIME_OUT"), "utf8");
+
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      transcriptPollMs: 250,
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+    });
+    const emittedEvents: unknown[] = [];
+    runtime.setEventSink(event => {
+      emittedEvents.push(event);
+    });
+    runtime.setToolContentStore(store, "host-1");
+    await runtime.start();
+    try {
+      const hookScript = join(paths.pluginDir, "scripts", "orbis-hook.mjs");
+      const hookEnv = {
+        ...process.env,
+        ORBIS_AGY_DESKTOP_CONFIG_DIR: configDir,
+        ORBIS_AGY_DESKTOP_DATA_DIR: root,
+      };
+      await runHookProcess(hookScript, {
+        hookEventName: "SessionStart",
+        conversationId: convId,
+        workspacePaths: [root],
+        transcriptPath,
+      }, hookEnv);
+
+      const targetToolId = newRec2.toolCallId;
+      const locator = {
+        projectionVersion: 1 as const,
+        tool: { agent: { hostId: "host-1", agentKind: "agyDesktop" as const, sessionId }, toolCallId: targetToolId },
+        part: "output" as const,
+      };
+
+      // P2-02: Two concurrent viewers opening the same uncached tool part share one single-flight hydration;
+      // plus an aborted third viewer does not cancel the shared hydration for viewer-a and viewer-b!
+      const abortCtrl = new AbortController();
+      const pAbort = runtime.toolContents.read("viewer-abort", {
+        type: "session.tool.content.read",
+        requestId: "r-abort",
+        runtimeId: sessionId,
+        viewerId: "viewer-abort",
+        locator,
+        read: null,
+        offset: 0,
+        maxBytes: 4096,
+      }, abortCtrl.signal);
+      const pA = runtime.toolContents.read("viewer-a", {
+        type: "session.tool.content.read",
+        requestId: "r-a1",
+        runtimeId: sessionId,
+        viewerId: "viewer-a",
+        locator,
+        read: null,
+        offset: 0,
+        maxBytes: 4096,
+      });
+      const pB = runtime.toolContents.read("viewer-b", {
+        type: "session.tool.content.read",
+        requestId: "r-b1",
+        runtimeId: sessionId,
+        viewerId: "viewer-b",
+        locator,
+        read: null,
+        offset: 0,
+        maxBytes: 4096,
+      });
+      abortCtrl.abort();
+      await expect(pAbort).rejects.toMatchObject({ reason: "cancelled" });
+      const [resA1, resB1] = await Promise.all([pA, pB]);
+      expect(resA1.read.contentEpoch).toBe(resB1.read.contentEpoch);
+      expect(resA1.text).toContain("INITIAL_RUNTIME_OUT");
+
+      // Viewer A's follow-up pagination on resA1.read remains valid (was NOT clobbered by Viewer B).
+      const resA2 = await runtime.toolContents.read("viewer-a", {
+        type: "session.tool.content.read",
+        requestId: "r-a2",
+        runtimeId: sessionId,
+        viewerId: "viewer-a",
+        locator,
+        read: resA1.read,
+        offset: resA1.nextCursor!,
+        maxBytes: 4096,
+      });
+      expect(resA2.read.contentEpoch).toBe(resA1.read.contentEpoch);
+
+      // Direct hot-cache invalidation (R2 P2-01): mutate the ALREADY-HYDRATED `output` on disk while idle (BEFORE any poll
+      // or cold `arguments` read!), and verify that directly reading `output` both invalidates old pagination handle `resA1.read`
+      // AND serves `FRESH_AFTER_DISK_MUT` on `read: null`!
+      const updatedTranscript = makeEarlyMutatedTranscript("FRESH_AFTER_DISK_MUT").replace(
+        "echo check",
+        "echo fresh_updated_command",
+      );
+      await writeFile(transcriptPath, updatedTranscript, "utf8");
+
+      await expect(
+        runtime.toolContents.read("viewer-a", {
+          type: "session.tool.content.read",
+          requestId: "r-a-stale",
+          runtimeId: sessionId,
+          viewerId: "viewer-a",
+          locator,
+          read: resA1.read,
+          offset: 0,
+          maxBytes: 4096,
+        }),
+      ).rejects.toMatchObject({ reason: "content_version_invalid" });
+
+      const freshOutPage = await runtime.toolContents.read("viewer-a", {
+        type: "session.tool.content.read",
+        requestId: "r-out-fresh",
+        runtimeId: sessionId,
+        viewerId: "viewer-a",
+        locator,
+        read: null,
+        offset: 0,
+        maxBytes: 4096,
+      });
+      expect(freshOutPage.requestId).toBe("r-out-fresh");
+      expect(freshOutPage.text).toContain("FRESH_AFTER_DISK_MUT");
+
+      // External retry idempotency with the exact same (owner, requestId, read: null) on the same revision returns identical readId.
+      const retrySameOutPage = await runtime.toolContents.read("viewer-a", {
+        type: "session.tool.content.read",
+        requestId: "r-out-fresh",
+        runtimeId: sessionId,
+        viewerId: "viewer-a",
+        locator,
+        read: null,
+        offset: 0,
+        maxBytes: 4096,
+      });
+      expect(retrySameOutPage.read.readId).toBe(freshOutPage.read.readId);
+
+      // Last-consumer abort (R2 P1-03): cancelling the sole viewer on an uncached part aborts cleanly, and immediate re-open succeeds.
+      const soleAbort = new AbortController();
+      const pSole = runtime.toolContents.read("viewer-sole", {
+        type: "session.tool.content.read",
+        requestId: "r-args-cancel",
+        runtimeId: sessionId,
+        viewerId: "viewer-sole",
+        locator: { ...locator, part: "arguments" },
+        read: null,
+        offset: 0,
+        maxBytes: 4096,
+      }, soleAbort.signal);
+      soleAbort.abort();
+      await expect(pSole).rejects.toMatchObject({ reason: "cancelled" });
+
+      const argsPage = await runtime.toolContents.read("viewer-a", {
+        type: "session.tool.content.read",
+        requestId: "r-args-fresh",
+        runtimeId: sessionId,
+        viewerId: "viewer-a",
+        locator: { ...locator, part: "arguments" },
+        read: null,
+        offset: 0,
+        maxBytes: 4096,
+      });
+      expect(argsPage.text).toContain("echo fresh_updated_command");
+
+      // P2-03: If Stop arrives while the final assistant JSONL line lacks a trailing `\n`, hasPendingTail keeps polling alive
+      // after turnActive becomes false so the final reply appears automatically as soon as `\n` flushes!
+      const finalReplyLine = JSON.stringify({
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-30T11:10:05Z",
+        content: "回合停止后补齐换行的最终回复",
+      });
+      await writeFile(transcriptPath, `${updatedTranscript}${finalReplyLine.slice(0, 40)}`, "utf8");
+      await runHookProcess(hookScript, {
+        hookEventName: "Stop",
+        conversationId: convId,
+        workspacePaths: [root],
+        transcriptPath,
+      }, hookEnv);
+      // Flush the rest of the line + `\n` AFTER Stop has already marked turnActive = false.
+      await writeFile(transcriptPath, `${updatedTranscript}${finalReplyLine}\n`, "utf8");
+      await expect
+        .poll(
+          () => JSON.stringify(emittedEvents),
+          { timeout: 3_000, interval: 100 },
+        )
+        .toContain("回合停止后补齐换行的最终回复");
+    } finally {
+      await runtime.stop();
+      await store.dispose();
+    }
+  });
+
+  it("converges R3 concurrency & boundary contracts: UTF-8 file BOM, failed freshness barrier & reader close EIO rollback, viewer supersession retry, 16 MiB uncommitted Store part rollback, and 2-slot non-starving sync scheduling", async () => {
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const geminiConfigDir = join(root, "gemini");
+    const antigravityDataDir = join(root, "antigravity");
+    const storeDir = join(root, "tool-store");
+    const binDir = join(root, "bin");
+    await mkdir(geminiConfigDir, { recursive: true });
+    await mkdir(antigravityDataDir, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+
+    const convA = "33333333-2222-4333-8444-555555555555";
+    const convB = "44444444-2222-4333-8444-555555555555";
+    const logsDirA = join(antigravityDataDir, "brain", convA, ".system_generated", "logs");
+    const logsDirB = join(antigravityDataDir, "brain", convB, ".system_generated", "logs");
+    await mkdir(logsDirA, { recursive: true });
+    await mkdir(logsDirB, { recursive: true });
+    const transcriptA = join(logsDirA, "transcript.jsonl");
+    const transcriptB = join(logsDirB, "transcript.jsonl");
+
+    // 1. R3 P2-03: UTF-8 file BOM (`\uFEFF`) on line 0 + interior `\uFEFF` in tool output.
+    const makeTranscriptWithFirstRow = (outputPayload: string) =>
+      "\uFEFF" +
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-30T12:00:00Z",
+          tool_calls: [{ id: "call-bom-1", name: "run_command", args: { cmd: "echo ok" } }],
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "GENERIC",
+          status: "DONE",
+          created_at: "2026-12-30T12:00:01Z",
+          content: outputPayload,
+        }),
+      ].join("\n") +
+      "\n";
+
+    await writeFile(transcriptA, makeTranscriptWithFirstRow("\uFEFFOLD_BODY_PAYLOAD"), "utf8");
+    await writeFile(
+      transcriptB,
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-30T12:00:00Z",
+        content: "<USER_REQUEST>\nsession-b-init\n</USER_REQUEST>",
+      }) + "\n",
+      "utf8",
+    );
+
+    const sessionA = `agy-desktop:${convA}`;
+    const sessionB = `agy-desktop:${convB}`;
+
+    // 1b. R3 P1-02 (Reader atomic commit transaction): if an exception occurs AFTER `#offset` & `#stepMap`
+    // have already ingested appended bytes (before final projection commit), `#prefixDirty` rolls back cursor
+    // commitment so the very next read re-projects NEW instead of staying stuck on stale `#cachedProjection`!
+    const readerWithFault = new AgyDesktopTranscriptReader();
+    await writeFile(transcriptA, makeTranscriptWithFirstRow("\uFEFFOLD_BODY_PAYLOAD"), "utf8");
+    const firstProj = await readerWithFault.readAndProject({
+      antigravityDataDir,
+      nativeId: convA,
+      sessionId: sessionA,
+      hostId: "host-r3",
+      toolContentReadable: true,
+    });
+    expect(firstProj.changed).toBe(true);
+
+    const appendedWithUserAndNewOut =
+      makeTranscriptWithFirstRow("\uFEFFAFTER_COMMIT_FAILURE") +
+      JSON.stringify({
+        step_index: 2,
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-30T12:00:02Z",
+        content: "<USER_REQUEST>\ntrigger-post-close-fault\n</USER_REQUEST>",
+      }) +
+      "\n";
+    await writeFile(transcriptA, appendedWithUserAndNewOut, "utf8");
+    await expect(
+      readerWithFault.readAndProject({
+        antigravityDataDir,
+        nativeId: convA,
+        sessionId: sessionA,
+        hostId: "host-r3",
+        toolContentReadable: true,
+        reconcileUserMessage: () => {
+          throw Object.assign(new Error("simulated post-read EIO"), { code: "EIO" });
+        },
+      }),
+    ).rejects.toThrow("simulated post-read EIO");
+
+    // Next read without fault must NOT take the unchanged fast-path; it must re-project AFTER_COMMIT_FAILURE!
+    const recoveredProj = await readerWithFault.readAndProject({
+      antigravityDataDir,
+      nativeId: convA,
+      sessionId: sessionA,
+      hostId: "host-r3",
+      toolContentReadable: true,
+    });
+    expect(recoveredProj.changed).toBe(true);
+    const recoveredRec = [...recoveredProj.projection.tools.values()][0]!;
+    const recoveredDirectOut = await readAgyDesktopToolPartFromTranscript({
+      antigravityDataDir,
+      nativeId: convA,
+      record: recoveredRec,
+      locator: {
+        projectionVersion: 1,
+        tool: {
+          agent: { hostId: "host-r3", agentKind: "agyDesktop", sessionId: sessionA },
+          toolCallId: recoveredRec.toolCallId,
+        },
+        part: "output",
+      },
+    });
+    expect(recoveredDirectOut?.body).toBe("\uFEFFAFTER_COMMIT_FAILURE");
+
+    const store = await ToolContentStore.create({
+      directory: storeDir,
+      producerId: "agy-desktop-r3-test",
+    });
+    const paths = resolveAgyDesktopPaths({
+      geminiConfigDir,
+      antigravityDataDir,
+    });
+    await installOrUpdateAgyDesktopPlugin(paths);
+    const emittedEvents: Array<{ runtimeId: string; event: RuntimeEvent }> = [];
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      transcriptPollMs: 250,
+      detectInstall: async () => ({ installed: true, appPath: "/Applications/Antigravity.app", dataDirExists: true }),
+      isProcessRunning: async () => true,
+    });
+    runtime.setToolContentStore(store, "host-r3");
+    runtime.setEventSink((event, runtimeId) => {
+      emittedEvents.push({ runtimeId, event });
+    });
+
+    await runtime.start();
+    try {
+      await writeFile(transcriptA, makeTranscriptWithFirstRow("\uFEFFOLD_BODY_PAYLOAD"), "utf8");
+      const hookScript = join(paths.pluginDir, "scripts", "orbis-hook.mjs");
+      const hookEnv = {
+        ...process.env,
+        ORBIS_AGY_DESKTOP_CONFIG_DIR: geminiConfigDir,
+        ORBIS_AGY_DESKTOP_DATA_DIR: antigravityDataDir,
+      };
+      await runHookProcess(
+        hookScript,
+        {
+          hookEventName: "SessionStart",
+          conversationId: convA,
+          workspacePaths: [root],
+          transcriptPath: transcriptA,
+        },
+        hookEnv,
+      );
+      await runHookProcess(
+        hookScript,
+        {
+          hookEventName: "SessionStart",
+          conversationId: convB,
+          workspacePaths: [root],
+          transcriptPath: transcriptB,
+        },
+        hookEnv,
+      );
+
+      const projectedForId = await readAndProjectAgyDesktopTranscript({
+        antigravityDataDir,
+        nativeId: convA,
+        sessionId: sessionA,
+        hostId: "host-r3",
+        toolContentReadable: true,
+        retainToolBodies: false,
+      });
+      const targetToolCallId = [...projectedForId.tools.values()][0]!.toolCallId;
+      const argsLocator = {
+        projectionVersion: 1 as const,
+        tool: {
+          agent: { hostId: "host-r3", agentKind: "agyDesktop" as const, sessionId: sessionA },
+          toolCallId: targetToolCallId,
+        },
+        part: "arguments" as const,
+      };
+      const outLocator = { ...argsLocator, part: "output" as const };
+
+      // R3 P2-03: Line 0 has UTF-8 file BOM; arguments Span at byteOffset 0 parses cleanly AND output preserves interior U+FEFF!
+      const bomArgs = await runtime.toolContents.read("viewer-1", {
+        type: "session.tool.content.read",
+        requestId: "req-bom-args",
+        runtimeId: sessionA,
+        viewerId: "viewer-1",
+        locator: argsLocator,
+        read: null,
+        offset: 0,
+        maxBytes: 4096,
+      });
+      expect(bomArgs.text).toContain('"cmd": "echo ok"');
+
+      const oldOut = await runtime.toolContents.read("viewer-1", {
+        type: "session.tool.content.read",
+        requestId: "req-old-out",
+        runtimeId: sessionA,
+        viewerId: "viewer-1",
+        locator: outLocator,
+        read: null,
+        offset: 0,
+        maxBytes: 8,
+      });
+      expect(oldOut.text.charCodeAt(0)).toBe(0xfeff);
+      expect(oldOut.text).toContain("OLD_");
+
+      // 2. R3 P1-02: Update disk to NEW_BODY_PAYLOAD, then simulate transient EBUSY on transcriptReader.readAndProject.
+      // Neither read: oldOut.read nor read: null may serve stale cached OLD_ / BODY_PAYLOAD!
+      await writeFile(transcriptA, makeTranscriptWithFirstRow("\uFEFFNEW_BODY_PAYLOAD"), "utf8");
+      const activeMap = (runtime as unknown as {
+        // Access private session entry via public behavior or prototype spy on AgyDesktopTranscriptReader
+      });
+      void activeMap;
+      const origReadAndProject = AgyDesktopTranscriptReader.prototype.readAndProject;
+      let failSyncWithEbusy = true;
+      const spySync = vi
+        .spyOn(AgyDesktopTranscriptReader.prototype, "readAndProject")
+        .mockImplementation(async function (this: AgyDesktopTranscriptReader, opts) {
+          if (opts.nativeId === convA && failSyncWithEbusy) {
+            throw Object.assign(new Error("resource busy or locked"), { code: "EBUSY" });
+          }
+          return await origReadAndProject.call(this, opts);
+        });
+      try {
+        await expect(
+          runtime.toolContents.read("viewer-1", {
+            type: "session.tool.content.read",
+            requestId: "req-ebusy-cont",
+            runtimeId: sessionA,
+            viewerId: "viewer-1",
+            locator: outLocator,
+            read: oldOut.read,
+            offset: oldOut.nextCursor!,
+            maxBytes: 4096,
+          }),
+        ).rejects.toMatchObject({ reason: "content_unavailable" });
+
+        await expect(
+          runtime.toolContents.read("viewer-1", {
+            type: "session.tool.content.read",
+            requestId: "req-ebusy-initial",
+            runtimeId: sessionA,
+            viewerId: "viewer-1",
+            locator: outLocator,
+            read: null,
+            offset: 0,
+            maxBytes: 4096,
+          }),
+        ).rejects.toMatchObject({ reason: "content_unavailable" });
+      } finally {
+        failSyncWithEbusy = false;
+        spySync.mockRestore();
+      }
+
+      const recoveredNew = await runtime.toolContents.read("viewer-1", {
+        type: "session.tool.content.read",
+        requestId: "req-after-ebusy",
+        runtimeId: sessionA,
+        viewerId: "viewer-1",
+        locator: outLocator,
+        read: null,
+        offset: 0,
+        maxBytes: 4096,
+      });
+      expect(recoveredNew.text).toBe("\uFEFFNEW_BODY_PAYLOAD");
+
+      // 3. R3 P2-02: Start hydrating a 17 MiB output, wait until 256 x 64 KiB (16 MiB) has been appended to ToolContentStore,
+      // cancel the sole viewer, and verify Store.retainedBytes & Store.parts roll back to 0 so 21-byte arguments has 0 quota gaps!
+      const store2 = await ToolContentStore.create({
+        directory: join(root, "tool-store-2"),
+        producerId: "agy-desktop-r3-quota",
+      });
+      runtime.setToolContentStore(store2, "host-r3");
+      try {
+        const huge17MiB = "Q".repeat(17 * 1024 * 1024);
+        await writeFile(transcriptA, makeTranscriptWithFirstRow(huge17MiB), "utf8");
+
+        const origAppend = store2.append.bind(store2);
+        let appendCalls = 0;
+        const soleViewerAbort = new AbortController();
+        const appendSpy = vi.spyOn(store2, "append").mockImplementation(async (loc, epoch, chunk) => {
+          const res = await origAppend(loc, epoch, chunk);
+          appendCalls += 1;
+          if (appendCalls === 256) {
+            expect(store2.usage.retainedBytes).toBe(16 * 1024 * 1024);
+            soleViewerAbort.abort();
+          }
+          return res;
+        });
+
+        const cancelledHugeRead = runtime.toolContents.read(
+          "viewer-quota",
+          {
+            type: "session.tool.content.read",
+            requestId: "req-17mb-cancel",
+            runtimeId: sessionA,
+            viewerId: "viewer-quota",
+            locator: outLocator,
+            read: null,
+            offset: 0,
+            maxBytes: 16_384,
+          },
+          soleViewerAbort.signal,
+        );
+        await expect(cancelledHugeRead).rejects.toMatchObject({ reason: "cancelled" });
+        appendSpy.mockRestore();
+
+        // Immediately read the sibling `arguments` part of the exact same tool: must have ZERO quota gaps!
+        const siblingArgs = await runtime.toolContents.read("viewer-quota", {
+          type: "session.tool.content.read",
+          requestId: "req-sibling-args",
+          runtimeId: sessionA,
+          viewerId: "viewer-quota",
+          locator: argsLocator,
+          read: null,
+          offset: 0,
+          maxBytes: 4096,
+        });
+        expect(siblingArgs.gaps).toEqual([]);
+        expect(siblingArgs.text).toContain('"cmd": "echo ok"');
+        // Only the committed small arguments part remains in Store (not the cancelled 16 MiB output!).
+        expect(store2.usage.parts).toBe(1);
+        expect(store2.usage.retainedBytes).toBeLessThan(1024);
+
+        // 4. R3 P2-01: Viewer A hydrating rev_OLD when rev_NEW publishes AND Viewer B opens rev_NEW:
+        // Viewer A must NOT fail with `cancelled`; both Viewer A and Viewer B must resolve with rev_NEW!
+        await writeFile(transcriptA, makeTranscriptWithFirstRow("REV_OLD_CONTENT_" + "x".repeat(200_000)), "utf8");
+        await runHookProcess(
+          hookScript,
+          {
+            hookEventName: "PostToolUse",
+            conversationId: convA,
+            workspacePaths: [root],
+            transcriptPath: transcriptA,
+          },
+          hookEnv,
+        );
+
+        let releaseOldHydration!: () => void;
+        const oldHydrationGate = new Promise<void>(resolveGate => {
+          releaseOldHydration = resolveGate;
+        });
+        let notifyOldStarted!: () => void;
+        const oldStarted = new Promise<void>(resolveStarted => {
+          notifyOldStarted = resolveStarted;
+        });
+        let interceptFirstBegin = true;
+        const origBegin = store2.begin.bind(store2);
+        const beginSpy = vi.spyOn(store2, "begin").mockImplementation(async (loc, fmt) => {
+          const status = await origBegin(loc, fmt);
+          if (interceptFirstBegin && loc.part === "output") {
+            interceptFirstBegin = false;
+            notifyOldStarted();
+            await oldHydrationGate;
+          }
+          return status;
+        });
+
+        const viewerAPromise = runtime.toolContents.read("viewer-a", {
+          type: "session.tool.content.read",
+          requestId: "req-superseded-a",
+          runtimeId: sessionA,
+          viewerId: "viewer-a",
+          locator: outLocator,
+          read: null,
+          offset: 0,
+          maxBytes: 4096,
+        });
+        await oldStarted;
+
+        // Publish REV_NEW while Viewer A is mid-hydration of REV_OLD, then Viewer B opens REV_NEW!
+        await writeFile(transcriptA, makeTranscriptWithFirstRow("REV_NEW_CONTENT_FINAL"), "utf8");
+        await runHookProcess(
+          hookScript,
+          {
+            hookEventName: "PostToolUse",
+            conversationId: convA,
+            workspacePaths: [root],
+            transcriptPath: transcriptA,
+          },
+          hookEnv,
+        );
+        const viewerBPromise = runtime.toolContents.read("viewer-b", {
+          type: "session.tool.content.read",
+          requestId: "req-superseded-b",
+          runtimeId: sessionA,
+          viewerId: "viewer-b",
+          locator: outLocator,
+          read: null,
+          offset: 0,
+          maxBytes: 4096,
+        });
+        releaseOldHydration();
+
+        const [pageA, pageB] = await Promise.all([viewerAPromise, viewerBPromise]);
+        beginSpy.mockRestore();
+        expect(pageA.requestId).toBe("req-superseded-a");
+        expect(pageB.requestId).toBe("req-superseded-b");
+        expect(pageA.text).toBe("REV_NEW_CONTENT_FINAL");
+        expect(pageB.text).toBe("REV_NEW_CONTENT_FINAL");
+
+        // 5. R3 P1-01: Slow disk on Session A (> poll interval with continuous appends) does NOT starve
+        // either Session A's freshness barrier or sibling Session B's background polling!
+        await runHookProcess(
+          hookScript,
+          {
+            hookEventName: "PreInvocation",
+            conversationId: convA,
+            invocationNum: 0,
+            lastUserInput: "slow-a",
+            workspacePaths: [root],
+            transcriptPath: transcriptA,
+          },
+          hookEnv,
+        );
+        await runHookProcess(
+          hookScript,
+          {
+            hookEventName: "PreInvocation",
+            conversationId: convB,
+            invocationNum: 0,
+            lastUserInput: "fast-b",
+            workspacePaths: [root],
+            transcriptPath: transcriptB,
+          },
+          hookEnv,
+        );
+
+        let sessionBSyncCount = 0;
+        const slowSpy = vi
+          .spyOn(AgyDesktopTranscriptReader.prototype, "readAndProject")
+          .mockImplementation(async function (this: AgyDesktopTranscriptReader, opts) {
+            if (opts.nativeId === convA) {
+              await new Promise(r => setTimeout(r, 360));
+            } else if (opts.nativeId === convB) {
+              sessionBSyncCount += 1;
+            }
+            return await origReadAndProject.call(this, opts);
+          });
+
+        let keepAppendingA = true;
+        let appendIdx = 10;
+        const appender = (async () => {
+          while (keepAppendingA) {
+            await new Promise(r => setTimeout(r, 180));
+            if (!keepAppendingA) break;
+            appendIdx += 1;
+            await writeFile(
+              transcriptA,
+              makeTranscriptWithFirstRow(`STREAM_${appendIdx}`),
+              "utf8",
+            );
+          }
+        })();
+
+        try {
+          // Kick off initial slow sync on A, then request tool content on A while A keeps appending every 180ms (< 360ms sync time)
+          // AND verify B also receives background polls concurrently!
+          await new Promise(r => setTimeout(r, 100));
+          await writeFile(
+            transcriptB,
+            [
+              JSON.stringify({
+                step_index: 0,
+                type: "USER_INPUT",
+                status: "DONE",
+                created_at: "2026-12-30T12:00:00Z",
+                content: "<USER_REQUEST>\nsession-b-init\n</USER_REQUEST>",
+              }),
+              JSON.stringify({
+                step_index: 1,
+                type: "PLANNER_RESPONSE",
+                status: "DONE",
+                created_at: "2026-12-30T12:00:05Z",
+                content: "SIBLING_SESSION_B_NOT_STARVED",
+              }),
+            ].join("\n") + "\n",
+            "utf8",
+          );
+
+          const t0 = Date.now();
+          const nonStarvedPage = await runtime.toolContents.read("viewer-fast", {
+            type: "session.tool.content.read",
+            requestId: "req-non-starved",
+            runtimeId: sessionA,
+            viewerId: "viewer-fast",
+            locator: outLocator,
+            read: null,
+            offset: 0,
+            maxBytes: 4096,
+          });
+          const elapsedMs = Date.now() - t0;
+          expect(nonStarvedPage.text).toMatch(/^(REV_NEW_CONTENT_FINAL|STREAM_\d+)$/u);
+          expect(elapsedMs).toBeLessThan(2_500);
+
+          await expect
+            .poll(
+              () =>
+                JSON.stringify(
+                  emittedEvents.filter(item => item.runtimeId === sessionB).map(item => item.event),
+                ),
+              { timeout: 2_000, interval: 80 },
+            )
+            .toContain("SIBLING_SESSION_B_NOT_STARVED");
+          expect(sessionBSyncCount).toBeGreaterThan(0);
+        } finally {
+          keepAppendingA = false;
+          await appender;
+          slowSpy.mockRestore();
+        }
+      } finally {
+        await store2.dispose();
+      }
+    } finally {
+      await runtime.stop();
+      await store.dispose();
     }
   }, 25_000);
 });

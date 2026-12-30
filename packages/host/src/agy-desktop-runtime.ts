@@ -72,8 +72,12 @@ import {
   type AgyDesktopPaths,
 } from "./agy-desktop-plugin.js";
 import {
+  AgyDesktopTranscriptReader,
+  AgyTranscriptStaleSpanError,
   agyDesktopToolPartContent,
+  agyDesktopToolPartRevisionToken,
   normalizeUserMatchText,
+  readAgyDesktopToolPartFromTranscript,
   readAndProjectAgyDesktopTranscript,
   type AgyDesktopToolRecord,
 } from "./agy-desktop-transcript.js";
@@ -90,6 +94,30 @@ const EXTENSION_ID = "orbis.agy.desktop";
 const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
 const DEFAULT_LAUNCH_TIMEOUT_MS = 20_000;
 const DEFAULT_TRANSCRIPT_POLL_MS = 600;
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
+const MAX_CONCURRENT_TOOL_HYDRATIONS = 2;
+const MAX_INFLIGHT_TOOL_HYDRATION_BYTES = 64 * 1024 * 1024;
+const MAX_TOOL_CONTENT_VERSION_RETRIES = 4;
+
+type HydrationAbortReason = "consumers_gone" | "superseded" | "stopped";
+
+interface InflightToolHydration {
+  readonly runtimeId: string;
+  readonly revisionToken: string;
+  readonly abortController: AbortController;
+  abortReason?: HydrationAbortReason | undefined;
+  rollbackStorePart?: (() => Promise<void>) | undefined;
+  consumers: number;
+  settled: boolean;
+  promise: Promise<void>;
+}
+
+interface QueuedTranscriptSync {
+  flushPending: boolean;
+  explicitHold?: boolean | undefined;
+  readonly promise: Promise<boolean>;
+  readonly resolve: (ok: boolean) => void;
+}
 
 const READ_ONLY_TOOLS = new Set([
   "read_file",
@@ -187,6 +215,7 @@ interface ActiveDesktopSession {
   entries: RemoteSessionEntry[];
   liveTranscriptMessages: Map<string, string>;
   tools: Map<string, AgyDesktopToolRecord>;
+  readonly transcriptReader: AgyDesktopTranscriptReader;
   readonly source: RecoverableSessionSource;
   readonly preparer: SessionSyncPreparer;
   readonly receipts: Map<string, CommandReceipt>;
@@ -217,9 +246,8 @@ interface ActiveDesktopSession {
   turnStopping: boolean;
   creatingConversation: boolean;
   syncingTranscript: boolean;
-  syncingTranscriptPromise?: Promise<void> | undefined;
-  resyncRequested: boolean;
-  resyncFlushPending: boolean;
+  activeTranscriptSync?: Promise<boolean> | undefined;
+  queuedTranscriptSync?: QueuedTranscriptSync | undefined;
   sourceRevision: number;
   closing: boolean;
 }
@@ -634,7 +662,10 @@ export class AgyDesktopRuntime implements AgentBackend {
   readonly #nativeToPublic = new Map<string, string>();
   readonly #aliasToNative = new Map<string, string>();
   readonly #hiddenBusyNativeIds = new Set<string>();
-  readonly #hydratedToolKeys = new Map<string, string>();
+  readonly #hydratedToolKeys = new Map<string, { runtimeId: string; revisionToken: string }>();
+  readonly #inflightToolHydrations = new Map<string, InflightToolHydration>();
+  #activeHydrationCount = 0;
+  #activeHydrationBytes = 0;
   readonly #knownArchivedNativeIds = new Set<string>();
   readonly #annotationFileCache = new Map<
     string,
@@ -660,6 +691,7 @@ export class AgyDesktopRuntime implements AgentBackend {
   #launchAbort: AbortController | undefined;
   #pollTimer: NodeJS.Timeout | undefined;
   #pollTick = 0;
+  #pollingTranscripts = false;
   #pollingAnnotations = false;
   #archiveWritesInFlight = 0;
   #archiveWriteChain: Promise<void> = Promise.resolve();
@@ -894,9 +926,18 @@ export class AgyDesktopRuntime implements AgentBackend {
       session.source.flushPending();
       this.onOffline?.(this.#metadata(session), "backend_stopped");
     }
+    for (const inflight of this.#inflightToolHydrations.values()) {
+      inflight.abortReason ??= "stopped";
+      if (!inflight.abortController.signal.aborted) {
+        inflight.abortController.abort();
+      }
+      void inflight.rollbackStorePart?.();
+    }
     this.#active.clear();
     this.#nativeToPublic.clear();
     this.#hiddenBusyNativeIds.clear();
+    this.#hydratedToolKeys.clear();
+    this.#inflightToolHydrations.clear();
     this.#knownArchivedNativeIds.clear();
     this.#annotationFileCache.clear();
     this.#globalConfigCache = undefined;
@@ -1720,6 +1761,7 @@ export class AgyDesktopRuntime implements AgentBackend {
       entries: [],
       liveTranscriptMessages: new Map(),
       tools: new Map(),
+      transcriptReader: new AgyDesktopTranscriptReader(),
       source,
       preparer: new SessionSyncPreparer(),
       receipts: new Map(),
@@ -1753,8 +1795,6 @@ export class AgyDesktopRuntime implements AgentBackend {
       turnStopping: false,
       creatingConversation: false,
       syncingTranscript: false,
-      resyncRequested: false,
-      resyncFlushPending: false,
       sourceRevision: 0,
       closing: false,
     };
@@ -1901,9 +1941,35 @@ export class AgyDesktopRuntime implements AgentBackend {
     this.#emit(session, event);
   }
 
+  #teardownSessionToolContent(session: ActiveDesktopSession): void {
+    for (const inflight of this.#inflightToolHydrations.values()) {
+      if (inflight.runtimeId === session.publicId && !inflight.settled) {
+        inflight.abortReason ??= "stopped";
+        if (!inflight.abortController.signal.aborted) {
+          inflight.abortController.abort();
+        }
+        void inflight.rollbackStorePart?.();
+      }
+    }
+    for (const [key, meta] of [...this.#hydratedToolKeys.entries()]) {
+      if (meta.runtimeId === session.publicId) {
+        this.#hydratedToolKeys.delete(key);
+      }
+    }
+    if (this.#toolStore) {
+      const agent: AgentKey = {
+        hostId: this.#hostId,
+        agentKind: AGY_DESKTOP_KIND,
+        sessionId: session.publicId,
+      };
+      void this.#toolStore.invalidateAgent(agent).catch(() => undefined);
+    }
+  }
+
   #detachSessionView(session: ActiveDesktopSession, commandId: string): void {
     session.closing = true;
     const metadataSnapshot = this.#metadata(session);
+    this.#teardownSessionToolContent(session);
     // Do NOT stop the computer's work: release pending hooks back to Desktop native dialogs (`{}`).
     this.#clearPendingInteractions(session, "owner_closed");
     this.#rejectQueuedMessages(session, "已退出手机视图，排队消息已取消");
@@ -1926,6 +1992,7 @@ export class AgyDesktopRuntime implements AgentBackend {
     if (session.closing || this.#active.get(session.publicId) !== session) return;
     session.closing = true;
     const metadataSnapshot = this.#metadata(session);
+    this.#teardownSessionToolContent(session);
     this.#clearPendingInteractions(session, "owner_closed");
     this.#rejectQueuedMessages(session, "会话已归档");
     for (const receipt of session.receipts.values()) {
@@ -3243,28 +3310,33 @@ export class AgyDesktopRuntime implements AgentBackend {
   }
 
   async #pollActiveTranscripts(): Promise<void> {
-    if (!this.#started || this.#stopping) return;
-    this.#pollTick = (this.#pollTick + 1) % 4;
-    if (this.#pollTick === 0) {
-      await this.#pollAnnotationsChanges();
-      const globalMode = await this.#refreshGlobalNativeConfig();
-      for (const session of [...this.#active.values()]) {
-        if (session.closing || this.#active.get(session.publicId) !== session) continue;
-        const cachedPreset = session.nativeId
-          ? this.#annotationFileCache.get(`${session.nativeId}.pbtxt`)?.permissionPreset
-          : undefined;
-        const nextNativeMode = parseDesktopPermissionPreset(cachedPreset) ?? globalMode;
-        if (session.nativeApprovalMode !== nextNativeMode) {
-          session.nativeApprovalMode = nextNativeMode;
-          this.#publishMetadata(session);
+    if (!this.#started || this.#stopping || this.#pollingTranscripts) return;
+    this.#pollingTranscripts = true;
+    try {
+      this.#pollTick = (this.#pollTick + 1) % 4;
+      if (this.#pollTick === 0) {
+        await this.#pollAnnotationsChanges();
+        const globalMode = await this.#refreshGlobalNativeConfig();
+        for (const session of [...this.#active.values()]) {
+          if (session.closing || this.#active.get(session.publicId) !== session) continue;
+          const cachedPreset = session.nativeId
+            ? this.#annotationFileCache.get(`${session.nativeId}.pbtxt`)?.permissionPreset
+            : undefined;
+          const nextNativeMode = parseDesktopPermissionPreset(cachedPreset) ?? globalMode;
+          if (session.nativeApprovalMode !== nextNativeMode) {
+            session.nativeApprovalMode = nextNativeMode;
+            this.#publishMetadata(session);
+          }
         }
       }
-    }
-    for (const session of [...this.#active.values()]) {
-      if (!session.nativeId || session.closing) continue;
-      if (session.turnActive || session.entries.length === 0) {
-        await this.#syncTranscript(session);
+      for (const session of [...this.#active.values()]) {
+        if (!session.nativeId || session.closing || session.activeTranscriptSync) continue;
+        if (session.turnActive || session.entries.length === 0 || session.transcriptReader.hasPendingTail) {
+          void this.#syncTranscript(session);
+        }
       }
+    } finally {
+      this.#pollingTranscripts = false;
     }
   }
 
@@ -3343,135 +3415,201 @@ export class AgyDesktopRuntime implements AgentBackend {
   async #syncTranscript(
     session: ActiveDesktopSession,
     options?: { holdPendingTools?: boolean | undefined },
-  ): Promise<void> {
-    if (!session.nativeId || session.closing) return;
-    if (session.syncingTranscriptPromise) {
-      session.resyncRequested = true;
-      if (options?.holdPendingTools === false) session.resyncFlushPending = true;
-      await session.syncingTranscriptPromise;
-      return;
+  ): Promise<boolean> {
+    if (
+      this.#stopping ||
+      !session.nativeId ||
+      session.closing ||
+      this.#active.get(session.publicId) !== session
+    ) {
+      return false;
     }
-    let nextHold = options?.holdPendingTools;
-    const run = (async () => {
-      try {
-        do {
-          session.resyncRequested = false;
-          const flushPending = session.resyncFlushPending;
-          session.resyncFlushPending = false;
-          const holdPendingTools = flushPending ? false : (nextHold ?? session.turnActive);
-          nextHold = undefined;
-          const projected = await readAndProjectAgyDesktopTranscript({
-            antigravityDataDir: this.#paths.antigravityDataDir,
-            nativeId: session.nativeId!,
-            sessionId: session.publicId,
-            hostId: this.#hostId,
-            toolContentReadable: Boolean(this.#toolStore),
-            holdPendingTools,
-            explicitTranscriptPath: session.transcriptPath,
-            reconcileUserMessage: (stepIndex, cleanText) => {
-              const already = session.matchedSteps.get(stepIndex);
-              if (already) return already;
-              const norm = normalizeUserMatchText(cleanText);
-              const candidate = session.optimisticSends.find(
-                item => item.matchedStepIndex === undefined && item.normalizedText === norm,
-              );
-              if (!candidate) return undefined;
-              candidate.matchedStepIndex = stepIndex;
-              const binding = {
-                messageId: candidate.messageId,
-                ...(candidate.clientMessageId ? { clientMessageId: candidate.clientMessageId } : {}),
-              };
-              session.matchedSteps.set(stepIndex, binding);
-              return binding;
-            },
-          });
-
-          if (this.#active.get(session.publicId) !== session || session.closing) return;
-
-          let metadataChanged = false;
-          if (projected.model) {
-            const resolvedModel = this.#resolveModelInfo(projected.model);
-            if (resolvedModel.id !== session.model?.id || resolvedModel.name !== session.model?.name) {
-              session.model = resolvedModel;
-              metadataChanged = true;
-            }
-          }
-          if (
-            projected.contextUsage &&
-            (projected.contextUsage.tokens !== session.contextUsage?.tokens ||
-              projected.contextUsage.contextWindow !== session.contextUsage?.contextWindow)
-          ) {
-            session.contextUsage = projected.contextUsage;
-            metadataChanged = true;
-          }
-          if (!session.row.name && projected.title) {
-            session.row.name = projected.title;
-            metadataChanged = true;
-          }
-
-          const merged = this.#mergeCanonicalEntries(session.entries, projected.entries);
-          const nextLeaf = merged.entries.at(-1)?.entryId ?? null;
-          const nextLiveMap = new Map<string, string>();
-          const toUpsert: ChatMessage[] = [];
-          for (const msg of projected.liveMessages) {
-            const sig = JSON.stringify(msg);
-            nextLiveMap.set(msg.messageId, sig);
-            if (session.liveTranscriptMessages.get(msg.messageId) !== sig) {
-              toUpsert.push(msg);
-            }
-          }
-          const toDiscard: string[] = [];
-          for (const prevId of session.liveTranscriptMessages.keys()) {
-            if (!nextLiveMap.has(prevId)) toDiscard.push(prevId);
-          }
-          const liveChanged = toUpsert.length > 0 || toDiscard.length > 0;
-
-          session.tools = projected.tools;
-          if (merged.changed || liveChanged) {
-            if (merged.changed) {
-              session.sourceRevision++;
-              session.entries = merged.entries;
-              session.row.messageCount = merged.entries.length;
-              session.row.modifiedAt = Date.now();
-              metadataChanged = true;
-            }
-            session.liveTranscriptMessages = nextLiveMap;
-            session.source.transaction(() => {
-              if (merged.changed) {
-                for (const opt of session.optimisticSends) {
-                  if (opt.matchedStepIndex !== undefined) {
-                    session.source.discardLiveMessage(opt.messageId);
-                  }
-                }
-                session.source.reconcile(session.entries, nextLeaf);
-              }
-              for (const id of toDiscard) {
-                session.source.discardLiveMessage(id);
-              }
-              for (const msg of toUpsert) {
-                session.source.upsertMessage({ message: msg, finished: false, contentComplete: true });
-              }
-              session.source.setAvailability(true, true);
-            });
-          } else if (session.entries.length === 0 && session.liveTranscriptMessages.size === 0) {
-            session.source.transaction(() => {
-              session.source.reconcile([], null);
-              session.source.setAvailability(true, true);
-            });
-          }
-
-          if (metadataChanged) {
-            this.#publishMetadata(session);
-          }
-        } while (session.resyncRequested);
-      } finally {
-        session.syncingTranscriptPromise = undefined;
-        session.syncingTranscript = false;
+    if (session.activeTranscriptSync) {
+      if (!session.queuedTranscriptSync) {
+        let resolveQueued!: (ok: boolean) => void;
+        const promise = new Promise<boolean>(resolvePromise => {
+          resolveQueued = resolvePromise;
+        });
+        session.queuedTranscriptSync = {
+          flushPending: options?.holdPendingTools === false,
+          explicitHold: options?.holdPendingTools,
+          promise,
+          resolve: resolveQueued,
+        };
+      } else if (options?.holdPendingTools === false) {
+        session.queuedTranscriptSync.flushPending = true;
+        session.queuedTranscriptSync.explicitHold = false;
+      } else if (
+        options?.holdPendingTools === true &&
+        !session.queuedTranscriptSync.flushPending &&
+        session.queuedTranscriptSync.explicitHold === undefined
+      ) {
+        session.queuedTranscriptSync.explicitHold = true;
       }
-    })();
+      return await session.queuedTranscriptSync.promise;
+    }
+
     session.syncingTranscript = true;
-    session.syncingTranscriptPromise = run;
-    await run;
+    let pass!: Promise<boolean>;
+    pass = this.#runSingleTranscriptSyncPass(session, options?.holdPendingTools, () => pass);
+    session.activeTranscriptSync = pass;
+    return await pass;
+  }
+
+  async #runSingleTranscriptSyncPass(
+    session: ActiveDesktopSession,
+    explicitHold?: boolean | undefined,
+    getSelfPass?: () => Promise<boolean>,
+  ): Promise<boolean> {
+    try {
+      await Promise.resolve();
+      if (
+        this.#stopping ||
+        !session.nativeId ||
+        session.closing ||
+        this.#active.get(session.publicId) !== session
+      ) {
+        return false;
+      }
+      const holdPendingTools = explicitHold ?? session.turnActive;
+      const unmatchedOptimisticCount = session.optimisticSends.reduce(
+        (acc, item) => acc + (item.matchedStepIndex === undefined ? 1 : 0),
+        0,
+      );
+      const { projection: projected, changed: readerChanged } = await session.transcriptReader.readAndProject({
+        antigravityDataDir: this.#paths.antigravityDataDir,
+        nativeId: session.nativeId,
+        sessionId: session.publicId,
+        hostId: this.#hostId,
+        toolContentReadable: Boolean(this.#toolStore),
+        retainToolBodies: false,
+        unmatchedOptimisticCount,
+        holdPendingTools,
+        explicitTranscriptPath: session.transcriptPath,
+        reconcileUserMessage: (stepIndex, cleanText) => {
+          const already = session.matchedSteps.get(stepIndex);
+          if (already) return already;
+          const norm = normalizeUserMatchText(cleanText);
+          const candidate = session.optimisticSends.find(
+            item => item.matchedStepIndex === undefined && item.normalizedText === norm,
+          );
+          if (!candidate) return undefined;
+          candidate.matchedStepIndex = stepIndex;
+          const binding = {
+            messageId: candidate.messageId,
+            ...(candidate.clientMessageId ? { clientMessageId: candidate.clientMessageId } : {}),
+          };
+          session.matchedSteps.set(stepIndex, binding);
+          return binding;
+        },
+      });
+
+      if (this.#active.get(session.publicId) !== session || session.closing) return false;
+      if (!readerChanged && session.source.version.ready) return true;
+
+      let metadataChanged = false;
+      if (projected.model) {
+        const resolvedModel = this.#resolveModelInfo(projected.model);
+        if (resolvedModel.id !== session.model?.id || resolvedModel.name !== session.model?.name) {
+          session.model = resolvedModel;
+          metadataChanged = true;
+        }
+      }
+      if (
+        projected.contextUsage &&
+        (projected.contextUsage.tokens !== session.contextUsage?.tokens ||
+          projected.contextUsage.contextWindow !== session.contextUsage?.contextWindow)
+      ) {
+        session.contextUsage = projected.contextUsage;
+        metadataChanged = true;
+      }
+      if (!session.row.name && projected.title) {
+        session.row.name = projected.title;
+        metadataChanged = true;
+      }
+
+      const merged = this.#mergeCanonicalEntries(session.entries, projected.entries);
+      const nextLeaf = merged.entries.at(-1)?.entryId ?? null;
+      const nextLiveMap = new Map<string, string>();
+      const toUpsert: ChatMessage[] = [];
+      for (const msg of projected.liveMessages) {
+        const sig = JSON.stringify(msg);
+        nextLiveMap.set(msg.messageId, sig);
+        if (session.liveTranscriptMessages.get(msg.messageId) !== sig) {
+          toUpsert.push(msg);
+        }
+      }
+      const toDiscard: string[] = [];
+      for (const prevId of session.liveTranscriptMessages.keys()) {
+        if (!nextLiveMap.has(prevId)) toDiscard.push(prevId);
+      }
+
+      session.tools = projected.tools;
+      if (merged.changed || toUpsert.length > 0 || toDiscard.length > 0) {
+        if (merged.changed) {
+          session.sourceRevision++;
+          session.entries = merged.entries;
+          session.row.messageCount = merged.entries.length;
+          session.row.modifiedAt = Date.now();
+          metadataChanged = true;
+        }
+        session.liveTranscriptMessages = nextLiveMap;
+        session.source.transaction(() => {
+          if (merged.changed) {
+            for (const opt of session.optimisticSends) {
+              if (opt.matchedStepIndex !== undefined) {
+                session.source.discardLiveMessage(opt.messageId);
+              }
+            }
+            session.source.reconcile(session.entries, nextLeaf);
+          }
+          for (const id of toDiscard) {
+            session.source.discardLiveMessage(id);
+          }
+          for (const msg of toUpsert) {
+            session.source.upsertMessage({ message: msg, finished: false, contentComplete: true });
+          }
+          session.source.setAvailability(true, true);
+        });
+      } else if (session.entries.length === 0 && session.liveTranscriptMessages.size === 0) {
+        session.source.transaction(() => {
+          session.source.reconcile([], null);
+          session.source.setAvailability(true, true);
+        });
+      }
+
+      if (metadataChanged) {
+        this.#publishMetadata(session);
+      }
+      return true;
+    } catch (error) {
+      this.#options.log?.(
+        `[agy-desktop] transcript sync failed (${session.publicId}): ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    } finally {
+      const nextQueued = session.queuedTranscriptSync;
+      session.queuedTranscriptSync = undefined;
+      if (
+        !nextQueued ||
+        this.#stopping ||
+        session.closing ||
+        !session.nativeId ||
+        this.#active.get(session.publicId) !== session
+      ) {
+        if (!getSelfPass || session.activeTranscriptSync === getSelfPass()) {
+          session.activeTranscriptSync = undefined;
+          session.syncingTranscript = false;
+        }
+        if (nextQueued) nextQueued.resolve(false);
+      } else {
+        const nextHold = nextQueued.flushPending ? false : nextQueued.explicitHold;
+        let nextPass!: Promise<boolean>;
+        nextPass = this.#runSingleTranscriptSyncPass(session, nextHold, () => nextPass);
+        session.activeTranscriptSync = nextPass;
+        void nextPass.then(nextOk => nextQueued.resolve(nextOk));
+      }
+    }
   }
 
   /**
@@ -3521,47 +3659,371 @@ export class AgyDesktopRuntime implements AgentBackend {
     if (agentKeyId(request.locator.tool.agent) !== agentKeyId(expectedAgent)) {
       throw new ToolContentReadError("scope_mismatch");
     }
-    if (signal?.aborted) throw new ToolContentReadError("cancelled");
 
-    const record = session.tools.get(request.locator.tool.toolCallId);
-    if (!record) throw new ToolContentReadError("content_unavailable");
+    const awaitWithAbort = <T>(work: Promise<T>): Promise<T> => {
+      if (!signal) return work;
+      if (signal.aborted) return Promise.reject(new ToolContentReadError("cancelled"));
+      return new Promise<T>((resolveWork, rejectWork) => {
+        const onAbort = () => {
+          rejectWork(new ToolContentReadError("cancelled"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        work.then(
+          val => {
+            signal.removeEventListener("abort", onAbort);
+            resolveWork(val);
+          },
+          err => {
+            signal.removeEventListener("abort", onAbort);
+            rejectWork(err);
+          },
+        );
+      });
+    };
 
-    const part = agyDesktopToolPartContent(record, request.locator);
-    if (!part) throw new ToolContentReadError("content_unavailable");
+    const ensureSessionAlive = (): void => {
+      if (signal?.aborted) throw new ToolContentReadError("cancelled");
+      if (!this.#started || this.#stopping || this.#active.get(request.runtimeId) !== session || session.closing) {
+        throw new ToolContentReadError("content_unavailable");
+      }
+    };
+
+    const computeRevisionToken = (rec: AgyDesktopToolRecord | undefined): string | undefined => {
+      if (!rec) return undefined;
+      const mem = agyDesktopToolPartContent(rec, request.locator);
+      return mem
+        ? `mem:${createHash("sha256").update(mem.body).digest("hex")}`
+        : agyDesktopToolPartRevisionToken(rec, request.locator);
+    };
+
+    const abortHydration = (target: InflightToolHydration, reason: HydrationAbortReason): void => {
+      if (target.settled) return;
+      target.abortReason ??= reason;
+      if (!target.abortController.signal.aborted) {
+        target.abortController.abort();
+      }
+      void target.rollbackStorePart?.();
+    };
+
+    const hydrationAbortError = (target: InflightToolHydration): ToolContentReadError => {
+      if (target.abortReason === "superseded") {
+        return new ToolContentReadError("content_version_invalid");
+      }
+      if (target.abortReason === "stopped") {
+        return new ToolContentReadError("content_unavailable");
+      }
+      return new ToolContentReadError("cancelled");
+    };
+
+    const subscribeToHydration = (entry: InflightToolHydration): Promise<void> => {
+      if (signal?.aborted) return Promise.reject(new ToolContentReadError("cancelled"));
+      entry.consumers += 1;
+      return new Promise<void>((resolveSub, rejectSub) => {
+        let detached = false;
+        const releaseConsumer = (abortedByViewer: boolean) => {
+          if (detached) return;
+          detached = true;
+          entry.consumers -= 1;
+          if (abortedByViewer && entry.consumers === 0 && !entry.settled) {
+            abortHydration(entry, "consumers_gone");
+          }
+        };
+        const onAbort = () => {
+          releaseConsumer(true);
+          rejectSub(new ToolContentReadError("cancelled"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        entry.promise.then(
+          () => {
+            signal?.removeEventListener("abort", onAbort);
+            releaseConsumer(false);
+            resolveSub();
+          },
+          err => {
+            signal?.removeEventListener("abort", onAbort);
+            releaseConsumer(false);
+            rejectSub(err);
+          },
+        );
+      });
+    };
+
+    const readPageFromStore = async (revToken: string): Promise<ToolContentPage> => {
+      const storeRequest: ToolContentReadRequest =
+        request.read === null
+          ? {
+              ...request,
+              requestId: `agy:${createHash("sha256")
+                .update(`${request.requestId}\u0000${revToken}`)
+                .digest("hex")
+                .slice(0, 40)}`,
+            }
+          : request;
+      const page = await store.read(owner, storeRequest, signal);
+      return page.requestId === request.requestId ? page : { ...page, requestId: request.requestId };
+    };
 
     const locatorKey = toolContentLocatorId(request.locator);
-    const bodySignature = createHash("sha256").update(part.body).digest("hex");
-    if (this.#hydratedToolKeys.get(locatorKey) === bodySignature) {
-      try {
-        return await store.read(owner, request, signal);
-      } catch (error) {
-        if (
-          request.read !== null ||
-          !(error instanceof ToolContentReadError) ||
-          !["content_expired", "content_unavailable"].includes(error.reason)
-        ) {
-          throw error;
+
+    for (let attempt = 0; attempt < MAX_TOOL_CONTENT_VERSION_RETRIES; attempt++) {
+      const canRetryInitialOpen = request.read === null && attempt + 1 < MAX_TOOL_CONTENT_VERSION_RETRIES;
+      ensureSessionAlive();
+      if (attempt === 0) {
+        const synced = await awaitWithAbort(this.#syncTranscript(session));
+        ensureSessionAlive();
+        if (!synced) {
+          throw new ToolContentReadError("content_unavailable");
+        }
+      } else if (session.activeTranscriptSync) {
+        const synced = await awaitWithAbort(session.activeTranscriptSync);
+        ensureSessionAlive();
+        if (!synced) {
+          throw new ToolContentReadError("content_unavailable");
         }
       }
-    } else if (request.read !== null) {
-      throw new ToolContentReadError("content_version_invalid");
+
+      const record = session.tools.get(request.locator.tool.toolCallId);
+      if (!record) throw new ToolContentReadError("content_unavailable");
+      const inMemoryPart = agyDesktopToolPartContent(record, request.locator);
+      const revisionToken = computeRevisionToken(record);
+      if (!revisionToken) throw new ToolContentReadError("content_unavailable");
+
+      const currentTokenMatches = (): boolean =>
+        this.#started &&
+        !this.#stopping &&
+        this.#active.get(request.runtimeId) === session &&
+        !session.closing &&
+        computeRevisionToken(session.tools.get(request.locator.tool.toolCallId)) === revisionToken;
+
+      if (this.#hydratedToolKeys.get(locatorKey)?.revisionToken === revisionToken) {
+        try {
+          const page = await readPageFromStore(revisionToken);
+          if (!currentTokenMatches()) {
+            await store.cancel(owner, page.read.readId).catch(() => undefined);
+            if (canRetryInitialOpen) continue;
+            throw new ToolContentReadError("content_version_invalid");
+          }
+          return page;
+        } catch (error) {
+          if (
+            request.read !== null ||
+            !(error instanceof ToolContentReadError) ||
+            !["content_expired", "content_unavailable"].includes(error.reason)
+          ) {
+            throw error;
+          }
+          if (this.#hydratedToolKeys.get(locatorKey)?.revisionToken === revisionToken) {
+            this.#hydratedToolKeys.delete(locatorKey);
+          }
+          if (!currentTokenMatches()) {
+            if (canRetryInitialOpen) continue;
+            throw new ToolContentReadError("content_version_invalid");
+          }
+        }
+      } else if (request.read !== null) {
+        throw new ToolContentReadError("content_version_invalid");
+      }
+
+      if (!currentTokenMatches()) {
+        if (canRetryInitialOpen) continue;
+        throw new ToolContentReadError("content_version_invalid");
+      }
+
+      let inflight = this.#inflightToolHydrations.get(locatorKey);
+      if (
+        !inflight ||
+        inflight.revisionToken !== revisionToken ||
+        inflight.settled ||
+        inflight.abortController.signal.aborted
+      ) {
+        const predecessor = inflight;
+        if (predecessor && !predecessor.settled && predecessor.revisionToken !== revisionToken) {
+          abortHydration(predecessor, "superseded");
+        }
+        const hydrationAbort = new AbortController();
+        const spanForEstimate =
+          request.locator.part === "arguments" ? record.argumentsSpan : record.outputSpan;
+        const estimatedBytes = inMemoryPart
+          ? Math.max(1024, Buffer.byteLength(inMemoryPart.body, "utf8"))
+          : Math.max(4096, spanForEstimate?.byteLength ?? 4096);
+        const entry: InflightToolHydration = {
+          runtimeId: session.publicId,
+          revisionToken,
+          abortController: hydrationAbort,
+          consumers: 0,
+          settled: false,
+          promise: Promise.resolve(),
+        };
+        entry.promise = (async () => {
+          if (predecessor) {
+            await predecessor.promise.catch(() => undefined);
+          }
+          if (hydrationAbort.signal.aborted) {
+            throw hydrationAbortError(entry);
+          }
+          if (!currentTokenMatches()) {
+            throw new ToolContentReadError("content_version_invalid");
+          }
+          if (this.#hydratedToolKeys.get(locatorKey)?.revisionToken === revisionToken) {
+            return;
+          }
+          if (
+            this.#activeHydrationCount >= MAX_CONCURRENT_TOOL_HYDRATIONS ||
+            (this.#activeHydrationCount > 0 &&
+              this.#activeHydrationBytes + estimatedBytes > MAX_INFLIGHT_TOOL_HYDRATION_BYTES)
+          ) {
+            throw new ToolContentReadError("busy");
+          }
+          this.#activeHydrationCount += 1;
+          this.#activeHydrationBytes += estimatedBytes;
+          let begunEpoch: string | undefined;
+          let storePartCommitted = false;
+          let rollbackPromise: Promise<void> | undefined;
+          const rollbackUncommittedPart = (): Promise<void> => {
+            if (storePartCommitted || begunEpoch === undefined) {
+              return Promise.resolve();
+            }
+            if (!rollbackPromise) {
+              const epochToDiscard = begunEpoch;
+              if (this.#hydratedToolKeys.get(locatorKey)?.revisionToken === revisionToken) {
+                this.#hydratedToolKeys.delete(locatorKey);
+              }
+              rollbackPromise = store.discard(request.locator, epochToDiscard).catch(() => undefined);
+            }
+            return rollbackPromise;
+          };
+          entry.rollbackStorePart = rollbackUncommittedPart;
+          try {
+            let part: { format: "json" | "text"; body: string } | undefined;
+            if (inMemoryPart) {
+              part = inMemoryPart;
+            } else {
+              try {
+                part = await readAgyDesktopToolPartFromTranscript({
+                  antigravityDataDir: this.#paths.antigravityDataDir,
+                  ...(session.nativeId ? { nativeId: session.nativeId } : {}),
+                  ...(session.transcriptPath ? { explicitTranscriptPath: session.transcriptPath } : {}),
+                  record,
+                  locator: request.locator,
+                  signal: hydrationAbort.signal,
+                });
+              } catch (error) {
+                if (error instanceof AgyTranscriptStaleSpanError) {
+                  throw error;
+                }
+                this.#options.log?.(
+                  `[agy-desktop] tool content disk read failed (${session.publicId}): ${error instanceof Error ? error.message : String(error)}`,
+                );
+                part = undefined;
+              }
+            }
+            if (hydrationAbort.signal.aborted) {
+              throw hydrationAbortError(entry);
+            }
+            if (!currentTokenMatches()) {
+              throw new ToolContentReadError("content_version_invalid");
+            }
+            if (!part) {
+              throw new ToolContentReadError("content_unavailable");
+            }
+            const cleanBody = LONE_SURROGATE_RE.test(part.body)
+              ? Buffer.from(part.body, "utf8").toString("utf8")
+              : part.body;
+            const begun = await store.begin(request.locator, part.format);
+            begunEpoch = begun.contentEpoch;
+            this.#hydratedToolKeys.delete(locatorKey);
+            if (hydrationAbort.signal.aborted) {
+              throw hydrationAbortError(entry);
+            }
+            if (!currentTokenMatches()) {
+              throw new ToolContentReadError("content_version_invalid");
+            }
+            for (let offset = 0; offset < cleanBody.length; ) {
+              if (hydrationAbort.signal.aborted) {
+                throw hydrationAbortError(entry);
+              }
+              if (!currentTokenMatches()) {
+                throw new ToolContentReadError("content_version_invalid");
+              }
+              let end = Math.min(cleanBody.length, offset + 64 * 1024);
+              const prevCode = cleanBody.charCodeAt(end - 1);
+              if (end < cleanBody.length && prevCode >= 0xd800 && prevCode <= 0xdbff) end--;
+              await store.append(request.locator, begun.contentEpoch, cleanBody.slice(offset, end));
+              offset = end;
+            }
+            if (hydrationAbort.signal.aborted) {
+              throw hydrationAbortError(entry);
+            }
+            if (!currentTokenMatches()) {
+              throw new ToolContentReadError("content_version_invalid");
+            }
+            await store.finish(request.locator, begun.contentEpoch);
+            if (hydrationAbort.signal.aborted) {
+              throw hydrationAbortError(entry);
+            }
+            if (!currentTokenMatches()) {
+              throw new ToolContentReadError("content_version_invalid");
+            }
+            storePartCommitted = true;
+            this.#hydratedToolKeys.delete(locatorKey);
+            this.#hydratedToolKeys.set(locatorKey, { runtimeId: session.publicId, revisionToken });
+            while (this.#hydratedToolKeys.size > 512) {
+              this.#hydratedToolKeys.delete(this.#hydratedToolKeys.keys().next().value!);
+            }
+          } finally {
+            if (!storePartCommitted) {
+              await rollbackUncommittedPart();
+            }
+            this.#activeHydrationCount -= 1;
+            this.#activeHydrationBytes -= estimatedBytes;
+          }
+        })().finally(() => {
+          entry.settled = true;
+          if (this.#inflightToolHydrations.get(locatorKey) === entry) {
+            this.#inflightToolHydrations.delete(locatorKey);
+          }
+        });
+        this.#inflightToolHydrations.set(locatorKey, entry);
+        inflight = entry;
+      }
+
+      try {
+        await subscribeToHydration(inflight);
+      } catch (error) {
+        if (error instanceof AgyTranscriptStaleSpanError) {
+          session.transcriptReader.markPrefixDirty();
+          const resynced = await awaitWithAbort(this.#syncTranscript(session));
+          if (!resynced) {
+            throw new ToolContentReadError("content_unavailable");
+          }
+          if (canRetryInitialOpen) continue;
+          throw new ToolContentReadError("content_version_invalid");
+        }
+        if (
+          error instanceof ToolContentReadError &&
+          error.reason === "content_version_invalid" &&
+          canRetryInitialOpen
+        ) {
+          continue;
+        }
+        throw error;
+      }
+
+      ensureSessionAlive();
+      if (!currentTokenMatches()) {
+        if (canRetryInitialOpen) continue;
+        throw new ToolContentReadError("content_version_invalid");
+      }
+      const page = await readPageFromStore(revisionToken);
+      if (!currentTokenMatches()) {
+        await store.cancel(owner, page.read.readId).catch(() => undefined);
+        if (canRetryInitialOpen) continue;
+        throw new ToolContentReadError("content_version_invalid");
+      }
+      return page;
     }
 
-    const begun = await store.begin(request.locator, part.format);
-    for (let offset = 0; offset < part.body.length; ) {
-      if (signal?.aborted) throw new ToolContentReadError("cancelled");
-      let end = Math.min(part.body.length, offset + 64 * 1024);
-      const prevCode = part.body.charCodeAt(end - 1);
-      if (end < part.body.length && prevCode >= 0xd800 && prevCode <= 0xdbff) end--;
-      await store.append(request.locator, begun.contentEpoch, part.body.slice(offset, end));
-      offset = end;
-    }
-    await store.finish(request.locator, begun.contentEpoch);
-    this.#hydratedToolKeys.set(locatorKey, bodySignature);
-    while (this.#hydratedToolKeys.size > 512) {
-      this.#hydratedToolKeys.delete(this.#hydratedToolKeys.keys().next().value!);
-    }
-    return await store.read(owner, request, signal);
+    throw new ToolContentReadError("content_version_invalid");
   }
 
   async #assertValidDirectory(cwd: string): Promise<void> {

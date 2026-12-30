@@ -405,6 +405,34 @@ export class ToolContentStore implements ToolContentReader {
     });
   }
 
+  /**
+   * Rolls back an uncommitted (or superseded) part iff its `contentEpoch` still matches,
+   * releasing disk and per-tool byte quota immediately without marking the locator expired
+   * or failing under backpressure (`ADR-0045` / `ADR-0104`).
+   */
+  discard(locator: ToolContentLocator, contentEpoch: string): Promise<void> {
+    const key = toolContentLocatorId(ToolContentLocatorSchema.parse(locator));
+    if (this.#closed) return Promise.resolve();
+    this.#pendingOperations++;
+    const result = this.#tail
+      .then(async () => {
+        if (this.#closed) return;
+        const part = this.#parts.get(key);
+        if (part === undefined || part.contentEpoch !== contentEpoch) return;
+        await rm(part.path, { force: true });
+        this.#bytes -= part.availableThroughOffset;
+        this.#parts.delete(key);
+        for (const [id, lease] of this.#leases) {
+          if (lease.key === key) this.#leases.delete(id);
+        }
+      })
+      .finally(() => {
+        this.#pendingOperations--;
+      });
+    this.#tail = result.catch(() => undefined);
+    return result;
+  }
+
   // ADR-0045 §6：读取固定可用前缀，后续 append 不改变旧读取上界；replace 必须失效。
   read(owner: string, request: ToolContentReadRequest, signal?: AbortSignal): Promise<ToolContentPage> {
     request = ToolContentReadRequestSchema.parse(request);
@@ -463,7 +491,7 @@ export class ToolContentStore implements ToolContentReader {
         representation: "utf8-fragment", fromOffset: request.offset, availableFromOffset: 0,
         availableThroughOffset: part.availableThroughOffset, observedThroughOffset: part.observedThroughOffset,
         contentFinal: part.contentFinal, gaps: part.gaps.map(gap => ({ ...gap })) },
-      new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, end)));
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, end)));
       lease.expiresAt = this.#clock() + this.#limits.readLeaseMs;
       this.#leases.set(lease.identity.readId, lease);
       if (request.read === null && previous === undefined) {

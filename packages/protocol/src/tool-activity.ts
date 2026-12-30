@@ -15,7 +15,7 @@ export const TOOL_DETAIL_PENDING_WIRE_MAX_BYTES = 256 * 1024;
 export const TOOL_SUMMARY_COALESCE_MS = 100;
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const integer = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const identity = z.string().min(1).max(256).refine(value =>
   value.trim().length > 0 && encoder.encode(value).byteLength <= 256, "invalid tool identifier");
@@ -23,10 +23,15 @@ const textBytes = (value: string): number => encoder.encode(value).byteLength;
 export const toolJsonBytes = (value: unknown): number => textBytes(JSON.stringify(value));
 const fits = (maximum: number) => (value: unknown): boolean => toolJsonBytes(value) <= maximum;
 
-/** Raw UTF-8 prefix. Never use this on identities or serialized structured arguments. */
+/**
+ * Raw UTF-8 prefix materialized as an independent V8 string.
+ * Always decodes from UTF-8 bytes even when within `maximum` so `.slice()` callers
+ * never retain a V8 `SlicedString` parent pointer to multi-MB source payloads.
+ */
 function utf8Prefix(text: string, maximum: number): string {
+  if (text.length === 0 || maximum <= 0) return "";
   const bytes = encoder.encode(text);
-  if (bytes.byteLength <= maximum) return text;
+  if (bytes.byteLength <= maximum) return decoder.decode(bytes);
   let end = maximum;
   while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
   return decoder.decode(bytes.subarray(0, end));
@@ -40,12 +45,17 @@ export const ToolSummaryTextSchema = z.strictObject({
   value.originalBytes === textBytes(value.text), "inconsistent summary omission");
 export type ToolSummaryText = z.infer<typeof ToolSummaryTextSchema>;
 
-export function toolSummaryText(text: string, maximum = TOOL_SUMMARY_TEXT_MAX_BYTES): ToolSummaryText {
+export function toolSummaryText(
+  source: string | ToolSummaryText,
+  maximum = TOOL_SUMMARY_TEXT_MAX_BYTES,
+): ToolSummaryText {
   if (!Number.isSafeInteger(maximum) || maximum < 0 || maximum > TOOL_SUMMARY_TEXT_MAX_BYTES) {
     throw new Error("invalid_tool_summary_budget");
   }
-  const originalBytes = textBytes(text);
-  const value = utf8Prefix(text, maximum);
+  const rawText = typeof source === "string" ? source : source.text;
+  const rawBytes = textBytes(rawText);
+  const originalBytes = typeof source === "string" ? rawBytes : Math.max(rawBytes, source.originalBytes);
+  const value = utf8Prefix(rawText, maximum);
   return { text: value, omitted: originalBytes > textBytes(value), originalBytes };
 }
 
@@ -96,7 +106,9 @@ export type ToolSummary = z.infer<typeof ToolSummarySchema>;
 /** Only verified adapter facts are accepted; never summarize an arbitrary JSON payload by stringifying it. */
 export function createToolSummary(
   facts: Omit<ToolSummary, "projectionVersion" | "inputSummary" | "resultSummary" | "errorSummary"> & {
-    inputSummary?: string; resultSummary?: string; errorSummary?: string;
+    inputSummary?: string | ToolSummaryText;
+    resultSummary?: string | ToolSummaryText;
+    errorSummary?: string | ToolSummaryText;
   },
 ): ToolSummary {
   const { inputSummary, resultSummary, errorSummary, ...identityAndFacts } = facts;

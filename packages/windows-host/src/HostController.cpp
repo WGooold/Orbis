@@ -526,6 +526,14 @@ void HostController::tick() {
         else emit pairSecondsChanged();
     }
     if (!activated() && ++m_policyTicks >= 30) { m_policyTicks = 0; refreshRegistrationPolicy(); }
+    if (m_bridgeReady && m_bridge.state() == QProcess::Running) {
+        if (m_crashes > 0 && ++m_bridgeHealthyTicks >= kBridgeHealthyResetTicks) {
+            m_crashes = 0;
+            m_bridgeHealthyTicks = 0;
+        }
+    } else {
+        m_bridgeHealthyTicks = 0;
+    }
     if (!m_qaMode && !m_shutdown && !m_exiting && !m_updating && ++m_updateCheckTicks >= kHostUpdateAutoCheckIntervalTicks) {
         m_updateCheckTicks = 0;
         checkUpdatesInternal(false);
@@ -615,7 +623,7 @@ void HostController::finishBridge(int code) {
     m_hostBot.clear(); emit hostBotChanged();
     m_kimiCodeSupported = false;
     m_openCodeTuiTabsSupported = m_openCodeTuiTabsEnabled = false;
-    m_bridgeReady = false; m_desiredRunning = false; m_githubStarCheckInFlight = false; m_pending.clear(); m_methods.clear(); m_requestParams.clear(); ++m_draftGeneration; m_busy = 0; setPairing({});
+    m_bridgeReady = false; m_bridgeHealthyTicks = 0; m_desiredRunning = false; m_githubStarCheckInFlight = false; m_pending.clear(); m_methods.clear(); m_requestParams.clear(); ++m_draftGeneration; m_busy = 0; setPairing({});
     applyGeminiMcpStatus({});
     // 在途命令、插件登记和接入状态都属于已经退出的内核。
     m_activity.clear(); m_activityOrder.clear(); m_claudeDetecting = false; m_claudeCliIssue.clear(); m_hermesCli.clear(); m_agents.clear();
@@ -666,8 +674,10 @@ bool HostController::configureBridge() {
     m_bridge.setWorkingDirectory(m_runtimeRoot);
     m_bridge.setProgram(node);
     QStringList bridgeArgs;
-    if (!env.value("NODE_OPTIONS").contains("--max-old-space-size")) {
-        bridgeArgs << QStringLiteral("--max-old-space-size=768");
+    const QString nodeOptions = env.value(QStringLiteral("NODE_OPTIONS"));
+    if (!nodeOptions.contains(QStringLiteral("--max-old-space-size"))
+        && !nodeOptions.contains(QStringLiteral("--max_old_space_size"))) {
+        bridgeArgs << QStringLiteral("--max-old-space-size=2048");
     }
     bridgeArgs << entry;
     m_bridge.setArguments(bridgeArgs);

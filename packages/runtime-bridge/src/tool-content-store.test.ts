@@ -287,4 +287,37 @@ describe("producer tool content store (ADR-0045)", () => {
     await expect(restarted.read("owner", request())).rejects.toMatchObject({ reason: "content_unavailable" });
     await restarted.dispose(); expect(await readdir(directory)).toEqual([]);
   });
+
+  it("discards an uncommitted part by matching contentEpoch, freeing perToolBytes without clobbering newer epochs", async () => {
+    const store = await make({ limits: { perPartBytes: 1024, perToolBytes: 1024 } });
+    const outLoc = locator("cancel-tool");
+    const argsLoc: ToolContentLocator = { ...outLoc, part: "arguments" };
+
+    const uncommitted = await store.begin(outLoc, "text");
+    await store.append(outLoc, uncommitted.contentEpoch, "x".repeat(1024));
+    expect(store.usage).toMatchObject({ retainedBytes: 1024, parts: 1 });
+
+    await store.discard(outLoc, "00000000-0000-4000-8000-000000000000");
+    expect(store.usage).toMatchObject({ retainedBytes: 1024, parts: 1 });
+
+    await store.discard(outLoc, uncommitted.contentEpoch);
+    expect(store.usage).toMatchObject({ retainedBytes: 0, parts: 0, reads: 0 });
+    await expect(store.read("owner", request(outLoc))).rejects.toMatchObject({ reason: "content_unavailable" });
+
+    const argsStatus = await store.begin(argsLoc, "json");
+    const appendedArgs = await store.append(argsLoc, argsStatus.contentEpoch, '{"cmd":"echo hello"}');
+    await store.finish(argsLoc, argsStatus.contentEpoch);
+    expect(appendedArgs.gaps).toEqual([]);
+    expect((await store.read("owner", request(argsLoc))).text).toBe('{"cmd":"echo hello"}');
+
+    const newer = await store.begin(outLoc, "text");
+    await store.append(outLoc, newer.contentEpoch, "\uFEFF中文字体");
+    await store.finish(outLoc, newer.contentEpoch);
+    await store.discard(outLoc, uncommitted.contentEpoch);
+    const page1 = await store.read("owner", { ...request(outLoc), maxBytes: 6 });
+    expect(page1.text).toBe("\uFEFF中");
+    expect(page1.nextCursor).toBe(6);
+    const page2 = await store.read("owner", { ...request(outLoc), read: page1.read, offset: page1.nextCursor!, maxBytes: 16 });
+    expect(page1.text + page2.text).toBe("\uFEFF中文字体");
+  });
 });

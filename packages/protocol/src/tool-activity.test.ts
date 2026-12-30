@@ -59,6 +59,21 @@ describe("tool summary contracts (ADR-0045)", () => {
     }
     expect(toolSummaryText("中😀a", 6)).toEqual({ text: "中", omitted: true, originalBytes: 8 });
     expect(toolSummaryText("abc", 3)).toEqual({ text: "abc", omitted: false, originalBytes: 3 });
+    expect(toolSummaryText("\uFEFFabc", 16)).toEqual({ text: "\uFEFFabc", omitted: false, originalBytes: 6 });
+    // Sliced substrings within budget still materialize cleanly through UTF-8 round-trip.
+    const parent = `HEADER_${"中文负载".repeat(20_000)}`;
+    const sliced = parent.slice(0, 32);
+    expect(toolSummaryText(sliced, 256)).toEqual({
+      text: sliced,
+      omitted: false,
+      originalBytes: Buffer.byteLength(sliced, "utf8"),
+    });
+    const precomputed = toolSummaryText("x".repeat(4096));
+    expect(precomputed.omitted).toBe(true);
+    expect(precomputed.originalBytes).toBe(4096);
+    const shrunk = createToolSummary({ ...facts(), contents: [...facts().contents], inputSummary: precomputed });
+    expect(shrunk.inputSummary?.omitted).toBe(true);
+    expect(shrunk.inputSummary?.originalBytes).toBe(4096);
     expect(() => toolSummaryText("text", -1)).toThrow();
   });
 });

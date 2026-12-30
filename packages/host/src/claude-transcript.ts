@@ -1,8 +1,8 @@
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { StringDecoder } from "node:string_decoder";
-import type { RemoteSessionEntry } from "@orbis/protocol";
+import { TOOL_SUMMARY_TEXT_MAX_BYTES, type RemoteSessionEntry } from "@orbis/protocol";
+import { OversizedJsonObjectScanner } from "./jsonl-oversized-scanner.js";
 
 /**
  * Claude Code's native transcript (`<config>/projects/<project>/<sessionId>.jsonl`) is the
@@ -10,7 +10,12 @@ import type { RemoteSessionEntry } from "@orbis/protocol";
  * standard entry shape; it never writes the file and never infers identity from text.
  */
 
-const TOOL_RESULT_TEXT_LIMIT = 256 * 1024;
+const TOOL_RESULT_PROJECTION_LIMIT = 2 * 1024;
+const BASH_OUTPUT_TEXT_LIMIT = 64 * 1024;
+const TOOL_INPUT_SUMMARY_FIELD_BYTES = TOOL_SUMMARY_TEXT_MAX_BYTES;
+const TOOL_INPUT_SCALAR_FIELD_LIMIT = 256;
+const TOOL_INPUT_MAX_KEYS = 16;
+const PRIORITY_TOOL_INPUT_KEYS = ["command", "path", "file_path", "notebook_path", "pattern"] as const;
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/u;
 
 type Row = Record<string, unknown>;
@@ -77,7 +82,9 @@ export class ClaudeTranscriptProjection {
       this.#customTitle = true;
     } else if (aiTitle !== undefined && !this.#customTitle) this.facts.title = aiTitle;
     if (permissionMode !== undefined) this.facts.permissionMode = permissionMode;
-    if (typeof row.cwd === "string" && row.cwd.length > 0 && row.isSidechain !== true) this.facts.cwd = row.cwd;
+    if (typeof row.cwd === "string" && row.cwd.length > 0 && row.isSidechain !== true) {
+      this.facts.cwd = detachString(row.cwd);
+    }
     const model = row.type === "assistant" && row.isSidechain !== true ? text(record(row.message)?.model) : undefined;
     // `<synthetic>` marks replies the CLI wrote itself (errors, interruptions), not a model.
     if (model !== undefined && !model.startsWith("<")) this.facts.model = model;
@@ -115,7 +122,7 @@ export class ClaudeTranscriptProjection {
         const toolName = this.#toolNames.get(toolCallId);
         const id = results.length === 1 && visible.length === 0 ? uuid : `${uuid}:result:${index}`;
         result.push(messageEntry(id, timestamp, { role: "toolResult", toolCallId, ...(toolName === undefined ? {} : { toolName }),
-          content: [{ type: "text", text: clip(toolResultText(item.content)) }], isError: item.is_error === true, timestamp: at }));
+          content: [{ type: "text", text: clip(toolResultText(item.content), TOOL_RESULT_PROJECTION_LIMIT) }], isError: item.is_error === true, timestamp: at }));
       });
       return result;
     }
@@ -131,8 +138,17 @@ export class ClaudeTranscriptProjection {
         const media = visibleMedia(item);
         if (media) return [media];
         if (item?.type === "tool_use" && typeof item.id === "string" && typeof item.name === "string") {
-          this.#toolNames.set(item.id, item.name);
-          return [{ type: "toolCall", id: item.id, name: item.name, arguments: item.input ?? {} }];
+          const id = detachString(item.id);
+          const name = detachString(item.name);
+          this.#toolNames.set(id, name);
+          const compacted = compactToolCallInput(item.input);
+          return [{
+            type: "toolCall",
+            id,
+            name,
+            arguments: compacted.arguments,
+            ...(compacted.inputOriginalBytes === undefined ? {} : { inputOriginalBytes: compacted.inputOriginalBytes }),
+          }];
         }
         return [];
       });
@@ -152,8 +168,8 @@ function citationBlocks(value: unknown): Record<string, unknown>[] {
     if (citation?.type === "web_search_result_location" || citation?.type === "search_result_location") {
       const url = citation.type === "search_result_location" ? citation.source : citation.url;
       return [{ type: "citation",
-        ...(typeof url === "string" && url.length <= 2048 ? { url } : {}),
-        ...(typeof citation.title === "string" ? { title: citation.title.slice(0, 256) } : {}),
+        ...(typeof url === "string" && url.length <= 2048 ? { url: detachString(url) } : {}),
+        ...(typeof citation.title === "string" ? { title: clipPlain(citation.title, 256) } : {}),
       }];
     }
     // Document locations reference input available to Claude, not a downloadable Orbis file.
@@ -173,16 +189,12 @@ function visibleMedia(item: Row | undefined): { type: "image" | "document" } | u
  */
 const READ_CHUNK_BYTES = 256 * 1024;
 const DEFAULT_MAX_PENDING_LINE_BYTES = 128 * 1024 * 1024;
+const OVERSIZED_ROOT_KEYS = ["uuid", "parentUuid"] as const;
 const sharedReadBuffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
 let sharedReadBufferBusy = false;
 
-function extractOversizedRowAnchors(prefix: string): { uuid?: string; parentUuid?: string } {
-  const uuidMatch = /"uuid"\s*:\s*"([^"\\]{1,256})"/u.exec(prefix);
-  const parentMatch = /"parentUuid"\s*:\s*"([^"\\]{1,256})"/u.exec(prefix);
-  return {
-    ...(uuidMatch?.[1] === undefined ? {} : { uuid: uuidMatch[1] }),
-    ...(parentMatch?.[1] === undefined ? {} : { parentUuid: parentMatch[1] }),
-  };
+function makeClaudeOversizedScanner(allowLeadingBom: boolean): OversizedJsonObjectScanner {
+  return new OversizedJsonObjectScanner({ stringKeys: OVERSIZED_ROOT_KEYS, allowLeadingBom });
 }
 
 export class ClaudeTranscriptReader {
@@ -190,9 +202,11 @@ export class ClaudeTranscriptReader {
   readonly #maxPendingLineBytes: number;
   #projection = new ClaudeTranscriptProjection();
   #offset = 0;
-  #pending = "";
-  #decoder = new StringDecoder("utf8");
+  #lineStartOffset = 0;
+  #pendingChunks: Buffer[] = [];
+  #pendingBytes = 0;
   #discardingOversizedLine = false;
+  #lineScanner: OversizedJsonObjectScanner | undefined;
   #inode: number | undefined;
 
   constructor(path: string, maxPendingLineBytes = DEFAULT_MAX_PENDING_LINE_BYTES) {
@@ -202,13 +216,71 @@ export class ClaudeTranscriptReader {
   get path(): string { return this.#path; }
   get projection(): ClaudeTranscriptProjection { return this.#projection; }
 
-  #pushLine(rawLine: string): void {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+  #pushRawLine(rawLineBuf: Buffer, allowLeadingBom: boolean): void {
+    const cleanBuf = rawLineBuf.length > 0 && rawLineBuf[rawLineBuf.length - 1] === 0x0d
+      ? rawLineBuf.subarray(0, rawLineBuf.length - 1)
+      : rawLineBuf;
+    if (cleanBuf.length === 0) return;
+    const rawLine = cleanBuf.toString("utf8");
+    const line = allowLeadingBom && rawLine.charCodeAt(0) === 0xfeff ? rawLine.slice(1) : rawLine;
     if (line.trim().length === 0) return;
     let row: unknown;
     try { row = JSON.parse(line); } catch { return; }
     const value = record(row);
     if (value !== undefined) this.#projection.push(value);
+  }
+
+  #ingestRawChunk(slice: Buffer, chunkFileOffset: number): void {
+    let cursor = 0;
+    while (cursor < slice.length) {
+      const nl = slice.indexOf(0x0a, cursor);
+      const segEnd = nl >= 0 ? nl : slice.length;
+      const seg = slice.subarray(cursor, segEnd);
+      const segLen = seg.length;
+
+      if (this.#discardingOversizedLine) {
+        if (segLen > 0) this.#lineScanner?.push(seg);
+      } else if (this.#pendingBytes + segLen > this.#maxPendingLineBytes) {
+        this.#lineScanner ??= makeClaudeOversizedScanner(this.#lineStartOffset === 0);
+        if (segLen > 0) this.#lineScanner.push(seg);
+        this.#pendingChunks = [];
+        this.#pendingBytes = 0;
+        this.#discardingOversizedLine = true;
+      } else if (nl >= 0) {
+        const totalBytes = this.#pendingBytes + segLen;
+        const lineBuf = this.#pendingChunks.length === 0
+          ? seg
+          : Buffer.concat([...this.#pendingChunks, seg], totalBytes);
+        const allowBom = this.#lineStartOffset === 0;
+        this.#pendingChunks = [];
+        this.#pendingBytes = 0;
+        this.#lineScanner = undefined;
+        this.#lineStartOffset = chunkFileOffset + nl + 1;
+        this.#pushRawLine(lineBuf, allowBom);
+        cursor = nl + 1;
+        continue;
+      } else if (segLen > 0) {
+        this.#lineScanner ??= makeClaudeOversizedScanner(this.#lineStartOffset === 0);
+        this.#lineScanner.push(seg);
+        this.#pendingChunks.push(Buffer.from(seg));
+        this.#pendingBytes += segLen;
+      }
+
+      if (nl >= 0) {
+        const scanned = this.#lineScanner?.finish();
+        if (scanned?.validObject) {
+          this.#projection.linkSkippedRow(scanned.strings.get("uuid"), scanned.strings.get("parentUuid"));
+        }
+        this.#discardingOversizedLine = false;
+        this.#lineScanner = undefined;
+        this.#pendingChunks = [];
+        this.#pendingBytes = 0;
+        this.#lineStartOffset = chunkFileOffset + nl + 1;
+        cursor = nl + 1;
+      } else {
+        cursor = slice.length;
+      }
+    }
   }
 
   /** Returns true when previously read entries were discarded (the source must re-baseline). */
@@ -218,9 +290,11 @@ export class ClaudeTranscriptReader {
     if (info.size < this.#offset || (this.#inode !== undefined && info.ino !== this.#inode)) {
       this.#projection = new ClaudeTranscriptProjection();
       this.#offset = 0;
-      this.#pending = "";
-      this.#decoder = new StringDecoder("utf8");
+      this.#lineStartOffset = 0;
+      this.#pendingChunks = [];
+      this.#pendingBytes = 0;
       this.#discardingOversizedLine = false;
+      this.#lineScanner = undefined;
       reset = true;
     }
     this.#inode = info.ino;
@@ -233,35 +307,12 @@ export class ClaudeTranscriptReader {
       : Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, info.size - this.#offset));
     try {
       while (this.#offset < info.size) {
-        const toRead = Math.min(buffer.length, info.size - this.#offset);
-        const { bytesRead } = await handle.read(buffer, 0, toRead, this.#offset);
+        const chunkStart = this.#offset;
+        const toRead = Math.min(buffer.length, info.size - chunkStart);
+        const { bytesRead } = await handle.read(buffer, 0, toRead, chunkStart);
         if (bytesRead <= 0) break;
         this.#offset += bytesRead;
-        const decoded = this.#decoder.write(buffer.subarray(0, bytesRead));
-        let cursor = 0;
-        let nl = decoded.indexOf("\n", cursor);
-        while (nl >= 0) {
-          if (this.#discardingOversizedLine) {
-            this.#discardingOversizedLine = false;
-            this.#pending = "";
-          } else {
-            const segment = decoded.slice(cursor, nl);
-            const line = this.#pending.length > 0 ? this.#pending + segment : segment;
-            this.#pending = "";
-            this.#pushLine(line);
-          }
-          cursor = nl + 1;
-          nl = decoded.indexOf("\n", cursor);
-        }
-        if (cursor < decoded.length && !this.#discardingOversizedLine) {
-          this.#pending += decoded.slice(cursor);
-          if (this.#pending.length > this.#maxPendingLineBytes) {
-            const anchors = extractOversizedRowAnchors(this.#pending.slice(0, 16_384));
-            this.#projection.linkSkippedRow(anchors.uuid, anchors.parentUuid);
-            this.#pending = "";
-            this.#discardingOversizedLine = true;
-          }
-        }
+        this.#ingestRawChunk(buffer.subarray(0, bytesRead), chunkStart);
       }
     } finally {
       if (useShared) sharedReadBufferBusy = false;
@@ -303,17 +354,17 @@ function taggedRow(value: string | undefined): Record<string, unknown> | null | 
   if (name !== undefined && name.length > 0) {
     const args = tag("command-args")?.trim();
     const command = name.startsWith("/") ? name : `/${name}`;
-    return { role: "user", content: args ? `${command} ${args}` : command };
+    return { role: "user", content: clip(args ? `${command} ${args}` : command, BASH_OUTPUT_TEXT_LIMIT) };
   }
   if (tag("local-command-stdout") !== undefined || tag("local-command-stderr") !== undefined) {
     const output = joined(tag("local-command-stdout"), tag("local-command-stderr"));
-    return output.length === 0 ? null : { role: "bashExecution", command: "", output };
+    return output.length === 0 ? null : { role: "bashExecution", command: "", output: clip(output, BASH_OUTPUT_TEXT_LIMIT) };
   }
   const input = tag("bash-input")?.trim();
-  if (input !== undefined) return input.length === 0 ? null : { role: "bashExecution", command: input, output: "" };
+  if (input !== undefined) return input.length === 0 ? null : { role: "bashExecution", command: clip(input, BASH_OUTPUT_TEXT_LIMIT), output: "" };
   if (tag("bash-stdout") !== undefined || tag("bash-stderr") !== undefined) {
     const output = joined(tag("bash-stdout"), tag("bash-stderr"));
-    return output.length === 0 ? null : { role: "bashExecution", command: "", output: clip(output) };
+    return output.length === 0 ? null : { role: "bashExecution", command: "", output: clip(output, BASH_OUTPUT_TEXT_LIMIT) };
   }
   return undefined;
 }
@@ -351,8 +402,86 @@ function toolResultText(value: unknown): string {
   }).join("\n");
 }
 
-function clip(value: string): string {
-  return value.length <= TOOL_RESULT_TEXT_LIMIT ? value : `${value.slice(0, TOOL_RESULT_TEXT_LIMIT)}… [truncated]`;
+/** Materializes a standalone V8 string so substring slices never pin oversized JSONL parent buffers. */
+function detachString(value: string): string {
+  return value.length === 0 ? "" : Buffer.from(value, "utf8").toString("utf8");
+}
+
+function safePrefixEnd(value: string, maxUnits: number): number {
+  if (value.length <= maxUnits) return value.length;
+  const prev = value.charCodeAt(maxUnits - 1);
+  return prev >= 0xd800 && prev <= 0xdbff ? Math.max(0, maxUnits - 1) : maxUnits;
+}
+
+function clipPlain(value: string, limit: number): string {
+  return detachString(value.length <= limit ? value : value.slice(0, safePrefixEnd(value, limit)));
+}
+
+function clip(value: string, limit = TOOL_RESULT_PROJECTION_LIMIT): string {
+  if (value.length <= limit) return detachString(value);
+  return detachString(`${value.slice(0, safePrefixEnd(value, limit))}… [truncated]`);
+}
+
+function clipUtf8Bytes(value: string, maxBytes: number): { text: string; originalBytes: number } {
+  const bytes = Buffer.from(value, "utf8");
+  if (bytes.length <= maxBytes) {
+    return { text: bytes.toString("utf8"), originalBytes: bytes.length };
+  }
+  let end = maxBytes;
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+  return { text: bytes.toString("utf8", 0, end), originalBytes: bytes.length };
+}
+
+/**
+ * ADR-0045 / ADR-0104: full tool_use inputs are served from disk on demand by ClaudeSessionHistory.#nativeTool.
+ * Keep only bounded scalar fields in the resident transcript projection so multi-MB Write/Edit payloads never pin RAM,
+ * while recording true original UTF-8 byte counts for priority summary fields so ToolSummary.omitted stays exact.
+ */
+function compactToolCallInput(raw: unknown): {
+  arguments: unknown;
+  inputOriginalBytes?: Record<string, number>;
+} {
+  if (raw === null || raw === undefined) return { arguments: {} };
+  if (typeof raw === "string") return { arguments: clip(raw, TOOL_INPUT_SCALAR_FIELD_LIMIT) };
+  if (typeof raw === "number" || typeof raw === "boolean") return { arguments: raw };
+  if (typeof raw !== "object" || Array.isArray(raw)) return { arguments: {} };
+  const input = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const originalBytesMap: Record<string, number> = {};
+  let hasOriginalBytes = false;
+  let count = 0;
+
+  for (const key of PRIORITY_TOOL_INPUT_KEYS) {
+    if (!Object.hasOwn(input, key)) continue;
+    const val = input[key];
+    if (typeof val === "string") {
+      const clipped = clipUtf8Bytes(val, TOOL_INPUT_SUMMARY_FIELD_BYTES);
+      out[key] = clipped.text;
+      if (clipped.originalBytes > Buffer.byteLength(clipped.text, "utf8")) {
+        originalBytesMap[key] = clipped.originalBytes;
+        hasOriginalBytes = true;
+      }
+      count++;
+    } else if (typeof val === "number" || typeof val === "boolean" || val === null) {
+      out[key] = val;
+      count++;
+    }
+  }
+  for (const [key, val] of Object.entries(input)) {
+    if (count >= TOOL_INPUT_MAX_KEYS) break;
+    if (Object.hasOwn(out, key) || key.length > 128) continue;
+    if (typeof val === "string") {
+      out[detachString(key)] = clip(val, TOOL_INPUT_SCALAR_FIELD_LIMIT);
+      count++;
+    } else if (typeof val === "number" || typeof val === "boolean" || val === null) {
+      out[detachString(key)] = val;
+      count++;
+    }
+  }
+  return {
+    arguments: out,
+    ...(hasOriginalBytes ? { inputOriginalBytes: originalBytesMap } : {}),
+  };
 }
 
 function record(value: unknown): Row | undefined {
@@ -360,5 +489,5 @@ function record(value: unknown): Row | undefined {
 }
 
 function text(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 && value.length <= 256 ? value : undefined;
+  return typeof value === "string" && value.length > 0 && value.length <= 256 ? detachString(value) : undefined;
 }

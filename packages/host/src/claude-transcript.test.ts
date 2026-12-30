@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { projectDisplayEntries, type RuntimeEvent } from "@orbis/protocol";
+import { ToolContentStore } from "@orbis/runtime-bridge";
 import { ClaudeSessionHistory } from "./claude-session-history.js";
 import { ClaudeTranscriptProjection, ClaudeTranscriptReader, findClaudeTranscript } from "./claude-transcript.js";
 import { AgentConversationState } from "./agent-conversation-state.js";
@@ -231,15 +232,36 @@ describe("ClaudeTranscriptReader", () => {
     expect(reader.projection.entries[0]!.data.message).toMatchObject({ role: "user", content: multibytePayload });
   });
 
-  it("preserves parentUuid conversation linkage when discarding a row above maxPendingLineBytes", async () => {
+  it("preserves parentUuid conversation linkage when discarding single-chunk, CJK, and multi-chunk rows above maxPendingLineBytes", async () => {
     const root = await tempConfig();
     const path = join(root, "oversized.jsonl");
-    const hugeImageRow = user("u-oversized", "u-root", "x".repeat(300_000));
+    // 1) 100 KB ASCII fits inside a single 256 KiB read chunk (> 64 KiB byte limit).
+    const singleChunkAsciiOversized = user("u-over-1", "u-root", "x".repeat(100_000));
+    // 2) 30,000 CJK code units = 90,000 UTF-8 bytes (> 64 KiB byte limit, despite < 65,536 UTF-16 length!).
+    const singleChunkCjkOversized = user("u-over-2", "u-over-1", "汉".repeat(30_000));
+    // 3) 300 KB multi-chunk row with Claude CLI's real field ordering (`parentUuid` before `message`, `uuid` AFTER `message`),
+    //    dense `\n` escapes, and decoy `"uuid":"decoy-uuid"` / `"parentUuid":"decoy-parent"` inside string content.
+    const trailingUuidMultiChunkOversized = JSON.stringify({
+      parentUuid: "u-over-2",
+      type: "user",
+      message: {
+        role: "user",
+        content: `decoy "uuid":"decoy-uuid" "parentUuid":"decoy-parent" ${"line0123456789\n".repeat(22_000)}`,
+      },
+      uuid: "u-over-3",
+      timestamp: at,
+    });
+    // 4) Crash-truncated oversized row missing closing `"}` must NOT reserve `a-after`'s uuid!
+    const crashTruncatedOversized =
+      `{"uuid":"a-after","parentUuid":"u-over-3","type":"assistant","message":{"role":"assistant","content":"${"z".repeat(90_000)}`;
     await writeFile(
       path,
       line(user("u-root", null, "第一轮问题"))
-        + line(hugeImageRow)
-        + line(assistant("a-after", "u-oversized", [{ type: "text", text: "后续回复不断链" }])),
+        + line(singleChunkAsciiOversized)
+        + line(singleChunkCjkOversized)
+        + `${trailingUuidMultiChunkOversized}\n`
+        + `${crashTruncatedOversized}\n`
+        + line(assistant("a-after", "u-over-3", [{ type: "text", text: "后续回复不断链" }])),
     );
     const reader = new ClaudeTranscriptReader(path, 64 * 1024);
     expect(await reader.read()).toBe(false);
@@ -407,6 +429,122 @@ describe("ClaudeSessionHistory", () => {
     expect(patches.at(-1)?.display?.entries.find(row => row.entryId === "u3")?.message?.clientMessageId).toBe("app-1");
 
     const again = await history.sync({ type: "session.sync", sessionId: "session-2", syncId: "s2", range: "preview" });
-    expect(again.entries.find(entry => entry.entryId === "u3")).toBe(snapshot.entries.find(entry => entry.entryId === "u3"));
+    expect(again.entries.find(entry => entryIdOf(entry) === "u3")).toBe(snapshot.entries.find(entry => entryIdOf(entry) === "u3"));
+  });
+
+  it("bounds resident tool_use inputs and tool_result previews in memory while serving full bodies from disk on demand", async () => {
+    const root = await tempConfig();
+    const storeDir = await tempConfig();
+    const store = await ToolContentStore.create({ directory: storeDir, producerId: "claude-test" });
+    const path = join(root, "heavy-tools.jsonl");
+    const hugeFileBody = "中文大文件写入行\n".repeat(12_000);
+    const hugeToolOutput = "构建输出日志行\n".repeat(15_000);
+    const longBashCommand = `python3 -c "${"a".repeat(4082)}"`; // exactly 4096 UTF-8 bytes
+    await writeFile(
+      path,
+      line(user("u1", null, "生成文件"))
+        + line(assistant("a1", "u1", [
+          {
+            type: "tool_use",
+            id: "toolu_big",
+            name: "Write",
+            input: {
+              file_path: "/repo/generated.ts",
+              content: hugeFileBody,
+              nestedEdits: [{ old: "a", next: "b" }],
+            },
+          },
+          {
+            type: "tool_use",
+            id: "toolu_bash",
+            name: "Bash",
+            input: { command: longBashCommand },
+          },
+        ]))
+        + line(user("r1", "a1", [{
+          type: "tool_result",
+          tool_use_id: "toolu_big",
+          content: hugeToolOutput,
+          is_error: false,
+        }])),
+    );
+
+    const reader = new ClaudeTranscriptReader(path);
+    await reader.read();
+    const residentSerialized = JSON.stringify(reader.projection.entries);
+    expect(Buffer.byteLength(residentSerialized, "utf8")).toBeLessThan(16 * 1024);
+    expect(residentSerialized).toContain("/repo/generated.ts");
+    expect(residentSerialized).not.toContain(hugeFileBody);
+    expect(residentSerialized).not.toContain(hugeToolOutput);
+    expect(residentSerialized).not.toContain(longBashCommand);
+
+    const history = new ClaudeSessionHistory("heavy", root, () => {}, {
+      locate: async () => path,
+      hostId: () => "local",
+      toolStore: store,
+    });
+    try {
+      const snap = await history.sync({ type: "session.sync", sessionId: "heavy", syncId: "s1", range: "preview" });
+      const callBlocks = snap.entries
+        .flatMap(e => ((e.data.message as { content?: unknown[] } | undefined)?.content ?? []))
+        .filter(b => (b as { type?: unknown }).type === "tool_call") as Array<{
+          toolCallId?: string;
+          summary?: { inputSummary?: { text: string; omitted: boolean; originalBytes: number } };
+        }>;
+      const writeBlock = callBlocks.find(b => b.toolCallId === "toolu_big");
+      expect(writeBlock?.summary?.inputSummary?.text).toBe("/repo/generated.ts");
+      expect(writeBlock?.summary?.inputSummary?.omitted).toBe(false);
+
+      const bashBlock = callBlocks.find(b => b.toolCallId === "toolu_bash");
+      expect(bashBlock?.summary?.inputSummary?.omitted).toBe(true);
+      expect(bashBlock?.summary?.inputSummary?.originalBytes).toBe(Buffer.byteLength(longBashCommand, "utf8"));
+      expect(bashBlock?.summary?.inputSummary?.text).not.toContain("[truncated]");
+
+      const agent = { hostId: "local", agentKind: "claude" as const, sessionId: "heavy" };
+      let fullArgText = "";
+      let readHandle: { readId: string; contentEpoch: string; throughOffset: number } | null = null;
+      let offset = 0;
+      for (;;) {
+        const argPage = await history.readTool("viewer", {
+          type: "session.tool.content.read",
+          requestId: `req-args-${offset}`,
+          runtimeId: "claude:heavy",
+          viewerId: "viewer",
+          locator: { projectionVersion: 1, tool: { agent, toolCallId: "toolu_big" }, part: "arguments" },
+          read: readHandle,
+          offset,
+          maxBytes: 32 * 1024,
+        });
+        fullArgText += argPage.text;
+        readHandle = argPage.read;
+        if (argPage.nextCursor === null) break;
+        offset = argPage.nextCursor;
+      }
+      expect(JSON.parse(fullArgText)).toEqual({
+        file_path: "/repo/generated.ts",
+        content: hugeFileBody,
+        nestedEdits: [{ old: "a", next: "b" }],
+      });
+
+      const resPage = await history.readTool("viewer", {
+        type: "session.tool.content.read",
+        requestId: "req-res",
+        runtimeId: "claude:heavy",
+        viewerId: "viewer",
+        locator: { projectionVersion: 1, tool: { agent, toolCallId: "toolu_big" }, part: "result" },
+        read: null,
+        offset: 0,
+        maxBytes: 32 * 1024,
+      });
+      expect(resPage.text).toContain("构建输出日志行");
+      expect(resPage.availableThroughOffset).toBe(Buffer.byteLength(hugeToolOutput, "utf8"));
+    } finally {
+      history.close();
+      await store.dispose();
+    }
   });
 });
+
+function entryIdOf(entry: { entryId: string }): string {
+  return entry.entryId;
+}
