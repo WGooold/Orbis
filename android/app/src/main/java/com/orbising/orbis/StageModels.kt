@@ -815,9 +815,9 @@ internal fun computeStageLauncherPeekHeightDp(
     navBottomDp: Float = 0f,
 ): Float {
     val basePeek = when {
-        hasWindows && showDock -> if (isWideCard) 276f else 264f
+        hasWindows && showDock -> if (isWideCard) 310f else 286f
         showDock -> 256f
-        hasWindows -> if (isWideCard) 204f else 192f
+        hasWindows -> if (isWideCard) 226f else 202f
         else -> 220f
     }
     val safeNav = if (navBottomDp.isFinite()) navBottomDp.coerceAtLeast(0f) else 0f

@@ -460,7 +460,7 @@ struct StageWorkspaceView: View {
                     let launcherPeekPt = computeStageLauncherPeekHeightPt(
                         hasWindows: hasLauncherWindows,
                         showDock: showLauncherDock,
-                        isWideCard: layout.launcherWindowCardWidthPt >= 170,
+                        isWideCard: layout.launcherWindowCardWidthPt >= 160,
                         bottomSafeInsetPt: effSafe.bottom
                     )
                     let launcherFullTargetPt = layout.launcherMaxFullHeightPt

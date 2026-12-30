@@ -1054,11 +1054,11 @@ func computeStageLauncherPeekHeightPt(
 ) -> CGFloat {
     let basePeek: CGFloat
     if hasWindows && showDock {
-        basePeek = isWideCard ? 276 : 264
+        basePeek = isWideCard ? 310 : 286
     } else if showDock {
         basePeek = 256
     } else if hasWindows {
-        basePeek = isWideCard ? 204 : 192
+        basePeek = isWideCard ? 226 : 202
     } else {
         basePeek = 220
     }
@@ -2024,8 +2024,8 @@ func resolveStageAdaptiveLayout(
     let effectiveLauncherWidth = launcherCardMaxWidth ?? usableWidth
     let gridCols = computeStageLauncherGridColumns(containerWidthPt: effectiveLauncherWidth)
     let largeCards = effectiveLauncherWidth >= 580
-    let winCardW: CGFloat = largeCards ? 176 : 156
-    let winPreviewH: CGFloat = largeCards ? 110 : 98
+    let winCardW: CGFloat = largeCards ? 168 : 144
+    let winPreviewH: CGFloat = largeCards ? 126 : 108
     let maxFullH = min(max(260, h - effTop - 8), isLargeFormat ? 860 : max(260, h - effTop - 8))
 
     return StageAdaptiveLayoutMetrics(

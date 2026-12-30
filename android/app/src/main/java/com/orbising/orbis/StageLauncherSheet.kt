@@ -69,7 +69,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -458,16 +460,30 @@ private fun StageWindowThumbnailCard(
     }
 
     val previewShape = RoundedCornerShape(14.dp)
+    val iconSize = if (width >= 160.dp) 28.dp else 24.dp
+    val iconGap = if (width >= 160.dp) 9.dp else 8.dp
     val previewBorderWidth = when {
-        isActive -> 1.5.dp
-        isSecondary -> 1.dp
+        isActive -> 1.75.dp
+        isSecondary -> 1.25.dp
         else -> 0.5.dp
     }
     val previewBorderColor = when {
-        isActive -> palette.accent.copy(alpha = if (dark) 0.85f else 0.75f)
-        isSecondary -> palette.accent.copy(alpha = 0.45f)
-        else -> palette.hairline.copy(alpha = if (dark) 0.50f else 0.60f)
+        isActive -> palette.accent.copy(alpha = if (dark) 0.90f else 0.85f)
+        isSecondary -> palette.accent.copy(alpha = 0.50f)
+        else -> palette.hairline.copy(alpha = if (dark) 0.50f else 0.45f)
     }
+    val cardShadowElevation = if (isActive) 4.dp else 3.dp
+    val cardAmbientShadow = if (isActive) {
+        palette.accent.copy(alpha = if (dark) 0.28f else 0.22f)
+    } else {
+        palette.material.darkShadow.copy(alpha = if (dark) 0.45f else 0.16f)
+    }
+    val cardSpotShadow = if (isActive) {
+        palette.accent.copy(alpha = if (dark) 0.36f else 0.28f)
+    } else {
+        palette.material.darkShadow.copy(alpha = if (dark) 0.55f else 0.22f)
+    }
+    val accessibleTitle = window.title.ifBlank { window.appName }
 
     Box(modifier = Modifier.width(width)) {
         val cardInteraction = remember { MutableInteractionSource() }
@@ -484,14 +500,23 @@ private fun StageWindowThumbnailCard(
                         menuExpanded = true
                     },
                 )
+                .semantics { contentDescription = accessibleTitle }
                 .testTag("stage-window-card-${window.windowId}"),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(iconGap),
         ) {
-            // Flush edge-to-edge window preview (no recessed bezel or double frame)
+            // Unobstructed 4:3 window preview card with subtle elevation lift and crisp active accent border
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(previewHeight)
+                    .shadow(
+                        elevation = cardShadowElevation,
+                        shape = previewShape,
+                        clip = false,
+                        ambientColor = cardAmbientShadow,
+                        spotColor = cardSpotShadow,
+                    )
                     .clip(previewShape)
                     .background(palette.material.lift)
                     .border(previewBorderWidth, previewBorderColor, previewShape),
@@ -510,20 +535,21 @@ private fun StageWindowThumbnailCard(
                             appKey = window.appIdentityKey,
                             appName = window.appName,
                             iconPngBase64 = window.iconPngBase64,
-                            size = 32.dp,
+                            size = 28.dp,
+                            modifier = Modifier.alpha(0.24f),
                         )
                     }
                 }
 
-                // Single quiet corner close button; secondary actions (split / new window / quit) live in long-press menu
+                // Quiet corner close button; secondary actions (split / new window / quit) live in long-press menu
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(6.dp)
-                        .size(22.dp)
+                        .size(20.dp)
                         .clip(CircleShape)
-                        .background(palette.material.top.copy(alpha = if (dark) 0.80f else 0.88f))
-                        .border(0.5.dp, palette.hairline.copy(alpha = 0.55f), CircleShape)
+                        .background(palette.material.top.copy(alpha = if (dark) 0.72f else 0.78f))
+                        .border(0.5.dp, palette.hairline.copy(alpha = 0.45f), CircleShape)
                         .clickable(role = Role.Button, onClick = onClose)
                         .semantics { contentDescription = L10n.tr("关闭窗口") }
                         .testTag("stage-window-close-${window.windowId}"),
@@ -532,45 +558,19 @@ private fun StageWindowThumbnailCard(
                     Icon(
                         imageVector = OrbisSymbols.Close,
                         contentDescription = null,
-                        tint = palette.ink,
-                        modifier = Modifier.size(11.dp),
+                        tint = palette.ink.copy(alpha = 0.78f),
+                        modifier = Modifier.size(10.dp),
                     )
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                StageAppIcon(
-                    appKey = window.appIdentityKey,
-                    appName = window.appName,
-                    iconPngBase64 = window.iconPngBase64,
-                    size = 15.dp,
-                )
-                Text(
-                    text = window.title.ifBlank { window.appName },
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 12.sp,
-                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    color = if (isActive) palette.accent else palette.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (isActive || isSecondary) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (isActive) palette.success else palette.accent),
-                    )
-                }
-            }
+            // Clean centered app emblem beneath the preview card (no title text, no shadow box behind round icons)
+            StageAppIcon(
+                appKey = window.appIdentityKey,
+                appName = window.appName,
+                iconPngBase64 = window.iconPngBase64,
+                size = iconSize,
+            )
         }
 
         NeumorphMenu(
@@ -1105,8 +1105,8 @@ internal fun StageInteractiveLauncherOverlay(
         val effectiveCardWidthDp = cardMaxWidthDp?.value ?: containerWidthDp
         val gridCols = computeStageLauncherGridColumns(effectiveCardWidthDp)
         val isWideCard = effectiveCardWidthDp >= 580f
-        val winCardWidth = if (isWideCard) 176.dp else 156.dp
-        val winPreviewHeight = if (isWideCard) 110.dp else 98.dp
+        val winCardWidth = if (isWideCard) 168.dp else 144.dp
+        val winPreviewHeight = if (isWideCard) 126.dp else 108.dp
 
         val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(320f)
         val statusTopPx = with(density) { statusTopDp.toPx() }
@@ -1494,13 +1494,13 @@ internal fun StageInteractiveLauncherOverlay(
                             .fillMaxWidth()
                             .nestedScroll(nestedPullDownConnection),
                         contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         // 1. Open Windows carousel (hero section; self-evident without label, hidden when empty)
                         if (filteredWindows.isNotEmpty()) {
                             item(key = "section-windows") {
                                 LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 6.dp),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     items(filteredWindows, key = { it.windowId }) { win ->

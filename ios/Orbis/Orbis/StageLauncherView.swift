@@ -53,8 +53,8 @@ private struct StageWindowThumbnailCard: View {
     let window: StageLauncherWindow
     let isActive: Bool
     var isSecondary: Bool = false
-    var cardWidth: CGFloat = 156
-    var previewHeight: CGFloat = 98
+    var cardWidth: CGFloat = 144
+    var previewHeight: CGFloat = 108
     let onSelect: () -> Void
     let onNewWindow: () -> Void
     var onSnapSecondary: (() -> Void)? = nil
@@ -64,23 +64,30 @@ private struct StageWindowThumbnailCard: View {
     var body: some View {
         let p = stagePorcelainPalette(scheme)
         let previewShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        let borderWidth: CGFloat = isActive ? 1.5 : (isSecondary ? 1.0 : 0.5)
+        let iconSize: CGFloat = cardWidth >= 160 ? 28 : 24
+        let iconGap: CGFloat = cardWidth >= 160 ? 9 : 8
+        let borderWidth: CGFloat = isActive ? 1.75 : (isSecondary ? 1.25 : 0.5)
         let borderColor: Color = {
-            if isActive { return p.accent.opacity(p.dark ? 0.85 : 0.75) }
-            if isSecondary { return p.accent.opacity(0.45) }
-            return p.outline.opacity(p.dark ? 0.50 : 0.60)
+            if isActive { return p.accent.opacity(p.dark ? 0.90 : 0.85) }
+            if isSecondary { return p.accent.opacity(0.50) }
+            return p.outline.opacity(p.dark ? 0.50 : 0.45)
         }()
+        let cardShadowColor: Color = isActive
+            ? p.accent.opacity(p.dark ? 0.30 : 0.22)
+            : p.scrim.opacity(p.dark ? 0.38 : 0.11)
+        let thumb = StageIconCache.shared.thumbnailImage(
+            windowId: window.windowId,
+            base64: window.thumbnailJpegBase64
+        )
+        let accessibleTitle = window.title.isEmpty ? window.appName : window.title
 
-        VStack(alignment: .leading, spacing: 6) {
-            // Flush edge-to-edge window preview (no recessed bezel or double frame)
+        // Unobstructed 4:3 window preview + compact centered app emblem below (zero title text)
+        VStack(alignment: .center, spacing: iconGap) {
             ZStack(alignment: .topTrailing) {
                 Button(action: onSelect) {
                     ZStack {
                         p.lift
-                        if let thumb = StageIconCache.shared.thumbnailImage(
-                            windowId: window.windowId,
-                            base64: window.thumbnailJpegBase64
-                        ) {
+                        if let thumb {
                             Image(uiImage: thumb)
                                 .resizable()
                                 .interpolation(.high)
@@ -93,25 +100,27 @@ private struct StageWindowThumbnailCard: View {
                                 bundleId: window.bundleId,
                                 appName: window.appName,
                                 iconPngBase64: window.iconPngBase64,
-                                size: 32
+                                size: 28
                             )
-                            .opacity(0.9)
+                            .opacity(0.24)
                         }
                     }
                     .frame(width: cardWidth, height: previewHeight)
                     .clipShape(previewShape)
                     .overlay(previewShape.strokeBorder(borderColor, lineWidth: borderWidth))
+                    .shadow(color: cardShadowColor, radius: isActive ? 6 : 5, x: 0, y: 2.5)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(accessibleTitle)
 
-                // Single quiet corner close button; secondary actions (split / new window / quit) live in contextMenu
+                // Quiet corner close button; secondary actions (split / new window / quit) live in contextMenu
                 Button(action: onClose) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(p.text)
-                        .frame(width: 22, height: 22)
-                        .background(p.top.opacity(p.dark ? 0.80 : 0.88), in: Circle())
-                        .overlay(Circle().strokeBorder(p.outline.opacity(0.55), lineWidth: 0.5))
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(p.text.opacity(0.78))
+                        .frame(width: 20, height: 20)
+                        .background(p.top.opacity(p.dark ? 0.72 : 0.78), in: Circle())
+                        .overlay(Circle().strokeBorder(p.outline.opacity(0.45), lineWidth: 0.5))
                 }
                 .buttonStyle(.plain)
                 .padding(6)
@@ -119,34 +128,16 @@ private struct StageWindowThumbnailCard: View {
             }
 
             Button(action: onSelect) {
-                HStack(spacing: 5) {
-                    StageAppIconBadge(
-                        appId: window.bundleId ?? window.canonicalAppKey,
-                        bundleId: window.bundleId,
-                        appName: window.appName,
-                        iconPngBase64: window.iconPngBase64,
-                        size: 15,
-                        cornerRadius: 4
-                    )
-                    Text(window.title.isEmpty ? window.appName : window.title)
-                        .font(.orbisCaption(isActive ? .semibold : .medium))
-                        .foregroundStyle(isActive ? p.accent : p.text)
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                    if isActive {
-                        Circle()
-                            .fill(p.success)
-                            .frame(width: 6, height: 6)
-                    } else if isSecondary {
-                        Circle()
-                            .fill(p.accent)
-                            .frame(width: 6, height: 6)
-                    }
-                }
-                .padding(.horizontal, 2)
-                .frame(width: cardWidth, alignment: .leading)
+                StageAppIconBadge(
+                    appId: window.bundleId ?? window.canonicalAppKey,
+                    bundleId: window.bundleId,
+                    appName: window.appName,
+                    iconPngBase64: window.iconPngBase64,
+                    size: iconSize
+                )
             }
             .buttonStyle(.plain)
+            .accessibilityHidden(true)
         }
         .frame(width: cardWidth)
         .contextMenu {
@@ -198,8 +189,8 @@ struct StageInteractiveLauncherSheetView: View {
     var horizontalAlignment: StageLauncherHorizontalAlignment = .fill
     var horizontalMarginPt: CGFloat = 0
     var gridColumnCount: Int = 4
-    var windowCardWidthPt: CGFloat = 156
-    var windowPreviewHeightPt: CGFloat = 98
+    var windowCardWidthPt: CGFloat = 144
+    var windowPreviewHeightPt: CGFloat = 108
     var bottomSafeInsetPt: CGFloat = 0
     let onSheetDragChanged: (CGFloat, StageLauncherPresentation) -> Void
     let onSheetDragEnded: (CGFloat, CGFloat, StageLauncherPresentation) -> Void
@@ -355,11 +346,7 @@ struct StageInteractiveLauncherSheetView: View {
 
                 ScrollViewReader { scrollProxy in
                     ScrollView(.vertical, showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: 16) {
-                            Color.clear
-                                .frame(height: 0)
-                                .id("stage-launcher-top")
-
+                        LazyVStack(alignment: .leading, spacing: 14) {
                             if !filteredWindows.isEmpty {
                                 windowsSection(
                                     filteredWindows: filteredWindows,
@@ -390,6 +377,7 @@ struct StageInteractiveLauncherSheetView: View {
                         }
                         .padding(.top, 4)
                         .padding(.bottom, 16)
+                        .id("stage-launcher-top")
                     }
                     .scrollDisabled(presentation != .full)
                     .scrollDismissesKeyboard(.interactively)
@@ -569,6 +557,8 @@ struct StageInteractiveLauncherSheetView: View {
         secondaryWindowId: String?,
         canSnapSplit: Bool
     ) -> some View {
+        let iconSize: CGFloat = windowCardWidthPt >= 160 ? 28 : 24
+        let iconGap: CGFloat = windowCardWidthPt >= 160 ? 9 : 8
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 12) {
                 ForEach(filteredWindows) { window in
@@ -603,10 +593,11 @@ struct StageInteractiveLauncherSheetView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 4)
+            .padding(.top, 4)
+            .padding(.bottom, 6)
         }
         .scrollDisabled(false)
-        .frame(height: windowPreviewHeightPt + 32)
+        .frame(height: windowPreviewHeightPt + iconGap + iconSize + 10)
     }
 
     @ViewBuilder

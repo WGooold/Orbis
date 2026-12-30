@@ -1704,8 +1704,8 @@ class StageCoreTest {
             stageAllAppsForDisplay(apps = listOf(idleApp, safariWindowed, qqTray, clashTray), windows = listOf(safariWin), query = "cv").map { it.appName },
         )
         // Compact QuickPeek height keeps safe margins without leaking below-the-fold sections
-        assertEquals(264f, computeStageLauncherPeekHeightDp(hasWindows = true, showDock = true, isWideCard = false, navBottomDp = 0f), 0.01f)
-        assertEquals(282f, computeStageLauncherPeekHeightDp(hasWindows = true, showDock = true, isWideCard = false, navBottomDp = 34f), 0.01f)
+        assertEquals(286f, computeStageLauncherPeekHeightDp(hasWindows = true, showDock = true, isWideCard = false, navBottomDp = 0f), 0.01f)
+        assertEquals(304f, computeStageLauncherPeekHeightDp(hasWindows = true, showDock = true, isWideCard = false, navBottomDp = 34f), 0.01f)
         assertEquals(256f, computeStageLauncherPeekHeightDp(hasWindows = false, showDock = true, isWideCard = false, navBottomDp = 0f), 0.01f)
 
         // Legacy macOS drop-shadow framing trim: trims symmetrical white/gray halo, leaves flush/white/asymmetric images untouched

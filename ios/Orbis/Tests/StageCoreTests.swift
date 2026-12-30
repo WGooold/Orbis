@@ -1201,8 +1201,8 @@ struct StageCoreTests {
             ).map(\.appName) == ["Clash Verge"]
         )
         // Compact QuickPeek height keeps safe margins without leaking below-the-fold sections
-        #expect(computeStageLauncherPeekHeightPt(hasWindows: true, showDock: true, isWideCard: false, bottomSafeInsetPt: 0) == 264)
-        #expect(computeStageLauncherPeekHeightPt(hasWindows: true, showDock: true, isWideCard: false, bottomSafeInsetPt: 34) == 282)
+        #expect(computeStageLauncherPeekHeightPt(hasWindows: true, showDock: true, isWideCard: false, bottomSafeInsetPt: 0) == 286)
+        #expect(computeStageLauncherPeekHeightPt(hasWindows: true, showDock: true, isWideCard: false, bottomSafeInsetPt: 34) == 304)
         #expect(computeStageLauncherPeekHeightPt(hasWindows: false, showDock: true, isWideCard: false, bottomSafeInsetPt: 0) == 256)
 
         // Legacy macOS drop-shadow framing trim: trims symmetrical white/gray halo, leaves flush/white/asymmetric images untouched
