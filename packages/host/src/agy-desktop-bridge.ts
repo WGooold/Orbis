@@ -45,6 +45,7 @@ export interface AgyHookInput {
   readonly modelName?: string | undefined;
   readonly lastUserInput?: string | undefined;
   readonly cwd?: string | undefined;
+  readonly invocationNum?: number | undefined;
   readonly stepIdx?: number | undefined;
   readonly toolCall?: {
     readonly id?: string | undefined;
@@ -515,6 +516,9 @@ export class AgyDesktopBridgeServer {
           ...(typeof body.modelName === "string" ? { modelName: body.modelName } : {}),
           ...(typeof body.lastUserInput === "string" ? { lastUserInput: body.lastUserInput } : {}),
           ...(typeof body.cwd === "string" ? { cwd: body.cwd } : {}),
+          ...(typeof body.invocationNum === "number" && Number.isFinite(body.invocationNum) && body.invocationNum >= 0
+            ? { invocationNum: Math.floor(body.invocationNum) }
+            : {}),
           ...(typeof body.stepIdx === "number" && Number.isFinite(body.stepIdx) ? { stepIdx: body.stepIdx } : {}),
           ...(isObject(body.toolCall)
             ? {

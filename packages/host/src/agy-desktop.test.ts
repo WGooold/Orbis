@@ -36,7 +36,13 @@ import {
   projectAgyDesktopTranscriptText,
   readAndProjectAgyDesktopTranscript,
 } from "./agy-desktop-transcript.js";
-import { AgyDesktopRuntime, formatAgyDesktopSidecarError } from "./agy-desktop-runtime.js";
+import {
+  AGY_DESKTOP_NATIVE_APPROVAL,
+  AgyDesktopRuntime,
+  formatAgyDesktopSidecarError,
+  parseDesktopNativeApprovalMode,
+  parseDesktopPermissionPreset,
+} from "./agy-desktop-runtime.js";
 import { AGY_APPROVAL_SETTING } from "./agy-permissions.js";
 import { allowsAgent, deviceAgentView } from "./device-agent-visibility.js";
 
@@ -1378,6 +1384,7 @@ process.stdout.write("ok\\n");
     expect(parseAgyConversationAnnotationText(patchedTrue)).toEqual({
       archived: true,
       title: "Fix archived:true bug in 新建",
+      permissionPreset: "AGENT_PERMISSION_PRESET_TURBO",
     });
     expect(patchedTrue).toContain("permission_preset:AGENT_PERMISSION_PRESET_TURBO");
     expect(patchedTrue).toContain("last_user_view_time:{seconds:1794852299  nanos:263000000}");
@@ -1386,6 +1393,7 @@ process.stdout.write("ok\\n");
     expect(parseAgyConversationAnnotationText(patchedFalse)).toEqual({
       archived: false,
       title: "Fix archived:true bug in 新建",
+      permissionPreset: "AGENT_PERMISSION_PRESET_TURBO",
     });
     expect(patchedFalse).toContain("permission_preset:AGENT_PERMISSION_PRESET_TURBO");
 
@@ -1981,4 +1989,590 @@ process.exit(0);
       await runtime.stop();
     }
   });
+
+  it("passes through pure local Desktop turns, non-mutating tools, cancelled steers, and lost-Stop recovery while gating remote turns and releasing unreachable hooks", async () => {
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const configDir = join(root, "gemini-config");
+    const dataDir = join(root, "antigravity");
+    const binDir = join(dataDir, "bin");
+    const workspaceDir = join(root, "workspace");
+    const logFile = join(root, "agentapi-calls.jsonl");
+    const localConvId = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+    const remoteConvId = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+    await mkdir(binDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const fakeAgentApiJs = join(binDir, "agentapi.cjs");
+    await writeFile(
+      fakeAgentApiJs,
+      `const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+if (args[0] === "new-conversation") {
+  process.stdout.write(${JSON.stringify(remoteConvId)} + "\\n");
+} else {
+  process.stdout.write("sent\\n");
+}
+`,
+      { mode: 0o755 },
+    );
+    const fakeAgentApi = process.platform === "win32" ? join(binDir, "agentapi.cmd") : join(binDir, "agentapi");
+    if (process.platform === "win32") {
+      await writeFile(fakeAgentApi, `@echo off\r\n"${process.execPath}" "${fakeAgentApiJs}" %*\r\n`, "utf8");
+    } else {
+      await writeFile(fakeAgentApi, `#!${process.execPath}\nrequire(${JSON.stringify(fakeAgentApiJs)});\n`, { mode: 0o755 });
+      await chmod(fakeAgentApi, 0o755);
+    }
+
+    const events: RuntimeEvent[] = [];
+    let remoteReachable = true;
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      hasRemoteDevice: () => remoteReachable,
+      transcriptPollMs: 500,
+      approvalTimeoutMs: 10_000,
+    });
+    runtime.setEventSink(event => { events.push(event); });
+
+    const approvalRequests = () =>
+      events.filter((e): e is Extract<RuntimeEvent, { type: "interaction.requested" }> => e.type === "interaction.requested");
+
+    const approveLatest = async (runtimeId: string, expectedCount: number) => {
+      const req = await waitFor(
+        () => (approvalRequests().length >= expectedCount ? approvalRequests()[expectedCount - 1]?.request : undefined),
+        (item): item is InteractionRequest => Boolean(item),
+      );
+      expect(
+        runtime.dispatchCommand(runtimeId, `cmd-approve-${expectedCount}`, {
+          type: "interaction.respond",
+          requestId: req.requestId,
+          extensionId: req.extensionId,
+          response: { kind: "select", value: "allow_once" },
+        }),
+      ).toBe("handled");
+    };
+
+    await runtime.start();
+    try {
+      const bridgeScript = join(paths.pluginDir, "sidecars", "bridge", "bridge.mjs");
+      const hookScript = join(paths.pluginDir, "scripts", "orbis-hook.mjs");
+      const childEnv = {
+        ...process.env,
+        ORBIS_AGY_AGENTAPI_BIN: fakeAgentApi,
+        ORBIS_AGY_DESKTOP_CONFIG_DIR: configDir,
+        ORBIS_AGY_DESKTOP_DATA_DIR: dataDir,
+      };
+      const sidecar = spawn(process.execPath, [bridgeScript], { env: childEnv, stdio: "ignore" });
+      children.push(sidecar);
+      await waitFor(() => runtime.status().state, s => s === "attached");
+
+      // 1. Pure local Desktop turn passes through immediately (`{}`), never hijacking native Desktop prompts.
+      await runHookProcess(hookScript, {
+        hookEventName: "PreInvocation",
+        conversationId: localConvId,
+        workspacePaths: [workspaceDir],
+        lastUserInput: "本地直接对话",
+      }, childEnv);
+      const localPublicId = `agy-desktop:${localConvId}`;
+      expect(runtime.ownsRuntime(localPublicId)).toBe(true);
+
+      for (const toolCall of [
+        { id: "loc-1", name: "run_command", args: { command: "git status" } },
+        { id: "loc-2", name: "edit_file", args: { Path: join(workspaceDir, "a.ts") } },
+        { id: "loc-3", name: "ask_question", args: { questions: [{ question: "继续？", options: ["是", "否"] }] } },
+      ]) {
+        const out = await runHookProcess(hookScript, {
+          hookEventName: "PreToolUse",
+          conversationId: localConvId,
+          toolCall,
+        }, childEnv);
+        expect(out).toEqual({});
+      }
+      expect(approvalRequests()).toHaveLength(0);
+
+      // 2. Cancelled un-injected steer restores pure local pass-through without polluting the turn!
+      expect(
+        runtime.dispatchCommand(localPublicId, "cmd-steer-cancel", {
+          type: "user_message",
+          messageId: "msg-steer-to-cancel",
+          text: "准备插话但马上撤回",
+          delivery: "steer",
+        }),
+      ).toBe("handled");
+      expect(
+        runtime.dispatchCommand(localPublicId, "cmd-cancel-queued-steer", {
+          type: "user_message.cancel",
+          messageId: "msg-steer-to-cancel",
+        }),
+      ).toBe("handled");
+      expect(
+        await runHookProcess(hookScript, {
+          hookEventName: "PreToolUse",
+          conversationId: localConvId,
+          toolCall: { id: "loc-after-cancel", name: "run_command", args: { command: "git diff" } },
+        }, childEnv),
+      ).toEqual({});
+      expect(approvalRequests()).toHaveLength(0);
+
+      // 3. Un-injected pendingSteers never hijack an in-flight local Desktop tool call; ownership transfers only when PreInvocation injects the steer.
+      expect(
+        runtime.dispatchCommand(localPublicId, "cmd-steer-keep", {
+          type: "user_message",
+          messageId: "msg-steer-keep",
+          text: "远端插话接管",
+          delivery: "steer",
+        }),
+      ).toBe("handled");
+      expect(
+        await runHookProcess(hookScript, {
+          hookEventName: "PreToolUse",
+          conversationId: localConvId,
+          toolCall: { id: "loc-before-steer-inject", name: "run_command", args: { command: "pwd" } },
+        }, childEnv),
+      ).toEqual({});
+      expect(approvalRequests()).toHaveLength(0);
+
+      const injected = await runHookProcess(hookScript, {
+        hookEventName: "PreInvocation",
+        conversationId: localConvId,
+        invocationNum: 1,
+        lastUserInput: "本地直接对话",
+      }, childEnv);
+      expect(injected).toEqual({ injectSteps: [{ userMessage: "远端插话接管" }] });
+
+      const steeredExec = runHookProcess(hookScript, {
+        hookEventName: "PreToolUse",
+        conversationId: localConvId,
+        toolCall: { id: "loc-steered", name: "run_command", args: { command: "npm test" } },
+      }, childEnv);
+      await approveLatest(localPublicId, 1);
+      expect(await steeredExec).toEqual({ decision: "allow" });
+      await runHookProcess(hookScript, { hookEventName: "Stop", conversationId: localConvId, fullyIdle: true }, childEnv);
+
+      // 4. Remote-initiated turn exempts non-mutating tools while gating mutating manage_task / manage_subagents / run_command.
+      const activated = await runtime.activate(
+        { type: "new", cwd: workspaceDir },
+        { configuration: { permissions: { [AGY_APPROVAL_SETTING]: "ask" } } },
+      );
+      const remoteRuntimeId = activated.sessionId!;
+      expect(
+        runtime.dispatchCommand(remoteRuntimeId, "cmd-remote-1", {
+          type: "user_message",
+          messageId: "msg-remote-1",
+          text: "启动远端任务",
+        }),
+      ).toBe("handled");
+      await waitFor(async () => (await readFile(logFile, "utf8").catch(() => "")).includes("new-conversation"), Boolean);
+      await runHookProcess(hookScript, {
+        hookEventName: "SessionStart",
+        conversationId: remoteConvId,
+        workspacePaths: [workspaceDir],
+        lastUserInput: "启动远端任务",
+      }, childEnv);
+      await runHookProcess(hookScript, {
+        hookEventName: "PreInvocation",
+        conversationId: remoteConvId,
+        invocationNum: 0,
+        lastUserInput: "启动远端任务 [reformatted attachment suffix]",
+      }, childEnv);
+      // Multi-step continuation (`invocationNum > 0`) with mutated lastUserInput must NEVER split the turn or drop remote ownership!
+      const turnFinishedCountBeforeCont = events.filter(e => e.type === "turn.finished").length;
+      await runHookProcess(hookScript, {
+        hookEventName: "PreInvocation",
+        conversationId: remoteConvId,
+        invocationNum: 1,
+        lastUserInput: "[internal continuation prompt]",
+      }, childEnv);
+      expect(events.filter(e => e.type === "turn.finished")).toHaveLength(turnFinishedCountBeforeCont);
+
+      for (const toolCall of [
+        { id: "nm-1", name: "exit_plan_mode", args: { plan: "p" } },
+        { id: "nm-2", name: "enter_plan_mode", args: { reason: "r" } },
+        { id: "nm-3", name: "update_focus", args: { focus: "checking" } },
+        { id: "nm-4", name: "update_steps", args: { steps: [] } },
+        { id: "nm-5", name: "list_plugin_accounts", args: {} },
+        { id: "nm-6", name: "search_marketplace", args: { queries: ["git"] } },
+        { id: "nm-7", name: "command_status", args: { CommandId: "c1" } },
+        { id: "nm-8", name: "read_terminal", args: { ProcessId: "p1" } },
+        { id: "nm-9", name: "task_boundary", args: { TaskName: "t" } },
+        { id: "nm-10", name: "notify_user", args: { Message: "done" } },
+        { id: "nm-11", name: "manage_task", args: { Action: "status", TaskId: "t1" } },
+        { id: "nm-12", name: "manage_subagents", args: { action: "list" } },
+      ]) {
+        expect(
+          await runHookProcess(hookScript, {
+            hookEventName: "PreToolUse",
+            conversationId: remoteConvId,
+            toolCall,
+          }, childEnv),
+        ).toEqual({});
+      }
+      expect(approvalRequests()).toHaveLength(1);
+
+      const killTask = runHookProcess(hookScript, {
+        hookEventName: "PreToolUse",
+        conversationId: remoteConvId,
+        toolCall: { id: "mut-1", name: "manage_task", args: { Action: "kill", TaskId: "t1" } },
+      }, childEnv);
+      await approveLatest(remoteRuntimeId, 2);
+      expect(await killTask).toEqual({ decision: "allow" });
+
+      const killSubagent = runHookProcess(hookScript, {
+        hookEventName: "PreToolUse",
+        conversationId: remoteConvId,
+        toolCall: { id: "mut-2", name: "manage_subagents", args: { Action: "kill", ConversationIds: ["c1"] } },
+      }, childEnv);
+      await approveLatest(remoteRuntimeId, 3);
+      expect(await killSubagent).toEqual({ decision: "allow" });
+
+      // 5. In-flight pending hook immediately settles back to Desktop (`{}`) when remote devices become unreachable!
+      const hangingExec = runHookProcess(hookScript, {
+        hookEventName: "PreToolUse",
+        conversationId: remoteConvId,
+        toolCall: { id: "mut-unreachable", name: "run_command", args: { command: "echo release-on-offline" } },
+      }, childEnv);
+      await waitFor(() => approvalRequests().length >= 4, Boolean);
+      remoteReachable = false;
+      runtime.handleRemoteDevicesUnreachable();
+      expect(await hangingExec).toEqual({});
+      remoteReachable = true;
+
+      // 6. If the final Stop hook was lost, a subsequent local Desktop turn-start (`invocationNum: 0`) closes stale remote ownership (even with identical prompt text) without emitting a fake turn.finished!
+      const turnFinishedBeforeLostStopRecovery = events.filter(e => e.type === "turn.finished").length;
+      await runHookProcess(hookScript, {
+        hookEventName: "PreInvocation",
+        conversationId: remoteConvId,
+        invocationNum: 0,
+        lastUserInput: "启动远端任务",
+      }, childEnv);
+      expect(events.filter(e => e.type === "turn.finished")).toHaveLength(turnFinishedBeforeLostStopRecovery);
+      expect(
+        await runHookProcess(hookScript, {
+          hookEventName: "PreToolUse",
+          conversationId: remoteConvId,
+          toolCall: { id: "after-lost-stop", name: "run_command", args: { command: "git status" } },
+        }, childEnv),
+      ).toEqual({});
+      expect(approvalRequests()).toHaveLength(4);
+    } finally {
+      await runtime.stop();
+    }
+  }, 25_000);
+
+  it("aligns inheritance ('native') with two-tier Desktop presets (.pbtxt > config.json), retains verified mode on corrupt config writes, and preserves explicit overrides", async () => {
+    expect(parseDesktopPermissionPreset("AGENT_PERMISSION_PRESET_TURBO")).toBe("auto-tools");
+    expect(parseDesktopPermissionPreset("AGENT_PERMISSION_PRESET_DEFAULT")).toBe("ask");
+    expect(parseDesktopPermissionPreset("AGENT_PERMISSION_PRESET_REQUEST_REVIEW")).toBe("ask");
+    expect(parseDesktopPermissionPreset("AGENT_PERMISSION_PRESET_VETTED")).toBe("ask");
+    expect(parseDesktopPermissionPreset("AGENT_PERMISSION_PRESET_AUTO")).toBe("ask");
+    expect(parseDesktopPermissionPreset("AGENT_PERMISSION_PRESET_UNSPECIFIED")).toBeUndefined();
+
+    expect(
+      parseDesktopNativeApprovalMode({ userSettings: { permissionPreset: "AGENT_PERMISSION_PRESET_TURBO" } }),
+    ).toBe("auto-tools");
+    expect(
+      parseDesktopNativeApprovalMode(
+        { userSettings: { permissionPreset: "AGENT_PERMISSION_PRESET_TURBO" } },
+        "AGENT_PERMISSION_PRESET_REQUEST_REVIEW",
+      ),
+    ).toBe("ask");
+    expect(
+      parseDesktopNativeApprovalMode(
+        { userSettings: { permissionPreset: "AGENT_PERMISSION_PRESET_DEFAULT" } },
+        "AGENT_PERMISSION_PRESET_TURBO",
+      ),
+    ).toBe("auto-tools");
+    expect(
+      parseDesktopNativeApprovalMode({
+        userSettings: {
+          permissionPreset: "AGENT_PERMISSION_PRESET_UNSPECIFIED",
+          autoExecutionPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+        },
+      }),
+    ).toBe("auto-tools");
+    expect(
+      parseDesktopNativeApprovalMode({
+        userSettings: {
+          permissionPreset: "AGENT_PERMISSION_PRESET_DEFAULT",
+          autoExecutionPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+        },
+      }),
+    ).toBe("ask");
+
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const configDir = join(root, "gemini-config");
+    const dataDir = join(root, "antigravity");
+    const annotationsDir = join(dataDir, "annotations");
+    const binDir = join(dataDir, "bin");
+    const workspaceDir = join(root, "workspace");
+    const logFile = join(root, "agentapi-calls.jsonl");
+    const convId = "12345678-1234-4234-8234-1234567890ab";
+    const explicitAskConvId = "22345678-1234-4234-8234-1234567890ab";
+    await mkdir(configDir, { recursive: true });
+    await mkdir(annotationsDir, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    const writeUserSettings = async (userSettings: Record<string, unknown>) => {
+      const existing = await readFile(paths.configFile, "utf8")
+        .then(raw => JSON.parse(raw) as Record<string, unknown>)
+        .catch(() => ({}));
+      await writeFile(paths.configFile, JSON.stringify({ ...existing, userSettings }, null, 2) + "\n", "utf8");
+    };
+
+    await writeUserSettings({
+      permissionPreset: "AGENT_PERMISSION_PRESET_TURBO",
+      autoExecutionPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+    });
+
+    const convIds = [convId, explicitAskConvId];
+    const fakeAgentApiJs = join(binDir, "agentapi.cjs");
+    await writeFile(
+      fakeAgentApiJs,
+      `const fs = require("node:fs");
+const args = process.argv.slice(2);
+const logPath = ${JSON.stringify(logFile)};
+fs.appendFileSync(logPath, JSON.stringify(args) + "\\n");
+if (args[0] === "new-conversation") {
+  const lines = fs.readFileSync(logPath, "utf8").trim().split(/\\r?\\n/).filter(l => l.includes("new-conversation"));
+  const ids = ${JSON.stringify(convIds)};
+  process.stdout.write((ids[lines.length - 1] || ids[0]) + "\\n");
+} else {
+  process.stdout.write("sent\\n");
+}
+`,
+      { mode: 0o755 },
+    );
+    const fakeAgentApi = process.platform === "win32" ? join(binDir, "agentapi.cmd") : join(binDir, "agentapi");
+    if (process.platform === "win32") {
+      await writeFile(fakeAgentApi, `@echo off\r\n"${process.execPath}" "${fakeAgentApiJs}" %*\r\n`, "utf8");
+    } else {
+      await writeFile(fakeAgentApi, `#!${process.execPath}\nrequire(${JSON.stringify(fakeAgentApiJs)});\n`, { mode: 0o755 });
+      await chmod(fakeAgentApi, 0o755);
+    }
+
+    const events: RuntimeEvent[] = [];
+    const diagnostics: string[] = [];
+    const runtime = new AgyDesktopRuntime({
+      stateDir,
+      paths,
+      hasRemoteDevice: () => true,
+      transcriptPollMs: 300,
+      approvalTimeoutMs: 4_000,
+    });
+    runtime.setEventSink(event => { events.push(event); });
+    runtime.onDiagnostic = entry => { diagnostics.push(`${entry.category}:${entry.message}`); };
+
+    const allRequests = () =>
+      events.filter((e): e is Extract<RuntimeEvent, { type: "interaction.requested" }> => e.type === "interaction.requested");
+
+    await runtime.start();
+    try {
+      const bridgeScript = join(paths.pluginDir, "sidecars", "bridge", "bridge.mjs");
+      const hookScript = join(paths.pluginDir, "scripts", "orbis-hook.mjs");
+      const childEnv = {
+        ...process.env,
+        ORBIS_AGY_AGENTAPI_BIN: fakeAgentApi,
+        ORBIS_AGY_DESKTOP_CONFIG_DIR: configDir,
+        ORBIS_AGY_DESKTOP_DATA_DIR: dataDir,
+      };
+      const sidecar = spawn(process.execPath, [bridgeScript], { env: childEnv, stdio: "ignore" });
+      children.push(sidecar);
+      await waitFor(() => runtime.status().state, s => s === "attached");
+
+      // 1. sessionConfiguration exposes binding "agy-desktop-v2" with default "native" inheritance.
+      const cfg = await runtime.sessionConfiguration(workspaceDir);
+      expect(cfg.binding).toBe("agy-desktop-v2");
+      expect(cfg.defaults.permissions?.[AGY_APPROVAL_SETTING]).toBe(AGY_DESKTOP_NATIVE_APPROVAL);
+
+      // Mobile launch echoing full defaults (`{ "agy-tool-approval": "native" }`) keeps native inheritance!
+      const activated = await runtime.activate(
+        { type: "new", cwd: workspaceDir },
+        { configuration: { permissions: { [AGY_APPROVAL_SETTING]: AGY_DESKTOP_NATIVE_APPROVAL } } },
+      );
+      const runtimeId = activated.sessionId!;
+      expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.permissions?.approvalPolicy).toBe("auto-tools");
+
+      expect(
+        runtime.dispatchCommand(runtimeId, "cmd-turbo-1", {
+          type: "user_message",
+          messageId: "msg-turbo-1",
+          text: "Turbo 模式下执行",
+        }),
+      ).toBe("handled");
+      await waitFor(async () => (await readFile(logFile, "utf8").catch(() => "")).includes("new-conversation"), Boolean);
+      await runHookProcess(hookScript, {
+        hookEventName: "SessionStart",
+        conversationId: convId,
+        workspacePaths: [workspaceDir],
+        lastUserInput: "Turbo 模式下执行",
+      }, childEnv);
+      await runHookProcess(hookScript, {
+        hookEventName: "PreInvocation",
+        conversationId: convId,
+        lastUserInput: "Turbo 模式下执行",
+      }, childEnv);
+
+      // In Desktop Turbo mode, edit/execute pass through natively (`{}`) with zero approval cards.
+      for (const toolCall of [
+        { id: "tb-1", name: "edit_file", args: { Path: join(workspaceDir, "a.ts") } },
+        { id: "tb-2", name: "run_command", args: { command: "npm test" } },
+      ]) {
+        expect(
+          await runHookProcess(hookScript, {
+            hookEventName: "PreToolUse",
+            conversationId: convId,
+            toolCall,
+          }, childEnv),
+        ).toEqual({});
+      }
+      expect(allRequests()).toHaveLength(0);
+
+      // Interactive ask_question still reaches mobile even in Turbo mode!
+      const askPromise = runHookProcess(hookScript, {
+        hookEventName: "PreToolUse",
+        conversationId: convId,
+        toolCall: {
+          id: "tb-ask",
+          name: "ask_question",
+          args: { questions: [{ question: "继续发布吗？", options: ["是", "否"] }] },
+        },
+      }, childEnv);
+      const askReq = await waitFor(
+        () => allRequests().find(e => e.request.kind === "questionnaire")?.request,
+        (req): req is Extract<InteractionRequest, { kind: "questionnaire" }> => Boolean(req),
+      );
+      runtime.dispatchCommand(runtimeId, "cmd-turbo-ask", {
+        type: "interaction.respond",
+        requestId: askReq.requestId,
+        extensionId: askReq.extensionId,
+        response: { kind: "questionnaire", answers: [{ id: askReq.questions[0]!.id, values: ["opt_0"] }] },
+      });
+      const askOut = await askPromise;
+      expect(askOut.decision).toBe("deny");
+      expect(String(askOut.reason)).toContain("是");
+
+      // 2. Corrupt mid-write config.json logs a warning and retains verified Turbo mode rather than falsely downgrading to "ask"!
+      await writeFile(paths.configFile, "{ partial corrupt json", "utf8");
+      expect(
+        await runHookProcess(hookScript, {
+          hookEventName: "PreToolUse",
+          conversationId: convId,
+          toolCall: { id: "tb-corrupt", name: "run_command", args: { command: "echo safe" } },
+        }, childEnv),
+      ).toEqual({});
+      expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.permissions?.approvalPolicy).toBe("auto-tools");
+      expect(diagnostics.some(d => d.startsWith("backend.config:"))).toBe(true);
+
+      // 3. Per-conversation `.pbtxt` `permission_preset` overrides global Turbo to "ask"!
+      await writeUserSettings({
+        permissionPreset: "AGENT_PERMISSION_PRESET_TURBO",
+        autoExecutionPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+      });
+      await writeFile(
+        join(annotationsDir, `${convId}.pbtxt`),
+        'title:"Per-Conv Review"  permission_preset:AGENT_PERMISSION_PRESET_REQUEST_REVIEW\n',
+        "utf8",
+      );
+      const convOverrideExec = runHookProcess(hookScript, {
+        hookEventName: "PreToolUse",
+        conversationId: convId,
+        toolCall: { id: "conv-ask-1", name: "run_command", args: { command: "echo conv-review" } },
+      }, childEnv);
+      const convAskReq = await waitFor(
+        () => (allRequests().length >= 2 ? allRequests()[1]!.request : undefined),
+        (req): req is Extract<InteractionRequest, { kind: "select" }> => Boolean(req),
+      );
+      expect(runtime.directoryEntries().find(e => e.runtimeId === runtimeId)?.permissions?.approvalPolicy).toBe("ask");
+      runtime.dispatchCommand(runtimeId, "cmd-conv-allow", {
+        type: "interaction.respond",
+        requestId: convAskReq.requestId,
+        extensionId: convAskReq.extensionId,
+        response: { kind: "select", value: "allow_once" },
+      });
+      expect(await convOverrideExec).toEqual({ decision: "allow" });
+
+      // 4. Explicit `"ask"` chosen at launch WHILE Desktop is already `"ask"` STILL sticks when Desktop later flips to Turbo!
+      await rm(join(annotationsDir, `${convId}.pbtxt`), { force: true });
+      await writeUserSettings({
+        permissionPreset: "AGENT_PERMISSION_PRESET_DEFAULT",
+        autoExecutionPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_OFF",
+      });
+      const explicitSession = await runtime.activate(
+        { type: "new", cwd: workspaceDir },
+        { configuration: { permissions: { [AGY_APPROVAL_SETTING]: "ask" } } },
+      );
+      const explicitRuntimeId = explicitSession.sessionId!;
+      await writeUserSettings({
+        permissionPreset: "AGENT_PERMISSION_PRESET_TURBO",
+        autoExecutionPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+      });
+      expect(
+        runtime.dispatchCommand(explicitRuntimeId, "cmd-exp-send", {
+          type: "user_message",
+          messageId: "msg-exp-1",
+          text: "显式逐次确认任务",
+        }),
+      ).toBe("handled");
+      await waitFor(
+        async () => ((await readFile(logFile, "utf8").catch(() => "")).match(/new-conversation/gu)?.length ?? 0) >= 2,
+        Boolean,
+      );
+      await runHookProcess(hookScript, {
+        hookEventName: "SessionStart",
+        conversationId: explicitAskConvId,
+        workspacePaths: [workspaceDir],
+        lastUserInput: "显式逐次确认任务",
+      }, childEnv);
+      await runHookProcess(hookScript, {
+        hookEventName: "PreInvocation",
+        conversationId: explicitAskConvId,
+        lastUserInput: "显式逐次确认任务",
+      }, childEnv);
+
+      const explicitExec = runHookProcess(hookScript, {
+        hookEventName: "PreToolUse",
+        conversationId: explicitAskConvId,
+        toolCall: { id: "exp-1", name: "run_command", args: { command: "echo explicit-ask" } },
+      }, childEnv);
+      const explicitReq = await waitFor(
+        () => (allRequests().length >= 3 ? allRequests()[2]!.request : undefined),
+        (req): req is Extract<InteractionRequest, { kind: "select" }> => Boolean(req),
+      );
+      runtime.dispatchCommand(explicitRuntimeId, "cmd-exp-allow", {
+        type: "interaction.respond",
+        requestId: explicitReq.requestId,
+        extensionId: explicitReq.extensionId,
+        response: { kind: "select", value: "allow_once" },
+      });
+      expect(await explicitExec).toEqual({ decision: "allow" });
+
+      // Switching back to `"native"` via permissions.update immediately inherits Desktop Turbo (`auto-tools`)!
+      expect(
+        runtime.dispatchCommand(explicitRuntimeId, "cmd-back-native", {
+          type: "permissions.update",
+          settingId: AGY_APPROVAL_SETTING,
+          value: AGY_DESKTOP_NATIVE_APPROVAL,
+        }),
+      ).toBe("handled");
+      await waitFor(
+        () => runtime.directoryEntries().find(e => e.runtimeId === explicitRuntimeId)?.permissions?.approvalPolicy === "auto-tools",
+        Boolean,
+      );
+      expect(
+        await runHookProcess(hookScript, {
+          hookEventName: "PreToolUse",
+          conversationId: explicitAskConvId,
+          toolCall: { id: "exp-native-now", name: "run_command", args: { command: "echo now-turbo" } },
+        }, childEnv),
+      ).toEqual({});
+    } finally {
+      await runtime.stop();
+    }
+  }, 25_000);
 });

@@ -107,6 +107,16 @@ const READ_ONLY_TOOLS = new Set([
   "read_url_content",
   "list_resources",
   "read_resource",
+  "list_plugin_accounts",
+  "search_marketplace",
+  "command_status",
+  "read_terminal",
+  "exit_plan_mode",
+  "enter_plan_mode",
+  "update_focus",
+  "update_steps",
+  "task_boundary",
+  "notify_user",
 ]);
 
 const EDIT_TOOLS = new Set([
@@ -163,6 +173,13 @@ interface PendingHookInteraction {
   readonly cleanupAbort: () => void;
 }
 
+export const AGY_DESKTOP_NATIVE_APPROVAL = "native" as const;
+export type AgyDesktopApprovalPolicy = typeof AGY_DESKTOP_NATIVE_APPROVAL | AgyApprovalMode;
+
+export function isAgyDesktopApprovalPolicy(value: string): value is AgyDesktopApprovalPolicy {
+  return value === AGY_DESKTOP_NATIVE_APPROVAL || isAgyApprovalMode(value);
+}
+
 interface ActiveDesktopSession {
   readonly publicId: string;
   nativeId?: string | undefined;
@@ -174,6 +191,7 @@ interface ActiveDesktopSession {
   readonly preparer: SessionSyncPreparer;
   readonly receipts: Map<string, CommandReceipt>;
   readonly optimisticSends: OptimisticUserSend[];
+  readonly remotePromptNorms: Set<string>;
   readonly matchedSteps: Map<number, { messageId: string; clientMessageId?: string | undefined }>;
   readonly pendingSteers: QueuedPrompt[];
   readonly followUpQueue: QueuedPrompt[];
@@ -182,7 +200,8 @@ interface ActiveDesktopSession {
   readonly pendingInteractions: Map<string, PendingHookInteraction>;
   readonly pendingStopCommands: Set<string>;
   readonly pendingTurnCommands: Set<string>;
-  approvalMode: AgyApprovalMode;
+  approvalPolicy: AgyDesktopApprovalPolicy;
+  nativeApprovalMode: AgyApprovalMode;
   selectedModelId?: string | undefined;
   viewGeneration: string;
   transcriptPath?: string | undefined;
@@ -190,6 +209,9 @@ interface ActiveDesktopSession {
   contextUsage?: RuntimeContextUsage | undefined;
   tasks?: AgyAgentTasks | undefined;
   turnActive: boolean;
+  remoteTurnActive: boolean;
+  remoteAwaitingTurnStart: boolean;
+  remoteObservedInputNorm?: string | undefined;
   turnId?: string | undefined;
   turnStartedAt: number;
   turnStopping: boolean;
@@ -343,7 +365,42 @@ function isPathInsideDirectory(candidatePath: string, rootDir: string): boolean 
   return candidate === root || candidate.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
 
-function agyDesktopPermissionMetadata(mode: AgyApprovalMode): Pick<RuntimeMetadata, "permissions" | "permissionManagement"> {
+export function parseDesktopPermissionPreset(rawPreset: unknown): AgyApprovalMode | undefined {
+  if (typeof rawPreset !== "string") return undefined;
+  const preset = rawPreset.trim();
+  if (!preset || preset === "AGENT_PERMISSION_PRESET_UNSPECIFIED") return undefined;
+  if (preset === "AGENT_PERMISSION_PRESET_TURBO") return "auto-tools";
+  return "ask";
+}
+
+export function parseDesktopNativeApprovalMode(
+  rawConfig: unknown,
+  conversationPreset?: string,
+): AgyApprovalMode {
+  const fromConversation = parseDesktopPermissionPreset(conversationPreset);
+  if (fromConversation !== undefined) return fromConversation;
+  if (!isObject(rawConfig) || !isObject(rawConfig.userSettings)) return "ask";
+  const settings = rawConfig.userSettings;
+  const fromGlobalPreset = parseDesktopPermissionPreset(settings.permissionPreset);
+  if (fromGlobalPreset !== undefined) return fromGlobalPreset;
+  const autoExec = typeof settings.autoExecutionPolicy === "string" ? settings.autoExecutionPolicy.trim() : "";
+  if (autoExec === "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER") {
+    return "auto-tools";
+  }
+  return "ask";
+}
+
+function resolveEffectiveApprovalMode(
+  policy: AgyDesktopApprovalPolicy,
+  nativeMode: AgyApprovalMode,
+): AgyApprovalMode {
+  return policy === AGY_DESKTOP_NATIVE_APPROVAL ? nativeMode : policy;
+}
+
+function agyDesktopPermissionMetadata(
+  policy: AgyDesktopApprovalPolicy,
+  nativeMode: AgyApprovalMode,
+): Pick<RuntimeMetadata, "permissions" | "permissionManagement"> {
   const labels: Record<AgyApprovalMode, { label: string; detail: string }> = {
     ask: {
       label: "逐次确认",
@@ -358,21 +415,30 @@ function agyDesktopPermissionMetadata(mode: AgyApprovalMode): Pick<RuntimeMetada
       detail: "自动批准文件编辑与命令执行；交互提问（ask_question）仍推送至手机回答。",
     },
   };
+  const effective = resolveEffectiveApprovalMode(policy, nativeMode);
+  const nativeLabel = `跟随电脑端（当前：${labels[nativeMode].label}）`;
+  const summary = policy === AGY_DESKTOP_NATIVE_APPROVAL ? nativeLabel : labels[policy].label;
+  const detailPrefix = policy === AGY_DESKTOP_NATIVE_APPROVAL
+    ? `跟随电脑端 Antigravity 原生权限（当前生效：${labels[nativeMode].label}）。${labels[effective].detail}`
+    : labels[effective].detail;
   return {
-    permissions: { sandbox: "desktop", approvalPolicy: mode },
+    permissions: { sandbox: "desktop", approvalPolicy: effective },
     permissionManagement: {
-      summary: labels[mode].label,
-      tone: mode === "auto-tools" ? "full" : "restricted",
-      details: `${labels[mode].detail}\n仅作用于当前桌面会话；若手机未在线或超时未响应，将自动回退至电脑端原生弹窗。`,
+      summary,
+      tone: effective === "auto-tools" ? "full" : "restricted",
+      details: `${detailPrefix}\n仅作用于远端受控回合；纯本地操作或手机离线/超时未响应时自动交由电脑端原生处理。`,
       settings: [
         {
           id: AGY_APPROVAL_SETTING,
           label: "工具审批",
-          currentValue: mode,
-          options: (Object.keys(labels) as AgyApprovalMode[]).map(value => ({
-            value,
-            label: labels[value].label,
-          })),
+          currentValue: policy,
+          options: [
+            { value: AGY_DESKTOP_NATIVE_APPROVAL, label: nativeLabel },
+            ...(Object.keys(labels) as AgyApprovalMode[]).map(value => ({
+              value,
+              label: labels[value].label,
+            })),
+          ],
         },
       ],
     },
@@ -395,28 +461,34 @@ interface AgyModelCatalogSnapshot {
 }
 
 function chosenConfiguration(configuration: AgentActivateContext["configuration"]): {
-  approvalMode: AgyApprovalMode;
+  approvalPolicy: AgyDesktopApprovalPolicy;
   modelId?: string | undefined;
 } {
-  const mode = configuration?.permissions?.[AGY_APPROVAL_SETTING] ?? "ask";
+  const policy = configuration?.permissions?.[AGY_APPROVAL_SETTING] ?? AGY_DESKTOP_NATIVE_APPROVAL;
   const rawModel = configuration?.model?.trim();
   if (
     configuration?.thinking !== undefined ||
-    !isAgyApprovalMode(mode) ||
+    !isAgyDesktopApprovalPolicy(policy) ||
     (rawModel !== undefined && (!rawModel || !/^[a-zA-Z0-9._:@/-]{1,128}$/u.test(rawModel))) ||
     Object.keys(configuration?.permissions ?? {}).some(id => id !== AGY_APPROVAL_SETTING)
   ) {
     throw new ActivationError("agent_unsupported", "Antigravity Desktop 仅支持模型与工具审批策略配置");
   }
   return {
-    approvalMode: mode,
+    approvalPolicy: policy,
     ...(rawModel ? { modelId: rawModel } : {}),
   };
 }
 
-function classifyDesktopTool(toolName: string): "ask_question" | "read" | "edit" | "execute" {
+function classifyDesktopTool(toolName: string, args?: unknown): "ask_question" | "read" | "edit" | "execute" {
   if (toolName === "ask_question") return "ask_question";
   if (READ_ONLY_TOOLS.has(toolName)) return "read";
+  if (isObject(args)) {
+    const rawAction = args.Action ?? args.action;
+    const action = typeof rawAction === "string" ? rawAction.trim() : "";
+    if (toolName === "manage_task" && (action === "list" || action === "status")) return "read";
+    if (toolName === "manage_subagents" && action === "list") return "read";
+  }
   if (EDIT_TOOLS.has(toolName)) return "edit";
   return "execute";
 }
@@ -564,8 +636,14 @@ export class AgyDesktopRuntime implements AgentBackend {
   readonly #hiddenBusyNativeIds = new Set<string>();
   readonly #hydratedToolKeys = new Map<string, string>();
   readonly #knownArchivedNativeIds = new Set<string>();
-  readonly #annotationFileCache = new Map<string, { mtimeMs: number; size: number; archived: boolean }>();
+  readonly #annotationFileCache = new Map<
+    string,
+    { mtimeMs: number; size: number; archived: boolean; permissionPreset?: string | undefined }
+  >();
 
+  #globalConfigCache: { mtimeMs: number; size: number; mode: AgyApprovalMode } | undefined;
+  #globalConfigBadStat: { mtimeMs: number; size: number } | undefined;
+  #globalNativeMode: AgyApprovalMode = "ask";
   #toolStore: ToolContentStore | undefined;
   #externalConversationFilter: ((nativeId: string) => boolean) | undefined;
   #hostId = "local";
@@ -662,6 +740,15 @@ export class AgyDesktopRuntime implements AgentBackend {
 
   setExternalConversationFilter(filter: ((nativeId: string) => boolean) | undefined): void {
     this.#externalConversationFilter = filter;
+  }
+
+  handleRemoteDevicesUnreachable(): void {
+    if (this.#options.hasRemoteDevice && this.#options.hasRemoteDevice()) return;
+    for (const session of this.#active.values()) {
+      if (session.pendingInteractions.size === 0) continue;
+      this.#clearPendingInteractions(session, "disconnected");
+      this.#publishMetadata(session);
+    }
   }
 
   status(): AgyDesktopAttach {
@@ -769,6 +856,10 @@ export class AgyDesktopRuntime implements AgentBackend {
     this.#hasCatalogHistory = initialDb.records.length > 0;
     this.#knownArchivedNativeIds.clear();
     this.#annotationFileCache.clear();
+    this.#globalConfigCache = undefined;
+    this.#globalConfigBadStat = undefined;
+    this.#globalNativeMode = "ask";
+    await this.#refreshGlobalNativeConfig();
     for (const [nativeId, annot] of readAllAgyConversationAnnotations(this.#paths.antigravityDataDir)) {
       if (annot.archived) this.#knownArchivedNativeIds.add(nativeId);
     }
@@ -808,6 +899,9 @@ export class AgyDesktopRuntime implements AgentBackend {
     this.#hiddenBusyNativeIds.clear();
     this.#knownArchivedNativeIds.clear();
     this.#annotationFileCache.clear();
+    this.#globalConfigCache = undefined;
+    this.#globalConfigBadStat = undefined;
+    this.#globalNativeMode = "ask";
     this.#needsAppRestartForFirstPluginLoad = false;
 
     await this.#bridge.stop();
@@ -1094,10 +1188,117 @@ export class AgyDesktopRuntime implements AgentBackend {
     });
   }
 
+  async #refreshGlobalNativeConfig(): Promise<AgyApprovalMode> {
+    const info = await stat(this.#paths.configFile).catch((error: NodeJS.ErrnoException) => {
+      if (error?.code === "ENOENT") return null;
+      return undefined;
+    });
+    if (info === null) {
+      this.#globalConfigCache = undefined;
+      this.#globalConfigBadStat = undefined;
+      this.#globalNativeMode = "ask";
+      return "ask";
+    }
+    if (info === undefined) {
+      return this.#globalNativeMode;
+    }
+    if (
+      this.#globalConfigCache &&
+      this.#globalConfigCache.mtimeMs === info.mtimeMs &&
+      this.#globalConfigCache.size === info.size
+    ) {
+      this.#globalNativeMode = this.#globalConfigCache.mode;
+      return this.#globalNativeMode;
+    }
+    if (
+      this.#globalConfigBadStat &&
+      this.#globalConfigBadStat.mtimeMs === info.mtimeMs &&
+      this.#globalConfigBadStat.size === info.size
+    ) {
+      return this.#globalNativeMode;
+    }
+    try {
+      const raw = await readFile(this.#paths.configFile, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      const mode = parseDesktopNativeApprovalMode(parsed);
+      this.#globalConfigCache = { mtimeMs: info.mtimeMs, size: info.size, mode };
+      this.#globalConfigBadStat = undefined;
+      this.#globalNativeMode = mode;
+      return mode;
+    } catch (error) {
+      this.#globalConfigBadStat = { mtimeMs: info.mtimeMs, size: info.size };
+      this.#recordDiagnostic({
+        category: "backend.config",
+        severity: "warning",
+        message: "Failed to parse Antigravity Desktop userSettings; retaining last verified native approval mode",
+        detail: {
+          error: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+        },
+      });
+      return this.#globalNativeMode;
+    }
+  }
+
+  async #refreshConversationPreset(nativeId: string | undefined): Promise<string | undefined> {
+    if (!nativeId || !isAgyConversationId(nativeId)) return undefined;
+    const fileName = `${nativeId}.pbtxt`;
+    const fullPath = join(this.#paths.antigravityDataDir, "annotations", fileName);
+    const info = await stat(fullPath).catch((error: NodeJS.ErrnoException) => {
+      if (error?.code === "ENOENT") return null;
+      return undefined;
+    });
+    const cached = this.#annotationFileCache.get(fileName);
+    if (info === null) {
+      this.#annotationFileCache.delete(fileName);
+      return undefined;
+    }
+    if (info === undefined) {
+      return cached?.permissionPreset;
+    }
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+      return cached.permissionPreset;
+    }
+    try {
+      const text = await readFile(fullPath, "utf8");
+      const parsed = parseAgyConversationAnnotationText(text);
+      this.#annotationFileCache.set(fileName, {
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        archived: parsed.archived,
+        ...(parsed.permissionPreset ? { permissionPreset: parsed.permissionPreset } : {}),
+      });
+      return parsed.permissionPreset;
+    } catch {
+      return cached?.permissionPreset;
+    }
+  }
+
+  async #resolveNativeApprovalMode(nativeId?: string): Promise<AgyApprovalMode> {
+    const [globalMode, convPreset] = await Promise.all([
+      this.#refreshGlobalNativeConfig(),
+      this.#refreshConversationPreset(nativeId),
+    ]);
+    return parseDesktopPermissionPreset(convPreset) ?? globalMode;
+  }
+
+  async #syncSessionNativeApprovalMode(session: ActiveDesktopSession): Promise<AgyApprovalMode> {
+    const nextNativeMode = await this.#resolveNativeApprovalMode(session.nativeId);
+    if (session.nativeApprovalMode !== nextNativeMode) {
+      session.nativeApprovalMode = nextNativeMode;
+      if (!session.closing && this.#active.get(session.publicId) === session) {
+        this.#publishMetadata(session);
+      }
+    }
+    return nextNativeMode;
+  }
+
   async sessionConfiguration(cwd: string): Promise<SessionConfigurationCatalog> {
     await this.#assertValidDirectory(cwd);
-    const catalog = await this.#loadModelCatalog();
-    const permissions = agyDesktopPermissionMetadata("ask").permissionManagement!.settings;
+    const [catalog, nativeMode] = await Promise.all([
+      this.#loadModelCatalog(),
+      this.#refreshGlobalNativeConfig(),
+    ]);
+    const permissions = agyDesktopPermissionMetadata(AGY_DESKTOP_NATIVE_APPROVAL, nativeMode).permissionManagement!.settings;
     const notice =
       this.#accountHint === "unauthenticated"
         ? "尚未检测到 Antigravity Desktop 登录态，请先在电脑端完成登录"
@@ -1105,10 +1306,10 @@ export class AgyDesktopRuntime implements AgentBackend {
           ? "当前账号的所有模型额度已用尽，请检查电脑端订阅或切换账号"
           : undefined;
     return {
-      binding: "agy-desktop-v1",
+      binding: "agy-desktop-v2",
       defaults: {
         ...(catalog.defaultModelId ? { model: catalog.defaultModelId } : {}),
-        permissions: { [AGY_APPROVAL_SETTING]: "ask" },
+        permissions: { [AGY_APPROVAL_SETTING]: AGY_DESKTOP_NATIVE_APPROVAL },
       },
       models: catalog.models.map(m => ({ value: m.value, label: m.label, thinking: [] })),
       permissions,
@@ -1191,7 +1392,7 @@ export class AgyDesktopRuntime implements AgentBackend {
     if (!this.isReady()) {
       throw new ActivationError("agent_unsupported", this.status().reason ?? "Antigravity Desktop 当前不可用");
     }
-    const { approvalMode, modelId } = chosenConfiguration(context?.configuration);
+    const { approvalPolicy, modelId } = chosenConfiguration(context?.configuration);
     const modelCatalog = await this.#loadModelCatalog();
     if (modelId && modelCatalog.byId.size > 0 && !modelCatalog.byId.has(modelId)) {
       throw new ActivationError("agent_unsupported", `当前 Antigravity 账号不支持模型 ${modelId}`);
@@ -1307,11 +1508,13 @@ export class AgyDesktopRuntime implements AgentBackend {
               archived: false,
             };
 
+        const nativeApprovalMode = await this.#resolveNativeApprovalMode(currentNativeId);
         const created = this.#createActiveSession({
           publicId: target.sessionId,
           nativeId: currentNativeId,
           row,
-          approvalMode,
+          approvalPolicy,
+          nativeApprovalMode,
           ...(modelId ? { selectedModelId: modelId } : {}),
           initiallyRunning: record?.notFullyIdle === true,
         });
@@ -1361,10 +1564,12 @@ export class AgyDesktopRuntime implements AgentBackend {
     await context?.onCreated?.(activation);
     context?.requireCurrent?.();
 
+    const nativeApprovalMode = await this.#resolveNativeApprovalMode();
     const session = this.#createActiveSession({
       publicId,
       row,
-      approvalMode,
+      approvalPolicy,
+      nativeApprovalMode,
       ...(effectiveModelId ? { selectedModelId: effectiveModelId } : {}),
       initiallyRunning: false,
     });
@@ -1401,6 +1606,7 @@ export class AgyDesktopRuntime implements AgentBackend {
           return "handled";
         }
         session.source.flushPending();
+        void this.#syncSessionNativeApprovalMode(session);
         this.#emit(
           session,
           session.preparer.select({
@@ -1418,13 +1624,16 @@ export class AgyDesktopRuntime implements AgentBackend {
       }
 
       case "permissions.update": {
-        if (command.settingId !== AGY_APPROVAL_SETTING || !isAgyApprovalMode(command.value)) {
+        if (command.settingId !== AGY_APPROVAL_SETTING || !isAgyDesktopApprovalPolicy(command.value)) {
           this.#commandResult(session, commandId, "failure", "configuration_unavailable");
           return "handled";
         }
-        if (session.approvalMode !== command.value) {
-          session.approvalMode = command.value;
+        if (session.approvalPolicy !== command.value) {
+          session.approvalPolicy = command.value;
           this.#publishMetadata(session);
+          if (command.value === AGY_DESKTOP_NATIVE_APPROVAL) {
+            void this.#syncSessionNativeApprovalMode(session);
+          }
         }
         this.#commandResult(session, commandId, "success");
         return "handled";
@@ -1493,7 +1702,8 @@ export class AgyDesktopRuntime implements AgentBackend {
     publicId: string;
     nativeId?: string | undefined;
     row: AgentSessionSummary;
-    approvalMode: AgyApprovalMode;
+    approvalPolicy: AgyDesktopApprovalPolicy;
+    nativeApprovalMode: AgyApprovalMode;
     selectedModelId?: string | undefined;
     initiallyRunning: boolean;
   }): ActiveDesktopSession {
@@ -1514,6 +1724,7 @@ export class AgyDesktopRuntime implements AgentBackend {
       preparer: new SessionSyncPreparer(),
       receipts: new Map(),
       optimisticSends: [],
+      remotePromptNorms: new Set(),
       matchedSteps: new Map(),
       pendingSteers: [],
       followUpQueue: [],
@@ -1522,7 +1733,8 @@ export class AgyDesktopRuntime implements AgentBackend {
       pendingInteractions: new Map(),
       pendingStopCommands: new Set(),
       pendingTurnCommands: new Set(),
-      approvalMode: params.approvalMode,
+      approvalPolicy: params.approvalPolicy,
+      nativeApprovalMode: params.nativeApprovalMode,
       ...(params.selectedModelId ? { selectedModelId: params.selectedModelId } : {}),
       ...(params.selectedModelId
         ? {
@@ -1535,6 +1747,8 @@ export class AgyDesktopRuntime implements AgentBackend {
         : {}),
       viewGeneration: randomUUID(),
       turnActive: params.initiallyRunning,
+      remoteTurnActive: false,
+      remoteAwaitingTurnStart: false,
       ...(params.initiallyRunning ? { turnId: randomUUID(), turnStartedAt: Date.now() } : { turnStartedAt: 0 }),
       turnStopping: false,
       creatingConversation: false,
@@ -1605,7 +1819,7 @@ export class AgyDesktopRuntime implements AgentBackend {
       sessionLeafId: session.entries.at(-1)?.entryId ?? null,
       ...(session.model ? { model: session.model } : {}),
       ...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
-      ...agyDesktopPermissionMetadata(session.approvalMode),
+      ...agyDesktopPermissionMetadata(session.approvalPolicy, session.nativeApprovalMode),
       currentTurnConfigurationSupported: false,
       steerSupported: true,
     };
@@ -1810,7 +2024,18 @@ export class AgyDesktopRuntime implements AgentBackend {
     const fullPath = join(this.#paths.antigravityDataDir, "annotations", fileName);
     const info = await stat(fullPath).catch(() => undefined);
     if (info) {
-      this.#annotationFileCache.set(fileName, { mtimeMs: info.mtimeMs, size: info.size, archived });
+      const text = await readFile(fullPath, "utf8").catch(() => undefined);
+      if (text !== undefined) {
+        const parsed = parseAgyConversationAnnotationText(text);
+        this.#annotationFileCache.set(fileName, {
+          mtimeMs: info.mtimeMs,
+          size: info.size,
+          archived,
+          ...(parsed.permissionPreset ? { permissionPreset: parsed.permissionPreset } : {}),
+        });
+      } else {
+        this.#annotationFileCache.delete(fileName);
+      }
     } else {
       this.#annotationFileCache.delete(fileName);
     }
@@ -2004,15 +2229,22 @@ export class AgyDesktopRuntime implements AgentBackend {
       session.creatingConversation = true;
     }
 
+    const normDisplay = normalizeUserMatchText(params.displayText);
+    const normRaw = normalizeUserMatchText(params.command.text);
+    if (normDisplay) session.remotePromptNorms.add(normDisplay);
+    if (normRaw) session.remotePromptNorms.add(normRaw);
     session.optimisticSends.push({
       messageId: params.userId,
       ...(params.command.messageId ? { clientMessageId: params.command.messageId } : {}),
-      normalizedText: normalizeUserMatchText(params.displayText),
+      normalizedText: normDisplay,
       createdAt: now,
     });
     while (session.optimisticSends.length > 64) session.optimisticSends.shift();
 
     this.#markTurnStarted(session, now);
+    session.remoteTurnActive = true;
+    session.remoteAwaitingTurnStart = true;
+    session.remoteObservedInputNorm = undefined;
     if (params.commandId) {
       session.pendingTurnCommands.add(params.commandId);
       this.#commandResult(session, params.commandId, "pending");
@@ -2273,6 +2505,10 @@ export class AgyDesktopRuntime implements AgentBackend {
     const wasStopping = session.turnStopping;
 
     session.turnActive = false;
+    session.remoteTurnActive = false;
+    session.remoteAwaitingTurnStart = false;
+    session.remoteObservedInputNorm = undefined;
+    session.remotePromptNorms.clear();
     session.turnStopping = false;
     session.turnId = undefined;
     session.tasks?.setTurnRunning(false);
@@ -2345,7 +2581,7 @@ export class AgyDesktopRuntime implements AgentBackend {
     }
 
     // 1. Bind pending brand-new conversation if an unattached new session is waiting for its native ID!
-    const session = this.#resolveOrAttachHookSession(rootConvId, input, eventName);
+    const session = await this.#resolveOrAttachHookSession(rootConvId, input, eventName);
     if (!session) {
       if (eventName === "Stop") {
         this.#hiddenBusyNativeIds.delete(rootConvId);
@@ -2379,7 +2615,31 @@ export class AgyDesktopRuntime implements AgentBackend {
 
       case "PreInvocation": {
         if (!isSubagent) {
+          const inputNorm = typeof input.lastUserInput === "string" ? normalizeUserMatchText(input.lastUserInput) : "";
+          const invNum = input.invocationNum;
+          const isTurnStartInvocation = invNum === undefined || invNum === 0;
+          if (session.remoteTurnActive) {
+            if (session.remoteAwaitingTurnStart) {
+              session.remoteAwaitingTurnStart = false;
+              session.remoteObservedInputNorm = inputNorm || undefined;
+              if (inputNorm) session.remotePromptNorms.add(inputNorm);
+            } else if (
+              isTurnStartInvocation &&
+              !session.creatingConversation &&
+              session.pendingTurnCommands.size === 0 &&
+              (invNum === 0 ||
+                (Boolean(inputNorm) &&
+                  inputNorm !== session.remoteObservedInputNorm &&
+                  !session.remotePromptNorms.has(inputNorm)))
+            ) {
+              session.remoteTurnActive = false;
+              session.remoteObservedInputNorm = undefined;
+              session.remotePromptNorms.clear();
+              this.#clearPendingInteractions(session, "cancelled");
+            }
+          }
           this.#markTurnStarted(session);
+          await this.#syncSessionNativeApprovalMode(session);
           void this.#syncTranscript(session);
           if (session.turnStopping) {
             return { terminationBehavior: "terminate" };
@@ -2387,12 +2647,17 @@ export class AgyDesktopRuntime implements AgentBackend {
           if (session.pendingQuestionnaireInjections.length > 0 || session.pendingSteers.length > 0) {
             const answers = session.pendingQuestionnaireInjections.splice(0);
             const steers = session.pendingSteers.splice(0);
+            if (steers.length > 0) {
+              session.remoteTurnActive = true;
+            }
             const now = Date.now();
             const injectSteps: Array<{ userMessage: string }> = [];
             for (const answerText of answers) {
+              const normAnswer = normalizeUserMatchText(answerText);
+              if (normAnswer) session.remotePromptNorms.add(normAnswer);
               session.optimisticSends.push({
                 messageId: `questionnaire-${randomUUID()}`,
-                normalizedText: normalizeUserMatchText(answerText),
+                normalizedText: normAnswer,
                 createdAt: now,
               });
               injectSteps.push({ userMessage: answerText });
@@ -2400,10 +2665,14 @@ export class AgyDesktopRuntime implements AgentBackend {
             for (const steer of steers) {
               const receipt = session.receipts.get(steer.id);
               if (receipt) receipt.status = "success";
+              const normSteer = normalizeUserMatchText(steer.displayText);
+              const normSteerRaw = normalizeUserMatchText(steer.command.text);
+              if (normSteer) session.remotePromptNorms.add(normSteer);
+              if (normSteerRaw) session.remotePromptNorms.add(normSteerRaw);
               session.optimisticSends.push({
                 messageId: steer.id,
                 ...(steer.command.messageId ? { clientMessageId: steer.command.messageId } : {}),
-                normalizedText: normalizeUserMatchText(steer.displayText),
+                normalizedText: normSteer,
                 createdAt: now,
               });
               this.#publishDelivery(session, steer, "delivered");
@@ -2476,11 +2745,11 @@ export class AgyDesktopRuntime implements AgentBackend {
     }
   }
 
-  #resolveOrAttachHookSession(
+  async #resolveOrAttachHookSession(
     rootConvId: string,
     input: AgyHookInput,
     eventName: string,
-  ): ActiveDesktopSession | undefined {
+  ): Promise<ActiveDesktopSession | undefined> {
     const existingPublicId = this.#nativeToPublic.get(rootConvId);
     if (existingPublicId) {
       return this.#active.get(existingPublicId);
@@ -2495,6 +2764,7 @@ export class AgyDesktopRuntime implements AgentBackend {
         (inputPromptNorm && candidate.optimisticSends.some(s => s.normalizedText === inputPromptNorm))
       ) {
         this.#bindNativeConversation(candidate, rootConvId);
+        await this.#syncSessionNativeApprovalMode(candidate);
         return candidate;
       }
     }
@@ -2522,11 +2792,17 @@ export class AgyDesktopRuntime implements AgentBackend {
       modifiedAt: now,
       messageCount: 0,
     };
+    const nativeApprovalMode = await this.#resolveNativeApprovalMode(rootConvId);
+    const recheckedId = this.#nativeToPublic.get(rootConvId);
+    if (recheckedId && this.#active.has(recheckedId)) {
+      return this.#active.get(recheckedId);
+    }
     const session = this.#createActiveSession({
       publicId,
       nativeId: rootConvId,
       row,
-      approvalMode: "ask",
+      approvalPolicy: AGY_DESKTOP_NATIVE_APPROVAL,
+      nativeApprovalMode,
       initiallyRunning: eventName !== "SessionStart",
     });
     session.source.transaction(() => {
@@ -2548,20 +2824,27 @@ export class AgyDesktopRuntime implements AgentBackend {
     const toolName = input.toolCall?.name?.trim() || "tool";
     const toolArgs = input.toolCall?.args;
     const toolCallId = input.toolCall?.id;
-    const classification = classifyDesktopTool(toolName);
+    const classification = classifyDesktopTool(toolName, toolArgs);
 
     if (classification === "read") {
       return {};
     }
 
-    if (classification === "edit" && (session.approvalMode === "auto-edit" || session.approvalMode === "auto-tools")) {
-      return { decision: "allow" };
-    }
-    if (classification === "execute" && session.approvalMode === "auto-tools") {
-      return { decision: "allow" };
+    if (!session.remoteTurnActive) {
+      return {};
     }
 
-    // If no remote device is connected to answer, fall back immediately to Desktop's native prompt (`{}`).
+    const nativeMode = await this.#syncSessionNativeApprovalMode(session);
+    const effectiveMode = resolveEffectiveApprovalMode(session.approvalPolicy, nativeMode);
+
+    if (classification === "edit" && (effectiveMode === "auto-edit" || effectiveMode === "auto-tools")) {
+      return nativeMode === "auto-tools" ? {} : { decision: "allow" };
+    }
+    if (classification === "execute" && effectiveMode === "auto-tools") {
+      return nativeMode === "auto-tools" ? {} : { decision: "allow" };
+    }
+
+    // If no reachable remote device is connected to answer, fall back immediately to Desktop's native prompt (`{}`).
     if (this.#options.hasRemoteDevice && !this.#options.hasRemoteDevice()) {
       return {};
     }
@@ -2606,7 +2889,7 @@ export class AgyDesktopRuntime implements AgentBackend {
 
     const options: Array<{ value: string; label: string }> = [
       { value: allowOnceId, label: "允许本次" },
-      ...(classification === "edit" && session.approvalMode === "ask"
+      ...(classification === "edit" && effectiveMode === "ask"
         ? [{ value: allowAutoEditId, label: "允许并自动批准本会话编辑" }]
         : []),
       { value: denyId, label: "拒绝" },
@@ -2759,8 +3042,8 @@ export class AgyDesktopRuntime implements AgentBackend {
     session.pendingInteractions.delete(command.requestId);
     clearTimeout(pending.timer);
     pending.cleanupAbort();
-    if (decoded.switchApprovalMode && session.approvalMode !== decoded.switchApprovalMode) {
-      session.approvalMode = decoded.switchApprovalMode;
+    if (decoded.switchApprovalMode && session.approvalPolicy !== decoded.switchApprovalMode) {
+      session.approvalPolicy = decoded.switchApprovalMode;
     }
     pending.settle(decoded.output);
     this.#emit(session, { type: "interaction.resolved", requestId: command.requestId, source: "remote" });
@@ -2964,6 +3247,18 @@ export class AgyDesktopRuntime implements AgentBackend {
     this.#pollTick = (this.#pollTick + 1) % 4;
     if (this.#pollTick === 0) {
       await this.#pollAnnotationsChanges();
+      const globalMode = await this.#refreshGlobalNativeConfig();
+      for (const session of [...this.#active.values()]) {
+        if (session.closing || this.#active.get(session.publicId) !== session) continue;
+        const cachedPreset = session.nativeId
+          ? this.#annotationFileCache.get(`${session.nativeId}.pbtxt`)?.permissionPreset
+          : undefined;
+        const nextNativeMode = parseDesktopPermissionPreset(cachedPreset) ?? globalMode;
+        if (session.nativeApprovalMode !== nextNativeMode) {
+          session.nativeApprovalMode = nextNativeMode;
+          this.#publishMetadata(session);
+        }
+      }
     }
     for (const session of [...this.#active.values()]) {
       if (!session.nativeId || session.closing) continue;
@@ -2993,9 +3288,17 @@ export class AgyDesktopRuntime implements AgentBackend {
         const cached = this.#annotationFileCache.get(file);
         let archived = cached?.archived ?? false;
         if (!cached || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
-          const text = await readFile(fullPath, "utf8").catch(() => "");
-          archived = parseAgyConversationAnnotationText(text).archived;
-          this.#annotationFileCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, archived });
+          const text = await readFile(fullPath, "utf8").catch(() => undefined);
+          if (text !== undefined) {
+            const parsed = parseAgyConversationAnnotationText(text);
+            archived = parsed.archived;
+            this.#annotationFileCache.set(file, {
+              mtimeMs: info.mtimeMs,
+              size: info.size,
+              archived,
+              ...(parsed.permissionPreset ? { permissionPreset: parsed.permissionPreset } : {}),
+            });
+          }
         }
         if (archived) nextArchivedIds.add(nativeId);
       }

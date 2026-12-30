@@ -1773,10 +1773,16 @@ export class HostService {
 
   hasConnectedAgyDesktopDevice(): boolean {
     for (const [deviceId, link] of this.#links) {
-      if (!link.active) continue;
+      if (!link.hasReachablePath) continue;
       if (this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_AGY_DESKTOP)) return true;
     }
     return false;
+  }
+
+  #syncAgyDesktopReachability(): void {
+    if (!this.hasConnectedAgyDesktopDevice()) {
+      this.#agyDesktop?.handleRemoteDevicesUnreachable();
+    }
   }
 
   hasConnectedGeminiWebDevice(): boolean {
@@ -6674,6 +6680,7 @@ export class HostService {
     this.#bootstrapChats.delete(deviceId);
     this.#historyInterests.delete(deviceId);
     this.#syncPredictionInterests();
+    this.#syncAgyDesktopReachability();
     this.#catalogQueryDevices.delete(deviceId);
     this.#fieldTraffic.release(deviceId);
     this.#agentStateSubscriptions.clearDevice(deviceId);
@@ -6871,6 +6878,7 @@ export class HostService {
         this.#historyInterests.set(deviceId, null);
       }
       this.#syncPredictionInterests();
+      this.#syncAgyDesktopReachability();
       const after = this.#agentView(deviceId);
       if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !desktopNotificationsChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW) && hadPromptSuggestions === message.features.includes(DEVICE_FEATURE_PROMPT_SUGGESTIONS)) {
         // A path change can lose the acknowledgement after the declaration was applied.
@@ -9048,6 +9056,7 @@ export class HostService {
 
   #handleDeviceReachabilityChange(deviceId: string, reachable: boolean): void {
     this.#syncPredictionInterests();
+    if (!reachable) this.#syncAgyDesktopReachability();
     if (reachable) {
       this.#lastDeviceSeenAt.set(deviceId, performance.now());
       this.#clearDeviceOfflineLeaseTimer(deviceId);
@@ -9161,6 +9170,7 @@ export class HostService {
     this.#historyInterests.delete(deviceId);
     this.#catalogQueryDevices.delete(deviceId);
     this.#syncPredictionInterests();
+    this.#syncAgyDesktopReachability();
     this.#syncDeviceTransfers(deviceId);
     if (change.changed) {
       this.#options.log?.(`设备 ${deviceId} 的路径 ${describePath(change.from)} → ${describePath(change.to)}`);
@@ -9211,6 +9221,7 @@ export class HostService {
         + (change.rttMs === undefined ? "" : `（${Math.round(change.rttMs)} ms）`),
     );
     if (change.to === undefined) {
+      this.#syncAgyDesktopReachability();
       this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
       this.#sessionSync.clearDevice(deviceId);
       this.#clearProcessReadsForDevice(deviceId);
