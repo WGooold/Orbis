@@ -125,6 +125,11 @@ enum PairingError: LocalizedError {
     }
 }
 
+struct PromptSuggestion: Codable, Hashable {
+    let turnId: String
+    let text: String
+}
+
 struct RuntimeSummary: Codable, Hashable, Identifiable {
     let runtimeId: String
     var name: String
@@ -143,6 +148,7 @@ struct RuntimeSummary: Codable, Hashable, Identifiable {
     var executionTurnId: String? = nil
     var permissionManagement: PermissionManagement? = nil
     var steerSupported: Bool? = nil
+    var promptSuggestion: PromptSuggestion? = nil
     var sessionGraphSync: Bool? = nil
     var sessionLeafId: String? = nil
     /// Host execution activity; kept separate from the phase used by send/stop logic.

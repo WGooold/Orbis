@@ -114,7 +114,11 @@ type PendingRequest = {
   cleanup?: () => void;
 };
 
-export type CodexReadOptions = { signal?: AbortSignal; maxResponseBytes?: number };
+export type CodexReadOptions = {
+  signal?: AbortSignal;
+  maxResponseBytes?: number;
+  onRequestId?: (id: string | number) => void;
+};
 
 /** A lost RPC reply cannot prove whether a native mutation ran. */
 export class CodexRequestError extends Error {
@@ -563,6 +567,7 @@ export class CodexAppServer {
         }, timeoutMs)
         : undefined;
       this.#pending.set(id, { resolve, reject, timer, cleanup, ...(options.maxResponseBytes === undefined ? {} : { maxResponseBytes: options.maxResponseBytes }) });
+      options.onRequestId?.(id);
       signal?.addEventListener("abort", abort, { once: true });
       this.#send({ id, method, ...(params === undefined ? {} : { params }) });
     });

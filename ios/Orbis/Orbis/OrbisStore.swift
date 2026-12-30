@@ -1114,6 +1114,7 @@ final class HostConnection: ObservableObject {
     }
     private var pendingDeviceFeatures: (features: [String], route: FeatureRoute?, sent: Bool)?
     private var lastRequestedAgentFeatures: [String] = []
+    private var hostSupportsPromptSuggestions = false
     let remoteDesktop = RemoteDesktopController()
 
     private func persistedRemoteDesktopKey(_ hostId: String) -> String {
@@ -1207,6 +1208,7 @@ final class HostConnection: ObservableObject {
         supportsDesktopNotifications = false
         desktopCapabilitiesConfirmed = false
         pendingDeviceFeatures = nil
+        hostSupportsPromptSuggestions = false
         lastRequestedAgentFeatures.removeAll { $0 == hostP2PV2Feature }
         remoteDesktop.hostSupportsP2PV2 = nil
         remoteDesktop.setSupportsDesktopNotifications(false)
@@ -1652,9 +1654,11 @@ final class HostConnection: ObservableObject {
     private var cachedPublicationsByRuntime: [String: ChatPublication] = [:]
     private var renderedMessageToken: UUID?
     private(set) var showToolOutput: Bool = true
+    private(set) var showPromptSuggestions: Bool = true
     var maxHiddenToolHistoryEntries = HiddenToolHistoryContinuation.maxEntries
     var hiddenToolHistoryDelayNanoseconds = HiddenToolHistoryContinuation.delayNanoseconds
     private var chatPreferencesObservation: AnyCancellable?
+    private var promptSuggestionsObservation: AnyCancellable?
 
     func setShowToolOutput(_ enabled: Bool) {
         if let preferences {
@@ -1663,8 +1667,16 @@ final class HostConnection: ObservableObject {
         applyShowToolOutput(enabled)
     }
 
+    func setShowPromptSuggestions(_ enabled: Bool) {
+        if let preferences {
+            OrbisChatPreferences.setShowPromptSuggestions(enabled, in: preferences)
+        }
+        applyShowPromptSuggestions(enabled)
+    }
+
     private func reloadChatPreferences() {
         applyShowToolOutput(OrbisChatPreferences.showToolOutput(in: preferences))
+        applyShowPromptSuggestions(OrbisChatPreferences.showPromptSuggestions(in: preferences))
     }
 
     private func applyShowToolOutput(_ enabled: Bool) {
@@ -1672,6 +1684,21 @@ final class HostConnection: ObservableObject {
         showToolOutput = enabled
         if !enabled { toolContent.close() }
         if selectedRuntimeId != nil { publishMessages() }
+    }
+
+    private func applyShowPromptSuggestions(_ enabled: Bool) {
+        guard showPromptSuggestions != enabled else { return }
+        showPromptSuggestions = enabled
+        if !lastRequestedAgentFeatures.isEmpty {
+            lastRequestedAgentFeatures.removeAll { $0 == promptSuggestionsFeature }
+            if enabled && hostSupportsPromptSuggestions {
+                lastRequestedAgentFeatures.append(promptSuggestionsFeature)
+            }
+            if connection == .secured {
+                declareDeviceFeatures(lastRequestedAgentFeatures, via: transport.featureControlRoute)
+            }
+        }
+        objectWillChange.send()
     }
 
     private var currentTranscriptIdentity: String {
@@ -1874,6 +1901,8 @@ final class HostConnection: ObservableObject {
         self.preferences = preferences
         self.showToolOutput = preferences != nil ? OrbisChatPreferences.showToolOutput(in: preferences)
             : (followsSharedDisplaySettings ? OrbisDisplaySettings.shared.showToolOutput : true)
+        self.showPromptSuggestions = preferences != nil ? OrbisChatPreferences.showPromptSuggestions(in: preferences)
+            : (followsSharedDisplaySettings ? OrbisDisplaySettings.shared.showPromptSuggestions : true)
         downloadBrowserPaths = DownloadBrowserPathStore(preferences: preferences)
         replyCompletions = ReplyCompletionTracker(preferences: preferences, owner: initialPairing.map(FileTransfers.pairingKey) ?? "unpaired")
         let root = transferRoot ?? (preferences == nil ? FileManager.default.temporaryDirectory.appendingPathComponent("orbis-preview-" + UUID().uuidString) :
@@ -1941,6 +1970,12 @@ final class HostConnection: ObservableObject {
                 .sink { [weak self] enabled in
                     if Thread.isMainThread { MainActor.assumeIsolated { self?.applyShowToolOutput(enabled) } }
                     else { DispatchQueue.main.async { [weak self] in self?.applyShowToolOutput(enabled) } }
+                }
+            promptSuggestionsObservation = OrbisDisplaySettings.shared.$showPromptSuggestions
+                .dropFirst()
+                .sink { [weak self] enabled in
+                    if Thread.isMainThread { MainActor.assumeIsolated { self?.applyShowPromptSuggestions(enabled) } }
+                    else { DispatchQueue.main.async { [weak self] in self?.applyShowPromptSuggestions(enabled) } }
                 }
         }
         notifications.send = { [weak self] in self?.transport.send($0) ?? false }
@@ -2235,6 +2270,7 @@ final class HostConnection: ObservableObject {
         notifications.setConnection(selectedHost, connected: false)
         toolContent.close(); turnFileChanges.clear(); toolInventories.clear()
         chatPreferencesObservation?.cancel(); chatPreferencesObservation = nil
+        promptSuggestionsObservation?.cancel(); promptSuggestionsObservation = nil
         // 账本只属于这一次运行中的连接（L7、L11）。
         ledgerConnectionOpen = false; ledgerReads = [:]
         handleLedger(ledger.expire { _ in true })
@@ -4997,6 +5033,7 @@ final class HostConnection: ObservableObject {
             // OpenClaw's echo is independent of Gateway readiness. The old Host
             // continues to signal Desktop acceptance with the presence of its status key.
             let features = Set(message["hostFeatures"] as? [String] ?? [])
+            hostSupportsPromptSuggestions = features.contains(promptSuggestionsFeature)
             remoteDesktop.hostSupportsP2PV2 = features.contains(hostP2PV2Feature)
             if remoteDesktop.hostSupportsP2PV2 != true { lastRequestedAgentFeatures.removeAll { $0 == hostP2PV2Feature } }
             hostState.supportsCatalogScope = features.contains("session.catalog.scope.v1")
@@ -5032,8 +5069,9 @@ final class HostConnection: ObservableObject {
                features.contains(hostBotFeature) && !readyAdmitsHostBot(message) ||
                features.contains(hostBotDispatchPoolFeature) && !readyAdmitsHostBotDispatchPool(message) ||
                features.contains(hostBotConnectorsFeature) && !readyAdmitsHostBotConnectors(message) ||
-               features.contains(hostBotSchedulesFeature) && !readyAdmitsHostBotSchedules(message))
-            var requested = deviceAgentFeatures(message)
+               features.contains(hostBotSchedulesFeature) && !readyAdmitsHostBotSchedules(message) ||
+               features.contains(promptSuggestionsFeature) && showPromptSuggestions != readyAdmitsPromptSuggestions(message))
+            var requested = deviceAgentFeatures(message, includePromptSuggestions: showPromptSuggestions)
             if features.contains("device.features"),
                features.contains(hostDesktopStageFeature),
                !requested.contains(hostDesktopStageFeature) {
@@ -6069,13 +6107,18 @@ final class HostConnection: ObservableObject {
         if type == "runtime.metadata", let metadata = event["metadata"] as? [String: Any],
            let index = runtimes.firstIndex(where: { $0.runtimeId == runtimeId }) {
             let previous = runtimes[index]
+            let identityOwned = agentState.owns("identity", runtimeId: runtimeId)
             let fields = metadata.filter { key, _ in
                 let owned: String? = ["status": "execution", "model": "model", "thinkingLevel": "model",
                     "currentTurnConfiguration": "model", "currentTurnConfigurationSupported": "model", "modelSelection": "model",
-                    "contextUsage": "context", "permissionManagement": "permissions"][key]
+                    "contextUsage": "context", "permissionManagement": "permissions", "promptSuggestion": "identity"][key]
                 return owned.map { !agentState.owns($0, runtimeId: runtimeId) } ?? true
             }
-            let next = reprojectRuntime(mergeRuntime(previous, metadata: fields))
+            var merged = mergeRuntime(previous, metadata: fields)
+            if !identityOwned, metadata["promptSuggestion"] == nil || metadata["promptSuggestion"] is NSNull {
+                merged.promptSuggestion = nil
+            }
+            let next = reprojectRuntime(merged)
             runtimes[index] = next
             if fields["model"] != nil || fields["thinkingLevel"] != nil { ledgerAuthority(OperationKinds.modelDomain(runtimeId), read: nil, complete: true) }
             if previous.sessionId != next.sessionId || previous.codexCatalogId != next.codexCatalogId {
@@ -7204,7 +7247,13 @@ final class HostConnection: ObservableObject {
 
     private func mergeRuntime(_ current: RuntimeSummary, metadata: [String: Any]) -> RuntimeSummary {
         guard let data = try? JSONEncoder().encode(current), var merged = try? E2ECrypto.jsonObject(data) else { return current }
-        for (key, value) in metadata { merged[key] = value }
+        for (key, value) in metadata {
+            if value is NSNull {
+                merged.removeValue(forKey: key)
+            } else {
+                merged[key] = value
+            }
+        }
         return jsonDecode(merged) ?? current
     }
 

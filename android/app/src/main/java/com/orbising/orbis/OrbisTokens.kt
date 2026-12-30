@@ -170,9 +170,12 @@ internal val LocalCloudStyle = staticCompositionLocalOf { CloudStyleSettings.Def
 internal object AppChatPreferences {
     const val PREFERENCES = "orbis-chat-preferences"
     const val SHOW_TOOL_OUTPUT_KEY = "showProcessTrace"
+    const val SHOW_PROMPT_SUGGESTIONS_KEY = "showPromptSuggestions"
     internal const val LEGACY_SHOW_TOOL_OUTPUT_KEY = "showToolOutput"
     private var showToolOutputState by mutableStateOf(true)
+    private var showPromptSuggestionsState by mutableStateOf(true)
     val showToolOutput: Boolean get() = showToolOutputState
+    val showPromptSuggestions: Boolean get() = showPromptSuggestionsState
     private var preferences: android.content.SharedPreferences? = null
     fun configure(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
@@ -181,12 +184,19 @@ internal object AppChatPreferences {
             prefs.edit().remove(LEGACY_SHOW_TOOL_OUTPUT_KEY).apply()
         }
         showToolOutputState = prefs.getBoolean(SHOW_TOOL_OUTPUT_KEY, true)
+        showPromptSuggestionsState = prefs.getBoolean(SHOW_PROMPT_SUGGESTIONS_KEY, true)
     }
     fun setShowToolOutput(enabled: Boolean) {
         showToolOutputState = enabled
         preferences?.edit()
             ?.putBoolean(SHOW_TOOL_OUTPUT_KEY, enabled)
             ?.remove(LEGACY_SHOW_TOOL_OUTPUT_KEY)
+            ?.apply()
+    }
+    fun setShowPromptSuggestions(enabled: Boolean) {
+        showPromptSuggestionsState = enabled
+        preferences?.edit()
+            ?.putBoolean(SHOW_PROMPT_SUGGESTIONS_KEY, enabled)
             ?.apply()
     }
 }

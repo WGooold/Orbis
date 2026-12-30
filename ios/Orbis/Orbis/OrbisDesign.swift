@@ -51,6 +51,7 @@ import UIKit
 private struct OrbisAppearanceKey: EnvironmentKey { static let defaultValue = OrbisAppearance.mist.rawValue }
 private struct OrbisColorModeKey: EnvironmentKey { static let defaultValue = "system" }
 private struct OrbisShowToolOutputKey: EnvironmentKey { static let defaultValue = true }
+private struct OrbisShowPromptSuggestionsKey: EnvironmentKey { static let defaultValue = true }
 private struct OrbisCloudStyleKey: EnvironmentKey { static let defaultValue = CloudStyleSettings.defaults }
 private struct OrbisSystemVerticalBarKey: EnvironmentKey { static let defaultValue = false }
 private struct OrbisSystemRootActionsKey: EnvironmentKey { static let defaultValue = false }
@@ -68,6 +69,10 @@ extension EnvironmentValues {
     var orbisShowToolOutput: Bool {
         get { self[OrbisShowToolOutputKey.self] }
         set { self[OrbisShowToolOutputKey.self] = newValue }
+    }
+    var orbisShowPromptSuggestions: Bool {
+        get { self[OrbisShowPromptSuggestionsKey.self] }
+        set { self[OrbisShowPromptSuggestionsKey.self] = newValue }
     }
     var orbisCloudStyle: CloudStyleSettings {
         get { self[OrbisCloudStyleKey.self] }
@@ -99,6 +104,7 @@ struct OrbisDisplayPreferences: ViewModifier {
             .environment(\.orbisAppearance, settings.appearance)
             .environment(\.orbisColorMode, settings.colorMode)
             .environment(\.orbisShowToolOutput, settings.showToolOutput)
+            .environment(\.orbisShowPromptSuggestions, settings.showPromptSuggestions)
             .environment(\.orbisCloudStyle, settings.cloudStyle)
     }
 }

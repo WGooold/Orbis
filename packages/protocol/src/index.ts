@@ -286,6 +286,12 @@ export const RuntimePermissionsSchema = z.strictObject({
 });
 export type RuntimePermissions = z.infer<typeof RuntimePermissionsSchema>;
 
+export const PromptSuggestionSchema = z.strictObject({
+  turnId: z.string().min(1).max(256),
+  text: z.string().min(1).max(1_000),
+});
+export type PromptSuggestion = z.infer<typeof PromptSuggestionSchema>;
+
 export const RuntimeMetadataSchema = z.strictObject({
   runtimeId: z.string().min(1).max(128),
   name: z.string().min(1).max(256),
@@ -314,6 +320,8 @@ export const RuntimeMetadataSchema = z.strictObject({
   permissionManagement: PermissionManagementSchema.optional(),
   /** ADR-0064 / claude.send-now.v1: runtime can abort active turn and submit immediately. */
   steerSupported: z.boolean().optional(),
+  /** ADR-0154 / composer.predictions.v1: single-shot next-message prompt suggestion after turn end. */
+  promptSuggestion: PromptSuggestionSchema.nullable().optional(),
   /** ADR-0107 / host.bot.v2: Host-stamped ownership role (projected only to host.bot.v2 devices). */
   botRole: BotRuntimeRoleSchema.optional(),
 });
@@ -379,6 +387,8 @@ export const DEVICE_FEATURE_HERMES = "agent.hermes";
 export const DEVICE_FEATURE_COMPACT_BOOTSTRAP = "state.compact-bootstrap.v1";
 /** ADR-0064: clients and Claude mod support interrupting active Claude turns on busy send. */
 export const DEVICE_FEATURE_CLAUDE_SEND_NOW = "claude.send-now.v1";
+/** ADR-0154: clients support Codex Composer Predictions ghost-text suggestions. */
+export const DEVICE_FEATURE_PROMPT_SUGGESTIONS = "composer.predictions.v1";
 /** SESSION-CLOSE-01: opt in to Activity-aware close requests and the Host-owned close capability. */
 export const RUNTIME_CLOSE_FEATURE = "runtime.close.v1";
 export const RUNTIME_CLOSE_CAPABILITY = "orbis-close";

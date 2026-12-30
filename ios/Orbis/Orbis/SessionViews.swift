@@ -1240,6 +1240,7 @@ struct OrbisDraftEditor: UIViewRepresentable {
     @Binding var text: String
     @Binding var focused: Bool
     let placeholder: String
+    let ghostSuggestionText: String?
     let ink: UIColor
     let placeholderInk: UIColor
     let tint: UIColor
@@ -1251,20 +1252,24 @@ struct OrbisDraftEditor: UIViewRepresentable {
     let programmaticSelectionUTF16: Int?
     let measuredHeight: Int
     let onEdit: ((String, Bool, Int, Int) -> Void)?
+    let onAcceptSuggestion: (() -> Void)?
     let onSubmit: () -> Void
     let onCancel: () -> Void
 
     init(text: Binding<String>, focused: Binding<Bool>, placeholder: String,
+         ghostSuggestionText: String? = nil,
          ink: UIColor = .label, placeholderInk: UIColor = .secondaryLabel,
          tint: UIColor = .tintColor, font: UIFont = .systemFont(ofSize: 15),
          lineFragmentPadding: CGFloat = 4, submitsOnSoftwareReturn: Bool = true,
          identifier: String = "draft-message", programmaticRevision: Int = 0,
          programmaticSelectionUTF16: Int? = nil, measuredHeight: Int = 0,
          onEdit: ((String, Bool, Int, Int) -> Void)? = nil,
+         onAcceptSuggestion: (() -> Void)? = nil,
          onSubmit: @escaping () -> Void, onCancel: @escaping () -> Void) {
         _text = text
         _focused = focused
         self.placeholder = placeholder
+        self.ghostSuggestionText = ghostSuggestionText
         self.ink = ink
         self.placeholderInk = placeholderInk
         self.tint = tint
@@ -1276,6 +1281,7 @@ struct OrbisDraftEditor: UIViewRepresentable {
         self.programmaticSelectionUTF16 = programmaticSelectionUTF16
         self.measuredHeight = measuredHeight
         self.onEdit = onEdit
+        self.onAcceptSuggestion = onAcceptSuggestion
         self.onSubmit = onSubmit
         self.onCancel = onCancel
     }
@@ -1295,10 +1301,22 @@ struct OrbisDraftEditor: UIViewRepresentable {
     func updateUIView(_ view: Editor, context: Context) {
         context.coordinator.parent = self
         view.submit = onSubmit; view.cancel = onCancel
+        view.acceptSuggestionHandler = onAcceptSuggestion
         view.flush = { context.coordinator.flush(view) }
         view.submitsOnSoftwareReturn = submitsOnSoftwareReturn
         view.returnKeyType = submitsOnSoftwareReturn ? .send : .default
-        view.placeholder.text = placeholder; view.placeholder.textColor = placeholderInk
+        view.placeholder.font = font
+        view.placeholder.lineBreakMode = .byTruncatingTail
+        view.placeholder.numberOfLines = 1
+        if let ghostSuggestionText, !ghostSuggestionText.isEmpty, text.isEmpty {
+            view.placeholder.text = ghostSuggestionText
+            view.placeholder.textColor = placeholderInk.withAlphaComponent(0.75)
+            view.accessibilityHint = ghostSuggestionText
+        } else {
+            view.placeholder.text = placeholder
+            view.placeholder.textColor = placeholderInk
+            view.accessibilityHint = nil
+        }
         view.placeholder.isHidden = !text.isEmpty
         view.accessibilityLabel = placeholder
         let programmaticChange = view.lastProgrammaticRevision != programmaticRevision
@@ -1379,16 +1397,22 @@ struct OrbisDraftEditor: UIViewRepresentable {
             return true
         }
     }
-    final class Editor: UITextView {
+    final class Editor: UITextView, UIGestureRecognizerDelegate {
         var submit: () -> Void = {}
         var cancel: () -> Void = {}
         var flush: () -> Void = {}
+        var acceptSuggestionHandler: (() -> Void)?
         var submitsOnSoftwareReturn = true
         var lastProgrammaticRevision = 0
         var lastReportedHeight = 0
         private var measuredWidth: CGFloat = -1
         private var measuredText = ""
         private var measuredHeight: CGFloat = 0
+        private lazy var suggestionSwipeRecognizer = UIPanGestureRecognizer(
+            target: self,
+            action: #selector(handleSuggestionSwipe(_:))
+        )
+        private var suggestionSwipeTriggered = false
         let placeholder = UILabel()
         var insertingLineBreak = false
         override init(frame: CGRect, textContainer: NSTextContainer?) {
@@ -1397,6 +1421,9 @@ struct OrbisDraftEditor: UIViewRepresentable {
             self.textContainer.heightTracksTextView = false
             self.textContainer.size = CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
             placeholder.font = .systemFont(ofSize: 15); placeholder.isUserInteractionEnabled = false; addSubview(placeholder)
+            suggestionSwipeRecognizer.delegate = self
+            suggestionSwipeRecognizer.cancelsTouchesInView = false
+            addGestureRecognizer(suggestionSwipeRecognizer)
         }
         func measuredEditorHeight(width: CGFloat) -> CGFloat {
             let width = max(1, width)
@@ -1417,8 +1444,46 @@ struct OrbisDraftEditor: UIViewRepresentable {
             placeholder.frame = CGRect(x: inset.left + padding, y: inset.top,
                                        width: max(0, bounds.width - inset.left - inset.right - padding * 2), height: 22)
         }
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === suggestionSwipeRecognizer {
+                guard acceptSuggestionHandler != nil,
+                      (text ?? "").isEmpty,
+                      markedTextRange == nil else {
+                    return false
+                }
+                if let window {
+                    let screenX = gestureRecognizer.location(in: window).x
+                    if screenX < 24 { return false }
+                }
+                let velocity = suggestionSwipeRecognizer.velocity(in: self)
+                return velocity.x > 0 && velocity.x > abs(velocity.y) * 1.2
+            }
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+        @objc private func handleSuggestionSwipe(_ pan: UIPanGestureRecognizer) {
+            switch pan.state {
+            case .began:
+                suggestionSwipeTriggered = false
+            case .changed:
+                guard !suggestionSwipeTriggered else { return }
+                let translation = pan.translation(in: self)
+                if translation.x >= 48 && abs(translation.y) <= 32 {
+                    suggestionSwipeTriggered = true
+                    acceptSuggestion()
+                }
+            default:
+                suggestionSwipeTriggered = false
+            }
+        }
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             guard markedTextRange == nil else { super.pressesBegan(presses, with: event); return }
+            if acceptSuggestionHandler != nil,
+               (text ?? "").isEmpty,
+               let tabKey = presses.compactMap(\.key).first(where: { $0.keyCode == .keyboardTab }),
+               tabKey.modifierFlags.isEmpty {
+                acceptSuggestion()
+                return
+            }
             if let key = presses.compactMap(\.key).first(where: { $0.keyCode == .keyboardReturnOrEnter }) {
                 let shift = key.modifierFlags.contains(.shift) || presses.compactMap(\.key).contains { [.keyboardLeftShift, .keyboardRightShift].contains($0.keyCode) }
                 if shift { lineBreak() } else { send() }
@@ -1428,15 +1493,26 @@ struct OrbisDraftEditor: UIViewRepresentable {
         }
         override var keyCommands: [UIKeyCommand]? {
             guard markedTextRange == nil else { return super.keyCommands }
-            return [UIKeyCommand(input: "\r", modifierFlags: .shift, action: #selector(lineBreak)),
-             UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(send)),
-             UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(close))].map { command in
-                 command.wantsPriorityOverSystemBehavior = true; return command
-             }
+            var commands = [
+                UIKeyCommand(input: "\r", modifierFlags: .shift, action: #selector(lineBreak)),
+                UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(send)),
+                UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(close)),
+            ]
+            if acceptSuggestionHandler != nil && (text ?? "").isEmpty {
+                commands.append(UIKeyCommand(input: "\t", modifierFlags: [], action: #selector(acceptSuggestion)))
+            }
+            return commands.map { command in
+                command.wantsPriorityOverSystemBehavior = true
+                return command
+            }
         }
         @objc private func lineBreak() {
             guard markedTextRange == nil else { return }
             insertingLineBreak = true; insertText("\n"); insertingLineBreak = false
+        }
+        @objc private func acceptSuggestion() {
+            guard markedTextRange == nil, (text ?? "").isEmpty else { return }
+            acceptSuggestionHandler?()
         }
         @objc private func send() { if markedTextRange == nil { flush(); submit() } }
         @objc private func close() { if markedTextRange == nil { flush(); cancel() } }

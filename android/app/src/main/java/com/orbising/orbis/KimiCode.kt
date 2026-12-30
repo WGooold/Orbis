@@ -7,12 +7,14 @@ import kotlinx.serialization.json.contentOrNull
 
 internal const val KIMI_CODE_KIND = "kimiCode"
 internal const val KIMI_CODE_DESKTOP_KIND = "kimiCodeDesktop"
+internal const val DEVICE_FEATURE_PROMPT_SUGGESTIONS = "composer.predictions.v1"
 private const val KIMI_CODE_FEATURE = "agent.kimiCode"
 private const val KIMI_CODE_DESKTOP_FEATURE = "agent.kimiCodeDesktop"
 
 internal fun deviceAgentFeatures(
     ready: JsonObject,
     enableAgentExtensions: Boolean = mobileAgentExtensionsEnabled,
+    enablePromptSuggestions: Boolean = AppChatPreferences.showPromptSuggestions,
 ): List<String> {
     val advertised = (ready["hostFeatures"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
     return if ("device.features" !in advertised) emptyList()
@@ -33,6 +35,7 @@ internal fun deviceAgentFeatures(
         "state.compact-bootstrap.v1",
         "session.history.interest.v1",
         "claude.send-now.v1",
+        DEVICE_FEATURE_PROMPT_SUGGESTIONS.takeIf { enablePromptSuggestions },
         RUNTIME_CLOSE_FEATURE,
         RUNTIME_VIEW_CLOSE_FEATURE,
         CODEX_UNIFIED_HISTORY,

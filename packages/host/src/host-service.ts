@@ -105,6 +105,7 @@ import {
   DEVICE_FEATURE_HERMES,
   DEVICE_FEATURE_COMPACT_BOOTSTRAP,
   DEVICE_FEATURE_CLAUDE_SEND_NOW,
+  DEVICE_FEATURE_PROMPT_SUGGESTIONS,
   RUNTIME_CLOSE_FEATURE,
   RUNTIME_CLOSE_CAPABILITY,
   RUNTIME_VIEW_CLOSE_FEATURE,
@@ -204,7 +205,13 @@ import { prewarmStunDnsCache } from "./remote-desktop-udp.js";
 import { SessionP2pManager, isHostP2pDeviceRequest, type SessionP2pManagerOptions } from "./session-p2p-manager.js";
 import { FieldTrafficMeter } from "./field-traffic-meter.js";
 import { SessionWireContent } from "./session-wire-content.js";
-import { encodeDeviceMessage, omitRuntimeSendNow, projectCompactDeviceMessage, type DeviceMessageProjectionOptions } from "./device-message-projection.js";
+import {
+  encodeDeviceMessage,
+  omitRuntimePromptSuggestion,
+  omitRuntimeSendNow,
+  projectCompactDeviceMessage,
+  type DeviceMessageProjectionOptions,
+} from "./device-message-projection.js";
 import { boundRuntimeCapabilities } from "./bound-runtime-capabilities.js";
 import { CompactStateModel } from "./compact-state-model.js";
 import { HostUploadService, hostUploadIndexPath } from "./artifact-upload.js";
@@ -1466,6 +1473,7 @@ export class HostService {
         }
         this.#publishRuntimeEvent(runtimeId, { type: "runtime.metadata", metadata });
         this.#broadcastDeviceMessage({ type: "runtime.online", runtime: metadata });
+        this.#syncPredictionInterests();
       };
       botBackend.onOffline = (metadata, reason) => {
         this.#notifications.end(metadata.runtimeId);
@@ -2082,6 +2090,7 @@ export class HostService {
         if (!this.#notifications.has(runtime.runtimeId) || this.#notifications.needsAttach(runtime.runtimeId)) this.#notifications.attach(runtime.runtimeId, runtime.sessionId);
         this.#broadcastDeviceMessage({ type: "runtime.online", runtime });
       }
+      this.#syncPredictionInterests();
     };
     codex.onOffline = (reason, runtimes) => {
       if (codex.kind === "codexDesktop" || (!codex.isReady() && !codex.isReloading)) {
@@ -2100,6 +2109,7 @@ export class HostService {
     };
     if (codex.kind === "codexDesktop") codex.onDesktopThread = id => this.#recordDesktopThread(id);
     this.#backends.push(codex);
+    this.#syncPredictionInterests();
   }
 
   #attachDshBackend(dsh: DshRuntime): void {
@@ -2919,6 +2929,7 @@ export class HostService {
         this.#historyInterests.set(deviceId, null);
       }
     }
+    this.#syncPredictionInterests();
     this.#fieldTraffic.release(deviceId);
     this.#toolContentService.releaseDevice(deviceId); this.#toolInventory.closeOwner(deviceId);
   }
@@ -2944,6 +2955,28 @@ export class HostService {
       ...envelope, event: { ...envelope.event, metadata: this.#codexRuntimeIdentity(envelope.event.metadata) },
     };
     return message;
+  }
+
+  #syncPredictionInterests(): void {
+    const interestedRuntimeIds = new Set<string>();
+    let allInterested = false;
+    for (const [deviceId, features] of this.#deviceFeatures) {
+      if (!features.has(DEVICE_FEATURE_PROMPT_SUGGESTIONS)) continue;
+      const link = this.#links.get(deviceId);
+      if (link === undefined || link.active === undefined) continue;
+      const interest = this.#historyInterests.get(deviceId);
+      if (interest === undefined) {
+        allInterested = true;
+      } else if (interest !== null) {
+        interestedRuntimeIds.add(interest.runtimeId);
+      }
+    }
+    for (const backend of this.#backends) {
+      if (backend instanceof CodexRuntime) {
+        backend.syncPredictionInterests(interestedRuntimeIds, allInterested);
+      }
+    }
+    this.#botBackend?.syncPredictionInterests(interestedRuntimeIds, allInterested);
   }
 
   #codexRuntimes(store?: string): CodexRuntime[] {
@@ -3022,7 +3055,11 @@ export class HostService {
       if (entries.length !== visible.length) return Object.fromEntries(visible);
     }
     if (scope.kind === "agent" && domain === "identity") {
-      const identity = !this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ? omitRuntimeSendNow(value) : value;
+      const features = this.#deviceFeatures.get(deviceId);
+      let identity = !features?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ? omitRuntimeSendNow(value) : value;
+      if (!features?.has(DEVICE_FEATURE_PROMPT_SUGGESTIONS)) {
+        identity = omitRuntimePromptSuggestion(identity);
+      }
       return this.#unifiedCodex(deviceId) ? this.#codexRuntimeIdentity(identity) : identity;
     }
     const view = this.#agentView(deviceId);
@@ -3492,13 +3529,14 @@ export class HostService {
         "session.catalog.scope.v1",
         "session.history.interest.v1",
         DEVICE_FEATURE_CLAUDE_SEND_NOW,
+        DEVICE_FEATURE_PROMPT_SUGGESTIONS,
         RUNTIME_CLOSE_FEATURE,
         RUNTIME_VIEW_CLOSE_FEATURE,
         ...(this.#kimi[KIMI_KIND] || this.#options.createKimiCodeRuntime ? [DEVICE_FEATURE_KIMI_CODE] : []),
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_STAGE) || features.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || features.has(HOST_FEATURE_SESSION_P2P) || features.has(HOST_FEATURE_P2P_V2) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
+      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(DEVICE_FEATURE_PROMPT_SUGGESTIONS) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_STAGE) || features.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || features.has(HOST_FEATURE_SESSION_P2P) || features.has(HOST_FEATURE_P2P_V2) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -6635,6 +6673,7 @@ export class HostService {
     this.#deviceFeatures.delete(deviceId); this.#deviceViewEpochs.delete(deviceId);
     this.#bootstrapChats.delete(deviceId);
     this.#historyInterests.delete(deviceId);
+    this.#syncPredictionInterests();
     this.#catalogQueryDevices.delete(deviceId);
     this.#fieldTraffic.release(deviceId);
     this.#agentStateSubscriptions.clearDevice(deviceId);
@@ -6824,14 +6863,16 @@ export class HostService {
         (feature !== DEVICE_FEATURE_KIMI_CODE || this.#kimi[KIMI_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined) &&
         (feature !== DEVICE_FEATURE_KIMI_CODE_DESKTOP || this.#kimi[KIMI_DESKTOP_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined && this.#options.kimiCodeDesktopSupported === true))));
       const hadClaudeSendNow = previous?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ?? false;
+      const hadPromptSuggestions = previous?.has(DEVICE_FEATURE_PROMPT_SUGGESTIONS) ?? false;
       if (message.features.includes(DEVICE_FEATURE_COMPACT_BOOTSTRAP)) this.#cancelBootstrapReplay(deviceId);
       // An explicit promise to publish interest closes the stream immediately. Legacy
       // devices probing capabilities without this promise still retain their fallback.
       if (scoped && this.#historyInterests.get(deviceId) === undefined) {
         this.#historyInterests.set(deviceId, null);
       }
+      this.#syncPredictionInterests();
       const after = this.#agentView(deviceId);
-      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !desktopNotificationsChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) {
+      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !desktopNotificationsChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW) && hadPromptSuggestions === message.features.includes(DEVICE_FEATURE_PROMPT_SUGGESTIONS)) {
         // A path change can lose the acknowledgement after the declaration was applied.
         // Confirm retries on their own path without resetting the device view again.
         if (previous?.has(HOST_FEATURE_SESSION_P2P)) {
@@ -6979,6 +7020,7 @@ export class HostService {
       }
       this.#sendToDevice(deviceId, { type: "session.history.interest.result", protocolVersion: PROTOCOL_VERSION,
         requestId: message.requestId, accepted });
+      this.#syncPredictionInterests();
       return;
     }
     if (message.type === "transport.fields.read") {
@@ -9005,6 +9047,7 @@ export class HostService {
   }
 
   #handleDeviceReachabilityChange(deviceId: string, reachable: boolean): void {
+    this.#syncPredictionInterests();
     if (reachable) {
       this.#lastDeviceSeenAt.set(deviceId, performance.now());
       this.#clearDeviceOfflineLeaseTimer(deviceId);
@@ -9117,6 +9160,7 @@ export class HostService {
     this.#bootstrapChats.delete(deviceId);
     this.#historyInterests.delete(deviceId);
     this.#catalogQueryDevices.delete(deviceId);
+    this.#syncPredictionInterests();
     this.#syncDeviceTransfers(deviceId);
     if (change.changed) {
       this.#options.log?.(`设备 ${deviceId} 的路径 ${describePath(change.from)} → ${describePath(change.to)}`);
@@ -9212,10 +9256,12 @@ export class HostService {
     const backend = codex && rich && scope?.kind === "agent" ? this.#backends.find(candidate => candidate.kind === scope.key.agentKind) as CodexRuntime | undefined : undefined;
     const rendered = this.#deviceMessageRendering.project(deviceId, message, { rich, codex, ...(cwd === undefined ? {} : { cwd }),
       ...(backend && runtimeId ? { generatedImagePath: (id: string) => backend.generatedImagePath?.(runtimeId, id) } : {}) });
-    const claudeSendNow = this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) === true;
+    const features = this.#deviceFeatures.get(deviceId);
+    const claudeSendNow = features?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) === true;
+    const promptSuggestions = features?.has(DEVICE_FEATURE_PROMPT_SUGGESTIONS) === true;
     return this.#encodeMeasured(this.#compactStateSubscriptions.supportsSharedContent(deviceId)
       ? (rich ? this.#richSessionWireContent : this.#sessionWireContent).project(projectCompactDeviceMessage(rendered), rich ? deviceId : undefined)
-      : rendered, { claudeSendNow });
+      : rendered, { claudeSendNow, promptSuggestions });
   }
 
   #allowsCloseCapability(deviceId: string, name: string): boolean {

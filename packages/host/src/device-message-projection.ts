@@ -43,6 +43,8 @@ const record = (value: unknown, project: Projection): unknown => {
 export type DeviceMessageProjectionOptions = {
   /** Keep `steerSupported` only for devices that advertised `claude.send-now.v1` (ADR-0064). */
   readonly claudeSendNow?: boolean;
+  /** Keep `promptSuggestion` only for devices that advertised `composer.predictions.v1` (ADR-0154). */
+  readonly promptSuggestions?: boolean;
 };
 
 const option: Projection = value => omit(value, ["description"]);
@@ -51,36 +53,40 @@ const command: Projection = value => field(omit(value, ["description", "hint"]),
 const management: Projection = value => field(value, "settings", value => array(value,
   value => field(value, "options", value => array(value, option))));
 export const omitRuntimeSendNow: Projection = value => omit(value, ["steerSupported"]);
-const metadataProjection = (claudeSendNow: boolean): Projection => value => {
-  const projected = field(value, "permissionManagement", management);
-  return claudeSendNow ? projected : omitRuntimeSendNow(projected);
+export const omitRuntimePromptSuggestion: Projection = value => omit(value, ["promptSuggestion"]);
+const metadataProjection = (claudeSendNow: boolean, promptSuggestions: boolean): Projection => value => {
+  let projected = field(value, "permissionManagement", management);
+  if (!claudeSendNow) projected = omitRuntimeSendNow(projected);
+  if (!promptSuggestions) projected = omitRuntimePromptSuggestion(projected);
+  return projected;
 };
 
-const runtimeEventProjection = (claudeSendNow: boolean): Projection => value => {
+const runtimeEventProjection = (claudeSendNow: boolean, promptSuggestions: boolean): Projection => value => {
   if (!isObject(value)) return value;
   if (value.type === "runtime.capabilities") return field(value, "capabilities",
     value => field(value, "commands", value => array(value, command)));
-  if (value.type === "runtime.metadata") return field(value, "metadata", metadataProjection(claudeSendNow));
+  if (value.type === "runtime.metadata") return field(value, "metadata", metadataProjection(claudeSendNow, promptSuggestions));
   return value;
 };
 
-const domainProjection = (claudeSendNow: boolean): Projection => value => {
+const domainProjection = (claudeSendNow: boolean, promptSuggestions: boolean): Projection => value => {
   if (!isObject(value)) return value;
   if (value.domain === "capabilities" || value.domain === "resources") return field(value, "value", value => record(value, command));
-  if (value.domain === "identity") return field(value, "value", metadataProjection(claudeSendNow));
+  if (value.domain === "identity") return field(value, "value", metadataProjection(claudeSendNow, promptSuggestions));
   if (value.domain === "permissions") return field(value, "value", value => field(value, "management", management));
   return value;
 };
 
 export function projectDeviceMessage(message: object, options?: DeviceMessageProjectionOptions): object {
   const claudeSendNow = options?.claudeSendNow ?? true;
+  const promptSuggestions = options?.promptSuggestions ?? true;
   const value = message as ObjectValue;
   switch (value.type) {
-    case "runtime.event": return field(value, "event", runtimeEventProjection(claudeSendNow)) as object;
-    case "runtime.online": return field(value, "runtime", metadataProjection(claudeSendNow)) as object;
-    case "device.ready": return field(value, "runtimes", value => array(value, metadataProjection(claudeSendNow))) as object;
+    case "runtime.event": return field(value, "event", runtimeEventProjection(claudeSendNow, promptSuggestions)) as object;
+    case "runtime.online": return field(value, "runtime", metadataProjection(claudeSendNow, promptSuggestions)) as object;
+    case "device.ready": return field(value, "runtimes", value => array(value, metadataProjection(claudeSendNow, promptSuggestions))) as object;
     case "agent.state.snapshot": return value.scope === "agent"
-      ? field(value, "domains", value => array(value, domainProjection(claudeSendNow))) as object : message;
+      ? field(value, "domains", value => array(value, domainProjection(claudeSendNow, promptSuggestions))) as object : message;
     default: return message;
   }
 }

@@ -149,4 +149,38 @@ describe("FT-G01 menu-only device projection", () => {
       expect(JSON.stringify(modern)).toContain("steerSupported");
     }
   });
+
+  it("strips promptSuggestion only for devices without composer.predictions.v1", () => {
+    const codexMetadata = {
+      ...metadata,
+      promptSuggestion: { turnId: "turn-42", text: "跑一下单元测试" },
+    };
+    const snapshot = {
+      type: "agent.state.snapshot",
+      scope: "agent",
+      requestId: "r2",
+      modelEpoch: "epoch",
+      missing: [],
+      truncated: false,
+      domains: [{ domain: "identity", revision: 1, value: codexMetadata }],
+    };
+    for (const input of [
+      { type: "runtime.online", runtime: codexMetadata },
+      {
+        type: "device.ready",
+        protocolVersion: PROTOCOL_VERSION,
+        deviceId: "phone",
+        notificationEpoch: null,
+        runtimes: [codexMetadata],
+        agents: ["codex"],
+      },
+      eventMessage({ type: "runtime.metadata", metadata: codexMetadata }),
+      snapshot,
+    ]) {
+      const legacy = JSON.parse(encodeDeviceMessage(input, { promptSuggestions: false }).toString());
+      expect(JSON.stringify(legacy)).not.toContain("promptSuggestion");
+      const modern = JSON.parse(encodeDeviceMessage(input, { promptSuggestions: true }).toString());
+      expect(JSON.stringify(modern)).toContain("promptSuggestion");
+    }
+  });
 });

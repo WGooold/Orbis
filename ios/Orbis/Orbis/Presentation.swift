@@ -566,7 +566,43 @@ func filterAndGroupUnmanagedItems(
     )
 }
 
-func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobileAgentExtensionsEnabled) -> [String] {
+let promptSuggestionsFeature = "composer.predictions.v1"
+func readyAdmitsPromptSuggestions(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(promptSuggestionsFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(promptSuggestionsFeature)
+}
+
+func visiblePromptSuggestion(
+    runtimeStatus: String,
+    suggestion: PromptSuggestion?,
+    showPromptSuggestions: Bool,
+    currentDraft: String,
+    hasAttachments: Bool,
+    hasPendingActions: Bool,
+    hasQueuedMessages: Bool,
+    isVoiceActive: Bool,
+    dismissedTurnId: String?
+) -> PromptSuggestion? {
+    guard showPromptSuggestions,
+          runtimeStatus == "idle",
+          let suggestion,
+          !suggestion.text.isEmpty,
+          dismissedTurnId != suggestion.turnId,
+          currentDraft.isEmpty,
+          !hasAttachments,
+          !hasPendingActions,
+          !hasQueuedMessages,
+          !isVoiceActive else {
+        return nil
+    }
+    return suggestion
+}
+
+func deviceAgentFeatures(
+    _ ready: [String: Any],
+    includeExtensions: Bool = mobileAgentExtensionsEnabled,
+    includePromptSuggestions: Bool = OrbisChatPreferences.showPromptSuggestions()
+) -> [String] {
     let advertised = ready["hostFeatures"] as? [String] ?? []
     guard advertised.contains("device.features") else { return [] }
     var supported = [
@@ -601,6 +637,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         hostBotSchedulesFeature,
     ]
     if includeExtensions { supported.append(agentExtensionsFeature) }
+    if includePromptSuggestions { supported.append(promptSuggestionsFeature) }
     return ["agent.dshDesktop"] + supported.filter { advertised.contains($0) }
 }
 
@@ -1019,6 +1056,7 @@ enum OrbisAppearance: String, CaseIterable {
 enum OrbisChatPreferences {
     static let showToolOutputKey = "orbis.showProcessTrace"
     static let legacyShowToolOutputKey = "orbis.showToolOutput"
+    static let showPromptSuggestionsKey = "orbis.showPromptSuggestions"
     static func migrate(_ defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: legacyShowToolOutputKey)
     }
@@ -1029,6 +1067,13 @@ enum OrbisChatPreferences {
     static func setShowToolOutput(_ enabled: Bool, in defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: showToolOutputKey)
         defaults.removeObject(forKey: legacyShowToolOutputKey)
+    }
+    static func showPromptSuggestions(in defaults: UserDefaults? = .standard) -> Bool {
+        guard let defaults else { return true }
+        return defaults.object(forKey: showPromptSuggestionsKey) as? Bool ?? true
+    }
+    static func setShowPromptSuggestions(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: showPromptSuggestionsKey)
     }
 }
 
@@ -1041,6 +1086,7 @@ enum OrbisChatPreferences {
     @Published private(set) var appearance = ""
     @Published private(set) var colorMode = ""
     @Published private(set) var showToolOutput = OrbisChatPreferences.showToolOutput()
+    @Published private(set) var showPromptSuggestions = OrbisChatPreferences.showPromptSuggestions()
     @Published var stageForegroundVisible = false
     @Published private(set) var cloudStyle = CloudStyleSettings.load()
     private var observer: NSObjectProtocol?
@@ -1056,6 +1102,10 @@ enum OrbisChatPreferences {
         OrbisChatPreferences.setShowToolOutput(enabled)
         if showToolOutput != enabled { showToolOutput = enabled }
     }
+    func setShowPromptSuggestions(_ enabled: Bool) {
+        OrbisChatPreferences.setShowPromptSuggestions(enabled)
+        if showPromptSuggestions != enabled { showPromptSuggestions = enabled }
+    }
     func updateCloudStyle(_ transform: (CloudStyleSettings) -> CloudStyleSettings) {
         let next = transform(cloudStyle).normalized()
         next.save()
@@ -1069,10 +1119,12 @@ enum OrbisChatPreferences {
         let appearance = UserDefaults.standard.string(forKey: "orbis.appearance") ?? OrbisAppearance.mist.rawValue
         let colorMode = UserDefaults.standard.string(forKey: "orbis.colorMode") ?? "system"
         let showToolOutput = OrbisChatPreferences.showToolOutput()
+        let showPromptSuggestions = OrbisChatPreferences.showPromptSuggestions()
         let cloudStyle = CloudStyleSettings.load()
         if appearance != self.appearance { self.appearance = appearance }
         if colorMode != self.colorMode { self.colorMode = colorMode }
         if showToolOutput != self.showToolOutput { self.showToolOutput = showToolOutput }
+        if showPromptSuggestions != self.showPromptSuggestions { self.showPromptSuggestions = showPromptSuggestions }
         if cloudStyle != self.cloudStyle { self.cloudStyle = cloudStyle }
     }
 }

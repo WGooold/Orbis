@@ -59,6 +59,7 @@ private struct ComposerDraftPresentation: Equatable {
     let revision: Int
     let programmaticRevision: Int
     let measuredHeight: Int
+    let isEmpty: Bool
     let hasText: Bool
     /// Non-nil only when the trimmed draft starts with "/". Normal prose keystrokes
     /// keep this nil so characters after the first do not re-render the composer subtree.
@@ -69,6 +70,7 @@ private struct ComposerDraftPresentation: Equatable {
         self.revision = revision
         self.programmaticRevision = programmaticRevision
         self.measuredHeight = measuredHeight
+        self.isEmpty = text.isEmpty
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         self.hasText = !trimmed.isEmpty
         self.slashText = trimmed.hasPrefix("/") ? text : nil
@@ -179,6 +181,7 @@ struct ChatComposerView: View, Equatable {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.orbisFoldReading) private var foldReading
+    @Environment(\.orbisShowPromptSuggestions) private var showPromptSuggestions
     @Environment(\.orbisIsBotMainChat) private var isBotMainChat
     @Environment(\.orbisBotFormationCoordinator) private var botFormationCoordinator
     @Environment(\.sharedWorkspacePresentation) private var sharedWorkspaceState
@@ -214,6 +217,7 @@ struct ChatComposerView: View, Equatable {
     @State private var voiceCleanupCleanedDraft: String?
     @State private var stopConfirmArmed = false
     @State private var stopConfirmTask: Task<Void, Never>?
+    @State private var dismissedSuggestionTurnId: String?
 
     private var facts: ChatComposerState { model.composer }
     private var runtime: ChatComposerRuntimeFacts { facts.runtime ?? ChatComposerRuntimeFacts(fallbackRuntime) }
@@ -252,6 +256,19 @@ struct ChatComposerView: View, Equatable {
     private var command: SlashCommand? { facts.commands.first { $0.name == selectedCommand } }
     private var attachments: [FileTransfer] {
         kimiComposer ? [] : facts.attached
+    }
+    private var activePromptSuggestion: PromptSuggestion? {
+        visiblePromptSuggestion(
+            runtimeStatus: runtime.status,
+            suggestion: runtime.promptSuggestion,
+            showPromptSuggestions: showPromptSuggestions && actions.isCurrent && facts.canSend && !facts.preparing,
+            currentDraft: activePresentation.isEmpty ? currentDraft : "non-empty",
+            hasAttachments: !attachments.isEmpty,
+            hasPendingActions: !facts.pendingActions.isEmpty,
+            hasQueuedMessages: false,
+            isVoiceActive: voiceInput.isActive || voiceBarMode,
+            dismissedTurnId: dismissedSuggestionTurnId
+        )
     }
     private var canSubmit: Bool {
         // ADR-0049 §6.2：附件还在上传也可以发送，消息先等上传完成；失败或取消的附件需要先处理。
@@ -444,6 +461,9 @@ struct ChatComposerView: View, Equatable {
                             .buttonStyle(.plain)
                         }
                         Spacer(minLength: 0)
+                        if let suggestion = activePromptSuggestion {
+                            promptSuggestionAcceptButton(suggestion)
+                        }
                         if voiceBarMode {
                             keyboardModeButton(compact: true)
                         } else {
@@ -515,7 +535,9 @@ struct ChatComposerView: View, Equatable {
                         attachmentMenu
                     }
                     draftField
-                        .padding(.horizontal, 16).padding(.vertical, 16).padding(.trailing, 40)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 16)
+                        .padding(.trailing, activePromptSuggestion != nil ? 76 : 40)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(minHeight: 56)
                         .orbisField(focused: focused)
@@ -527,7 +549,13 @@ struct ChatComposerView: View, Equatable {
                         )
                         .orbisAnchor(sendFlight.composer)
                         .overlay(alignment: .trailing) {
-                            voiceButton.padding(.trailing, 2)
+                            HStack(spacing: 0) {
+                                if let suggestion = activePromptSuggestion {
+                                    promptSuggestionAcceptButton(suggestion)
+                                }
+                                voiceButton
+                            }
+                            .padding(.trailing, 2)
                         }
                     submitButton
                 }.padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 12)
@@ -602,6 +630,7 @@ struct ChatComposerView: View, Equatable {
                 if actions.ownsRuntime, let selectedCommand, target.runtimeId != nil { actions.cancelMenuOptions(selectedCommand) }
             }
             .onChange(of: facts.identity) { _, _ in
+                dismissedSuggestionTurnId = nil
                 voiceInput.cancel()
                 voiceSavedDraft = nil
                 cancelVoiceCleanup()
@@ -625,12 +654,15 @@ struct ChatComposerView: View, Equatable {
         let p = OrbisPalette(scheme)
         let presentation = activePresentation
         let focused = composerFocus.focused
+        let suggestion = activePromptSuggestion
         let placeholder = isBotMainChat
             ? L10n.tr("向 {0} 发送指令或提问…", actions.connection.botSnapshot?.name ?? "Orbis Bot")
             : L10n.tr(textOnly ? "发给 {0}" : "发给 {0}，/ 命令", agentTitle(kind))
         return OrbisDraftEditor(text: editorDraft,
                                 focused: Binding(get: { focused }, set: { if composerFocus.focused != $0 { composerFocus.focused = $0 } }),
-                                placeholder: placeholder, ink: UIColor(p.text), placeholderInk: UIColor(p.secondary), tint: UIColor(accent),
+                                placeholder: placeholder,
+                                ghostSuggestionText: suggestion?.text,
+                                ink: UIColor(p.text), placeholderInk: UIColor(p.secondary), tint: UIColor(accent),
                                 font: .monospacedDigitSystemFont(ofSize: OrbisTextSize.body, weight: .regular),
                                 lineFragmentPadding: 0, submitsOnSoftwareReturn: false, identifier: "chat-composer",
                                 programmaticRevision: facts.draftRevision &+ presentation.programmaticRevision &+ voiceInput.draftRevision,
@@ -638,7 +670,40 @@ struct ChatComposerView: View, Equatable {
                                 measuredHeight: presentation.measuredHeight,
                                 onEdit: { text, marked, height, selectionUTF16 in
                                     handleUserDraftEdit(text, marked: marked, height: height, selectionUTF16: selectionUTF16)
-                                }, onSubmit: handleReturnSubmit, onCancel: { composerFocus.focused = false })
+                                },
+                                onAcceptSuggestion: suggestion.map { active in
+                                    { acceptPromptSuggestion(active) }
+                                },
+                                onSubmit: handleReturnSubmit, onCancel: { composerFocus.focused = false })
+    }
+
+    private func promptSuggestionAcceptButton(_ suggestion: PromptSuggestion) -> some View {
+        let p = OrbisPalette(scheme)
+        return Button {
+            acceptPromptSuggestion(suggestion)
+        } label: {
+            Image(systemName: "chevron.forward.2")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(accent.opacity(0.88))
+                .frame(width: 30, height: 30)
+                .background(p.lift.opacity(0.85), in: Circle())
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.tr("填入输入提示"))
+        .accessibilityValue(suggestion.text)
+        .accessibilityIdentifier("chat-accept-prompt-suggestion")
+    }
+
+    private func acceptPromptSuggestion(_ suggestion: PromptSuggestion) {
+        guard actions.isCurrent else { return }
+        OrbisHaptics.selectionChanged()
+        dismissedSuggestionTurnId = suggestion.turnId
+        setProgrammaticDraft(suggestion.text, selectionUTF16: suggestion.text.utf16.count)
+        if !composerFocus.focused {
+            composerFocus.focused = true
+        }
     }
 
     @ViewBuilder

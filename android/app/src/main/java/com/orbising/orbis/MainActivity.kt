@@ -28,6 +28,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.Image
@@ -77,6 +78,14 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key as keyEventKey
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type as keyEventType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.rounded.Check
@@ -370,6 +379,10 @@ class MainActivity : ComponentActivity() {
                         }
                         LaunchedEffect(AppChatPreferences.showToolOutput, state.toolDetail?.viewerId) {
                             if (!AppChatPreferences.showToolOutput && state.toolDetail != null) model.closeToolDetail()
+                        }
+                        LaunchedEffect(AppChatPreferences.showPromptSuggestions, state.hostId, state.e2eReady) {
+                            state.hostId?.let(model::connectionFor)
+                                ?.syncPromptSuggestionsPreference(AppChatPreferences.showPromptSuggestions)
                         }
                         if (AppChatPreferences.showToolOutput) {
                             state.toolDetail?.let { detail -> ToolDetailDialog(detail, model) {
@@ -4502,6 +4515,68 @@ internal fun ChatScreen(
                     // Keep text fields enabled during Hold so trailingIcon pointer gestures are NEVER cancelled mid-press!
                     val composerFieldEnabled = (runtime != null || launchOpen) && voiceInput.phase != VoiceCapturePhase.Finishing
                     val composerFieldReadOnly = voiceInput.phase == VoiceCapturePhase.Listening
+                    var dismissedSuggestionTurnId by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
+                    val activePromptSuggestion = visiblePromptSuggestion(
+                        runtimeStatus = runtime?.status,
+                        suggestion = runtime?.promptSuggestion,
+                        showPromptSuggestions = AppChatPreferences.showPromptSuggestions && ownsComposer && composerFieldEnabled && !composerFieldReadOnly,
+                        currentDraft = composerValue.text,
+                        hasAttachments = hasComposerAttachments,
+                        hasPendingSend = pendingMessageCommandId != null,
+                        isVoiceActive = voiceBarMode || voiceInput.phase != VoiceCapturePhase.Idle,
+                        dismissedTurnId = dismissedSuggestionTurnId,
+                    )
+                    val acceptPromptSuggestion: (PromptSuggestion) -> Unit = { suggestion ->
+                        if (ownsCurrentComposer()) {
+                            voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            dismissedSuggestionTurnId = suggestion.turnId
+                            setComposerInput(suggestion.text, suggestion.text.length)
+                            runCatching { composerFocusRequester.requestFocus() }
+                        }
+                    }
+                    val promptSuggestionFieldModifier: Modifier = if (activePromptSuggestion != null) {
+                        Modifier
+                            .onPreviewKeyEvent { keyEvent ->
+                                if (
+                                    keyEvent.keyEventType == KeyEventType.KeyDown &&
+                                    keyEvent.keyEventKey == Key.Tab &&
+                                    !keyEvent.isShiftPressed &&
+                                    !keyEvent.isCtrlPressed &&
+                                    !keyEvent.isAltPressed &&
+                                    composerValue.text.isEmpty() &&
+                                    composerValue.composition == null
+                                ) {
+                                    acceptPromptSuggestion(activePromptSuggestion)
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            .pointerInput(activePromptSuggestion.turnId) {
+                                var totalDx = 0f
+                                var triggered = false
+                                val thresholdPx = 48.dp.toPx()
+                                val edgeGuardPx = 24.dp.toPx()
+                                var validStart = false
+                                detectHorizontalDragGestures(
+                                    onDragStart = { startOffset ->
+                                        totalDx = 0f
+                                        triggered = false
+                                        validStart = startOffset.x >= edgeGuardPx
+                                    },
+                                    onHorizontalDrag = { _, dragAmount ->
+                                        if (!validStart || triggered) return@detectHorizontalDragGestures
+                                        totalDx += dragAmount
+                                        if (totalDx >= thresholdPx && composerValue.text.isEmpty()) {
+                                            triggered = true
+                                            acceptPromptSuggestion(activePromptSuggestion)
+                                        }
+                                    },
+                                )
+                            }
+                    } else {
+                        Modifier
+                    }
                     val canDirectSendFromHold = ownsComposer && (runtime != null || launchOpen) &&
                         (!openClawComposer || runtime?.status != "running") &&
                         pendingMessageCommandId == null &&
@@ -4866,6 +4941,7 @@ internal fun ChatScreen(
                                             onValueChange = onComposerValueChange,
                                             modifier = Modifier
                                                 .fillMaxWidth()
+                                                .then(promptSuggestionFieldModifier)
                                                 .focusRequester(composerFocusRequester)
                                                 .onFocusChanged { composerFocused = it.isFocused }
                                                 .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
@@ -4878,10 +4954,11 @@ internal fun ChatScreen(
                                             decorationBox = { inner ->
                                                 Box(Modifier.fillMaxWidth()) {
                                                     if (composerValue.text.isEmpty()) {
+                                                        val ghostText = activePromptSuggestion?.text
                                                         Text(
-                                                            text = L10n.tr("向 {0} 发送指令或提问…", state.botSnapshot?.name ?: "Bot"),
+                                                            text = ghostText ?: L10n.tr("向 {0} 发送指令或提问…", state.botSnapshot?.name ?: "Bot"),
                                                             style = MaterialTheme.typography.bodyLarge,
-                                                            color = palette.muted,
+                                                            color = if (ghostText != null) palette.muted.copy(alpha = 0.75f) else palette.muted,
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis,
                                                         )
@@ -4923,6 +5000,25 @@ internal fun ChatScreen(
                                             )
                                         }
                                         Spacer(Modifier.weight(1f))
+                                        if (activePromptSuggestion != null) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f))
+                                                    .clickable(role = Role.Button) { acceptPromptSuggestion(activePromptSuggestion) }
+                                                    .testTag("chat-accept-prompt-suggestion")
+                                                    .semantics { contentDescription = L10n.tr("填入输入提示") },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = "»",
+                                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                                    color = palette.accent,
+                                                )
+                                            }
+                                            Spacer(Modifier.width(4.dp))
+                                        }
                                         if (voiceBarMode) {
                                             keyboardToggleButton(40.dp)
                                         } else {
@@ -4991,6 +5087,7 @@ internal fun ChatScreen(
                                     value = composerValue,
                                     onValueChange = onComposerValueChange,
                                     modifier = Modifier.weight(1f)
+                                        .then(promptSuggestionFieldModifier)
                                         .focusRequester(composerFocusRequester)
                                         .onFocusChanged { composerFocused = it.isFocused }
                                         .orbisAgentAuraWell(
@@ -5000,8 +5097,43 @@ internal fun ChatScreen(
                                             focused = composerFocused,
                                         )
                                         .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
-                                    placeholder = { Text(L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    trailingIcon = { voiceButton() },
+                                    placeholder = {
+                                        val ghostText = activePromptSuggestion?.text
+                                        Text(
+                                            text = ghostText ?: L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = if (ghostText != null) {
+                                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                                            } else {
+                                                androidx.compose.ui.graphics.Color.Unspecified
+                                            },
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            if (activePromptSuggestion != null) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(32.dp)
+                                                        .clip(CircleShape)
+                                                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f))
+                                                        .clickable(role = Role.Button) { acceptPromptSuggestion(activePromptSuggestion) }
+                                                        .testTag("chat-accept-prompt-suggestion")
+                                                        .semantics { contentDescription = L10n.tr("填入输入提示") },
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Text(
+                                                        text = "»",
+                                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                    )
+                                                }
+                                                Spacer(Modifier.width(2.dp))
+                                            }
+                                            voiceButton()
+                                        }
+                                    },
                                     enabled = composerFieldEnabled,
                                     readOnly = composerFieldReadOnly,
                                     minLines = 1,

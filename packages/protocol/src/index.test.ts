@@ -11,6 +11,8 @@ import {
   ARTIFACT_CHUNK_BYTES,
   decodeArtifactChunkFrame,
   encodeArtifactChunkFrame,
+  DEVICE_FEATURE_PROMPT_SUGGESTIONS,
+  PromptSuggestionSchema,
   PROTOCOL_VERSION,
   MAX_UPLOAD_BYTES,
   MAX_MESSAGE_ATTACHMENTS,
@@ -81,6 +83,35 @@ describe("runtime command protocol", () => {
     expect(RuntimeEventSchema.safeParse({
       type: "runtime.metadata",
       metadata: { runtimeId: "codex:thread", name: "Codex", cwd: "/work", status: "idle", sessionId: "thread", sessionName: "" },
+    }).success).toBe(true);
+    expect(RuntimeEventSchema.safeParse({
+      type: "runtime.metadata",
+      metadata: {
+        runtimeId: "codex:thread",
+        name: "Codex",
+        cwd: "/work",
+        status: "idle",
+        sessionId: "thread",
+        promptSuggestion: { turnId: "turn-1", text: "运行测试并核对结果" },
+      },
+    }).success).toBe(true);
+    expect(RuntimeEventSchema.safeParse({
+      type: "runtime.metadata",
+      metadata: {
+        runtimeId: "codex:thread",
+        name: "Codex",
+        cwd: "/work",
+        status: "idle",
+        sessionId: "thread",
+        promptSuggestion: null,
+      },
+    }).success).toBe(true);
+    expect(PromptSuggestionSchema.safeParse({ turnId: "", text: "hi" }).success).toBe(false);
+    expect(PromptSuggestionSchema.safeParse({ turnId: "turn-1", text: "" }).success).toBe(false);
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "device.features",
+      protocolVersion: PROTOCOL_VERSION,
+      features: [DEVICE_FEATURE_PROMPT_SUGGESTIONS],
     }).success).toBe(true);
     expect(RuntimeEventSchema.safeParse({
       type: "session.catalog",

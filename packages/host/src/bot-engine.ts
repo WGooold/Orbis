@@ -117,6 +117,7 @@ export interface BotManagedSessionHost {
   appendNotice(message: ChatMessage): void;
   announce(): void;
   syncNotifications(): void;
+  setPredictionInterest?(interested: boolean): void;
   refreshIdentity(): void;
   stop(): Promise<void>;
   resetSession(): Promise<void>;

@@ -44,6 +44,7 @@ import { codexToolContents, codexToolContentText, codexToolSummary, isCodexToolI
 import type {
   AgentSessionSummary,
   ChatMessage,
+  PromptSuggestion,
   RemoteContent,
   RemoteSessionEntry,
   RuntimeCapabilities,
@@ -112,6 +113,7 @@ import {
   type SessionProfile,
 } from "./session-profile.js";
 import { withUserAttachments } from "./user-attachment-references.js";
+import { CodexComposerPredictions } from "./codex-composer-predictions.js";
 
 /** 审批窗口。手机在 expiresAt 前不响应就按 decline 处理，防止 turn 挂死。 */
 const APPROVAL_TTL_MS = 5 * 60 * 1_000;
@@ -342,6 +344,8 @@ type ThreadState = {
   turnStartedAt: number | undefined;
   /** 最近一次已结束回合；保留在 live checkpoint 中供终态展示。 */
   lastTurn: SessionLiveTurn | undefined;
+  /** ADR-0154: 当前已结束回合对应的单次输入提示（新回合开始或用户发消息时立即清空）。 */
+  promptSuggestion?: PromptSuggestion;
   streamingMessageId: string | undefined;
   /** turn 进行中排队的后续消息（followUp 追加、steer 插队）。 */
   queue: QueuedTurn[];
@@ -549,6 +553,7 @@ export class CodexRuntime implements AgentBackend {
   #toolHostId = "local";
   readonly #toolInventories = new Map<string, ToolInventorySource>();
   readonly #profile: SessionProfile;
+  readonly #predictions: CodexComposerPredictions;
   #hotAuthRefresher: ((params: { reason: string | null; previousAccountId: string | null }) => Promise<{ accessToken: string; chatgptAccountId: string; chatgptPlanType: string | null } | null>) | undefined;
 
   setHotAuthRefresher(
@@ -673,6 +678,38 @@ export class CodexRuntime implements AgentBackend {
     if (options.toolContentStore) this.setToolContentStore(options.toolContentStore, "local");
     this.#eventSink = options.onEvent;
     this.#server = options.server;
+    this.#predictions = new CodexComposerPredictions({
+      server: {
+        request: (method, params, timeoutMs, requestOptions) =>
+          this.#server.request(method, params, timeoutMs, requestOptions),
+      },
+      canSampleTurn: (threadId, turnId) => {
+        const thread = this.#threads.get(threadId);
+        return (
+          this.#started &&
+          thread !== undefined &&
+          !thread.closing &&
+          !thread.stopping &&
+          !thread.turnInProgress &&
+          !thread.turnStartPending &&
+          thread.queue.length === 0 &&
+          thread.desktopSubscription !== "released" &&
+          thread.lastTurn?.turnId === turnId &&
+          thread.lastTurn.outcome === "completed" &&
+          thread.promptSuggestion === undefined
+        );
+      },
+      onSuggestion: (threadId, suggestion) => {
+        const thread = this.#threads.get(threadId);
+        if (!thread || thread.closing || thread.turnInProgress || thread.turnStartPending || thread.queue.length > 0) {
+          return;
+        }
+        if (thread.lastTurn?.turnId !== suggestion.turnId) return;
+        thread.promptSuggestion = suggestion;
+        this.#publishMetadataEvent(thread);
+      },
+      ...(options.log === undefined ? {} : { log: options.log }),
+    });
     if (isDesktopAppServer(options.server) && options.desktopRefresh !== undefined) {
       const driver = new CodexDesktopRefreshDriver({
         ...options.desktopRefresh, server: options.server,
@@ -702,6 +739,7 @@ export class CodexRuntime implements AgentBackend {
   }
 
   #attachServer(server: CodexAppServer): void {
+    this.#predictions.resetServerSupport();
     const options = { ...this.#options, server };
     let exited = false;
     options.server.onNotification = (method: string, params: unknown) => {
@@ -773,6 +811,7 @@ export class CodexRuntime implements AgentBackend {
       for (const thread of this.#threads.values()) this.#toolCapture?.invalidate(this.#publicSessionId(thread.id));
       this.#toolCaptureReadEpochs.clear();
       this.#toolInventories.clear();
+      this.#predictions.reset();
       this.#threads.clear();
       this.#generatedImages.clear();
       this.#headWindows.clear();
@@ -909,6 +948,7 @@ export class CodexRuntime implements AgentBackend {
 
   async #stop(): Promise<void> {
     this.#started = false;
+    this.#predictions.stop();
     if (this.#desktopWatcher !== undefined) clearInterval(this.#desktopWatcher);
     this.#desktopWatcher = undefined;
     if (this.#nativeWatcher !== undefined) clearInterval(this.#nativeWatcher);
@@ -920,6 +960,28 @@ export class CodexRuntime implements AgentBackend {
     this.#toolInventories.clear(); this.#toolCaptureReadEpochs.clear();
     this.#server.onExit?.(0);
     await Promise.all(this.#terminalConnectionClosures);
+  }
+
+  setPredictionInterest(threadId: string, interested: boolean): void {
+    this.#predictions.setInterest(threadId, interested);
+  }
+
+  syncPredictionInterests(interestedRuntimeIds: ReadonlySet<string>, allInterested = false): void {
+    const interestedThreadIds = new Set<string>();
+    for (const thread of this.#threads.values()) {
+      if (allInterested || interestedRuntimeIds.has(this.runtimeIdFor(thread.id))) {
+        interestedThreadIds.add(thread.id);
+      }
+    }
+    this.#predictions.syncInterests(interestedThreadIds);
+  }
+
+  #clearPromptSuggestion(thread: ThreadState, publish = false): void {
+    this.#predictions.handleTurnStartedOrUserActivity(thread.id);
+    if (thread.promptSuggestion !== undefined) {
+      delete thread.promptSuggestion;
+      if (publish) this.#publishMetadataEvent(thread);
+    }
   }
 
   /** 是否挂着活跃 thread：Host 的进程目录只在这时收录 Codex（§8.1）。 */
@@ -1096,6 +1158,7 @@ export class CodexRuntime implements AgentBackend {
       permissionManagement: codexPermissionManagement(thread.permissions, this.#permissionUnconfirmed.has(thread.id)
         ? "权限设置尚未确认，请稍后重试"
         : this.#permissionUpdates.has(thread.id) || thread.permissionWritePromise !== undefined || thread.sessionChanging === true || this.#desktopClientProtected.has(thread.id)),
+      ...(thread.promptSuggestion === undefined ? {} : { promptSuggestion: thread.promptSuggestion }),
     };
     return applySessionMetadataPolicy(raw, this.#profile);
   }
@@ -1385,6 +1448,7 @@ export class CodexRuntime implements AgentBackend {
     if (this.#activating || thread.tuiAttachPromise || thread.nativeMutationPromise || thread.turnId || thread.queue.length
       || !canDispatchMessage({ ...this.#inputState(thread), reconciling: !!thread.reconcilePromise })
       || [...this.#approvals.values()].some(a => a.threadId === thread.id)) return;
+    this.#predictions.cancelInFlight(thread.id);
     thread.desktopSubscription = "released";
     thread.desktopRelease = this.#server.request("thread/unsubscribe", { threadId: thread.id }).then(() => {}, error => {
       if (thread.desktopSubscription === "released") thread.desktopSubscription = "passive";
@@ -2787,6 +2851,7 @@ export class CodexRuntime implements AgentBackend {
       for (const commandId of approval.submitted?.commandIds ?? []) this.#commandResult(threadId, commandId, false, reason, "unconfirmed");
       this.#approvals.delete(requestId);
     }
+    this.#predictions.forgetThread(threadId);
     this.#threads.delete(threadId);
     this.#desktopThreads.delete(threadId);
     // A pending resume can subscribe this connection after the window has gone away.
@@ -3366,7 +3431,11 @@ export class CodexRuntime implements AgentBackend {
       this.#commandResult(thread.id, commandId, false, decision.error, "failure");
       return false;
     }
-    if (decision.action === "queue") return this.#enqueueWhileBusy(thread, { ...command, delivery: decision.delivery }, commandId);
+    if (decision.action === "queue") {
+      this.#clearPromptSuggestion(thread, true);
+      return this.#enqueueWhileBusy(thread, { ...command, delivery: decision.delivery }, commandId);
+    }
+    this.#clearPromptSuggestion(thread, false);
     // 空闲：起一个新 turn。用户气泡不再由本地合成回显——app-server 持久化后发出的
     // item/started(UserMessage) 是唯一上屏事件，clientUserMessageId 把 App 的
     // messageId 钉到该 item 上（clientId 原样带回），与 Pi 的 message_start 单事件链同构。
@@ -4604,6 +4673,7 @@ export class CodexRuntime implements AgentBackend {
   }
 
   async #startTurnWithInput(thread: ThreadState, input: unknown[], clientUserMessageId?: string, checkLaunch?: () => boolean): Promise<void> {
+    this.#clearPromptSuggestion(thread, false);
     thread.turnStartPending = true;
     let captureStarted = false;
     const priorTurnId = thread.turnId;
@@ -5296,6 +5366,7 @@ export class CodexRuntime implements AgentBackend {
       }
       case "turn/started": {
         this.#clearError(thread);
+        this.#clearPromptSuggestion(thread, false);
         // app-server 把 turn 嵌在 `turn` 下（`{ threadId, turn: { id, startedAt } }`），
         // 不是顶层 turnId——读错了整条 turn 生命周期就静默失效（没有 turn.started/finished，
         // 手机端也就没有「耗时」那一行）。
@@ -5409,6 +5480,17 @@ export class CodexRuntime implements AgentBackend {
         delete thread.managedTurn;
         this.#pruneCanonicalLive(thread);
         this.#touchSource(thread);
+        if (
+          completedTurn.status === "completed" &&
+          thread.lastTurn?.outcome === "completed" &&
+          thread.lastTurn.turnId !== undefined &&
+          !background &&
+          completedManaged?.silentUserBubble !== true &&
+          thread.queue.length === 0 &&
+          !thread.closing
+        ) {
+          this.#predictions.handleTurnCompleted(thread.id, thread.lastTurn.turnId);
+        }
         this.#publishMetadataEvent(thread);
         if (this.#profile.features.catalogVisible) this.onCatalogChange?.();
         if (completedManaged) {
@@ -6307,6 +6389,7 @@ export class CodexRuntime implements AgentBackend {
   }
 
   #executeManagedTurn(thread: ThreadState, managedTurn: ManagedCodexTurn, queued?: QueuedTurn): void {
+    this.#clearPromptSuggestion(thread, true);
     thread.managedTurn = managedTurn;
     thread.turnStartPending = true;
     if (!queued) this.#commandResult(thread.id, managedTurn.commandId, true, undefined, "pending");

@@ -475,6 +475,7 @@ struct AgentProjection {
                 result.runtime.agentKind = identity.agentKind
                 result.runtime.codexCatalogId = identity.codexCatalogId
                 result.runtime.steerSupported = identity.steerSupported
+                result.runtime.promptSuggestion = identity.promptSuggestion
                 if let botRole = identity.botRole { result.runtime.botRole = botRole }
             case "execution":
                 guard let phase = value["phase"].string, ["idle", "running", "waiting_local_interaction"].contains(phase) else { return nil }

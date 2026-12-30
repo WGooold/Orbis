@@ -90,10 +90,15 @@ internal fun readyAdmitsGeminiWeb(ready: JsonObject): Boolean =
 internal fun readyAdmitsOpenClaw(ready: JsonObject): Boolean =
     "agent.openclaw" in ready.features("hostFeatures") && "agent.openclaw" in ready.features("deviceFeatures")
 
+internal fun readyAdmitsPromptSuggestions(ready: JsonObject): Boolean =
+    DEVICE_FEATURE_PROMPT_SUGGESTIONS in ready.features("hostFeatures") &&
+        DEVICE_FEATURE_PROMPT_SUGGESTIONS in ready.features("deviceFeatures")
+
 /** Called only on authenticated control frames; an offline Gateway can still negotiate. */
 internal fun requestedAgentFeatures(
     ready: JsonObject,
     enableAgentExtensions: Boolean = mobileAgentExtensionsEnabled,
+    enablePromptSuggestions: Boolean = AppChatPreferences.showPromptSuggestions,
 ): List<String> {
     val features = ready.features("hostFeatures")
     if ("device.features" !in features) return emptyList()
@@ -101,6 +106,7 @@ internal fun requestedAgentFeatures(
     if ("dshDesktop" in ready && (!hostSupportsOpenClaw || readyAdmitsOpenClaw(ready)) &&
         (AGENT_ENABLEMENT_FEATURE !in features || readyAdmitsAgentEnablement(ready)) &&
         (!enableAgentExtensions || AGENT_EXTENSIONS_FEATURE !in features || readyAdmitsAgentExtensions(ready)) &&
+        (DEVICE_FEATURE_PROMPT_SUGGESTIONS !in features || enablePromptSuggestions == readyAdmitsPromptSuggestions(ready)) &&
         (AGENT_DIAL_REVIEW_FEATURE !in features || readyAdmitsAgentDialReview(ready)) &&
         (AGY_FEATURE !in features || readyAdmitsAgy(ready)) &&
         (AGY_DESKTOP_FEATURE !in features || readyAdmitsAgyDesktop(ready)) &&
@@ -122,7 +128,7 @@ internal fun requestedAgentFeatures(
         (HOST_FEATURE_BOT_DISPATCH_POOL !in features || readyAdmitsHostBotDispatchPool(ready)) &&
         (HOST_FEATURE_BOT_CONNECTORS !in features || readyAdmitsHostBotConnectors(ready)) &&
         (HOST_FEATURE_BOT_SCHEDULES !in features || readyAdmitsHostBotSchedules(ready))) return emptyList()
-    val base = deviceAgentFeatures(ready, enableAgentExtensions)
+    val base = deviceAgentFeatures(ready, enableAgentExtensions, enablePromptSuggestions)
     return if (HOST_FEATURE_DESKTOP_STAGE in features && HOST_FEATURE_DESKTOP_STAGE !in base) {
         base + HOST_FEATURE_DESKTOP_STAGE
     } else {

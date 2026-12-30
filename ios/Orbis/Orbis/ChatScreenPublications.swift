@@ -127,10 +127,11 @@ struct ChatComposerRuntimeFacts: Equatable {
     let permissionManagement: PermissionManagement?
     let backgroundTasks: BackgroundTaskInventory?
     let steerSupported: Bool?
+    let promptSuggestion: PromptSuggestion?
     init(_ r: RuntimeSummary) {
         runtimeId = r.runtimeId; sessionId = r.sessionId; status = r.status; cwd = r.cwd
         contextUsage = r.contextUsage; permissionManagement = r.permissionManagement; backgroundTasks = r.backgroundTasks
-        steerSupported = r.steerSupported
+        steerSupported = r.steerSupported; promptSuggestion = r.promptSuggestion
     }
 }
 struct ChatWorkingBranch: Equatable {

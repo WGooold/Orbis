@@ -106,6 +106,31 @@ data class RuntimeContextUsage(
 )
 
 @Serializable
+data class PromptSuggestion(
+    val turnId: String,
+    val text: String,
+)
+
+internal fun visiblePromptSuggestion(
+    runtimeStatus: String?,
+    suggestion: PromptSuggestion?,
+    showPromptSuggestions: Boolean,
+    currentDraft: String,
+    hasAttachments: Boolean,
+    hasPendingSend: Boolean,
+    isVoiceActive: Boolean,
+    dismissedTurnId: String?,
+): PromptSuggestion? {
+    if (!showPromptSuggestions) return null
+    if (runtimeStatus != "idle") return null
+    if (suggestion == null || suggestion.text.isEmpty()) return null
+    if (dismissedTurnId == suggestion.turnId) return null
+    if (currentDraft.isNotEmpty()) return null
+    if (hasAttachments || hasPendingSend || isVoiceActive) return null
+    return suggestion
+}
+
+@Serializable
 data class RuntimeSummary(
     val runtimeId: String,
     val name: String,
@@ -131,6 +156,7 @@ data class RuntimeSummary(
     val permissions: RuntimePermissions? = null,
     val permissionManagement: RuntimePermissionManagement? = null,
     val steerSupported: Boolean? = null,
+    val promptSuggestion: PromptSuggestion? = null,
     /** Host 模型的会话身份；不从 runtime 路由前缀推断。 */
     val agentKind: String? = null,
     /** 镜像可用性供界面区分最后已知值与当前已确认事实。 */
@@ -1000,6 +1026,11 @@ internal fun RuntimeSummary.carryingComposerStatus(previous: RuntimeSummary?): R
         permissions = null,
         permissionManagement = sameSession?.permissionManagement,
         steerSupported = steerSupported ?: sameSession?.steerSupported,
+        promptSuggestion = if (sameSession?.domainAvailability?.get("identity") == "ready") {
+            sameSession.promptSuggestion
+        } else {
+            promptSuggestion
+        },
         // This reserved Host route establishes OpenClaw/AGY/GeminiWeb identity before the model read.
         agentKind = sameSession?.agentKind ?: agentKind.takeIf { it == "openclaw" && runtimeId.startsWith("openclaw:") || it == AGY_KIND && runtimeId.startsWith("$AGY_KIND:") || it == AGY_DESKTOP_KIND && runtimeId.startsWith("agy-desktop:") || it == GEMINI_WEB_KIND && runtimeId.startsWith("gemini-web:") },
         domainAvailability = sameSession?.domainAvailability.orEmpty(),

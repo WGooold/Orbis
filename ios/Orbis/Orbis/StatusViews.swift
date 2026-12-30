@@ -9,6 +9,7 @@ struct ConnectionStatusView: View {
     @Environment(\.orbisAppearance) private var appearance
     @Environment(\.orbisColorMode) private var colorMode
     @Environment(\.orbisShowToolOutput) private var showToolOutput
+    @Environment(\.orbisShowPromptSuggestions) private var showPromptSuggestions
     @Environment(\.orbisSystemVerticalBar) private var systemVerticalBar
     @EnvironmentObject private var overlay: OrbisOverlay
     @State private var connectionOpen = false
@@ -122,6 +123,21 @@ struct ConnectionStatusView: View {
                             ))
                             .toggleStyle(NeuCompactToggleStyle(label: showToolOutputTitle))
                             .accessibilityIdentifier("settings-show-tool-output")
+                        }.frame(minHeight: 48).padding(.vertical, 4)
+                        settingsRowDivider(palette)
+                        let showPromptSuggestionsTitle = L10n.tr("输入提示")
+                        HStack(spacing: 12) {
+                            Text(showPromptSuggestionsTitle)
+                                .font(.orbisBody(.semibold))
+                                .foregroundStyle(palette.text)
+                                .accessibilityHidden(true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Toggle(showPromptSuggestionsTitle, isOn: Binding(
+                                get: { showPromptSuggestions },
+                                set: { OrbisDisplaySettings.shared.setShowPromptSuggestions($0) }
+                            ))
+                            .toggleStyle(NeuCompactToggleStyle(label: showPromptSuggestionsTitle))
+                            .accessibilityIdentifier("settings-show-prompt-suggestions")
                         }.frame(minHeight: 48).padding(.vertical, 4)
                         settingsRowDivider(palette)
                         settingsListRow(

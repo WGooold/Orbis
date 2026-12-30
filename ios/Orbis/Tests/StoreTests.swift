@@ -3305,6 +3305,98 @@ extension StoreTests {
         }
     }
 
+    @Test func composerPredictionsNegotiationProjectionAndGating() async throws {
+        let suite = "orbis-prompt-suggestions-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        #expect(OrbisChatPreferences.showPromptSuggestions(in: defaults) == true)
+        OrbisChatPreferences.setShowPromptSuggestions(false, in: defaults)
+        #expect(OrbisChatPreferences.showPromptSuggestions(in: defaults) == false)
+        OrbisChatPreferences.setShowPromptSuggestions(true, in: defaults)
+        #expect(OrbisChatPreferences.showPromptSuggestions(in: defaults) == true)
+
+        let readyPayload: [String: Any] = [
+            "hostFeatures": ["device.features", promptSuggestionsFeature],
+        ]
+        #expect(deviceAgentFeatures(readyPayload, includePromptSuggestions: true).contains(promptSuggestionsFeature))
+        #expect(!deviceAgentFeatures(readyPayload, includePromptSuggestions: false).contains(promptSuggestionsFeature))
+
+        let sample = PromptSuggestion(turnId: "turn-1", text: "跑一下测试并提交")
+        #expect(visiblePromptSuggestion(
+            runtimeStatus: "idle",
+            suggestion: sample,
+            showPromptSuggestions: true,
+            currentDraft: "",
+            hasAttachments: false,
+            hasPendingActions: false,
+            hasQueuedMessages: false,
+            isVoiceActive: false,
+            dismissedTurnId: nil
+        ) == sample)
+        #expect(visiblePromptSuggestion(
+            runtimeStatus: "running",
+            suggestion: sample,
+            showPromptSuggestions: true,
+            currentDraft: "",
+            hasAttachments: false,
+            hasPendingActions: false,
+            hasQueuedMessages: false,
+            isVoiceActive: false,
+            dismissedTurnId: nil
+        ) == nil)
+        #expect(visiblePromptSuggestion(
+            runtimeStatus: "idle",
+            suggestion: sample,
+            showPromptSuggestions: true,
+            currentDraft: " ",
+            hasAttachments: false,
+            hasPendingActions: false,
+            hasQueuedMessages: false,
+            isVoiceActive: false,
+            dismissedTurnId: nil
+        ) == nil)
+        #expect(visiblePromptSuggestion(
+            runtimeStatus: "idle",
+            suggestion: sample,
+            showPromptSuggestions: true,
+            currentDraft: "",
+            hasAttachments: false,
+            hasPendingActions: false,
+            hasQueuedMessages: false,
+            isVoiceActive: false,
+            dismissedTurnId: "turn-1"
+        ) == nil)
+
+        let (store, transport) = setup()
+        await transport.ready([runtime("codex:1", session: "thr-1")])
+        await transport.event([
+            "type": "runtime.metadata",
+            "metadata": [
+                "runtimeId": "codex:1",
+                "name": "Codex",
+                "cwd": "/repo",
+                "status": "idle",
+                "sessionId": "thr-1",
+                "promptSuggestion": ["turnId": "turn-1", "text": "补齐 Android 端测试"],
+            ],
+        ], runtimeId: "codex:1", channel: "ctl")
+        #expect(store.selectedRuntime?.promptSuggestion == PromptSuggestion(turnId: "turn-1", text: "补齐 Android 端测试"))
+
+        // Omitting promptSuggestion on next metadata refresh clears it cleanly.
+        await transport.event([
+            "type": "runtime.metadata",
+            "metadata": [
+                "runtimeId": "codex:1",
+                "name": "Codex",
+                "cwd": "/repo",
+                "status": "running",
+                "sessionId": "thr-1",
+            ],
+        ], runtimeId: "codex:1", sequence: 2, channel: "ctl")
+        #expect(store.selectedRuntime?.promptSuggestion == nil)
+    }
+
 }
 
 

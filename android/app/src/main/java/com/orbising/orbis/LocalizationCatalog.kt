@@ -1196,6 +1196,7 @@ internal object LocalizationCatalog {
         "均衡" to "Medium",
         "基于官方企微智能机器人长连接，支持通过官方微信插件在个人微信互通。" to "Powered by official WeCom Smart Bot long connection, supporting personal WeChat interop via the official WeChat plugin.",
         "基于这张图的效果生成对应的深色模式版本" to "Create a dark-mode counterpart based on this image",
+        "填入输入提示" to "Insert suggestion",
         "填写其他答案" to "Enter another answer",
         "填写回答" to "Enter your answer",
         "声音与隐私" to "Audio & privacy",
@@ -1242,9 +1243,9 @@ internal object LocalizationCatalog {
         "存在冲突" to "Conflict",
         "存相册" to "Save",
         "孤儿进程" to "Orphan process",
-        "完全访问" to "Full access",
     )
     private fun part8(): Map<String, String> = mapOf(
+        "完全访问" to "Full access",
         "完全访问未生效，实际为工作区可写" to "Full access was not granted. This session has workspace write access.",
         "完全访问未生效，实际只读" to "Full access was not granted. This session is read-only.",
         "完全访问模式允许联网，无法单独限制网络；请先选择只读或工作区可写。" to "Full access allows network access and cannot restrict it separately. Select read-only or workspace write first.",
@@ -1394,9 +1395,9 @@ internal object LocalizationCatalog {
         "工具清单读取未送达。" to "Tool inventory request was not delivered.",
         "工具清单读取超时" to "Tool inventory read timed out",
         "工具清单读取超时，请重试。" to "Tool inventory read timed out. Try again.",
-        "工具清单超过预算" to "Tool inventory exceeds the budget",
     )
     private fun part9(): Map<String, String> = mapOf(
+        "工具清单超过预算" to "Tool inventory exceeds the budget",
         "工具清单身份不匹配" to "Tool inventory identity mismatch",
         "工具清单身份不匹配。" to "Tool inventory identity mismatch.",
         "工具清单需要重新读取" to "Tool inventory needs to be reloaded",
@@ -1546,9 +1547,9 @@ internal object LocalizationCatalog {
         "已选 {0} 项" to "{0} selected",
         "已选 {0}/{1} 个模型" to "Selected {0}/{1} models",
         "已选当前目录" to "Current folder selected",
-        "已选择" to "Selected",
     )
     private fun part10(): Map<String, String> = mapOf(
+        "已选择" to "Selected",
         "已选择 {0} 项" to "{0} selected",
         "已选择：" to "Selected: ",
         "已选择：{0}" to "Selected: {0}",
@@ -1698,9 +1699,9 @@ internal object LocalizationCatalog {
         "待检测" to "Checking",
         "待登录" to "Sign in required",
         "待确认" to "Needs confirmation",
-        "待确认  {0}" to "Needs confirmation · {0}",
     )
     private fun part11(): Map<String, String> = mapOf(
+        "待确认  {0}" to "Needs confirmation · {0}",
         "待选" to "To decide",
         "待配置" to "Setup required",
         "待验收" to "Ready for review",
@@ -1850,9 +1851,9 @@ internal object LocalizationCatalog {
         "换模型对比" to "Compare with another model",
         "授权码 / 密码" to "Authorization code / Password",
         "授权码 / 应用专用密码" to "Authorization code / App password",
-        "排队中" to "Queued",
     )
     private fun part12(): Map<String, String> = mapOf(
+        "排队中" to "Queued",
         "排队消息" to "Queued messages",
         "接入失败" to "Connection failed",
         "接入飞书、企业微信、钉钉、邮箱、Slack 或 Webhook，让 Bot 跨渠道接收指令与汇报。" to "Connect Feishu, WeCom, DingTalk, Email, Slack, or Webhook so your Bot can receive tasks and report across channels.",
@@ -2002,9 +2003,9 @@ internal object LocalizationCatalog {
         "新建" to "New",
         "新建 Bot" to "New Bot",
         "新建、编辑与导入请在电脑上的 Orbis 中操作" to "Create, edit, and import items in Orbis on your computer",
-        "新建、编辑与导入请在电脑上的 Orbis 中操作。选定单个 Agent 可进入单点快速开关模式。" to "Create, edit, or import extensions in Orbis on your computer. Select a single Agent to enter quick-toggle mode.",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "新建、编辑与导入请在电脑上的 Orbis 中操作。选定单个 Agent 可进入单点快速开关模式。" to "Create, edit, or import extensions in Orbis on your computer. Select a single Agent to enter quick-toggle mode.",
         "新建会话" to "New session",
         "新建可写 Codex 任务和协作节点默认请求完全访问，不改变审批策略。生效后可联网，文件读写不受工作区限制，仍受电脑账户权限约束。可改选工作区可写、只读或跟随原生默认。" to "New writable Codex tasks and collaboration nodes request full access by default without changing the approval policy. When granted, this allows network access and reading and writing files outside the workspace within your account permissions. You can choose workspace write, read-only, or native defaults instead.",
         "新建定时任务" to "New scheduled task",
@@ -2154,9 +2155,9 @@ internal object LocalizationCatalog {
         "未启用供应商" to "Provider disabled",
         "未启用调度" to "Disabled for dispatch",
         "未安装" to "Not installed",
-        "未完成" to "Incomplete",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "未完成" to "Incomplete",
         "未完成的导出文件无法删除：{0}" to "Could not delete the incomplete export file: {0}",
         "未完成的工具导出文件无法删除，请在文件管理器中删除" to "Could not delete the incomplete tool export. Delete it in the file manager.",
         "未完成，消息未发送" to "Incomplete. Message was not sent.",
@@ -2306,9 +2307,9 @@ internal object LocalizationCatalog {
         "查看当前项目状态" to "Check current project status",
         "查看待确认事项" to "Check items awaiting confirmation",
         "查看或设置 Codex 会话显示名称" to "Show or set the Codex session display name",
-        "查看未归档会话" to "View active sessions",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "查看未归档会话" to "View active sessions",
         "查看权限与审批设置" to "View permissions and approval settings",
         "查看源码" to "View source",
         "查看画布" to "View canvas",
@@ -2458,9 +2459,9 @@ internal object LocalizationCatalog {
         "正在连接 {0}…" to "Connecting to {0}…",
         "正在连接…" to "Connecting…",
         "正在连接电脑" to "Connecting to computer",
-        "正在连接电脑…" to "Connecting to computer…",
     )
     private fun part16(): Map<String, String> = mapOf(
+        "正在连接电脑…" to "Connecting to computer…",
         "正在连接远程桌面…" to "Connecting to remote desktop…",
         "正在重新检测电脑端内置虚拟麦克风…" to "Rechecking built-in virtual microphone on computer…",
         "正在重新检测电脑端虚拟摄像头…" to "Re-checking PC virtual camera…",
@@ -2610,9 +2611,9 @@ internal object LocalizationCatalog {
         "滑开取消 · 松手落字" to "Slide to cancel · Release to insert",
         "滚轮" to "Scroll",
         "灰绿" to "Sage",
-        "点「键盘」或「组合键」可使用电脑全键盘、组合快捷键与手机输入法（长按修饰键可锁定连按）" to "Tap Keyboard or Shortcuts for full PC keys, combo shortcuts, and phone IME (long-press modifiers to lock)",
     )
     private fun part17(): Map<String, String> = mapOf(
+        "点「键盘」或「组合键」可使用电脑全键盘、组合快捷键与手机输入法（长按修饰键可锁定连按）" to "Tap Keyboard or Shortcuts for full PC keys, combo shortcuts, and phone IME (long-press modifiers to lock)",
         "点下面的按钮读一页" to "Tap the button below to load a page",
         "点击下方应用添加到程序坞" to "Tap an app below to add to Dock",
         "点击下载" to "Tap to download",
@@ -2762,9 +2763,9 @@ internal object LocalizationCatalog {
         "目录共 {0} 项，当前展示前 {1} 项，可通过搜索查找全部文件" to "Showing first {1} of {0} items; search to find any file",
         "目录分页失败：{0}" to "Folder pagination failed: {0}",
         "目录分页请求未发送，请重新连接" to "Folder page request was not sent. Reconnect.",
-        "目录分页读取超时，请刷新重试" to "Folder page read timed out. Refresh and try again.",
     )
     private fun part18(): Map<String, String> = mapOf(
+        "目录分页读取超时，请刷新重试" to "Folder page read timed out. Refresh and try again.",
         "目录操作" to "Folder actions",
         "目录未就绪" to "Directory not ready",
         "目录格式无法识别" to "Unrecognized catalog format",
@@ -2914,9 +2915,9 @@ internal object LocalizationCatalog {
         "结束已选的 {0} 个进程？" to "End {0} selected processes?",
         "结束应用" to "Quit app",
         "结束当前应用与后台" to "Quit current app & background",
-        "结束本次等待？" to "Stop waiting for this launch?",
     )
     private fun part19(): Map<String, String> = mapOf(
+        "结束本次等待？" to "Stop waiting for this launch?",
         "结束等待" to "Stop waiting",
         "结束语音输入" to "Finish voice input",
         "结束进程 {0}？" to "End process {0}?",
@@ -3066,9 +3067,9 @@ internal object LocalizationCatalog {
         "该 Session 当前由在线 Runtime 打开，请从 Runtime 列表进入" to "This session is open in an online runtime. Open it from the runtime list.",
         "该 Session 没有可用的本地历史缓存" to "No local history cache for this session",
         "该会话没有可用的本地历史缓存" to "No local history cache is available for this session",
-        "该协作组已结项" to "This collaboration group is settled",
     )
     private fun part20(): Map<String, String> = mapOf(
+        "该协作组已结项" to "This collaboration group is settled",
         "该历史窗口已关闭" to "This history window is closed",
         "该工具所属会话当前未连接，无法读取未缓存的详情" to "This tool's session is disconnected. Uncached details cannot be loaded.",
         "该节点没有可预览的消息内容。" to "No message content to preview at this node.",
@@ -3207,6 +3208,7 @@ internal object LocalizationCatalog {
         "输入到光标" to "Type at Cursor",
         "输入图片或文件" to "Insert image or file",
         "输入或语音转文字，发到电脑…" to "Type or dictate text to send to computer…",
+        "输入提示" to "Input predictions",
         "输入文字…" to "Type text…",
         "输入文字发送到电脑…" to "Type text to send…",
         "输入新名称" to "Enter new name",
@@ -3217,10 +3219,10 @@ internal object LocalizationCatalog {
         "输入补充说明" to "Add a note",
         "输入路径跳转" to "Go to path",
         "输入针对此文件的问题…" to "Ask a question about this file…",
-        "输出" to "Output",
-        "过大" to "Too large",
     )
     private fun part21(): Map<String, String> = mapOf(
+        "输出" to "Output",
+        "过大" to "Too large",
         "运行" to "Run",
         "运行中" to "Running",
         "运行中 {0}" to "Running {0}",
@@ -3369,10 +3371,10 @@ internal object LocalizationCatalog {
         "选择电脑" to "Select computer",
         "选择电脑上的文件" to "Select a file on the computer",
         "选择电脑上的文件或目录" to "Select a file or folder on the computer",
-        "选择电脑目录（可多选）…" to "Select computer folders (multi-select)…",
-        "选择负责目录" to "Select assigned folders",
     )
     private fun part22(): Map<String, String> = mapOf(
+        "选择电脑目录（可多选）…" to "Select computer folders (multi-select)…",
+        "选择负责目录" to "Select assigned folders",
         "选择这个目录" to "Choose this directory",
         "选用" to "Select",
         "逐次确认" to "Ask each time",
@@ -3521,10 +3523,10 @@ internal object LocalizationCatalog {
         "驱动底座" to "Engine",
         "驱动引擎" to "Agent engine",
         "驳回" to "Reject",
-        "高画质" to "High quality",
-        "高级与权限设置" to "Advanced & access policy",
     )
     private fun part23(): Map<String, String> = mapOf(
+        "高画质" to "High quality",
+        "高级与权限设置" to "Advanced & access policy",
         "高级设置" to "Advanced settings",
         "高风险命令与关键决策仍需手动确认" to "High-risk commands and key decisions still require confirmation",
         "高风险命令与架构分叉仍交由你拍板" to "High-risk commands and architectural choices still require your decision",

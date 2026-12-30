@@ -289,6 +289,26 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                     )
                 }
                 SettingsRowDivider()
+                val showPromptSuggestionsTitle = L10n.tr("输入提示")
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        showPromptSuggestionsTitle,
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    NeumorphSwitch(
+                        checked = AppChatPreferences.showPromptSuggestions,
+                        onCheckedChange = { AppChatPreferences.setShowPromptSuggestions(it) },
+                        modifier = Modifier
+                            .testTag("settings-show-prompt-suggestions")
+                            .semantics { contentDescription = showPromptSuggestionsTitle },
+                    )
+                }
+                SettingsRowDivider()
                 SettingsRow(
                     title = L10n.tr("语音输入"),
                     tag = "settings-voice-input",

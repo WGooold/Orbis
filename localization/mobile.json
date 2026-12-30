@@ -3270,6 +3270,8 @@
   "，此会话无头（电脑上无窗口）": ", headless session (no window on the computer)",
   "，进行中": ", in progress",
   "，重置 ": ", resets ",
+  "填入输入提示": "Insert suggestion",
+  "输入提示": "Input predictions",
   "：": ": ",
   "：{0}": ": {0}"
 }

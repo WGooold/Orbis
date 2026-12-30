@@ -196,6 +196,7 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
   #lastPromptDigest: string | null = null;
   #lastLiveMetadata: RuntimeMetadata | null = null;
   #lastLiveCommands: readonly RuntimeSlashCommand[] | null = null;
+  #predictionInterested = false;
   #closed = false;
 
   readonly toolContents: ToolContentReader = {
@@ -677,6 +678,13 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
     await this.stop();
   }
 
+  setPredictionInterest(interested: boolean): void {
+    this.#predictionInterested = interested;
+    if (this.#runtime && this.#handle) {
+      this.#runtime.setPredictionInterest(this.#handle.nativeSessionId, interested);
+    }
+  }
+
   async setModel(modelValue: string): Promise<void> {
     const trimmed = modelValue.trim();
     this.#preferredModel = !trimmed || trimmed === "auto" || trimmed === "__auto__" ? null : trimmed;
@@ -924,6 +932,9 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
     this.#server = server;
     this.#runtime = runtime;
     this.#handle = handle;
+    if (this.#predictionInterested) {
+      runtime.setPredictionInterest(handle.nativeSessionId, true);
+    }
 
     if (resumedSessionId && handle.nativeSessionId === resumedSessionId) {
       if (this.#lastPromptDigest === null) {

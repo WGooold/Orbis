@@ -178,6 +178,24 @@ internal class HostConnection(
     @Volatile private var negotiatingDeviceFeatures = false
     private val negotiatedDesktopGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var lastRequestedFeatures: List<String> = emptyList()
+    @Volatile private var hostSupportsPromptSuggestions = false
+
+    fun syncPromptSuggestionsPreference(enabled: Boolean) {
+        val current = lastRequestedFeatures
+        if (current.isEmpty()) return
+        val without = current.filterNot { it == DEVICE_FEATURE_PROMPT_SUGGESTIONS }
+        val updated = if (enabled && hostSupportsPromptSuggestions) {
+            without + DEVICE_FEATURE_PROMPT_SUGGESTIONS
+        } else {
+            without
+        }
+        if (updated != current) {
+            lastRequestedFeatures = updated
+            if (mutableState.value.e2eReady) {
+                relay.renegotiateDeviceFeatures(updated)
+            }
+        }
+    }
 
     private fun requestDesktopFeatureRenegotiation() {
         val features = lastRequestedFeatures.ifEmpty {
@@ -5177,6 +5195,8 @@ internal class HostConnection(
                     if (fallback && filteredReady.get() != payload) continue
                     remoteDesktop.hostSupportsP2pV2 = (incomingMessage["hostFeatures"] as? JsonArray)
                         ?.contains(JsonPrimitive(HOST_FEATURE_P2P_V2)) == true
+                    hostSupportsPromptSuggestions = (incomingMessage["hostFeatures"] as? JsonArray)
+                        ?.contains(JsonPrimitive(DEVICE_FEATURE_PROMPT_SUGGESTIONS)) == true
                     val allRequested = requestedAgentFeatures(incomingMessage)
                     if (allRequested.isNotEmpty()) lastRequestedFeatures = allRequested
                     if (remoteDesktop.hostSupportsP2pV2 != true) lastRequestedFeatures = lastRequestedFeatures - HOST_FEATURE_P2P_V2

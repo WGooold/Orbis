@@ -274,6 +274,8 @@ export class BotForemanBackend {
   readonly #active = new Map<string, ActiveBotSession>();
   readonly #onlineGeneration = new Map<string, number>();
   readonly #ensuring = new Map<string, Promise<{ runtimeId: string; sessionId: string } | null>>();
+  #interestedRuntimeIds = new Set<string>();
+  #allPredictionsInterested = false;
   #toolStore: ToolContentStore | undefined;
   #toolHostId: string | undefined;
   #sink: (event: RuntimeEvent, runtimeId: string) => void = () => {};
@@ -360,6 +362,14 @@ export class BotForemanBackend {
     }
     this.#pruneExpiredInteractions(session);
     this.#sendInteractionSnapshot(session);
+  }
+
+  syncPredictionInterests(interestedRuntimeIds: ReadonlySet<string>, allInterested = false): void {
+    this.#interestedRuntimeIds = new Set(interestedRuntimeIds);
+    this.#allPredictionsInterested = allInterested;
+    for (const [runtimeId, session] of this.#active) {
+      session.managed?.setPredictionInterest?.(allInterested || interestedRuntimeIds.has(runtimeId));
+    }
   }
 
   announce(runtimeId?: string): void {
@@ -499,6 +509,7 @@ export class BotForemanBackend {
       this.#active.set(runtimeId, session);
       if (managed) {
         this.#attachManaged(session, managed);
+        managed.setPredictionInterest?.(this.#allPredictionsInterested || this.#interestedRuntimeIds.has(runtimeId));
         await managed.hydrate?.();
         if (!valid() || this.#active.get(runtimeId) !== session || manager.engineAdapter !== adapter) {
           if (this.#active.get(runtimeId) === session) {

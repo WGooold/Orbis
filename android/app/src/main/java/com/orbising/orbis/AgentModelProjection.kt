@@ -59,6 +59,7 @@ internal fun RemoteState.applyAgentDomainProjection(
                         agentKind = incoming.agentKind,
                         codexCatalogId = incoming.codexCatalogId,
                         steerSupported = incoming.steerSupported ?: runtime.steerSupported,
+                        promptSuggestion = incoming.promptSuggestion,
                         botRole = incoming.botRole ?: runtime.botRole)
                 }
                 "execution" -> {
