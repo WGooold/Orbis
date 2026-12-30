@@ -2,41 +2,28 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { agentEnablementCatalog } from "../../host/src/agent-enablement.js";
 import { createWebHandler } from "./web.js";
 
 const cinemaSource = readFileSync(new URL("./web/cinema.js", import.meta.url), "utf8");
-const filmMarkupSource = readFileSync(new URL("./web/film-markup.js", import.meta.url), "utf8");
-const filmTimelineSource = readFileSync(new URL("./web/film-timeline.js", import.meta.url), "utf8");
 const relayAssetsSource = readFileSync(new URL("./web.ts", import.meta.url), "utf8");
 
-function featuredAgents() {
-  const rows = cinemaSource.match(/const agents = \[([\s\S]*?)\n\];/)?.[1];
-  if (!rows) throw new Error("Website agent list was not found");
-  return [...rows.matchAll(/^\s*\{ name: "([^"]+)", image: "([^"]+)"([^}\n]*)\}/gm)]
-    .map(([, name, image, row]) => {
-      if (!name || !image) throw new Error("Website agent entry is incomplete");
-      return { name, image, preview: /preview:\s*true/.test(row ?? "") };
-    });
-}
-
 describe("public website content", () => {
-  it("leads with the native desktop demo, then downloads and the existing sections", () => {
+  it("leads with the native desktop demo, then downloads and interactive work sessions", () => {
     const html = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
     expect(html.match(/<header\b/g)).toHaveLength(1);
     expect(html.match(/<h1\b/g)).toHaveLength(1);
     expect(html).toMatch(/<main id="main">\s*<section class="stage-section" id="stage" aria-labelledby="stage-title">/);
     expect(html).toContain('<h1 id="stage-title">');
-    expect(html).toContain('<h2 id="hero-title">');
+    expect(html).toContain('<h2 id="agents-title">');
     expect(html).toContain('href="assets/stage/stage.css"');
     expect(html).toContain('src="assets/stage/demo.js"');
     const nav = html.match(/<nav aria-label="主导航">(.*?)<\/nav>/s)?.[1] ?? "";
     expect([...nav.matchAll(/href="([^"]+)"/g)].map(match => match[1])).toEqual([
-      "#stage", "#agents", "#experience", "#mcp", "#bot", "https://github.com/WGooold/Orbis",
+      "#stage", "#agents", "#bot", "#mcp", "https://github.com/WGooold/Orbis",
     ]);
-    const sections = ["stage", "download", "agents", "experience", "mcp", "bot"];
+    const sections = ["stage", "download", "agents", "bot", "mcp"];
     expect([...html.matchAll(/id="(stage|download|agents|experience|mcp|bot)"/g)].map(match => match[1])).toEqual(sections);
   });
 
@@ -70,9 +57,9 @@ describe("public website content", () => {
     }
   });
 
-  it("keeps the website agent carousel aligned with the current Host catalog", () => {
-    const agents = featuredAgents();
-    // Gemini Web is intentionally not a public carousel entry; it is a logged-in local Chrome bridge.
+  it("keeps the website agent sessions aligned with the current Host catalog", () => {
+    const agents = [...cinemaSource.matchAll(/\{ name: '([^']+)', image: '([^']+)'/g)];
+    // Gemini Web is intentionally not a public session; it is a logged-in local Chrome bridge.
     const websiteNameByKind: Partial<Record<keyof typeof agentEnablementCatalog, string>> = {
       codex: "Codex", codexDesktop: "Codex Desktop", claude: "Claude Code", dsh: "DeepSeek",
       dshDesktop: "DeepSeek", pi: "Pi", kimiCode: "Kimi Code", kimiCodeDesktop: "Kimi Code",
@@ -80,30 +67,14 @@ describe("public website content", () => {
     };
     const activeCatalogNames = [...new Set((Object.keys(agentEnablementCatalog) as Array<keyof typeof agentEnablementCatalog>)
       .flatMap(kind => websiteNameByKind[kind] ? [websiteNameByKind[kind]!] : []))].sort();
-    expect(agents.filter(agent => !agent.preview).map(agent => agent.name).sort()).toEqual(activeCatalogNames);
-    expect(agents.filter(agent => agent.preview).map(agent => agent.name)).toEqual(["Oh My Pi"]);
-
-    const context = { window: {} as { OrbisFilmMarkup?: { s3?: string } } };
-    runInNewContext(filmMarkupSource, context);
-    const film = context.window.OrbisFilmMarkup?.s3;
-    expect(film).toBeTypeOf("string");
-    if (!film) throw new Error("Website agent film markup was not built");
-    const filmLabels = [...film.matchAll(/class="s3-name" id="s3-n\d+"><i class="agent [^"]+"><\/i>([^<]*)<\/div>/g)]
-      .map(([, name]) => name);
-    expect(filmLabels).toEqual(agents.map(agent => agent.name === "Codex Desktop" ? "Codex 桌面版" : agent.name));
-    expect(agents.find(agent => agent.name === "Antigravity")?.image).toBe("antigravity.svg");
-    expect(filmMarkupSource).toContain("a-antigravity");
-    expect(filmTimelineSource).toContain('{ name: "Antigravity", icon: "a-antigravity" }');
-    expect(filmTimelineSource).not.toContain("ZCode");
-    expect(relayAssetsSource).toContain('"/assets/promo/agents/antigravity.svg"');
-    expect(existsSync(new URL("./web/promo/agents/antigravity.svg", import.meta.url))).toBe(true);
+    expect(agents.map(([, name]) => name).sort()).toEqual(activeCatalogNames);
+    for (const [, , image] of agents) {
+      expect(relayAssetsSource).toContain(`/assets/promo/agents/${image}`);
+      expect(existsSync(new URL(`./web/promo/agents/${image}`, import.meta.url))).toBe(true);
+    }
   });
 
-  it("keeps supporting site and Windows Host docs current", () => {
-    const promoGuide = readFileSync(new URL("./web/promo/README.md", import.meta.url), "utf8");
-    expect(promoGuide).toContain("only Oh My Pi is labelled");
-    expect(promoGuide).not.toContain("Six planned Agents");
-
+  it("keeps supporting Windows Host docs current", () => {
     const hostGuide = readFileSync(new URL("../../../packages/windows-host/README.md", import.meta.url), "utf8");
     for (const agent of ["Kimi Code Web/Desktop", "OpenCode", "Antigravity CLI", "Hermes Agent", "OpenClaw"]) {
       expect(hostGuide).toContain(agent);
@@ -111,50 +82,32 @@ describe("public website content", () => {
     expect(hostGuide).not.toContain("Pi/Codex/DeepSeek Harness on the Agent page");
   });
 
-  it("wires the new-version feature demos and dedicated Gemini MCP and Orbis Bot sections with registered assets", () => {
-    const indexHtml = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
-    const filmJs = readFileSync(new URL("./web/film.js", import.meta.url), "utf8");
-    const featureDemosJs = readFileSync(new URL("./web/feature-demos.js", import.meta.url), "utf8");
-    const mcpSectionJs = readFileSync(new URL("./web/mcp-section.js", import.meta.url), "utf8");
-    const botSectionJs = readFileSync(new URL("./web/bot-section.js", import.meta.url), "utf8");
-
-    for (const scene of ["workspace", "mcp", "usage", "extensions"]) {
-      expect(indexHtml).toContain(`data-scene="${scene}"`);
-      expect(filmJs).toContain(`id === "${scene}"`);
+  it("serves the linked styles, interaction modules and icons with strict CSP", async () => {
+    const handler = await createWebHandler();
+    const html = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
+    const files = new Set([...html.matchAll(/(?:src|href)="assets\/([^"?]+)"/g)].map(match => match[1]!));
+    for (const match of cinemaSource.matchAll(/from '\.\/([^']+)'/g)) files.add(match[1]!);
+    for (const file of files) {
+      const path = `/assets/${file}`;
+      const response = {
+        writeHead(status: number, headers: Record<string, string>) {
+          expect(status, path).toBe(200);
+          expect(headers["content-security-policy"]).not.toContain("unsafe-inline");
+        },
+        end(data: Buffer) { expect(data.equals(readFileSync(new URL(`./web/${file}`, import.meta.url))), path).toBe(true); },
+      };
+      expect(await handler({ method: "GET" } as IncomingMessage, response as unknown as ServerResponse, path), path).toBe(true);
     }
-    expect(indexHtml).toContain('id="mcp"');
-    expect(indexHtml).toContain('id="mcp-stage"');
-    expect(indexHtml).toContain('href="#mcp"');
-    expect(indexHtml).toContain('id="bot"');
-    expect(indexHtml).toContain('id="bot-stage"');
-    expect(indexHtml).toContain('href="#bot"');
-    expect(indexHtml.indexOf('href="#mcp"')).toBeLessThan(indexHtml.indexOf('href="#bot"'));
-    expect(indexHtml.indexOf('id="mcp"')).toBeLessThan(indexHtml.indexOf('id="bot"'));
+    expect(relayAssetsSource).not.toMatch(/assets\/(?:film|feature-demos|vendor\/gsap)/);
+  });
 
-    for (const asset of [
-      "/assets/feature-demos.js",
-      "/assets/feature-demos.css",
-      "/assets/mcp-section.js",
-      "/assets/mcp-section.css",
-      "/assets/bot-section.js",
-      "/assets/bot-section.css",
-      "/assets/promo/bots/bot-icon.png",
-      "/assets/promo/bots/mochi.png",
-      "/assets/promo/bots/pixel.png",
-      "/assets/promo/bots/rocket.png",
-      "/assets/promo/bots/loupe.png",
-      "/assets/promo/bots/boba.png",
-      "/assets/promo/bots/cloud.png",
-      "/assets/promo/bots/pebble.png",
-      "/assets/promo/bots/sprout.png",
-    ]) {
-      expect(relayAssetsSource).toContain(`"${asset}"`);
-      const localPath = asset.replace(/^\/assets\//, "./web/");
-      expect(existsSync(new URL(localPath, import.meta.url))).toBe(true);
-    }
-
-    expect(featureDemosJs).not.toContain("·");
-    expect(mcpSectionJs).not.toContain("·");
-    expect(botSectionJs).not.toContain("·");
+  it("keeps local demos free of inline handlers, styles, remote calls and unreleased promises", () => {
+    const html = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
+    const demos = ["cinema", "design-demo", "mcp-section", "phone3d"].map(name =>
+      readFileSync(new URL(`./web/${name}.js`, import.meta.url), "utf8")).join("\n");
+    expect(html + demos).not.toMatch(/<[^>]*\s(?:style|on\w+)\s*=\s*["']/i);
+    expect(demos).not.toMatch(/\b(?:fetch|WebSocket|XMLHttpRequest)\s*\(/);
+    expect(html.slice(html.indexOf('id="agents"'), html.indexOf("</main>")) + demos)
+      .not.toMatch(/即将|尚未开放|微信|QQ|！|\p{Extended_Pictographic}/u);
   });
 });

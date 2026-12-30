@@ -194,7 +194,7 @@ describe("public site download cards and device recommendation", () => {
   it("places the recommended download hero at the top beside the GitHub link and toggles all platforms", async () => {
     const html = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
     expect(html.indexOf('id="download"')).toBeGreaterThan(-1);
-    expect(html.indexOf('id="download"')).toBeLessThan(html.indexOf('class="agent-theatre"'));
+    expect(html.indexOf('id="download"')).toBeLessThan(html.indexOf('id="agents"'));
     expect(html).toContain('<span>查看 GitHub 仓库</span>');
     expect(html).toContain('id="download-drawer" hidden');
 
