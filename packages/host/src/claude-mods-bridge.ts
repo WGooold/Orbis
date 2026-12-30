@@ -279,7 +279,7 @@ export class ClaudeModsBridge {
   }
 
   hello(input: unknown): { ok: true; runtimeId: string; generation: string; capabilities: readonly string[]; resumed?: true } | { ok: false; error: string } {
-    const parsed = parseHello(input);
+    const parsed = parseClaudeModsHello(input);
     const reject = (error: string) => {
       this.#options.onRejected?.(error, parsed ?? (isRecord(input) ? input as Partial<ClaudeModsHello> : {}));
       return { ok: false as const, error };
@@ -987,7 +987,7 @@ export function claudePermissionManagement(mode: string | undefined): Permission
   };
 }
 
-function parseHello(value: unknown): ClaudeModsHello | undefined {
+export function parseClaudeModsHello(value: unknown): ClaudeModsHello | undefined {
   if (!isRecord(value) || value.type !== "hello" || !text(value.sessionId, 256) || !text(value.instanceId, 128) || !text(value.cwd, 4096) ||
       !text(value.claudeVersion, 64) || !text(value.bridgeVersion, 64) || !Array.isArray(value.capabilities) ||
       !validVersion(value.claudeVersion) || value.capabilities.length > 64 || !value.capabilities.every(item => typeof item === "string" && text(item, 128))) return undefined;

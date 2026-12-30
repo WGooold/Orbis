@@ -1,7 +1,7 @@
 {
   "name": "orbis-host-session-link",
-  "version": "0.1.15",
-  "description": "Connect this Claude Code TUI session to its local Orbis Host",
+  "version": "0.1.16",
+  "description": "Connect Claude Code terminal sessions and opted-in Claude Desktop local Code sessions to Orbis",
   "icon": "./.claude-plugin/icon.png",
   "hooks": "./hooks/classic-hooks.json",
   "author": { "name": "Orbis" }
