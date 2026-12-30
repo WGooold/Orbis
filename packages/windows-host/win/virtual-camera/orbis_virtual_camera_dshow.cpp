@@ -20,39 +20,29 @@
 #include <thread>
 #include <vector>
 
+#include "orbis_virtual_camera_shared.h"
+
 // {7B9E2A41-5D3C-4E8B-9F1A-2C6D8E4A1B90}
 DEFINE_GUID(CLSID_OrbisVirtualCamera,
             0x7b9e2a41, 0x5d3c, 0x4e8b, 0x9f, 0x1a, 0x2c, 0x6d, 0x8e, 0x4a, 0x1b, 0x90);
 
-static constexpr const wchar_t* kFilterFriendlyName = L"Orbis Camera";
-static constexpr const wchar_t* kFilterClsidStr = L"{7B9E2A41-5D3C-4E8B-9F1A-2C6D8E4A1B90}";
+using orbis_win_cam::ClassesHiveOwnership;
+using orbis_win_cam::OrbisCamShmHeaderWin;
+using orbis_win_cam::kCamHeaderBytes;
+using orbis_win_cam::kCamMaxHeight;
+using orbis_win_cam::kCamMaxWidth;
+using orbis_win_cam::kCamShmMagic;
+using orbis_win_cam::kCamShmVersion;
+using orbis_win_cam::kCamSlotBytes;
+using orbis_win_cam::kCamTotalBytes;
+using orbis_win_cam::kFilterClsidStr;
+using orbis_win_cam::kFilterFriendlyName;
+using orbis_win_cam::kOrbisCamCategoryInstanceRelPath;
+using orbis_win_cam::kOrbisCamClsidRootRelPath;
+
 static constexpr const wchar_t* kPinId = L"Capture";
 static constexpr const wchar_t* kPinName = L"Capture";
-static constexpr const wchar_t* kShmName = L"Local\\OrbisVirtualCameraV1";
-
-// Shared memory layout (must match stage_camera_win.h)
-static constexpr uint32_t kCamShmMagic = 0x4F524243u; // "ORBC"
-static constexpr uint32_t kCamShmVersion = 1u;
-static constexpr uint32_t kCamMaxWidth = 1280u;
-static constexpr uint32_t kCamMaxHeight = 720u;
-static constexpr size_t kCamSlotBytes = static_cast<size_t>(kCamMaxWidth) * kCamMaxHeight * 4;
-static constexpr size_t kCamHeaderBytes = 64;
-static constexpr size_t kCamTotalBytes = kCamHeaderBytes + kCamSlotBytes * 2;
-
-struct OrbisCamShmHeaderWin {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t active;
-    uint32_t activeSlot;
-    uint32_t width;
-    uint32_t height;
-    uint32_t strideBytes;
-    uint32_t facing;
-    uint64_t seq;
-    uint64_t lastWriteMs;
-    uint64_t reserved0;
-    uint64_t reserved1;
-};
+static constexpr const wchar_t* kShmName = orbis_win_cam::kOrbisCamShmName;
 
 static HMODULE g_hModule = nullptr;
 static std::atomic<long> g_dllRefCount{0};
@@ -1224,12 +1214,9 @@ private:
     std::atomic<long> refCount_;
 };
 
-static constexpr const wchar_t* kVideoInputCategoryInstanceRelKey =
-    L"CLSID\\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\\Instance\\Orbis Camera";
-
-HRESULT SetRegKeyString(HKEY root, const std::wstring& subKey, const wchar_t* valueName, const std::wstring& data) {
+HRESULT SetRegKeyString(HKEY root, const wchar_t* subKey, const wchar_t* valueName, const std::wstring& data) {
     HKEY key = nullptr;
-    LONG rc = RegCreateKeyExW(root, subKey.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+    LONG rc = RegCreateKeyExW(root, subKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
                               KEY_WRITE | KEY_WOW64_64KEY, nullptr, &key, nullptr);
     if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
     rc = RegSetValueExW(key, valueName, 0, REG_SZ,
@@ -1239,134 +1226,24 @@ HRESULT SetRegKeyString(HKEY root, const std::wstring& subKey, const wchar_t* va
     return HRESULT_FROM_WIN32(rc);
 }
 
-std::wstring CanonicalizeDllPath(const std::wstring& raw) {
-    size_t first = 0;
-    size_t last = raw.size();
-    while (first < last && (raw[first] == L' ' || raw[first] == L'\t' || raw[first] == L'"')) {
-        ++first;
-    }
-    while (last > first &&
-           (raw[last - 1] == L' ' || raw[last - 1] == L'\t' || raw[last - 1] == L'"' || raw[last - 1] == L'\0')) {
-        --last;
-    }
-    if (first >= last) return L"";
-    std::wstring trimmed = raw.substr(first, last - first);
-    if (trimmed.find(L'%') != std::wstring::npos) {
-        wchar_t expanded[4096] = {};
-        const DWORD expLen = ExpandEnvironmentStringsW(trimmed.c_str(), expanded, 4096);
-        if (expLen > 0 && expLen < 4096) {
-            trimmed.assign(expanded);
-        }
-    }
-    wchar_t fullBuf[4096] = {};
-    const DWORD fullLen = GetFullPathNameW(trimmed.c_str(), 4096, fullBuf, nullptr);
-    if (fullLen > 0 && fullLen < 4096) {
-        return std::wstring(fullBuf, fullLen);
-    }
-    return trimmed;
-}
-
-bool DllFileExists(const std::wstring& path) {
-    if (path.empty()) return false;
-    const DWORD attrs = GetFileAttributesW(path.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
-}
-
 std::wstring ResolveSelfDllPath() {
     wchar_t rawDllPath[4096] = {};
     const DWORD rawLen = GetModuleFileNameW(g_hModule, rawDllPath, 4096);
     if (rawLen == 0 || rawLen >= 4096) return L"";
-    return CanonicalizeDllPath(std::wstring(rawDllPath, rawLen));
-}
-
-bool SubKeyExistsInClasses(HKEY classesKey, const wchar_t* relSubKey) {
-    HKEY sub = nullptr;
-    if (RegOpenKeyExW(classesKey, relSubKey, 0, KEY_READ | KEY_WOW64_64KEY, &sub) == ERROR_SUCCESS && sub) {
-        RegCloseKey(sub);
-        return true;
-    }
-    return false;
-}
-
-std::wstring QueryInprocPathInClasses(HKEY classesKey, const std::wstring& clsidRelKey) {
-    const std::wstring inprocRel = clsidRelKey + L"\\InprocServer32";
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(classesKey, inprocRel.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS || !key) {
-        return L"";
-    }
-    DWORD valType = 0;
-    DWORD byteLen = 0;
-    std::wstring out;
-    if (RegQueryValueExW(key, nullptr, nullptr, &valType, nullptr, &byteLen) == ERROR_SUCCESS &&
-        (valType == REG_SZ || valType == REG_EXPAND_SZ) &&
-        byteLen >= sizeof(wchar_t) && byteLen <= 16384) {
-        std::vector<wchar_t> buf((byteLen / sizeof(wchar_t)) + 2, L'\0');
-        if (RegQueryValueExW(key, nullptr, nullptr, &valType, reinterpret_cast<LPBYTE>(buf.data()), &byteLen) == ERROR_SUCCESS) {
-            out = CanonicalizeDllPath(std::wstring(buf.data()));
-        }
-    }
-    RegCloseKey(key);
-    return out;
-}
-
-enum class ClassesHiveOwnership {
-    NotPresent,
-    OwnedBySelf,
-    IncompleteWithoutPath,
-    ValidOtherLiveInstall,
-    BrokenOrOfflineOtherPath,
-};
-
-ClassesHiveOwnership InspectClassesHiveOwnership(
-    HKEY classesKey,
-    const std::wstring& clsidRelKey,
-    const std::wstring& selfDllPath) {
-    const bool hasClsid = SubKeyExistsInClasses(classesKey, clsidRelKey.c_str());
-    const bool hasCategory = SubKeyExistsInClasses(classesKey, kVideoInputCategoryInstanceRelKey);
-    if (!hasClsid && !hasCategory) {
-        return ClassesHiveOwnership::NotPresent;
-    }
-    const std::wstring regPath = QueryInprocPathInClasses(classesKey, clsidRelKey);
-    if (regPath.empty()) {
-        return ClassesHiveOwnership::IncompleteWithoutPath;
-    }
-    if (!selfDllPath.empty() && _wcsicmp(regPath.c_str(), selfDllPath.c_str()) == 0) {
-        return ClassesHiveOwnership::OwnedBySelf;
-    }
-    if (hasClsid && hasCategory && DllFileExists(regPath)) {
-        return ClassesHiveOwnership::ValidOtherLiveInstall;
-    }
-    return ClassesHiveOwnership::BrokenOrOfflineOtherPath;
-}
-
-bool ShouldUninstallRemoveHive(ClassesHiveOwnership ownership) {
-    // Positive path ownership: an uninstaller for directory B may only remove registrations
-    // positively pointing to B (or half-written entries with no path), never an explicit path
-    // belonging to another directory A (even if A resides on a temporarily offline volume).
-    return ownership == ClassesHiveOwnership::OwnedBySelf ||
-           ownership == ClassesHiveOwnership::IncompleteWithoutPath;
-}
-
-bool ShouldPromotionPurgeUserShadow(ClassesHiveOwnership ownership) {
-    // Machine-level HKLM promotion of B purges B's own redundant HKCU fallback shadow and
-    // any incomplete/broken/missing shadows, while preserving complete live /CURRENTUSER installs at other paths.
-    return ownership == ClassesHiveOwnership::OwnedBySelf ||
-           ownership == ClassesHiveOwnership::IncompleteWithoutPath ||
-           ownership == ClassesHiveOwnership::BrokenOrOfflineOtherPath;
+    return orbis_win_cam::canonicalizeWinPath(std::wstring(rawDllPath, rawLen));
 }
 
 HRESULT RegisterInClassesHive(
     HKEY classesKey,
     IFilterMapper2* fm2,
     const REGFILTER2& rf2,
-    const std::wstring& clsidRelKey,
     const std::wstring& dllPath) {
-    HRESULT hr = SetRegKeyString(classesKey, clsidRelKey, nullptr, kFilterFriendlyName);
+    HRESULT hr = SetRegKeyString(classesKey, kOrbisCamClsidRootRelPath, nullptr, kFilterFriendlyName);
     if (SUCCEEDED(hr)) {
-        hr = SetRegKeyString(classesKey, clsidRelKey + L"\\InprocServer32", nullptr, dllPath);
+        hr = SetRegKeyString(classesKey, orbis_win_cam::kOrbisCamClsidInprocRelPath, nullptr, dllPath);
     }
     if (SUCCEEDED(hr)) {
-        hr = SetRegKeyString(classesKey, clsidRelKey + L"\\InprocServer32", L"ThreadingModel", L"Both");
+        hr = SetRegKeyString(classesKey, orbis_win_cam::kOrbisCamClsidInprocRelPath, L"ThreadingModel", L"Both");
     }
     if (FAILED(hr)) return hr;
 
@@ -1386,15 +1263,15 @@ HRESULT RegisterInClassesHive(
     return hr;
 }
 
-HRESULT PurgeFromClassesHive(HKEY classesKey, IFilterMapper2* fm2, const std::wstring& clsidRelKey) {
+HRESULT PurgeFromClassesHive(HKEY classesKey, IFilterMapper2* fm2) {
     if (fm2) {
         if (RegOverridePredefKey(HKEY_CLASSES_ROOT, classesKey) == ERROR_SUCCESS) {
             fm2->UnregisterFilter(&CLSID_VideoInputDeviceCategory, kFilterFriendlyName, CLSID_OrbisVirtualCamera);
             RegOverridePredefKey(HKEY_CLASSES_ROOT, nullptr);
         }
     }
-    const LONG catRc = RegDeleteTreeW(classesKey, kVideoInputCategoryInstanceRelKey);
-    const LONG clsRc = RegDeleteTreeW(classesKey, clsidRelKey.c_str());
+    const LONG catRc = RegDeleteTreeW(classesKey, kOrbisCamCategoryInstanceRelPath);
+    const LONG clsRc = RegDeleteTreeW(classesKey, kOrbisCamClsidRootRelPath);
     if (catRc != ERROR_SUCCESS && catRc != ERROR_FILE_NOT_FOUND && catRc != ERROR_PATH_NOT_FOUND) {
         return HRESULT_FROM_WIN32(catRc);
     }
@@ -1406,44 +1283,28 @@ HRESULT PurgeFromClassesHive(HKEY classesKey, IFilterMapper2* fm2, const std::ws
 
 void PurgeLoadedUserClassesHives(
     IFilterMapper2* fm2,
-    const std::wstring& clsidRelKey,
     bool forUninstall,
     const std::wstring& selfDllPath) {
     auto maybePurgeSubKey = [&](HKEY root, const wchar_t* subKeyPath) {
-        HKEY readKey = nullptr;
-        if (RegOpenKeyExW(root, subKeyPath, 0, KEY_READ | KEY_WOW64_64KEY, &readKey) != ERROR_SUCCESS || !readKey) {
-            return;
-        }
-        const auto ownership = InspectClassesHiveOwnership(readKey, clsidRelKey, selfDllPath);
-        RegCloseKey(readKey);
+        const auto probe = orbis_win_cam::probeClassesSubKey(root, subKeyPath, selfDllPath);
+        if (!probe.hiveOpened) return;
         const bool shouldPurge = forUninstall
-            ? ShouldUninstallRemoveHive(ownership)
-            : ShouldPromotionPurgeUserShadow(ownership);
+            ? orbis_win_cam::shouldUninstallRemoveHive(probe.ownership)
+            : orbis_win_cam::shouldPromotionPurgeUserShadow(probe.ownership);
         if (!shouldPurge) return;
 
         HKEY writeKey = nullptr;
         if (RegOpenKeyExW(root, subKeyPath, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &writeKey) == ERROR_SUCCESS && writeKey) {
-            PurgeFromClassesHive(writeKey, fm2, clsidRelKey);
+            PurgeFromClassesHive(writeKey, fm2);
             RegCloseKey(writeKey);
         }
     };
 
     maybePurgeSubKey(HKEY_CURRENT_USER, L"Software\\Classes");
-
-    for (DWORD idx = 0;; ++idx) {
-        wchar_t nameBuf[256] = {};
-        DWORD nameLen = 256;
-        const LONG enumRc = RegEnumKeyExW(HKEY_USERS, idx, nameBuf, &nameLen, nullptr, nullptr, nullptr, nullptr);
-        if (enumRc == ERROR_NO_MORE_ITEMS) break;
-        if (enumRc != ERROR_SUCCESS || nameLen < 9) continue;
-        const std::wstring subName(nameBuf, nameLen);
-        static constexpr const wchar_t* kClassesSuffix = L"_Classes";
-        const size_t suffixLen = 8;
-        if (subName.size() > suffixLen &&
-            _wcsicmp(subName.c_str() + (subName.size() - suffixLen), kClassesSuffix) == 0) {
-            maybePurgeSubKey(HKEY_USERS, subName.c_str());
-        }
-    }
+    orbis_win_cam::forEachLoadedUserClassesSubKey([&](const wchar_t* subName) {
+        maybePurgeSubKey(HKEY_USERS, subName);
+        return false;
+    });
 }
 
 } // namespace
@@ -1478,8 +1339,6 @@ STDAPI DllRegisterServer() {
     if (dllPath.empty()) {
         return HRESULT_FROM_WIN32(GetLastError() ? GetLastError() : ERROR_FILENAME_EXCED_RANGE);
     }
-
-    const std::wstring clsidRelKey = std::wstring(L"CLSID\\") + kFilterClsidStr;
 
     static const REGPINTYPES kPinTypes[] = {
         {&MEDIATYPE_Video, &MEDIASUBTYPE_YUY2},
@@ -1522,13 +1381,13 @@ STDAPI DllRegisterServer() {
         &hklmClasses,
         nullptr);
     if (hklmOpenRc == ERROR_SUCCESS && hklmClasses) {
-        hr = RegisterInClassesHive(hklmClasses, fm2, rf2, clsidRelKey, dllPath);
+        hr = RegisterInClassesHive(hklmClasses, fm2, rf2, dllPath);
         RegCloseKey(hklmClasses);
         if (SUCCEEDED(hr)) {
             // Purge per-user HKCU / HKEY_USERS\*_Classes shadows across all loaded user profiles
             // so interactive apps (Zoom, Teams, Chrome, OBS) resolve directly to this HKLM registration
             // even when DllRegisterServer runs under LocalSystem (--session-worker) or UAC runas.
-            PurgeLoadedUserClassesHives(fm2, clsidRelKey, false, dllPath);
+            PurgeLoadedUserClassesHives(fm2, false, dllPath);
         }
     } else {
         hr = HRESULT_FROM_WIN32(hklmOpenRc);
@@ -1553,7 +1412,7 @@ STDAPI DllRegisterServer() {
             if (comInited) CoUninitialize();
             return HRESULT_FROM_WIN32(rc);
         }
-        hr = RegisterInClassesHive(hkcuClasses, fm2, rf2, clsidRelKey, dllPath);
+        hr = RegisterInClassesHive(hkcuClasses, fm2, rf2, dllPath);
         RegCloseKey(hkcuClasses);
     }
 
@@ -1564,7 +1423,6 @@ STDAPI DllRegisterServer() {
 
 STDAPI DllUnregisterServer() {
     const std::wstring selfDllPath = ResolveSelfDllPath();
-    const std::wstring clsidRelKey = std::wstring(L"CLSID\\") + kFilterClsidStr;
 
     const bool comInited = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
     IFilterMapper2* fm2 = nullptr;
@@ -1573,27 +1431,23 @@ STDAPI DllUnregisterServer() {
 
     // Path-owned per-user cleanup: remove HKCU / loaded HKEY_USERS\*_Classes entries ONLY if they
     // belong to this DLL path or are already dangling (never tear down another live install's camera).
-    PurgeLoadedUserClassesHives(fm2, clsidRelKey, true, selfDllPath);
+    PurgeLoadedUserClassesHives(fm2, true, selfDllPath);
 
     HRESULT finalHr = S_OK;
-    HKEY hklmRead = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Classes", 0, KEY_READ | KEY_WOW64_64KEY, &hklmRead) == ERROR_SUCCESS && hklmRead) {
-        const auto ownership = InspectClassesHiveOwnership(hklmRead, clsidRelKey, selfDllPath);
-        RegCloseKey(hklmRead);
-        if (ShouldUninstallRemoveHive(ownership)) {
-            HKEY hklmWrite = nullptr;
-            const LONG openRc = RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                L"Software\\Classes",
-                0,
-                KEY_ALL_ACCESS | KEY_WOW64_64KEY,
-                &hklmWrite);
-            if (openRc != ERROR_SUCCESS || !hklmWrite) {
-                finalHr = HRESULT_FROM_WIN32(openRc ? openRc : ERROR_ACCESS_DENIED);
-            } else {
-                finalHr = PurgeFromClassesHive(hklmWrite, fm2, clsidRelKey);
-                RegCloseKey(hklmWrite);
-            }
+    const auto hklmProbe = orbis_win_cam::probeClassesSubKey(HKEY_LOCAL_MACHINE, L"Software\\Classes", selfDllPath);
+    if (hklmProbe.hiveOpened && orbis_win_cam::shouldUninstallRemoveHive(hklmProbe.ownership)) {
+        HKEY hklmWrite = nullptr;
+        const LONG openRc = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            L"Software\\Classes",
+            0,
+            KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+            &hklmWrite);
+        if (openRc != ERROR_SUCCESS || !hklmWrite) {
+            finalHr = HRESULT_FROM_WIN32(openRc ? openRc : ERROR_ACCESS_DENIED);
+        } else {
+            finalHr = PurgeFromClassesHive(hklmWrite, fm2);
+            RegCloseKey(hklmWrite);
         }
     }
 

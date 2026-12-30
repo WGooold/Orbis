@@ -10448,11 +10448,16 @@ bool runHiddenSystemCommandBounded(const std::wstring& exePath, const std::wstri
     return gotCode && exitCode == 0;
 }
 
-void deleteUdpP2pFirewallRuleForCurrentAppBestEffort() {
+std::wstring resolveBundledRuntimeNodeExePath() {
     const std::wstring exePath = currentExecutablePathWide();
     const size_t sep = exePath.find_last_of(L"\\/");
-    if (sep == std::wstring::npos) return;
-    const std::wstring nodeExe = exePath.substr(0, sep) + L"\\runtime\\node\\node.exe";
+    if (sep == std::wstring::npos) return L"";
+    return orbis_win_cam::canonicalizeWinPath(exePath.substr(0, sep) + L"\\runtime\\node\\node.exe");
+}
+
+void deleteUdpP2pFirewallRuleForCurrentAppBestEffort() {
+    const std::wstring nodeExe = resolveBundledRuntimeNodeExePath();
+    if (nodeExe.empty()) return;
     wchar_t sysDir[MAX_PATH]{};
     const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
     if (sysLen == 0 || sysLen >= MAX_PATH) return;
@@ -10463,52 +10468,8 @@ void deleteUdpP2pFirewallRuleForCurrentAppBestEffort() {
         L"advfirewall firewall delete rule name=\"Orbis Host UDP P2P\" program=\"" + nodeExe + L"\"");
 }
 
-std::wstring resolveBundledRuntimeNodeExePath() {
-    const std::wstring exePath = currentExecutablePathWide();
-    const size_t sep = exePath.find_last_of(L"\\/");
-    if (sep == std::wstring::npos) return L"";
-    return orbis_win_cam::WinVirtualCameraController::canonicalizeWinPath(
-        exePath.substr(0, sep) + L"\\runtime\\node\\node.exe");
-}
-
-bool hasUdpP2pFirewallRuleForCurrentApp();
-
-bool ensureUdpP2pFirewallRuleForCurrentApp(bool quiet = false) {
-    const std::wstring nodeExe = resolveBundledRuntimeNodeExePath();
-    if (nodeExe.empty() || !orbis_win_cam::WinVirtualCameraController::fileExistsOnDisk(nodeExe)) {
-        return true;
-    }
-    if (hasUdpP2pFirewallRuleForCurrentApp()) {
-        return true;
-    }
-    wchar_t sysDir[MAX_PATH]{};
-    const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
-    if (sysLen == 0 || sysLen >= MAX_PATH) return false;
-    const std::wstring netshExe = std::wstring(sysDir, sysLen) + L"\\netsh.exe";
-
-    runHiddenSystemCommandBounded(
-        netshExe,
-        L"advfirewall firewall delete rule name=\"Orbis Host UDP P2P\" program=\"" + nodeExe + L"\"");
-    DWORD addExitCode = 1;
-    const bool ranOk = runHiddenSystemCommandBounded(
-        netshExe,
-        L"advfirewall firewall add rule name=\"Orbis Host UDP P2P\" dir=in action=allow program=\"" +
-            nodeExe + L"\" protocol=UDP edge=yes profile=any",
-        10000,
-        &addExitCode);
-    const bool verified = ranOk && hasUdpP2pFirewallRuleForCurrentApp();
-    if (!verified && !quiet) {
-        std::fprintf(stderr, "Failed to configure Orbis Host UDP P2P firewall rule (exit=%lu)\n", static_cast<unsigned long>(addExitCode));
-    }
-    return verified;
-}
-
 bool hasUdpP2pFirewallRuleForCurrentApp() {
-    const std::wstring exePath = currentExecutablePathWide();
-    const size_t sep = exePath.find_last_of(L"\\/");
-    if (sep == std::wstring::npos) return false;
-    const std::wstring expectedNode =
-        orbis_win_cam::WinVirtualCameraController::canonicalizeWinPath(exePath.substr(0, sep) + L"\\runtime\\node\\node.exe");
+    const std::wstring expectedNode = resolveBundledRuntimeNodeExePath();
     if (expectedNode.empty()) return false;
 
     HKEY rulesKey = nullptr;
@@ -10540,7 +10501,7 @@ bool hasUdpP2pFirewallRuleForCurrentApp() {
         if (appPos == std::wstring::npos) continue;
         const size_t valStart = appPos + 5;
         const size_t valEnd = rule.find(L'|', valStart);
-        const std::wstring ruleApp = orbis_win_cam::WinVirtualCameraController::canonicalizeWinPath(
+        const std::wstring ruleApp = orbis_win_cam::canonicalizeWinPath(
             valEnd == std::wstring::npos ? rule.substr(valStart) : rule.substr(valStart, valEnd - valStart));
         if (!ruleApp.empty() && _wcsicmp(ruleApp.c_str(), expectedNode.c_str()) == 0) {
             found = true;
@@ -10549,6 +10510,33 @@ bool hasUdpP2pFirewallRuleForCurrentApp() {
     }
     RegCloseKey(rulesKey);
     return found;
+}
+
+bool ensureUdpP2pFirewallRuleForCurrentApp(bool quiet = false) {
+    const std::wstring nodeExe = resolveBundledRuntimeNodeExePath();
+    if (nodeExe.empty() || !orbis_win_cam::fileExistsOnDisk(nodeExe)) {
+        return true;
+    }
+    if (hasUdpP2pFirewallRuleForCurrentApp()) {
+        return true;
+    }
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (sysLen == 0 || sysLen >= MAX_PATH) return false;
+    const std::wstring netshExe = std::wstring(sysDir, sysLen) + L"\\netsh.exe";
+
+    DWORD addExitCode = 1;
+    const bool ranOk = runHiddenSystemCommandBounded(
+        netshExe,
+        L"advfirewall firewall add rule name=\"Orbis Host UDP P2P\" dir=in action=allow program=\"" +
+            nodeExe + L"\" protocol=UDP edge=yes profile=any",
+        10000,
+        &addExitCode);
+    const bool verified = ranOk && hasUdpP2pFirewallRuleForCurrentApp();
+    if (!verified && !quiet) {
+        std::fprintf(stderr, "Failed to configure Orbis Host UDP P2P firewall rule (exit=%lu)\n", static_cast<unsigned long>(addExitCode));
+    }
+    return verified;
 }
 
 bool isServicePositivelyOwnedByCurrentApp(const DesktopServiceProbeInfo& svc) {
@@ -10565,13 +10553,13 @@ bool isWindowsSystemProvisioned() {
         return false;
     }
     const std::wstring nodeExe = resolveBundledRuntimeNodeExePath();
-    if (!nodeExe.empty() && orbis_win_cam::WinVirtualCameraController::fileExistsOnDisk(nodeExe)) {
+    if (!nodeExe.empty() && orbis_win_cam::fileExistsOnDisk(nodeExe)) {
         if (!hasUdpP2pFirewallRuleForCurrentApp()) {
             return false;
         }
     }
     const std::wstring camDll = orbis_win_cam::WinVirtualCameraController::resolveBundledCameraDllPath();
-    if (!camDll.empty() && orbis_win_cam::WinVirtualCameraController::fileExistsOnDisk(camDll)) {
+    if (!camDll.empty() && orbis_win_cam::fileExistsOnDisk(camDll)) {
         if (!orbis_win_cam::WinVirtualCameraController::isVirtualCameraMachineProvisioned(camDll)) {
             return false;
         }
@@ -10630,7 +10618,7 @@ int provisionWindowsSystem(bool quiet = false) {
         firstFailureRc = 1;
     }
     const std::wstring camDll = orbis_win_cam::WinVirtualCameraController::resolveBundledCameraDllPath();
-    if (!camDll.empty() && orbis_win_cam::WinVirtualCameraController::fileExistsOnDisk(camDll)) {
+    if (!camDll.empty() && orbis_win_cam::fileExistsOnDisk(camDll)) {
         std::string camErr;
         if (!orbis_win_cam::WinVirtualCameraController::ensureVirtualCameraMachineRegistered(&camErr)) {
             if (!quiet) {

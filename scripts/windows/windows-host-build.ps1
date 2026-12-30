@@ -78,11 +78,7 @@ try {
             Copy-Item -LiteralPath "$buildDir\OrbisHost.exe" -Destination $stage
             Copy-Item -LiteralPath "$buildDir\orbis-desktop-helper.exe" -Destination $stage
             Copy-Item -LiteralPath "$buildDir\OrbisVirtualCamera.dll" -Destination $stage
-            if (Test-Path -LiteralPath "$repoRoot\packages\windows-host\drivers") {
-                Copy-Item -LiteralPath "$repoRoot\packages\windows-host\drivers" -Destination "$stage\drivers" -Recurse -Force
-            } elseif (Test-Path -LiteralPath "$buildDir\drivers") {
-                Copy-Item -LiteralPath "$buildDir\drivers" -Destination "$stage\drivers" -Recurse -Force
-            }
+            Copy-Item -LiteralPath "$repoRoot\packages\windows-host\drivers" -Destination "$stage\drivers" -Recurse -Force
             & "$QtRoot\bin\windeployqt.exe" --release --compiler-runtime --no-translations --verbose 0 --qmldir "$repoRoot\packages\windows-host\src\qml" "$stage\OrbisHost.exe"
             if ($LASTEXITCODE -ne 0) { throw 'Qt deployment failed' }
             node scripts/prune-deployed-qt.mjs "$stage" --qml-source "$repoRoot\packages\windows-host\src\qml"

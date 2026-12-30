@@ -389,10 +389,6 @@ begin
         end;
       end;
     end;
-  end else if FileExists(CameraDll) then begin
-    ExitCode := -1;
-    if not Exec(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + CameraDll + '"', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
-      Log(Format('Could not register OrbisVirtualCamera.dll during post-install (exit=%d).', [ExitCode]));
   end;
   // Non-elevated /CURRENTUSER fallback ONLY when machine-wide provisioning is actually absent:
   // register OrbisVirtualCamera.dll into HKCU\Software\Classes without creating a shadow on an already-provisioned install.
@@ -411,12 +407,11 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ExitCode: Integer;
-  RuntimeRoot, HelperExe, CameraDll: String;
+  RuntimeRoot, HelperExe: String;
 begin
   if CurUninstallStep <> usUninstall then Exit;
   RuntimeRoot := ExpandConstant('{app}\runtime');
   HelperExe := ExpandConstant('{app}\orbis-desktop-helper.exe');
-  CameraDll := ExpandConstant('{app}\OrbisVirtualCamera.dll');
   if FileExists(HelperExe) then begin
     ExitCode := -1;
     if not Exec(HelperExe, '--unprovision-user --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
@@ -438,10 +433,6 @@ begin
         end;
       end;
     end;
-  end else if FileExists(CameraDll) then begin
-    ExitCode := -1;
-    if not Exec(ExpandConstant('{sys}\regsvr32.exe'), '/u /s "' + CameraDll + '"', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
-      Log(Format('Could not unregister OrbisVirtualCamera.dll during uninstall (exit=%d).', [ExitCode]));
   end;
   if FileExists(RuntimeRoot + '\packages\host\dist\pi-integration-install.js') then begin
     ExitCode := -1;

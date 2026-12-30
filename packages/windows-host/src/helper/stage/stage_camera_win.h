@@ -26,42 +26,13 @@
 #include <thread>
 #include <vector>
 
+#include "../../../win/virtual-camera/orbis_virtual_camera_shared.h"
+
 namespace orbis_win_cam {
-
-static constexpr uint32_t kCamShmMagic = 0x4F524243u; // "ORBC"
-static constexpr uint32_t kCamShmVersion = 1u;
-static constexpr uint32_t kCamMaxWidth = 1280u;
-static constexpr uint32_t kCamMaxHeight = 720u;
-static constexpr size_t kCamSlotBytes = static_cast<size_t>(kCamMaxWidth) * kCamMaxHeight * 4;
-static constexpr size_t kCamHeaderBytes = 64;
-static constexpr size_t kCamTotalBytes = kCamHeaderBytes + kCamSlotBytes * 2;
-
-// CLSID_OrbisVirtualCamera: {7B9E2A41-5D3C-4E8B-9F1A-2C6D8E4A1B90}
-static constexpr const wchar_t* kOrbisCamClsidRootRelPath =
-    L"CLSID\\{7B9E2A41-5D3C-4E8B-9F1A-2C6D8E4A1B90}";
-static constexpr const wchar_t* kOrbisCamClsidInprocRelPath =
-    L"CLSID\\{7B9E2A41-5D3C-4E8B-9F1A-2C6D8E4A1B90}\\InprocServer32";
-static constexpr const wchar_t* kOrbisCamCategoryInstanceRelPath =
-    L"CLSID\\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\\Instance\\Orbis Camera";
 
 // Built-in Windows 10/11 Microsoft H.264 Video Decoder MFT: {62CE7E72-4C71-4D20-B15D-452831A87D9D}
 static constexpr CLSID kClsidMsH264DecoderMft = {
     0x62CE7E72u, 0x4C71u, 0x4D20u, {0xB1, 0x5D, 0x45, 0x28, 0x31, 0xA8, 0x7D, 0x9D}
-};
-
-struct OrbisCamShmHeaderWin {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t active;
-    uint32_t activeSlot;
-    uint32_t width;
-    uint32_t height;
-    uint32_t strideBytes;
-    uint32_t facing; // 0 = back, 1 = front
-    uint64_t seq;
-    uint64_t lastWriteMs;
-    uint64_t reserved0; // rotation degrees (0, 90, 180, 270) applied by OrbisVirtualCamera.dll
-    uint64_t reserved1;
 };
 
 class WinVirtualCameraController {
@@ -73,38 +44,6 @@ public:
 
     ~WinVirtualCameraController() {
         teardown();
-    }
-
-    static std::wstring canonicalizeWinPath(const std::wstring& raw) {
-        size_t first = 0;
-        size_t last = raw.size();
-        while (first < last && (raw[first] == L' ' || raw[first] == L'\t' || raw[first] == L'"')) {
-            ++first;
-        }
-        while (last > first && (raw[last - 1] == L' ' || raw[last - 1] == L'\t' || raw[last - 1] == L'"' || raw[last - 1] == L'\0')) {
-            --last;
-        }
-        if (first >= last) return L"";
-        std::wstring trimmed = raw.substr(first, last - first);
-        if (trimmed.find(L'%') != std::wstring::npos) {
-            wchar_t expanded[4096] = {};
-            const DWORD expLen = ExpandEnvironmentStringsW(trimmed.c_str(), expanded, 4096);
-            if (expLen > 0 && expLen < 4096) {
-                trimmed.assign(expanded);
-            }
-        }
-        wchar_t fullBuf[4096] = {};
-        const DWORD fullLen = GetFullPathNameW(trimmed.c_str(), 4096, fullBuf, nullptr);
-        if (fullLen > 0 && fullLen < 4096) {
-            return std::wstring(fullBuf, fullLen);
-        }
-        return trimmed;
-    }
-
-    static bool fileExistsOnDisk(const std::wstring& path) {
-        if (path.empty()) return false;
-        const DWORD attrs = GetFileAttributesW(path.c_str());
-        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
     }
 
     static std::wstring resolveBundledCameraDllPath() {
@@ -191,84 +130,16 @@ public:
         return L"";
     }
 
-    struct ClassesHiveProbe {
-        bool hiveOpened = false;
-        bool hasClsid = false;
-        bool hasCategory = false;
-        std::wstring inprocPath;
-
-        bool hasAnyOrbisKey() const {
-            return hasClsid || hasCategory;
-        }
-
-        bool matchesActiveDll(const std::wstring& expectedDllPath) const {
-            return hasClsid && hasCategory &&
-                   !inprocPath.empty() && !expectedDllPath.empty() &&
-                   fileExistsOnDisk(inprocPath) &&
-                   _wcsicmp(inprocPath.c_str(), expectedDllPath.c_str()) == 0;
-        }
-
-        bool isValidOtherLiveInstall(const std::wstring& selfDllPath) const {
-            return hasClsid && hasCategory &&
-                   !inprocPath.empty() && fileExistsOnDisk(inprocPath) &&
-                   (selfDllPath.empty() || _wcsicmp(inprocPath.c_str(), selfDllPath.c_str()) != 0);
-        }
-
-        bool isPositivelyOwnedBySelf(const std::wstring& selfDllPath) const {
-            if (!hasAnyOrbisKey()) return false;
-            if (inprocPath.empty()) return true;
-            return !selfDllPath.empty() && _wcsicmp(inprocPath.c_str(), selfDllPath.c_str()) == 0;
-        }
-
-        bool isSelfOrBrokenShadow(const std::wstring& selfDllPath) const {
-            if (!hasAnyOrbisKey()) return false;
-            return !isValidOtherLiveInstall(selfDllPath);
-        }
-    };
-
-    static ClassesHiveProbe probeClassesSubKey(HKEY root, const wchar_t* classesSubKey) {
-        ClassesHiveProbe p{};
-        HKEY classesKey = nullptr;
-        if (RegOpenKeyExW(root, classesSubKey, 0, KEY_READ | KEY_WOW64_64KEY, &classesKey) != ERROR_SUCCESS || !classesKey) {
-            return p;
-        }
-        p.hiveOpened = true;
-        HKEY sub = nullptr;
-        if (RegOpenKeyExW(classesKey, kOrbisCamClsidRootRelPath, 0, KEY_READ | KEY_WOW64_64KEY, &sub) == ERROR_SUCCESS && sub) {
-            p.hasClsid = true;
-            RegCloseKey(sub);
-        }
-        sub = nullptr;
-        if (RegOpenKeyExW(classesKey, kOrbisCamCategoryInstanceRelPath, 0, KEY_READ | KEY_WOW64_64KEY, &sub) == ERROR_SUCCESS && sub) {
-            p.hasCategory = true;
-            RegCloseKey(sub);
-        }
-        HKEY inprocKey = nullptr;
-        if (RegOpenKeyExW(classesKey, kOrbisCamClsidInprocRelPath, 0, KEY_READ | KEY_WOW64_64KEY, &inprocKey) == ERROR_SUCCESS && inprocKey) {
-            DWORD valType = 0;
-            DWORD byteLen = 0;
-            if (RegQueryValueExW(inprocKey, nullptr, nullptr, &valType, nullptr, &byteLen) == ERROR_SUCCESS &&
-                (valType == REG_SZ || valType == REG_EXPAND_SZ) &&
-                byteLen >= sizeof(wchar_t) && byteLen <= 16384) {
-                std::vector<wchar_t> buf((byteLen / sizeof(wchar_t)) + 2, L'\0');
-                if (RegQueryValueExW(inprocKey, nullptr, nullptr, &valType, reinterpret_cast<LPBYTE>(buf.data()), &byteLen) == ERROR_SUCCESS) {
-                    p.inprocPath = canonicalizeWinPath(std::wstring(buf.data()));
-                }
-            }
-            RegCloseKey(inprocKey);
-        }
-        RegCloseKey(classesKey);
-        return p;
-    }
-
-    static ClassesHiveProbe probeInteractiveUserClassesHive(const std::wstring& userSid) {
+    static ClassesHiveProbe probeInteractiveUserClassesHive(
+        const std::wstring& userSid,
+        const std::wstring& selfDllPath) {
         if (!userSid.empty()) {
             const std::wstring sidClasses = userSid + L"_Classes";
-            const auto bySid = probeClassesSubKey(HKEY_USERS, sidClasses.c_str());
+            const auto bySid = probeClassesSubKey(HKEY_USERS, sidClasses.c_str(), selfDllPath);
             if (bySid.hiveOpened) return bySid;
         }
         if (!isCurrentProcessLocalSystem()) {
-            return probeClassesSubKey(HKEY_CURRENT_USER, L"Software\\Classes");
+            return probeClassesSubKey(HKEY_CURRENT_USER, L"Software\\Classes", selfDllPath);
         }
         return ClassesHiveProbe{};
     }
@@ -277,38 +148,27 @@ public:
         if (expectedBundledDllPath.empty() || !fileExistsOnDisk(expectedBundledDllPath)) {
             return false;
         }
-        const auto machineProbe = probeClassesSubKey(HKEY_LOCAL_MACHINE, L"Software\\Classes");
-        return machineProbe.matchesActiveDll(expectedBundledDllPath);
+        return probeClassesSubKey(HKEY_LOCAL_MACHINE, L"Software\\Classes", expectedBundledDllPath)
+            .isCompleteForSelf(expectedBundledDllPath);
     }
 
     static bool hasBlockingUserClassesShadowForProvision(const std::wstring& expectedBundledDllPath) {
         const std::wstring activeDesktopSid = resolveInteractiveUserSid();
         if (!activeDesktopSid.empty()) {
             const std::wstring sidClasses = activeDesktopSid + L"_Classes";
-            if (probeClassesSubKey(HKEY_USERS, sidClasses.c_str()).isSelfOrBrokenShadow(expectedBundledDllPath)) {
+            if (shouldPromotionPurgeUserShadow(probeClassesSubKey(HKEY_USERS, sidClasses.c_str(), expectedBundledDllPath).ownership)) {
                 return true;
             }
         }
         if (!isCurrentProcessLocalSystem()) {
-            if (probeClassesSubKey(HKEY_CURRENT_USER, L"Software\\Classes").isSelfOrBrokenShadow(expectedBundledDllPath)) {
+            if (shouldPromotionPurgeUserShadow(probeClassesSubKey(HKEY_CURRENT_USER, L"Software\\Classes", expectedBundledDllPath).ownership)) {
                 return true;
             }
         }
-        for (DWORD idx = 0;; ++idx) {
-            wchar_t nameBuf[256] = {};
-            DWORD nameLen = 256;
-            const LONG enumRc = RegEnumKeyExW(HKEY_USERS, idx, nameBuf, &nameLen, nullptr, nullptr, nullptr, nullptr);
-            if (enumRc == ERROR_NO_MORE_ITEMS) break;
-            if (enumRc != ERROR_SUCCESS || nameLen < 9) continue;
-            const std::wstring subName(nameBuf, nameLen);
-            static constexpr const wchar_t* kSuffix = L"_Classes";
-            if (subName.size() > 8 && _wcsicmp(subName.c_str() + (subName.size() - 8), kSuffix) == 0) {
-                if (probeClassesSubKey(HKEY_USERS, subName.c_str()).isSelfOrBrokenShadow(expectedBundledDllPath)) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return forEachLoadedUserClassesSubKey([&](const wchar_t* subName) {
+            return shouldPromotionPurgeUserShadow(
+                probeClassesSubKey(HKEY_USERS, subName, expectedBundledDllPath).ownership);
+        });
     }
 
     static bool isVirtualCameraMachineProvisioned(const std::wstring& expectedBundledDllPath = resolveBundledCameraDllPath()) {
@@ -350,12 +210,12 @@ public:
         // Check the real interactive user's per-user Classes hive FIRST (HKEY_USERS\<sid>_Classes):
         // in Windows COM, any per-user CLSID entry shadows HKLM\Software\Classes for user-session apps
         // (Zoom, Teams, Chrome, OBS) even when this helper runs as a LocalSystem --session-worker.
-        const auto userProbe = probeInteractiveUserClassesHive(userSid);
+        const auto userProbe = probeInteractiveUserClassesHive(userSid, expectedBundledDllPath);
         if (userProbe.hasAnyOrbisKey()) {
-            return userProbe.matchesActiveDll(expectedBundledDllPath);
+            return userProbe.isCompleteForSelf(expectedBundledDllPath);
         }
-        const auto machineProbe = probeClassesSubKey(HKEY_LOCAL_MACHINE, L"Software\\Classes");
-        return machineProbe.matchesActiveDll(expectedBundledDllPath);
+        return probeClassesSubKey(HKEY_LOCAL_MACHINE, L"Software\\Classes", expectedBundledDllPath)
+            .isCompleteForSelf(expectedBundledDllPath);
     }
 
     static bool isVirtualCameraRegistered() {
@@ -365,11 +225,9 @@ public:
     static void purgeOwnedKeysFromClassesSubKey(
         HKEY root,
         const wchar_t* classesSubKey,
-        const std::wstring& selfDllPath,
-        bool unconditional) {
-        const auto probe = probeClassesSubKey(root, classesSubKey);
-        if (!probe.hasAnyOrbisKey()) return;
-        if (!unconditional && !probe.isPositivelyOwnedBySelf(selfDllPath)) return;
+        const std::wstring& selfDllPath) {
+        const auto probe = probeClassesSubKey(root, classesSubKey, selfDllPath);
+        if (!shouldUninstallRemoveHive(probe.ownership)) return;
 
         HKEY writeKey = nullptr;
         if (RegOpenKeyExW(root, classesSubKey, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &writeKey) == ERROR_SUCCESS && writeKey) {
@@ -381,8 +239,8 @@ public:
 
     static bool doesMachineHiveNeedUnprovisionForBundledDll() {
         const std::wstring selfDllPath = resolveBundledCameraDllPath();
-        const auto machineProbe = probeClassesSubKey(HKEY_LOCAL_MACHINE, L"Software\\Classes");
-        return machineProbe.isPositivelyOwnedBySelf(selfDllPath);
+        return shouldUninstallRemoveHive(
+            probeClassesSubKey(HKEY_LOCAL_MACHINE, L"Software\\Classes", selfDllPath).ownership);
     }
 
     static void unprovisionUserScopeForBundledDll() {
@@ -390,10 +248,10 @@ public:
         const std::wstring userSid = resolveInteractiveUserSid();
         if (!userSid.empty()) {
             const std::wstring sidClasses = userSid + L"_Classes";
-            purgeOwnedKeysFromClassesSubKey(HKEY_USERS, sidClasses.c_str(), selfDllPath, false);
+            purgeOwnedKeysFromClassesSubKey(HKEY_USERS, sidClasses.c_str(), selfDllPath);
         }
         if (!isCurrentProcessLocalSystem()) {
-            purgeOwnedKeysFromClassesSubKey(HKEY_CURRENT_USER, L"Software\\Classes", selfDllPath, false);
+            purgeOwnedKeysFromClassesSubKey(HKEY_CURRENT_USER, L"Software\\Classes", selfDllPath);
         }
     }
 
@@ -453,19 +311,11 @@ public:
         const HRESULT hr = fn ? fn() : E_FAIL;
         FreeLibrary(mod);
 
-        // Never unconditionally delete another valid live /CURRENTUSER installation in HKEY_USERS\<userSid>_Classes;
-        // self/broken shadows were already purged by DllRegisterServer's ShouldPromotionPurgeUserShadow.
-        if (SUCCEEDED(hr) && !userSid.empty() && isVirtualCameraRegisteredInMachineHive(dllPath)) {
-            const std::wstring sidClasses = userSid + L"_Classes";
-            const auto userProbe = probeClassesSubKey(HKEY_USERS, sidClasses.c_str());
-            if (userProbe.isSelfOrBrokenShadow(dllPath)) {
-                HKEY writeKey = nullptr;
-                if (RegOpenKeyExW(HKEY_USERS, sidClasses.c_str(), 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &writeKey) == ERROR_SUCCESS && writeKey) {
-                    RegDeleteTreeW(writeKey, kOrbisCamCategoryInstanceRelPath);
-                    RegDeleteTreeW(writeKey, kOrbisCamClsidRootRelPath);
-                    RegCloseKey(writeKey);
-                }
-            } else if (userProbe.isValidOtherLiveInstall(dllPath)) {
+        // Self/broken per-user shadows were already purged by DllRegisterServer; surface an explicit error
+        // when another live /CURRENTUSER installation owns the fixed CLSID in the interactive user's hive.
+        if (SUCCEEDED(hr) && isVirtualCameraRegisteredInMachineHive(dllPath)) {
+            const auto userProbe = probeInteractiveUserClassesHive(userSid, dllPath);
+            if (userProbe.ownership == ClassesHiveOwnership::ValidOtherLiveInstall) {
                 if (outError) *outError = "virtual_camera_shadowed_by_other_install";
                 return false;
             }
@@ -985,7 +835,7 @@ private:
 
     static bool verifyInteractiveConsumerCanReadShm(HANDLE hMap) {
         if (!hMap) return false;
-        HANDLE hReadOpen = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\OrbisVirtualCameraV1");
+        HANDLE hReadOpen = OpenFileMappingW(FILE_MAP_READ, FALSE, kOrbisCamShmName);
         if (!hReadOpen) return false;
         CloseHandle(hReadOpen);
 
@@ -1049,17 +899,16 @@ private:
 
         PSECURITY_DESCRIPTOR sd = nullptr;
         const std::wstring fullSddl = daclSddl + L"S:(ML;;NW;;;LW)";
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(fullSddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(daclSddl.c_str(), SDDL_REVISION_1, &sd, nullptr);
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(fullSddl.c_str(), SDDL_REVISION_1, &sd, nullptr) || !sd) {
+            return;
         }
-        if (!sd) return;
 
         SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), sd, FALSE};
         const DWORD sizeHi = static_cast<DWORD>((kCamTotalBytes >> 32) & 0xFFFFFFFFu);
         const DWORD sizeLo = static_cast<DWORD>(kCamTotalBytes & 0xFFFFFFFFu);
         SetLastError(0);
         shmHandle_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE,
-                                        sizeHi, sizeLo, L"Local\\OrbisVirtualCameraV1");
+                                        sizeHi, sizeLo, kOrbisCamShmName);
         const DWORD createErr = GetLastError();
         if (shmHandle_ && createErr == ERROR_ALREADY_EXISTS) {
             PACL dacl = nullptr;
