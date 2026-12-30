@@ -1175,6 +1175,36 @@ struct StageCoreTests {
         #expect(bgAll.map(\.appName) == ["QQ", "Clash Verge"])
         #expect(stageBackgroundRunningApps(from: allApps, windows: [safariWin], query: "cv").map(\.appName) == ["Clash Verge"])
 
+        // Unified All Apps ordering surfaces background-running tray apps first, then other running apps, then idle apps
+        let idleApp = StageLauncherApp(
+            appId: "com.apple.Notes",
+            appName: "Notes",
+            bundleId: "com.apple.Notes",
+            pid: nil,
+            isRunning: false,
+            windowCount: 0,
+            dockIndex: nil,
+            pinyinFull: nil,
+            pinyinInitials: nil,
+            iconPngBase64: nil
+        )
+        let displayOrdered = stageAllAppsForDisplay(
+            from: [idleApp, safariWindowed, qqTray, clashTray],
+            windows: [safariWin]
+        )
+        #expect(displayOrdered.map(\.appName) == ["QQ", "Clash Verge", "Safari", "Notes"])
+        #expect(
+            stageAllAppsForDisplay(
+                from: [idleApp, safariWindowed, qqTray, clashTray],
+                windows: [safariWin],
+                query: "cv"
+            ).map(\.appName) == ["Clash Verge"]
+        )
+        // Compact QuickPeek height keeps safe margins without leaking below-the-fold sections
+        #expect(computeStageLauncherPeekHeightPt(hasWindows: true, showDock: true, isWideCard: false, bottomSafeInsetPt: 0) == 292)
+        #expect(computeStageLauncherPeekHeightPt(hasWindows: true, showDock: true, isWideCard: false, bottomSafeInsetPt: 34) == 310)
+        #expect(computeStageLauncherPeekHeightPt(hasWindows: false, showDock: true, isWideCard: false, bottomSafeInsetPt: 0) == 256)
+
         // Verify quitStageApp refuses protected OS shells and optimistically clears running user apps + windows
         var sent: [[String: Any]] = []
         let desktop = RemoteDesktopController()

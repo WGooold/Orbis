@@ -457,15 +457,16 @@ struct StageWorkspaceView: View {
                     let dockAppsCount = stageDockApps(from: desktop.stageLauncherApps, custom: dockCustomState).count
                     let hasLauncherWindows = !desktop.stageLauncherWindows.isEmpty
                     let showLauncherDock = dockAppsCount > 0 || !desktop.stageLauncherApps.isEmpty
-                    let basePeekPt: CGFloat = {
-                        if showLauncherDock && hasLauncherWindows { return 372 }
-                        if showLauncherDock { return 324 }
-                        return 248
-                    }()
+                    let launcherPeekPt = computeStageLauncherPeekHeightPt(
+                        hasWindows: hasLauncherWindows,
+                        showDock: showLauncherDock,
+                        isWideCard: layout.launcherWindowCardWidthPt >= 170,
+                        bottomSafeInsetPt: effSafe.bottom
+                    )
                     let launcherFullTargetPt = layout.launcherMaxFullHeightPt
                     let launcherPeekTargetPt = max(
                         min(200, launcherFullTargetPt),
-                        min(launcherFullTargetPt * 0.68, basePeekPt + effSafe.bottom)
+                        min(launcherFullTargetPt * 0.68, launcherPeekPt)
                     )
                     let liveLauncherHeightPt: CGFloat = {
                         if isPullingBottomBar {
@@ -1045,9 +1046,9 @@ struct StageWorkspaceView: View {
                                     }
                                     desktop.openNewStageWindow(
                                         bundleId: group.bundleId,
-                                        appId: group.bundleId,
+                                        appId: group.bundleId ?? group.appKey,
                                         appName: group.appName,
-                                        pid: group.pid
+                                        pid: group.pid > 0 ? group.pid : nil
                                     )
                                 },
                                 onSelectApp: { app in

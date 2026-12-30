@@ -774,6 +774,57 @@ internal fun filterStageLauncherApps(
     }
 }
 
+/**
+ * Returns apps for the unified All Apps grid. When browsing without a search query,
+ * background-running tray apps (which have no card in the Windows carousel) surface first,
+ * followed by other running apps, then inactive apps, preserving relative order inside each group.
+ */
+internal fun stageAllAppsForDisplay(
+    apps: List<StageLauncherAppUi>,
+    windows: List<StageLauncherWindowUi> = emptyList(),
+    query: String = "",
+): List<StageLauncherAppUi> {
+    val filtered = filterStageLauncherApps(apps, query)
+    if (query.isNotBlank() || filtered.size <= 1) return filtered
+    val bgIds = stageBackgroundRunningApps(filtered, windows).map { it.appId }.toHashSet()
+    val background = ArrayList<StageLauncherAppUi>()
+    val running = ArrayList<StageLauncherAppUi>()
+    val inactive = ArrayList<StageLauncherAppUi>()
+    for (app in filtered) {
+        when {
+            app.appId in bgIds -> background.add(app)
+            app.isRunning -> running.add(app)
+            else -> inactive.add(app)
+        }
+    }
+    return buildList(filtered.size) {
+        addAll(background)
+        addAll(running)
+        addAll(inactive)
+    }
+}
+
+/**
+ * Computes the compact QuickPeek sheet height (in dp) so the sheet cleanly frames Open Windows
+ * and the Dock strip without half-clipping the All Apps section below the fold.
+ */
+internal fun computeStageLauncherPeekHeightDp(
+    hasWindows: Boolean,
+    showDock: Boolean,
+    isWideCard: Boolean = false,
+    navBottomDp: Float = 0f,
+): Float {
+    val basePeek = when {
+        hasWindows && showDock -> if (isWideCard) 304f else 292f
+        showDock -> 256f
+        hasWindows -> if (isWideCard) 220f else 208f
+        else -> 220f
+    }
+    val safeNav = if (navBottomDp.isFinite()) navBottomDp.coerceAtLeast(0f) else 0f
+    val extraNav = (safeNav - 16f).coerceIn(0f, 18f)
+    return basePeek + extraNav
+}
+
 internal data class StageDockCustomState(
     val pinnedAppIds: List<String> = emptyList(),
     val hiddenAppIds: Set<String> = emptySet(),

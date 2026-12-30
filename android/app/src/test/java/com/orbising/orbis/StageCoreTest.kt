@@ -1685,6 +1685,29 @@ class StageCoreTest {
         assertEquals(listOf("QQ", "Clash Verge"), stageBackgroundRunningApps(allApps, listOf(safariWin)).map { it.appName })
         assertEquals(listOf("Clash Verge"), stageBackgroundRunningApps(allApps, listOf(safariWin), "cv").map { it.appName })
 
+        // Unified All Apps ordering surfaces background-running tray apps first, then other running apps, then idle apps
+        val idleApp = StageLauncherAppUi(
+            appId = "com.apple.Notes",
+            appName = "Notes",
+            bundleId = "com.apple.Notes",
+            isRunning = false,
+            windowCount = 0,
+        )
+        val displayOrdered = stageAllAppsForDisplay(
+            apps = listOf(idleApp, safariWindowed, qqTray, clashTray),
+            windows = listOf(safariWin),
+        )
+        assertEquals(listOf("QQ", "Clash Verge", "Safari", "Notes"), displayOrdered.map { it.appName })
+        // Searching preserves filter order cleanly
+        assertEquals(
+            listOf("Clash Verge"),
+            stageAllAppsForDisplay(apps = listOf(idleApp, safariWindowed, qqTray, clashTray), windows = listOf(safariWin), query = "cv").map { it.appName },
+        )
+        // Compact QuickPeek height keeps safe margins without leaking below-the-fold sections
+        assertEquals(292f, computeStageLauncherPeekHeightDp(hasWindows = true, showDock = true, isWideCard = false, navBottomDp = 0f), 0.01f)
+        assertEquals(310f, computeStageLauncherPeekHeightDp(hasWindows = true, showDock = true, isWideCard = false, navBottomDp = 34f), 0.01f)
+        assertEquals(256f, computeStageLauncherPeekHeightDp(hasWindows = false, showDock = true, isWideCard = false, navBottomDp = 0f), 0.01f)
+
         val sent = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val controller = RemoteDesktopController(

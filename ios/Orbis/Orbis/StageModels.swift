@@ -1017,6 +1017,56 @@ func stageBackgroundRunningApps(
     }
 }
 
+/// Returns apps for the unified All Apps grid. When browsing without a search query,
+/// background-running tray apps (which have no card in the Windows carousel) surface first,
+/// followed by other running apps, then inactive apps, preserving relative order inside each group.
+func stageAllAppsForDisplay(
+    from apps: [StageLauncherApp],
+    windows: [StageLauncherWindow] = [],
+    query: String = ""
+) -> [StageLauncherApp] {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let filtered = filterStageLauncherApps(apps, query: trimmed)
+    guard trimmed.isEmpty, filtered.count > 1 else { return filtered }
+    let bgIds = Set(stageBackgroundRunningApps(from: filtered, windows: windows).map(\.appId))
+    var background: [StageLauncherApp] = []
+    var running: [StageLauncherApp] = []
+    var inactive: [StageLauncherApp] = []
+    for app in filtered {
+        if bgIds.contains(app.appId) {
+            background.append(app)
+        } else if app.isRunning {
+            running.append(app)
+        } else {
+            inactive.append(app)
+        }
+    }
+    return background + running + inactive
+}
+
+/// Computes the compact QuickPeek sheet height (in pt) so the sheet cleanly frames Open Windows
+/// and the Dock strip without half-clipping the All Apps section below the fold.
+func computeStageLauncherPeekHeightPt(
+    hasWindows: Bool,
+    showDock: Bool,
+    isWideCard: Bool = false,
+    bottomSafeInsetPt: CGFloat = 0
+) -> CGFloat {
+    let basePeek: CGFloat
+    if hasWindows && showDock {
+        basePeek = isWideCard ? 304 : 292
+    } else if showDock {
+        basePeek = 256
+    } else if hasWindows {
+        basePeek = isWideCard ? 220 : 208
+    } else {
+        basePeek = 220
+    }
+    let safeNav = bottomSafeInsetPt.isFinite ? max(0, bottomSafeInsetPt) : 0
+    let extraNav = min(18, max(0, safeNav - 16))
+    return basePeek + extraNav
+}
+
 func groupStageLauncherWindows(_ windows: [StageLauncherWindow]) -> [StageLauncherWindowGroup] {
     var order: [String] = []
     var buckets: [String: [StageLauncherWindow]] = [:]
@@ -1834,8 +1884,8 @@ func resolveStageAdaptiveLayout(
     let effectiveLauncherWidth = launcherCardMaxWidth ?? usableWidth
     let gridCols = computeStageLauncherGridColumns(containerWidthPt: effectiveLauncherWidth)
     let largeCards = effectiveLauncherWidth >= 580
-    let winCardW: CGFloat = largeCards ? 168 : 148
-    let winPreviewH: CGFloat = largeCards ? 98 : 86
+    let winCardW: CGFloat = largeCards ? 176 : 156
+    let winPreviewH: CGFloat = largeCards ? 104 : 92
     let maxFullH = min(max(260, h - effTop - 8), isLargeFormat ? 860 : max(260, h - effTop - 8))
 
     return StageAdaptiveLayoutMetrics(

@@ -52,6 +52,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Splitscreen
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -68,6 +69,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -89,7 +92,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -404,6 +406,7 @@ internal fun StageAppIcon(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun StageWindowThumbnailCard(
     window: StageLauncherWindowUi,
@@ -412,11 +415,16 @@ private fun StageWindowThumbnailCard(
     width: Dp,
     previewHeight: Dp,
     onSelect: () -> Unit,
+    onNewWindow: () -> Unit,
     onSnapSecondary: (() -> Unit)? = null,
     onQuit: (() -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
+    val dark = LocalOrbisDarkTheme.current
+    val view = LocalView.current
+    var menuExpanded by remember { mutableStateOf(false) }
+
     val thumbBase64 = window.thumbnailJpegBase64?.takeIf { it.isNotBlank() }
     var thumb by remember(thumbBase64) {
         mutableStateOf(StageIconCache.getCachedThumbnail(thumbBase64))
@@ -433,169 +441,205 @@ private fun StageWindowThumbnailCard(
     }
 
     val outerShape = RoundedCornerShape(16.dp)
-    val innerShape = RoundedCornerShape(11.dp)
-
-    CompositionLocalProvider(LocalOrbisSurface provides null) {
-        NeumorphSurface(
-            modifier = Modifier
-                .width(width)
-                .then(
-                    if (isActive) {
-                        Modifier.border(1.dp, palette.accent.copy(alpha = 0.42f), outerShape)
-                    } else {
-                        Modifier
-                    },
-                )
-                .testTag("stage-window-card-${window.windowId}"),
-            shape = outerShape,
-            style = if (isActive) NeumorphStyle.Pressed else NeumorphStyle.Raised,
-            shadowScale = 0.56f,
-            onClick = onSelect,
-            contentPadding = 5.dp,
+    val innerShape = RoundedCornerShape(10.dp)
+    val cardContent: @Composable () -> Unit = {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(previewHeight)
+                    .clip(innerShape)
+                    .background(if (isActive) palette.material.lift else palette.material.base)
+                    .border(0.5.dp, palette.hairline.copy(alpha = 0.35f), innerShape),
             ) {
+                val bmp = thumb
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        StageAppIcon(
+                            appKey = window.appIdentityKey,
+                            appName = window.appName,
+                            iconPngBase64 = window.iconPngBase64,
+                            size = 32.dp,
+                        )
+                    }
+                }
+
+                // Single quiet corner close button; secondary actions (split / new window / quit) live in long-press menu
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(previewHeight)
-                        .clip(innerShape)
-                        .background(palette.material.lift)
-                        .border(0.6.dp, palette.hairline.copy(alpha = 0.45f), innerShape),
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(palette.material.top.copy(alpha = if (dark) 0.78f else 0.86f))
+                        .border(0.5.dp, palette.hairline.copy(alpha = 0.55f), CircleShape)
+                        .clickable(role = Role.Button, onClick = onClose)
+                        .semantics { contentDescription = L10n.tr("关闭窗口") }
+                        .testTag("stage-window-close-${window.windowId}"),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    val bmp = thumb
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            StageAppIcon(
-                                appKey = window.appIdentityKey,
-                                appName = window.appName,
-                                iconPngBase64 = window.iconPngBase64,
-                                size = 32.dp,
-                            )
-                        }
-                    }
+                    Icon(
+                        imageVector = OrbisSymbols.Close,
+                        contentDescription = null,
+                        tint = palette.ink,
+                        modifier = Modifier.size(11.dp),
+                    )
+                }
+            }
 
-                    Row(
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                StageAppIcon(
+                    appKey = window.appIdentityKey,
+                    appName = window.appName,
+                    iconPngBase64 = window.iconPngBase64,
+                    size = 16.dp,
+                )
+                Text(
+                    text = window.title.ifBlank { window.appName },
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 12.sp,
+                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = if (isActive) palette.accent else palette.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isActive || isSecondary) {
+                    Box(
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(5.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (onSnapSecondary != null && !isActive && !isSecondary) {
-                            OrbisFrostedFloaterSurface(
-                                modifier = Modifier.size(24.dp),
-                                shape = CircleShape,
-                                shadowScale = 0.35f,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clickable(role = Role.Button, onClick = onSnapSecondary)
-                                        .semantics { contentDescription = L10n.tr("下半屏贴靠") }
-                                        .testTag("stage-window-snap-${window.windowId}"),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = "⬓",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                        ),
-                                        color = palette.ink,
-                                    )
-                                }
-                            }
-                        }
-                        if (onQuit != null) {
-                            OrbisFrostedFloaterSurface(
-                                modifier = Modifier.size(24.dp),
-                                shape = CircleShape,
-                                shadowScale = 0.35f,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clickable(role = Role.Button, onClick = onQuit)
-                                        .semantics { contentDescription = L10n.tr("退出并结束后台") }
-                                        .testTag("stage-window-quit-${window.windowId}"),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.PowerSettingsNew,
-                                        contentDescription = null,
-                                        tint = palette.danger,
-                                        modifier = Modifier.size(12.dp),
-                                    )
-                                }
-                            }
-                        }
-                        OrbisFrostedFloaterSurface(
-                            modifier = Modifier.size(24.dp),
-                            shape = CircleShape,
-                            shadowScale = 0.35f,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .clickable(role = Role.Button, onClick = onClose)
-                                    .semantics { contentDescription = L10n.tr("关闭窗口") }
-                                    .testTag("stage-window-close-${window.windowId}"),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = OrbisSymbols.Close,
-                                    contentDescription = null,
-                                    tint = palette.ink,
-                                    modifier = Modifier.size(12.dp),
-                                )
-                            }
-                        }
-                    }
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (isActive) palette.success else palette.accent),
+                    )
                 }
+            }
+        }
+    }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 1.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+    Box(modifier = Modifier.width(width)) {
+        val cardInteractionModifier = Modifier
+            .fillMaxWidth()
+            .clip(outerShape)
+            .combinedClickable(
+                role = Role.Button,
+                onClick = onSelect,
+                onLongClick = {
+                    performStageHapticTick(view, strong = true)
+                    menuExpanded = true
+                },
+            )
+            .testTag("stage-window-card-${window.windowId}")
+
+        if (isActive) {
+            CompositionLocalProvider(LocalOrbisSurface provides null) {
+                NeumorphSurface(
+                    modifier = cardInteractionModifier,
+                    shape = outerShape,
+                    style = NeumorphStyle.Pressed,
+                    shadowScale = 0.40f,
+                    contentPadding = 6.dp,
                 ) {
-                    StageAppIcon(
-                        appKey = window.appIdentityKey,
-                        appName = window.appName,
-                        iconPngBase64 = window.iconPngBase64,
-                        size = 16.dp,
-                    )
-                    Text(
-                        text = window.title.ifBlank { window.appName },
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 11.5.sp,
-                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                        ),
-                        color = if (isActive) palette.accent else palette.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (isActive || isSecondary) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(if (isActive) palette.success else palette.accent),
-                        )
-                    }
+                    cardContent()
                 }
+            }
+        } else {
+            Box(
+                modifier = cardInteractionModifier
+                    .background(palette.material.lift)
+                    .border(0.5.dp, palette.hairline.copy(alpha = 0.30f), outerShape)
+                    .padding(6.dp),
+            ) {
+                cardContent()
+            }
+        }
+
+        NeumorphMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            preferAbove = true,
+        ) {
+            NeumorphMenuItem(
+                text = { Text(L10n.tr("新建窗口")) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = OrbisSymbols.Add,
+                        contentDescription = null,
+                        tint = palette.ink,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onNewWindow()
+                },
+            )
+            if (onSnapSecondary != null && !isActive && !isSecondary) {
+                NeumorphMenuItem(
+                    text = { Text(L10n.tr("下半屏贴靠")) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Splitscreen,
+                            contentDescription = null,
+                            tint = palette.ink,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    modifier = Modifier.testTag("stage-window-snap-${window.windowId}"),
+                    onClick = {
+                        menuExpanded = false
+                        onSnapSecondary()
+                    },
+                )
+            }
+            NeumorphMenuItem(
+                text = { Text(L10n.tr("关闭窗口")) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = OrbisSymbols.Close,
+                        contentDescription = null,
+                        tint = palette.ink,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onClose()
+                },
+            )
+            if (onQuit != null) {
+                NeumorphMenuItem(
+                    text = { Text(L10n.tr("退出应用"), color = palette.danger) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = null,
+                            tint = palette.danger,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    modifier = Modifier.testTag("stage-window-quit-${window.windowId}"),
+                    onClick = {
+                        menuExpanded = false
+                        onQuit()
+                    },
+                )
             }
         }
     }
@@ -607,65 +651,154 @@ private fun StageDockIconCell(
     app: StageLauncherAppUi,
     editing: Boolean = false,
     onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null,
+    onNewWindow: (() -> Unit)? = null,
+    onEditDock: (() -> Unit)? = null,
     onRemove: (() -> Unit)? = null,
+    onQuit: (() -> Unit)? = null,
 ) {
     val palette = LocalOrbisPalette.current
-    Column(
-        modifier = Modifier
-            .width(56.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .then(
+    val view = LocalView.current
+    var menuExpanded by remember { mutableStateOf(false) }
+    val hasContextMenu = !editing && (onNewWindow != null || onEditDock != null || onRemove != null || onQuit != null)
+
+    Box {
+        Column(
+            modifier = Modifier
+                .width(52.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .then(
+                    if (editing && onRemove != null) {
+                        Modifier.clickable(role = Role.Button, onClick = onRemove)
+                    } else if (hasContextMenu) {
+                        Modifier.combinedClickable(
+                            role = Role.Button,
+                            onClick = onClick,
+                            onLongClick = {
+                                performStageHapticTick(view, strong = true)
+                                menuExpanded = true
+                            },
+                        )
+                    } else {
+                        Modifier.clickable(role = Role.Button, onClick = onClick)
+                    },
+                )
+                .padding(vertical = 2.dp)
+                .semantics { contentDescription = app.appName }
+                .testTag("stage-dock-app-${app.appId}"),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                StageAppIcon(
+                    appKey = app.appId,
+                    appName = app.appName,
+                    iconPngBase64 = app.iconPngBase64,
+                    size = 46.dp,
+                )
                 if (editing && onRemove != null) {
-                    Modifier.clickable(role = Role.Button, onClick = onRemove)
-                } else if (onLongClick != null) {
-                    Modifier.combinedClickable(
-                        role = Role.Button,
-                        onClick = onClick,
-                        onLongClick = onLongClick,
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(palette.danger)
+                            .border(1.5.dp, palette.material.base, CircleShape)
+                            .semantics { contentDescription = L10n.tr("从程序坞移除") },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = OrbisSymbols.Close,
+                            contentDescription = null,
+                            tint = palette.onAccent,
+                            modifier = Modifier.size(10.dp),
+                        )
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(4.dp)
+                    .clip(CircleShape)
+                    .background(if (app.isRunning) palette.accent else Color.Transparent),
+            )
+        }
+
+        if (hasContextMenu) {
+            NeumorphMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                preferAbove = true,
+            ) {
+                if (onNewWindow != null) {
+                    NeumorphMenuItem(
+                        text = { Text(L10n.tr("新建窗口")) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = OrbisSymbols.Add,
+                                contentDescription = null,
+                                tint = palette.ink,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onNewWindow()
+                        },
                     )
-                } else {
-                    Modifier.clickable(role = Role.Button, onClick = onClick)
-                },
-            )
-            .padding(vertical = 4.dp)
-            .testTag("stage-dock-app-${app.appId}"),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Box(modifier = Modifier.size(50.dp), contentAlignment = Alignment.Center) {
-            StageAppIcon(
-                appKey = app.appId,
-                appName = app.appName,
-                iconPngBase64 = app.iconPngBase64,
-                size = 46.dp,
-            )
-            if (editing && onRemove != null) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(19.dp)
-                        .clip(CircleShape)
-                        .background(palette.danger)
-                        .border(1.5.dp, palette.material.base, CircleShape)
-                        .semantics { contentDescription = L10n.tr("从程序坞移除") },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = OrbisSymbols.Close,
-                        contentDescription = null,
-                        tint = palette.onAccent,
-                        modifier = Modifier.size(10.dp),
+                }
+                if (onEditDock != null) {
+                    NeumorphMenuItem(
+                        text = { Text(L10n.tr("编辑")) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = OrbisSymbols.Edit,
+                                contentDescription = null,
+                                tint = palette.ink,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onEditDock()
+                        },
+                    )
+                }
+                if (onRemove != null) {
+                    NeumorphMenuItem(
+                        text = { Text(L10n.tr("从程序坞移除")) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = OrbisSymbols.Close,
+                                contentDescription = null,
+                                tint = palette.ink,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onRemove()
+                        },
+                    )
+                }
+                if (onQuit != null) {
+                    NeumorphMenuItem(
+                        text = { Text(L10n.tr("退出应用"), color = palette.danger) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = null,
+                                tint = palette.danger,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onQuit()
+                        },
                     )
                 }
             }
         }
-        Box(
-            modifier = Modifier
-                .size(4.5.dp)
-                .clip(CircleShape)
-                .background(if (app.isRunning) palette.accent else Color.Transparent),
-        )
     }
 }
 
@@ -674,114 +807,204 @@ private fun StageDockAddCell(
     onClick: () -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
+    val shape = RoundedCornerShape(11.dp)
     Column(
         modifier = Modifier
-            .width(56.dp)
-            .padding(vertical = 4.dp)
+            .width(52.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(vertical = 2.dp)
             .semantics { contentDescription = L10n.tr("添加到程序坞") }
             .testTag("stage-dock-add-button"),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Box(
-            modifier = Modifier.size(50.dp),
+            modifier = Modifier.size(48.dp),
             contentAlignment = Alignment.Center,
         ) {
-            CompositionLocalProvider(LocalOrbisSurface provides null) {
-                NeumorphSurface(
-                    modifier = Modifier.size(46.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    style = NeumorphStyle.Raised,
-                    shadowScale = 0.40f,
-                    onClick = onClick,
-                ) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(shape)
+                    .background(palette.material.lift)
+                    .border(0.5.dp, palette.hairline.copy(alpha = 0.40f), shape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = OrbisSymbols.Add,
+                    contentDescription = null,
+                    tint = palette.muted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+        Spacer(Modifier.size(4.dp))
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun StageAppGridCell(
+    app: StageLauncherAppUi,
+    inDock: Boolean,
+    editingDock: Boolean,
+    onOpen: () -> Unit,
+    onNewWindow: (() -> Unit)? = null,
+    onToggleDock: (() -> Unit)? = null,
+    onQuit: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalOrbisPalette.current
+    val view = LocalView.current
+    var menuExpanded by remember { mutableStateOf(false) }
+    val hasContextMenu = !editingDock && (onNewWindow != null || onToggleDock != null || onQuit != null)
+
+    Box(modifier = modifier) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .then(
+                    if (editingDock && onToggleDock != null) {
+                        Modifier.clickable(role = Role.Button) {
+                            performStageHapticTick(view, strong = !inDock)
+                            onToggleDock()
+                        }
+                    } else if (hasContextMenu) {
+                        Modifier.combinedClickable(
+                            role = Role.Button,
+                            onClick = onOpen,
+                            onLongClick = {
+                                performStageHapticTick(view, strong = true)
+                                menuExpanded = true
+                            },
+                        )
+                    } else {
+                        Modifier.clickable(role = Role.Button, onClick = onOpen)
+                    },
+                )
+                .padding(horizontal = 4.dp, vertical = 6.dp)
+                .testTag("stage-all-app-${app.appId}"),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Box(
+                modifier = Modifier.size(56.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                StageAppIcon(
+                    appKey = app.appId,
+                    appName = app.appName,
+                    iconPngBase64 = app.iconPngBase64,
+                    size = 52.dp,
+                )
+                if (editingDock && onToggleDock != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(19.dp)
+                            .clip(CircleShape)
+                            .background(if (inDock) palette.accent else palette.material.lift)
+                            .border(
+                                width = 1.2.dp,
+                                color = if (inDock) palette.material.base else palette.hairline,
+                                shape = CircleShape,
+                            )
+                            .semantics {
+                                contentDescription = if (inDock) {
+                                    L10n.tr("从程序坞移除")
+                                } else {
+                                    L10n.tr("添加到程序坞")
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Icon(
-                            imageVector = OrbisSymbols.Add,
+                            imageVector = if (inDock) OrbisSymbols.Check else OrbisSymbols.Add,
                             contentDescription = null,
-                            tint = palette.muted,
-                            modifier = Modifier.size(20.dp),
+                            tint = if (inDock) palette.onAccent else palette.muted,
+                            modifier = Modifier.size(11.dp),
                         )
                     }
                 }
             }
+            Text(
+                text = app.appName,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Normal,
+                ),
+                color = palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Box(
+                modifier = Modifier
+                    .size(4.dp)
+                    .clip(CircleShape)
+                    .background(if (app.isRunning) palette.accent else Color.Transparent),
+            )
         }
-        Spacer(Modifier.size(4.5.dp))
-    }
-}
 
-@Composable
-private fun StageBackgroundAppChip(
-    app: StageLauncherAppUi,
-    onOpen: () -> Unit,
-    onQuit: (() -> Unit)?,
-) {
-    val palette = LocalOrbisPalette.current
-    val chipShape = RoundedCornerShape(14.dp)
-    CompositionLocalProvider(LocalOrbisSurface provides null) {
-        NeumorphSurface(
-            modifier = Modifier
-                .height(38.dp)
-                .testTag("stage-bg-app-${app.appId}"),
-            shape = chipShape,
-            style = NeumorphStyle.Raised,
-            shadowScale = 0.42f,
-        ) {
-            Row(
-                modifier = Modifier.padding(start = 9.dp, end = if (onQuit != null) 5.dp else 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
+        if (hasContextMenu) {
+            NeumorphMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                preferAbove = true,
             ) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(role = Role.Button, onClick = onOpen)
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    StageAppIcon(
-                        appKey = app.appId,
-                        appName = app.appName,
-                        iconPngBase64 = app.iconPngBase64,
-                        size = 21.dp,
+                if (onNewWindow != null) {
+                    NeumorphMenuItem(
+                        text = { Text(L10n.tr("新建窗口")) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = OrbisSymbols.Add,
+                                contentDescription = null,
+                                tint = palette.ink,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onNewWindow()
+                        },
                     )
-                    Text(
-                        text = app.appName,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                        color = palette.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(5.dp)
-                            .clip(CircleShape)
-                            .background(palette.accent),
+                }
+                if (onToggleDock != null) {
+                    NeumorphMenuItem(
+                        text = { Text(if (inDock) L10n.tr("从程序坞移除") else L10n.tr("添加到程序坞")) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (inDock) OrbisSymbols.Close else OrbisSymbols.Add,
+                                contentDescription = null,
+                                tint = palette.ink,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onToggleDock()
+                        },
                     )
                 }
                 if (onQuit != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .background(palette.material.lift)
-                            .border(0.6.dp, palette.hairline.copy(alpha = 0.55f), CircleShape)
-                            .clickable(role = Role.Button, onClick = onQuit)
-                            .semantics { contentDescription = L10n.tr("结束后台进程") }
-                            .testTag("stage-bg-quit-${app.appId}"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PowerSettingsNew,
-                            contentDescription = null,
-                            tint = palette.danger,
-                            modifier = Modifier.size(13.dp),
-                        )
-                    }
+                    NeumorphMenuItem(
+                        text = { Text(L10n.tr("退出应用"), color = palette.danger) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = null,
+                                tint = palette.danger,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onQuit()
+                        },
+                    )
                 }
             }
         }
@@ -791,8 +1014,8 @@ private fun StageBackgroundAppChip(
 /**
  * Single-surface 3-detent Stage Launcher sheet (`Hidden` <-> `QuickPeek` <-> `Full`):
  * One unified porcelain card of height `fullTargetPx` translated vertically 1:1 with finger height.
- * At `QuickPeek`, the top portion naturally exposes Windows + Dock; pulling higher reveals Background Running,
- * 4-column All Apps, and the bottom Search bar without any dual-layer crossfade, ghosting, or gesture drop.
+ * At `QuickPeek`, the top portion cleanly frames Open Windows + the Dock icon strip;
+ * pulling higher reveals the unified All Apps grid (running apps prioritized first) and bottom Search well.
  */
 internal fun computeStageLauncherGridColumns(containerWidthDp: Float): Int {
     if (!containerWidthDp.isFinite() || containerWidthDp <= 0f) return 4
@@ -834,23 +1057,35 @@ internal fun StageInteractiveLauncherOverlay(
     val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     var editingDock by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+    var pendingSearchFocus by remember { mutableStateOf(false) }
+    val searchFocusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
 
     LaunchedEffect(presentation) {
         sheetController.syncPresentation(presentation)
         if (presentation == StageLauncherPresentation.Hidden) {
             editingDock = false
+            pendingSearchFocus = false
             if (query.isNotEmpty()) query = ""
             focusManager.clearFocus(force = false)
             if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
                 listState.scrollToItem(0)
             }
         } else if (presentation == StageLauncherPresentation.QuickPeek) {
+            pendingSearchFocus = false
             if (query.isNotEmpty()) query = ""
             focusManager.clearFocus(force = false)
             if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
                 listState.animateScrollToItem(0)
             }
+        }
+    }
+
+    LaunchedEffect(presentation, pendingSearchFocus) {
+        if (presentation == StageLauncherPresentation.Full && pendingSearchFocus) {
+            delay(120L)
+            runCatching { searchFocusRequester.requestFocus() }
+            pendingSearchFocus = false
         }
     }
 
@@ -866,22 +1101,23 @@ internal fun StageInteractiveLauncherOverlay(
         }
         val effectiveCardWidthDp = cardMaxWidthDp?.value ?: containerWidthDp
         val gridCols = computeStageLauncherGridColumns(effectiveCardWidthDp)
-        val winCardWidth = if (effectiveCardWidthDp >= 580f) 168.dp else 148.dp
-        val winPreviewHeight = if (effectiveCardWidthDp >= 580f) 98.dp else 86.dp
+        val isWideCard = effectiveCardWidthDp >= 580f
+        val winCardWidth = if (isWideCard) 176.dp else 156.dp
+        val winPreviewHeight = if (isWideCard) 104.dp else 92.dp
 
         val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(320f)
         val statusTopPx = with(density) { statusTopDp.toPx() }
-        val navBottomPx = with(density) { navBottomDp.toPx() }
         val dockAppsAll = remember(launcher.apps, dockCustomState) {
             stageDockApps(launcher.apps, dockCustomState)
         }
         val showDockSection = dockAppsAll.isNotEmpty() || launcher.apps.isNotEmpty()
         val hasWindows = launcher.windows.isNotEmpty()
-        val basePeekDp = when {
-            showDockSection && hasWindows -> 372.dp
-            showDockSection -> 324.dp
-            else -> 248.dp
-        }
+        val peekHeightDp = computeStageLauncherPeekHeightDp(
+            hasWindows = hasWindows,
+            showDock = showDockSection,
+            isWideCard = isWideCard,
+            navBottomDp = navBottomDp.value,
+        )
         val rawFullPx = (containerHeightPx - statusTopPx - with(density) { 8.dp.toPx() })
             .coerceAtLeast(260f)
         val computedFullPx = if (isLargeFormat) {
@@ -889,7 +1125,7 @@ internal fun StageInteractiveLauncherOverlay(
         } else {
             rawFullPx
         }
-        val computedPeekPx = (with(density) { basePeekDp.toPx() } + navBottomPx)
+        val computedPeekPx = with(density) { peekHeightDp.dp.toPx() }
             .coerceAtMost(computedFullPx * 0.68f)
             .coerceAtLeast(minOf(200f, computedFullPx))
 
@@ -921,7 +1157,7 @@ internal fun StageInteractiveLauncherOverlay(
 
             val isFullMode = sheetController.isFullExpanded
             val rootTag = if (isFullMode) "stage-launcher-sheet" else "stage-quick-switcher"
-            val sheetShape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp)
+            val sheetShape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
             val scrimInteraction = remember { MutableInteractionSource() }
             val sheetInteraction = remember { MutableInteractionSource() }
             val gripInteraction = remember { MutableInteractionSource() }
@@ -1030,17 +1266,13 @@ internal fun StageInteractiveLauncherOverlay(
                         .thenBy { it.isMinimized },
                 )
             }
-            val filteredApps = remember(launcher.apps, query) {
-                filterStageLauncherApps(launcher.apps, query)
+            val displayApps = remember(launcher.apps, launcher.windows, query) {
+                stageAllAppsForDisplay(launcher.apps, launcher.windows, query)
             }
-            val backgroundAppsFiltered = remember(launcher.apps, launcher.windows, query) {
-                stageBackgroundRunningApps(launcher.apps, launcher.windows, query)
-            }
-            val appRows = remember(filteredApps, gridCols) { filteredApps.chunked(gridCols) }
-            val activeWindowForNew = remember(launcher.windows, activeWindowId) {
-                launcher.windows.firstOrNull { it.windowId == activeWindowId }
-                    ?: launcher.windows.firstOrNull { it.isFocused }
-            }
+            val appRows = remember(displayApps, gridCols) { displayApps.chunked(gridCols) }
+            val expandToFullFraction = ((visibleHeightPx - sheetController.peekTargetPx) /
+                (sheetController.fullTargetPx - sheetController.peekTargetPx).coerceAtLeast(1f))
+                .coerceIn(0f, 1f)
 
             val handleTargetWidth = when {
                 sheetController.isDragging && sheetController.activeDetentZone == StageLauncherPresentation.Full -> 52.dp
@@ -1129,11 +1361,11 @@ internal fun StageInteractiveLauncherOverlay(
                             },
                         ),
                 ) {
-                    // Top recessed tactile grip (tap toggles QuickPeek <-> Full, drag moves 1:1)
+                    // Minimal top grip bar: tap toggles QuickPeek <-> Full, drag moves 1:1; quiet search trigger in QuickPeek
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(22.dp)
+                            .height(28.dp)
                             .clickable(
                                 interactionSource = gripInteraction,
                                 indication = null,
@@ -1147,108 +1379,110 @@ internal fun StageInteractiveLauncherOverlay(
                                 currentOnPresentationChange(next)
                                 sheetController.animateToTarget(next)
                             },
-                        contentAlignment = Alignment.Center,
                     ) {
                         StageRecessedGrip(
                             width = animatedHandleWidth,
-                            height = 4.5.dp,
+                            height = 4.dp,
                             emphasized = sheetController.isDragging &&
                                 sheetController.activeDetentZone == StageLauncherPresentation.Full,
+                            modifier = Modifier.align(Alignment.Center),
                         )
-                    }
 
-                    // Single compact header bar (fixed 36dp height across all detents -> zero layout jump)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(36.dp)
-                            .padding(start = 18.dp, end = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = L10n.tr("应用与窗口"),
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = palette.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        CompositionLocalProvider(LocalOrbisSurface provides null) {
-                            if (launcher.loading) {
-                                NeumorphStatusDot(tint = palette.accent, pulsing = true)
-                            } else {
-                                NeumorphSurface(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .semantics { contentDescription = L10n.tr("刷新") },
-                                    shape = CircleShape,
-                                    style = NeumorphStyle.Raised,
-                                    shadowScale = 0.38f,
-                                    onClick = onRefresh,
-                                ) {
-                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = OrbisSymbols.Refresh,
-                                            contentDescription = null,
-                                            tint = palette.muted,
-                                            modifier = Modifier.size(15.dp),
-                                        )
-                                    }
-                                }
-                            }
-                            NeumorphSurface(
-                                shape = CircleShape,
-                                style = NeumorphStyle.Raised,
-                                shadowScale = 0.36f,
-                                onClick = {
-                                    val next = if (isFullMode) {
-                                        StageLauncherPresentation.QuickPeek
-                                    } else {
-                                        StageLauncherPresentation.Full
-                                    }
-                                    performStageHapticTick(view, strong = next == StageLauncherPresentation.Full)
-                                    currentOnPresentationChange(next)
-                                    sheetController.animateToTarget(next)
-                                },
-                            ) {
-                                Text(
-                                    text = if (isFullMode) {
-                                        L10n.tr("收起") + " ⌄"
-                                    } else {
-                                        L10n.tr("全部应用") + " ⌃"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (isFullMode) palette.muted else palette.accent,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                                )
-                            }
-                            NeumorphSurface(
+                        if (launcher.loading) {
+                            Box(
                                 modifier = Modifier
-                                    .size(30.dp)
-                                    .semantics { contentDescription = L10n.tr("关闭") },
-                                shape = CircleShape,
-                                style = NeumorphStyle.Raised,
-                                shadowScale = 0.38f,
-                                onClick = {
-                                    focusManager.clearFocus(force = false)
-                                    currentOnPresentationChange(StageLauncherPresentation.Hidden)
-                                    sheetController.animateToTarget(StageLauncherPresentation.Hidden)
-                                },
+                                    .align(Alignment.CenterEnd)
+                                    .padding(end = 18.dp),
                             ) {
-                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = OrbisSymbols.Close,
-                                        contentDescription = null,
-                                        tint = palette.muted,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                }
+                                NeumorphStatusDot(tint = palette.accent, pulsing = true)
+                            }
+                        } else if (!editingDock && expandToFullFraction < 0.85f) {
+                            val searchAlpha = (1f - expandToFullFraction * 1.4f).coerceIn(0f, 1f)
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .padding(end = 12.dp)
+                                    .size(32.dp)
+                                    .graphicsLayer { alpha = searchAlpha }
+                                    .clip(CircleShape)
+                                    .clickable(role = Role.Button) {
+                                        performStageHapticTick(view, strong = false)
+                                        pendingSearchFocus = true
+                                        currentOnPresentationChange(StageLauncherPresentation.Full)
+                                        sheetController.animateToTarget(StageLauncherPresentation.Full)
+                                    }
+                                    .semantics { contentDescription = L10n.tr("搜索") }
+                                    .testTag("stage-launcher-expand-search"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = OrbisSymbols.Search,
+                                    contentDescription = null,
+                                    tint = palette.muted,
+                                    modifier = Modifier.size(16.dp),
+                                )
                             }
                         }
                     }
 
-                    // Single unified content list: Windows -> Dock -> Background Running -> All Apps
+                    // Contextual Dock Edit controls (shown only while editing Dock)
+                    if (editingDock && onToggleDockApp != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(32.dp)
+                                .padding(horizontal = 20.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            Text(
+                                text = L10n.tr("程序坞"),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = palette.muted,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (dockCustomState.isCustomized && onResetDock != null) {
+                                Text(
+                                    text = L10n.tr("恢复默认"),
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    ),
+                                    color = palette.muted,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable(role = Role.Button) {
+                                            performStageHapticTick(view, strong = false)
+                                            onResetDock()
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                                        .testTag("stage-dock-reset-button"),
+                                )
+                            }
+                            Text(
+                                text = L10n.tr("完成"),
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = palette.accent,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(role = Role.Button) {
+                                        editingDock = false
+                                        performStageHapticTick(view, strong = false)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                                    .testTag("stage-dock-edit-button"),
+                            )
+                        }
+                    }
+
+                    // Single unified content list: Open Windows -> Dock Strip -> All Apps (running apps first)
+                    val showDockRow = (query.isBlank() || editingDock) && showDockSection
                     LazyColumn(
                         state = listState,
                         userScrollEnabled = presentation == StageLauncherPresentation.Full,
@@ -1256,92 +1490,25 @@ internal fun StageInteractiveLauncherOverlay(
                             .weight(1f)
                             .fillMaxWidth()
                             .nestedScroll(nestedPullDownConnection),
-                        contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        contentPadding = PaddingValues(top = 2.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        // 1. Open Windows carousel (always visible at top in both QuickPeek & Full)
-                        item(key = "section-windows") {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 18.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
+                        // 1. Open Windows carousel (hero section; hidden when empty so Dock & Apps float cleanly)
+                        if (filteredWindows.isNotEmpty()) {
+                            item(key = "section-windows") {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
                                         text = L10n.tr("窗口"),
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
                                         color = palette.muted,
+                                        modifier = Modifier.padding(horizontal = 20.dp),
                                     )
-                                    if (filteredWindows.isNotEmpty()) {
-                                        Text(
-                                            text = filteredWindows.size.toString(),
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontSize = 11.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                            ),
-                                            color = palette.muted,
-                                        )
-                                    }
-                                    Spacer(Modifier.weight(1f))
-                                    if (activeWindowForNew != null && query.isBlank()) {
-                                        CompositionLocalProvider(LocalOrbisSurface provides null) {
-                                            NeumorphSurface(
-                                                shape = CircleShape,
-                                                style = NeumorphStyle.Raised,
-                                                shadowScale = 0.34f,
-                                                onClick = {
-                                                    onNewWindowForApp(
-                                                        activeWindowForNew.bundleId,
-                                                        activeWindowForNew.bundleId,
-                                                        activeWindowForNew.appName,
-                                                    )
-                                                },
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                                ) {
-                                                    Icon(
-                                                        imageVector = OrbisSymbols.Add,
-                                                        contentDescription = null,
-                                                        tint = palette.muted,
-                                                        modifier = Modifier.size(12.dp),
-                                                    )
-                                                    Text(
-                                                        text = L10n.tr("新建窗口"),
-                                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                                                        color = palette.muted,
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (filteredWindows.isEmpty()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(80.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = if (query.isNotBlank()) {
-                                                L10n.tr("未找到匹配项")
-                                            } else {
-                                                L10n.tr("暂无打开窗口")
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = palette.muted,
-                                        )
-                                    }
-                                } else {
                                     LazyRow(
-                                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
                                         items(filteredWindows, key = { it.windowId }) { win ->
                                             StageWindowThumbnailCard(
@@ -1351,6 +1518,9 @@ internal fun StageInteractiveLauncherOverlay(
                                                 width = winCardWidth,
                                                 previewHeight = winPreviewHeight,
                                                 onSelect = { onSelectWindow(win) },
+                                                onNewWindow = {
+                                                    onNewWindowForApp(win.bundleId, win.bundleId, win.appName)
+                                                },
                                                 onSnapSecondary = if (canSnapSecondary && onSnapSecondaryWindow != null) {
                                                     { onSnapSecondaryWindow(win) }
                                                 } else {
@@ -1369,127 +1539,84 @@ internal fun StageInteractiveLauncherOverlay(
                             }
                         }
 
-                        // 2. Recessed Porcelain Dock tray (visible in QuickPeek & Full)
-                        if ((query.isBlank() || editingDock) && showDockSection) {
+                        // 2. Clean recessed Porcelain Dock strip (self-evident without section title)
+                        if (showDockRow) {
                             item(key = "section-dock") {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(
+                                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                                    NeumorphSurface(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 18.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                            .padding(horizontal = 16.dp),
+                                        shape = RoundedCornerShape(22.dp),
+                                        style = NeumorphStyle.Pressed,
+                                        shadowScale = 0.40f,
                                     ) {
-                                        Text(
-                                            text = L10n.tr("程序坞"),
-                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                            color = palette.muted,
-                                        )
-                                        if (onToggleDockApp != null) {
-                                            CompositionLocalProvider(LocalOrbisSurface provides null) {
-                                                Row(
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                ) {
-                                                    if (editingDock && dockCustomState.isCustomized && onResetDock != null) {
-                                                        NeumorphSurface(
-                                                            modifier = Modifier.testTag("stage-dock-reset-button"),
-                                                            shape = CircleShape,
-                                                            style = NeumorphStyle.Raised,
-                                                            shadowScale = 0.36f,
-                                                            onClick = {
-                                                                performStageHapticTick(view, strong = false)
-                                                                onResetDock()
-                                                            },
-                                                        ) {
-                                                            Text(
-                                                                text = L10n.tr("恢复默认"),
-                                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                                                color = palette.muted,
-                                                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp),
-                                                            )
-                                                        }
-                                                    }
-                                                    NeumorphSurface(
-                                                        modifier = Modifier.testTag("stage-dock-edit-button"),
-                                                        shape = CircleShape,
-                                                        style = if (editingDock) NeumorphStyle.Pressed else NeumorphStyle.Raised,
-                                                        shadowScale = 0.38f,
-                                                        onClick = {
-                                                            val nextEditing = !editingDock
-                                                            editingDock = nextEditing
-                                                            performStageHapticTick(view, strong = nextEditing)
-                                                            if (nextEditing && currentPresentation != StageLauncherPresentation.Full) {
-                                                                currentOnPresentationChange(StageLauncherPresentation.Full)
-                                                                sheetController.animateToTarget(StageLauncherPresentation.Full)
-                                                            }
-                                                        },
-                                                    ) {
-                                                        Text(
-                                                            text = if (editingDock) L10n.tr("完成") else L10n.tr("编辑"),
-                                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                            color = if (editingDock) palette.accent else palette.ink,
-                                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if (dockAppsAll.isEmpty() && editingDock) {
-                                        Text(
-                                            text = L10n.tr("点击下方应用添加到程序坞"),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = palette.muted,
-                                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
-                                        )
-                                    } else {
-                                        CompositionLocalProvider(LocalOrbisSurface provides null) {
-                                            NeumorphSurface(
+                                        if (dockAppsAll.isEmpty() && editingDock) {
+                                            Box(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .padding(horizontal = 16.dp),
-                                                shape = RoundedCornerShape(20.dp),
-                                                style = NeumorphStyle.Pressed,
-                                                shadowScale = 0.45f,
+                                                    .height(74.dp),
+                                                contentAlignment = Alignment.Center,
                                             ) {
-                                                LazyRow(
-                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                                ) {
-                                                    items(dockAppsAll, key = { "dock-${it.appId}" }) { app ->
-                                                        StageDockIconCell(
-                                                            app = app,
-                                                            editing = editingDock,
-                                                            onClick = { onOpenApp(app) },
-                                                            onLongClick = onToggleDockApp?.let { toggle ->
-                                                                {
-                                                                    performStageHapticTick(view, strong = true)
-                                                                    toggle(app)
+                                                Icon(
+                                                    imageVector = OrbisSymbols.Add,
+                                                    contentDescription = L10n.tr("添加到程序坞"),
+                                                    tint = palette.muted,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            }
+                                        } else {
+                                            LazyRow(
+                                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                            ) {
+                                                items(dockAppsAll, key = { "dock-${it.appId}" }) { app ->
+                                                    val canQuit = onQuitApp != null &&
+                                                        app.isRunning &&
+                                                        !isStageProtectedShellApp(app.bundleId, app.appId, app.appName)
+                                                    StageDockIconCell(
+                                                        app = app,
+                                                        editing = editingDock,
+                                                        onClick = { onOpenApp(app) },
+                                                        onNewWindow = if (app.isRunning) {
+                                                            { onNewWindowForApp(app.bundleId, app.appId, app.appName) }
+                                                        } else {
+                                                            null
+                                                        },
+                                                        onEditDock = onToggleDockApp?.let {
+                                                            {
+                                                                editingDock = true
+                                                                if (currentPresentation != StageLauncherPresentation.Full) {
+                                                                    currentOnPresentationChange(StageLauncherPresentation.Full)
+                                                                    sheetController.animateToTarget(StageLauncherPresentation.Full)
                                                                 }
-                                                            },
-                                                            onRemove = onToggleDockApp?.let { toggle ->
-                                                                {
-                                                                    performStageHapticTick(view, strong = false)
-                                                                    toggle(app)
+                                                            }
+                                                        },
+                                                        onRemove = onToggleDockApp?.let { toggle ->
+                                                            {
+                                                                performStageHapticTick(view, strong = false)
+                                                                toggle(app)
+                                                            }
+                                                        },
+                                                        onQuit = if (canQuit) {
+                                                            { onQuitApp?.invoke(null, app.pid, app.bundleId, app.appId, app.appName) }
+                                                        } else {
+                                                            null
+                                                        },
+                                                    )
+                                                }
+                                                if (!editingDock && onToggleDockApp != null) {
+                                                    item(key = "dock-add") {
+                                                        StageDockAddCell(
+                                                            onClick = {
+                                                                performStageHapticTick(view, strong = true)
+                                                                editingDock = true
+                                                                if (currentPresentation != StageLauncherPresentation.Full) {
+                                                                    currentOnPresentationChange(StageLauncherPresentation.Full)
+                                                                    sheetController.animateToTarget(StageLauncherPresentation.Full)
                                                                 }
                                                             },
                                                         )
-                                                    }
-                                                    if (!editingDock && onToggleDockApp != null) {
-                                                        item(key = "dock-add") {
-                                                            StageDockAddCell(
-                                                                onClick = {
-                                                                    performStageHapticTick(view, strong = true)
-                                                                    editingDock = true
-                                                                    if (currentPresentation != StageLauncherPresentation.Full) {
-                                                                        currentOnPresentationChange(StageLauncherPresentation.Full)
-                                                                        sheetController.animateToTarget(StageLauncherPresentation.Full)
-                                                                    }
-                                                                },
-                                                            )
-                                                        }
                                                     }
                                                 }
                                             }
@@ -1499,174 +1626,57 @@ internal fun StageInteractiveLauncherOverlay(
                             }
                         }
 
-                        // 3. Background Running apps (naturally revealed below the QuickPeek fold)
-                        if (backgroundAppsFiltered.isNotEmpty()) {
-                            item(key = "section-background-apps") {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 18.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(
-                                            text = L10n.tr("后台运行"),
-                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                            color = palette.muted,
-                                        )
-                                        Text(
-                                            text = backgroundAppsFiltered.size.toString(),
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontSize = 11.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                            ),
-                                            color = palette.muted,
-                                        )
-                                    }
-                                    LazyRow(
-                                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 2.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        items(backgroundAppsFiltered, key = { "bg-${it.appId}" }) { bgApp ->
-                                            StageBackgroundAppChip(
-                                                app = bgApp,
-                                                onOpen = { onOpenApp(bgApp) },
-                                                onQuit = onQuitApp?.let { quit ->
-                                                    { quit(null, bgApp.pid, bgApp.bundleId, bgApp.appId, bgApp.appName) }
-                                                },
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // 4. All Apps 4-column grid (naturally revealed below Dock / Background Running)
+                        // 3. Unified All Apps grid (running & background tray apps prioritized first; zero extra chip style)
                         if (appRows.isNotEmpty()) {
                             item(key = "header-all-apps") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 18.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
+                                val needsQuickZoneBreather = filteredWindows.isNotEmpty() || showDockRow
+                                Column {
+                                    if (needsQuickZoneBreather) {
+                                        Spacer(Modifier.height(12.dp))
+                                    }
                                     Text(
                                         text = L10n.tr("全部应用"),
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
                                         color = palette.muted,
+                                        modifier = Modifier.padding(horizontal = 20.dp),
                                     )
-                                    if (editingDock) {
-                                        Text(
-                                            text = L10n.tr("点击下方应用添加到程序坞"),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = palette.muted,
-                                        )
-                                    }
                                 }
                             }
                             items(appRows, key = { row -> "approw-${row.joinToString(",") { it.appId }}" }) { rowApps ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 14.dp),
+                                        .padding(horizontal = 12.dp),
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     for (i in 0 until gridCols) {
                                         val app = rowApps.getOrNull(i)
                                         if (app != null) {
                                             val inDock = isAppInStageDock(app, dockCustomState)
-                                            Column(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .clip(RoundedCornerShape(14.dp))
-                                                    .then(
-                                                        if (editingDock && onToggleDockApp != null) {
-                                                            Modifier.clickable(role = Role.Button) {
-                                                                performStageHapticTick(view, strong = !inDock)
-                                                                onToggleDockApp(app)
-                                                            }
-                                                        } else if (onToggleDockApp != null) {
-                                                            Modifier.combinedClickable(
-                                                                role = Role.Button,
-                                                                onClick = { onOpenApp(app) },
-                                                                onLongClick = {
-                                                                    performStageHapticTick(view, strong = true)
-                                                                    onToggleDockApp(app)
-                                                                },
-                                                            )
-                                                        } else {
-                                                            Modifier.clickable(role = Role.Button) { onOpenApp(app) }
-                                                        },
-                                                    )
-                                                    .padding(horizontal = 4.dp, vertical = 6.dp)
-                                                    .testTag("stage-all-app-${app.appId}"),
-                                                horizontalAlignment = Alignment.CenterHorizontally,
-                                                verticalArrangement = Arrangement.spacedBy(5.dp),
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier.size(56.dp),
-                                                    contentAlignment = Alignment.Center,
-                                                ) {
-                                                    StageAppIcon(
-                                                        appKey = app.appId,
-                                                        appName = app.appName,
-                                                        iconPngBase64 = app.iconPngBase64,
-                                                        size = 52.dp,
-                                                    )
-                                                    if (editingDock && onToggleDockApp != null) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .align(Alignment.TopEnd)
-                                                                .size(20.dp)
-                                                                .clip(CircleShape)
-                                                                .background(if (inDock) palette.accent else palette.material.lift)
-                                                                .border(
-                                                                    width = 1.2.dp,
-                                                                    color = if (inDock) palette.material.base else palette.hairline,
-                                                                    shape = CircleShape,
-                                                                )
-                                                                .semantics {
-                                                                    contentDescription = if (inDock) {
-                                                                        L10n.tr("从程序坞移除")
-                                                                    } else {
-                                                                        L10n.tr("添加到程序坞")
-                                                                    }
-                                                                },
-                                                            contentAlignment = Alignment.Center,
-                                                        ) {
-                                                            Icon(
-                                                                imageVector = if (inDock) OrbisSymbols.Check else OrbisSymbols.Add,
-                                                                contentDescription = null,
-                                                                tint = if (inDock) palette.onAccent else palette.muted,
-                                                                modifier = Modifier.size(12.dp),
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                ) {
-                                                    if (app.isRunning) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(4.5.dp)
-                                                                .clip(CircleShape)
-                                                                .background(palette.accent),
-                                                        )
-                                                    }
-                                                    Text(
-                                                        text = app.appName,
-                                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
-                                                        color = palette.ink,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        textAlign = TextAlign.Center,
-                                                    )
-                                                }
-                                            }
+                                            val canQuit = onQuitApp != null &&
+                                                app.isRunning &&
+                                                !isStageProtectedShellApp(app.bundleId, app.appId, app.appName)
+                                            StageAppGridCell(
+                                                app = app,
+                                                inDock = inDock,
+                                                editingDock = editingDock,
+                                                onOpen = { onOpenApp(app) },
+                                                onNewWindow = if (app.isRunning) {
+                                                    { onNewWindowForApp(app.bundleId, app.appId, app.appName) }
+                                                } else {
+                                                    null
+                                                },
+                                                onToggleDock = onToggleDockApp?.let { toggle -> { toggle(app) } },
+                                                onQuit = if (canQuit) {
+                                                    { onQuitApp?.invoke(null, app.pid, app.bundleId, app.appId, app.appName) }
+                                                } else {
+                                                    null
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                            )
                                         } else {
                                             Spacer(Modifier.weight(1f))
                                         }
@@ -1674,43 +1684,61 @@ internal fun StageInteractiveLauncherOverlay(
                                 }
                             }
                         }
+
+                        // 4. Unified empty state when searching with zero matches
+                        if (query.isNotBlank() && filteredWindows.isEmpty() && appRows.isEmpty()) {
+                            item(key = "section-empty-search") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(120.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = L10n.tr("未找到匹配项"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.muted,
+                                    )
+                                }
+                            }
+                        }
                     }
 
-                    // Bottom thumb-zone search bar (naturally off-screen in QuickPeek, arrives in Full)
+                    // Bottom thumb-zone search bar (naturally off-screen in QuickPeek, arrives cleanly in Full)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(palette.material.base)
                             .imePadding()
                             .navigationBarsPadding()
-                            .padding(horizontal = 18.dp, vertical = 10.dp),
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
                     ) {
                         CompositionLocalProvider(LocalOrbisSurface provides null) {
                             NeumorphSurface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 46.dp),
+                                    .heightIn(min = 44.dp),
                                 shape = RoundedCornerShape(16.dp),
                                 style = NeumorphStyle.Pressed,
-                                shadowScale = 0.60f,
+                                shadowScale = 0.52f,
                             ) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(horizontal = 14.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     Icon(
                                         imageVector = OrbisSymbols.Search,
                                         contentDescription = null,
                                         tint = palette.muted,
-                                        modifier = Modifier.size(18.dp),
+                                        modifier = Modifier.size(16.dp),
                                     )
                                     Box(modifier = Modifier.weight(1f)) {
                                         if (query.isEmpty()) {
                                             Text(
-                                                text = L10n.tr("搜索应用和窗口"),
+                                                text = L10n.tr("搜索"),
                                                 style = MaterialTheme.typography.bodyMedium,
                                                 color = palette.muted.copy(alpha = 0.78f),
                                                 maxLines = 1,
@@ -1727,6 +1755,7 @@ internal fun StageInteractiveLauncherOverlay(
                                             cursorBrush = SolidColor(palette.accent),
                                             modifier = Modifier
                                                 .fillMaxWidth()
+                                                .focusRequester(searchFocusRequester)
                                                 .testTag("stage-launcher-search"),
                                         )
                                     }
