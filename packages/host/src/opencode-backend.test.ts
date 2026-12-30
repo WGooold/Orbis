@@ -300,6 +300,51 @@ describe("OpenCode catalog and Agent state", () => {
     expect(JSON.stringify(h.events)).not.toContain("PRIVATE_ERROR");
   });
 
+  it("recovers quiet sessions after a failed reconnect snapshot, preserves new-event retry budget, and cancels stale recovery on explicit resume", async () => {
+    // 1. Quiet session recovers automatically from a transient reconnect read failure without waiting for another SSE event.
+    const h = await harness({ active: true, messages: [userMessage("before")] });
+    h.native.active = false;
+    h.native.messages.push(userMessage("after-quiet"));
+    h.client.session.get.mockRejectedValueOnce(new Error("reconnect timeout"));
+    h.streams[0]!.fail();
+    await vi.waitFor(() => expect(h.onRuntimeOnline).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    expect(h.streams).toHaveLength(2);
+    expect(h.sync().cursor.leafId).toBe("after-quiet");
+
+    // 2. A fresh SSE event arriving during the 80ms reconnect-recovery window gets its full normal retry budget (survives a second transient failure).
+    h.native.active = true;
+    h.native.messages.push(userMessage("after-live-event"));
+    h.client.session.get
+      .mockRejectedValueOnce(new Error("reconnect read #1 failed"))
+      .mockRejectedValueOnce(new Error("coalesced read #2 failed"));
+    h.streams[1]!.fail();
+    await vi.waitFor(() => expect(h.streams).toHaveLength(3), { timeout: 3000 });
+    await vi.waitFor(() => expect(h.backend.isReady()).toBe(true), { timeout: 3000 });
+    h.native.active = false;
+    h.streams[2]!.push({ type: "session.idle", data: { sessionID: "s1" } });
+    await vi.waitFor(() => expect(h.onRuntimeOnline).toHaveBeenCalledTimes(3), { timeout: 3000 });
+    expect(h.sync().cursor.leafId).toBe("after-live-event");
+
+    // 3. Explicit activate(resume) completing before the recovery timer runs consumes the pending recovery so no stale read downgrades availability.
+    h.native.messages.push(userMessage("after-explicit-resume"));
+    h.client.session.get.mockRejectedValueOnce(new Error("reconnect read failed before manual resume"));
+    h.streams[2]!.fail();
+    await vi.waitFor(() => expect(h.streams).toHaveLength(4), { timeout: 3000 });
+    await vi.waitFor(() => expect(h.backend.isReady()).toBe(true), { timeout: 3000 });
+    const callsBeforeResume = h.client.session.get.mock.calls.length;
+    await expect(h.backend.activate({ type: "resume", sessionId: "s1" })).resolves.toEqual({
+      sessionId: "s1",
+      spawnMode: "headless",
+    });
+    const callsAfterResume = h.client.session.get.mock.calls.length;
+    expect(callsAfterResume).toBe(callsBeforeResume + 1);
+    h.client.session.get.mockRejectedValueOnce(new Error("would fail if stale recovery timer fired"));
+    await new Promise(resolve => setTimeout(resolve, 160));
+    expect(h.client.session.get).toHaveBeenCalledTimes(callsAfterResume);
+    expect(h.sync().source?.ready).toBe(true);
+    expect(h.sync().cursor.leafId).toBe("after-explicit-resume");
+  });
+
   it("publishes pending permission and supported form facts from native state, then removes them", async () => {
     const h = await harness({ active: true });
     h.native.permissions = [{ id: "p1", sessionID: "s1", action: "read", resources: ["PRIVATE_PATH"], metadata: { key: "PRIVATE_META" } }];

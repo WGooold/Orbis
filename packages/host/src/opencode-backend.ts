@@ -71,6 +71,9 @@ type RecordState = {
   interactionsKnown?: boolean;
   queue: Promise<void>;
   timer?: ReturnType<typeof setTimeout> | undefined;
+  demandSeq: number;
+  completedFullSeq: number;
+  recoveryAttempted: boolean;
   full: boolean;
   liveMessageId?: string | undefined;
   closing?: Promise<void>;
@@ -157,8 +160,7 @@ export class OpenCodeBackend implements AgentBackend {
       if (record.interactionsKnown) {
         this.options.onEvent(id, { type: "interaction.snapshot", requests: [...record.interactions.values()].map(item => item.request) });
       } else if (this.#attempt) {
-        record.full = true;
-        this.#schedule(record, this.#attempt);
+        this.#requestFullRefresh(record, this.#attempt);
       }
     }
   }
@@ -323,8 +325,7 @@ export class OpenCodeBackend implements AgentBackend {
     try {
       if (command.sessionId !== record.nativeId) throw new Error("session_mismatch");
       if (!record.source.version.ready) {
-        record.full = true;
-        this.#schedule(record, this.#attempt);
+        this.#requestFullRefresh(record, this.#attempt);
       }
       const source = record.source.published();
       const snapshot = record.preparer.select({ entries: record.entries, sessionId: record.nativeId, leafId: source.checkpoint.head.leafId,
@@ -381,7 +382,15 @@ export class OpenCodeBackend implements AgentBackend {
         for (const id of Object.keys(active)) this.#recordIfValid(id);
         for (const record of this.#records.values()) {
           try { await this.#enqueue(record, attempt, () => this.#refresh(record, attempt)); }
-          catch { /* An unavailable session does not prevent other sessions from attaching. */ }
+          catch (error) {
+            // An unavailable session does not prevent other sessions from attaching; schedule recovery for quiet transient failures.
+            if (isSessionNotFoundError(error)) {
+              if (this.#records.get(record.nativeId) === record) this.#records.delete(record.nativeId);
+              this.#hidden.delete(record.nativeId);
+            } else if (!controller.signal.aborted && this.#records.get(record.nativeId) === record) {
+              this.#requestFullRefresh(record, attempt, true);
+            }
+          }
         }
         controller.signal.throwIfAborted();
         this.#setReady(true);
@@ -420,6 +429,9 @@ export class OpenCodeBackend implements AgentBackend {
   #retire(record: RecordState, reason: string): void {
     clearTimeout(record.timer);
     record.timer = undefined;
+    record.demandSeq = 0;
+    record.completedFullSeq = 0;
+    record.recoveryAttempted = false;
     record.full = false;
     record.liveMessageId = undefined;
     record.queue = Promise.resolve();
@@ -460,7 +472,8 @@ export class OpenCodeBackend implements AgentBackend {
       this.#records.delete(old.nativeId);
     }
     const record: RecordState = { nativeId: id, viewGeneration: randomUUID(), source: this.#source(id), preparer: new SessionSyncPreparer(),
-      entries: [], turn: null, interactions: new Map(), inbox: new Map(), inboxTerminal: new Map(), inboxKnown: false, responding: new Set(), queue: Promise.resolve(), full: false };
+      entries: [], turn: null, interactions: new Map(), inbox: new Map(), inboxTerminal: new Map(), inboxKnown: false, responding: new Set(),
+      queue: Promise.resolve(), demandSeq: 0, completedFullSeq: 0, recoveryAttempted: false, full: false };
     this.#records.set(id, record);
     return record;
   }
@@ -503,17 +516,44 @@ export class OpenCodeBackend implements AgentBackend {
     else if (event.type === "session.inbox.cancelled") this.#finishInbox(record, event.data.inboxID, "cancelled");
     // Read the persisted partial message rather than replaying deltas collected before the recovery snapshot.
     const messageId = data.assistantMessageID;
+    record.demandSeq += 1;
+    record.recoveryAttempted = false;
     if (messageId && (event.type.startsWith("session.text.") || event.type.startsWith("session.reasoning.") || event.type.startsWith("session.tool."))) {
       record.liveMessageId = messageId;
     } else record.full = true;
     this.#schedule(record, attempt);
   }
 
-  #schedule(record: RecordState, attempt: Attempt, recovery = false): void {
+  #requestFullRefresh(record: RecordState, attempt: Attempt, recoveryAttempted = false): void {
+    record.demandSeq += 1;
+    record.full = true;
+    record.recoveryAttempted = recoveryAttempted;
+    this.#schedule(record, attempt);
+  }
+
+  #completeFullRefresh(record: RecordState, refreshSeq: number, dropped = false): void {
+    record.completedFullSeq = Math.max(record.completedFullSeq, refreshSeq);
+    if (dropped || record.demandSeq <= refreshSeq) {
+      clearTimeout(record.timer);
+      record.timer = undefined;
+      record.full = false;
+      record.liveMessageId = undefined;
+      record.recoveryAttempted = false;
+    }
+  }
+
+  #schedule(record: RecordState, attempt: Attempt): void {
     if (record.timer) return;
     record.timer = setTimeout(() => {
       record.timer = undefined;
+      let targetSeq = record.demandSeq;
+      let recoveryAttempted = record.recoveryAttempted;
       void this.#enqueue(record, attempt, async () => {
+        if (!record.full && record.liveMessageId === undefined && (record.runtime !== undefined || record.completedFullSeq >= record.demandSeq)) {
+          return;
+        }
+        targetSeq = record.demandSeq;
+        recoveryAttempted = record.recoveryAttempted;
         const full = record.full;
         const liveMessageId = record.liveMessageId;
         record.full = false;
@@ -529,16 +569,26 @@ export class OpenCodeBackend implements AgentBackend {
         }
       }).catch(() => {
         // Re-read only the affected session. The subscription has its own failure path.
-        if (this.#attempt !== attempt || this.#records.get(record.nativeId) !== record) return;
+        if (this.#attempt !== attempt || attempt.controller.signal.aborted || this.#records.get(record.nativeId) !== record) return;
+        if (record.completedFullSeq >= targetSeq) return;
         record.full = true;
-        if (!recovery) this.#schedule(record, attempt, true);
-        else if (record.runtime) record.source.setAvailability(false, false);
+        if (record.demandSeq !== targetSeq) {
+          this.#schedule(record, attempt);
+          return;
+        }
+        if (!recoveryAttempted) {
+          record.recoveryAttempted = true;
+          this.#schedule(record, attempt);
+        } else if (record.runtime) {
+          record.source.setAvailability(false, false);
+        }
       });
     }, REFRESH_MS);
     record.timer.unref();
   }
 
   async #refresh(record: RecordState, attempt: Attempt, explicit = false): Promise<void> {
+    const refreshSeq = record.demandSeq;
     const { client } = attempt;
     const sessionID = record.nativeId;
     const hidden = this.#hidden.get(sessionID);
@@ -550,6 +600,7 @@ export class OpenCodeBackend implements AgentBackend {
       if (info.time.archived !== undefined || !Object.hasOwn(active, sessionID) || !(hidden.idle ||
         hidden.busySince !== undefined && info.time.busy !== undefined && info.time.busy > hidden.busySince)) {
         if (!record.runtime) this.#records.delete(sessionID);
+        this.#completeFullRefresh(record, refreshSeq, !record.runtime);
         return;
       }
     }
@@ -564,9 +615,16 @@ export class OpenCodeBackend implements AgentBackend {
     if (info.id !== sessionID) throw new Error("OpenCode returned mismatched session identity");
     const running = Object.hasOwn(active, sessionID);
     if (!record.runtime && !explicit && (info.time.archived !== undefined || info.parentID !== undefined && info.fork === undefined)) {
-      this.#records.delete(sessionID); return;
+      this.#records.delete(sessionID);
+      this.#completeFullRefresh(record, refreshSeq, true);
+      return;
     }
-    if (hidden && !explicit && !running) { hidden.idle = true; this.#records.delete(sessionID); return; }
+    if (hidden && !explicit && !running) {
+      hidden.idle = true;
+      this.#records.delete(sessionID);
+      this.#completeFullRefresh(record, refreshSeq, true);
+      return;
+    }
     if (hidden) this.#hidden.delete(sessionID);
     this.#publishHistory(record, info, messages, running);
     if (interactions) this.#publishInteractions(record, interactions);
@@ -575,6 +633,7 @@ export class OpenCodeBackend implements AgentBackend {
     record.info = info;
     this.#confirmSelection(record, info);
     if (modelChanged || !record.capabilitiesUntil || record.capabilitiesUntil <= Date.now()) await this.#refreshCapabilities(record, attempt, info);
+    this.#completeFullRefresh(record, refreshSeq);
   }
 
   #publishHistory(record: RecordState, info: NativeSession, messages: NativeMessage[], running: boolean): void {
@@ -681,8 +740,7 @@ export class OpenCodeBackend implements AgentBackend {
       result(false, failure.status, failure.error);
     } finally {
       if (this.#attempt === attempt && !attempt.controller.signal.aborted && this.#records.get(sessionID) === record) {
-        record.full = true;
-        this.#schedule(record, attempt);
+        this.#requestFullRefresh(record, attempt);
       }
     }
   }
