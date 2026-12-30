@@ -45,6 +45,10 @@ let reporting = false;
 let rejected: { error: string; until: number; descriptor: Descriptor } | undefined;
 let status: string | undefined;
 let interactiveSession = false;
+let startEpoch = 0;
+type DesktopSession = { sessionId: string; epoch: number; unsupported?: Descriptor };
+let desktop: DesktopSession | undefined;
+const DESKTOP_HELLO = "/v1/claude/mods/desktop/hello";
 let nativeWaitingDialog = false;
 let readingTasks = false;
 let reportedTasks: { connection: Connection; encoded: string; at: number } | undefined;
@@ -69,8 +73,11 @@ let currentTurnConfiguration: { turnId: string; requestIndex?: number; model?: {
 
 export const register: Register = on => {
   on("classic.PermissionRequest", async ($, event, next) => {
-    if (!interactiveSession) return await next(event);
-    const descriptor = connection?.descriptor ?? await readDescriptor($);
+    const source = desktop;
+    if (!interactiveSession || (source && source.sessionId !== event.session_id)) return await next(event);
+    // A Host can restart with Desktop disabled between two polls. Re-read the
+    // descriptor before sending permission details, even for a connected session.
+    const descriptor = source ? (await connect($).catch(() => undefined))?.descriptor : connection?.descriptor ?? await readDescriptor($);
     if (descriptor === undefined) return await next(event);
     const clientPollId = crypto.randomUUID();
     let pendingRequestId: string | undefined;
@@ -87,6 +94,7 @@ export const register: Register = on => {
           orbisPendingRequestId?: string;
           hookSpecificOutput?: { decision?: { behavior?: string } };
         }>($, "/v1/claude/hook", payload, descriptor);
+        if (source && (desktop !== source || !connection || !sameDescriptor(connection.descriptor, descriptor))) break;
         if (!response.ok || response.body === undefined) break;
         if (typeof response.body.orbisPendingRequestId === "string" && response.body.orbisPendingRequestId.length > 0) {
           pendingRequestId = response.body.orbisPendingRequestId;
@@ -124,14 +132,14 @@ export const register: Register = on => {
     return await next(event);
   });
   on("session.start", async ($, event, next) => {
+    const epoch = ++startEpoch;
+    desktop = undefined;
+    connection = undefined;
     interactiveSession = event.isInteractive && event.surface === "terminal";
     const result = await next(event);
-    if (!interactiveSession) return result;
-    // Lets the person at the computer take back interactions that were sent to a phone.
-    void $.command.register({ name: "orbis-local", description: "把已发到手机的权限请求和问题收回到电脑上回答",
-      immediate: true }).catch(() => undefined);
-    void poll($);
-    if (pollingTimer === undefined) pollingTimer = $.clock.every(750, () => { void poll($); });
+    if (epoch !== startEpoch) return result;
+    if (interactiveSession) startBridge($);
+    else if ((event.isInteractive && event.surface === "desktop") || event.surface == null) void tryDesktop($, epoch);
     return result;
   });
 
@@ -310,7 +318,7 @@ export const register: Register = on => {
 async function runTool($: Api, event: ToolCall, next: ToolNext): ReturnType<ToolNext> {
   if (event.tool !== "AskUserQuestion" || !interactiveSession || event.tool_use_id === undefined) return await next(event);
   const toolCallId = event.tool_use_id;
-  const target = connection ?? await connect($);
+  const target = desktop ? await connect($).catch(() => undefined) : connection ?? await connect($);
   const shown = target !== undefined && await postEvent($, target, { type: "question.requested", toolCallId,
     ...(event.agentId === undefined ? {} : { agentId: event.agentId }), questions: event.questions });
   if (!shown) return await next(event);
@@ -326,6 +334,45 @@ async function runTool($: Api, event: ToolCall, next: ToolNext): ReturnType<Tool
     return "deny" in first.answer ? { deny: first.answer.deny }
       : { result: { questions: event.questions, answers: first.answer.answers } };
   } finally { questionWaiters.delete(toolCallId); }
+}
+
+function startBridge($: Api): void {
+  // Lets the person at the computer take back interactions that were sent to a phone.
+  void $.command.register({ name: "orbis-local", description: "把已发到手机的权限请求和问题收回到电脑上回答",
+    immediate: true }).catch(() => undefined);
+  void poll($);
+  if (pollingTimer === undefined) pollingTimer = $.clock.every(750, () => { void poll($); });
+}
+
+// A Windows Desktop local Code engine can report a null surface at startup.
+// Treat this only as a candidate. Host must verify the live registration AND
+// the matching local Desktop record before this mod can forward any events.
+async function tryDesktop($: Api, epoch: number, attempt = 0): Promise<void> {
+  if (epoch !== startEpoch || interactiveSession) return;
+  try {
+    const home = await $.env.get("USERPROFILE");
+    if (!home || !/^[a-z]:[\\/]/iu.test(home) || await $.env.get("SSH_CONNECTION") || await $.env.get("WSL_DISTRO_NAME")) return;
+    const entry = await $.env.get("CLAUDE_CODE_ENTRYPOINT");
+    if (entry && !["claude-desktop", "claude-desktop-3p", "sdk-ts", "sdk"].includes(entry)) return;
+    const info = await $.session.info().catch(() => undefined);
+    if (info?.isWorkspaceRemote || info?.isHosted || (info?.platform && info.platform !== "windows" && info.platform !== "unknown")) return;
+    const sessionId = await $.session.id();
+    if (sessionId && epoch === startEpoch) {
+      const target: DesktopSession = { sessionId, epoch };
+      const linked = await connectOnce($, target);
+      if (epoch !== startEpoch || target.unsupported) return;
+      if (linked) {
+        desktop = target;
+        interactiveSession = true;
+        startBridge($);
+        return;
+      }
+    }
+  } catch { /* The local registration and Host can start after the engine. */ }
+  const wait = [300, 800, 2_000, 4_500, 9_000][attempt];
+  if (wait !== undefined && epoch === startEpoch) {
+    $.clock.after(wait, () => { void tryDesktop($, epoch, attempt + 1); });
+  }
 }
 
 async function poll($: Api): Promise<void> {
@@ -476,27 +523,47 @@ async function connect($: Api): Promise<Connection | undefined> {
   finally { if (connecting === pending) connecting = undefined; }
 }
 
-async function connectOnce($: Api): Promise<Connection | undefined> {
-  if (!interactiveSession) return undefined;
+async function connectOnce($: Api, target = desktop): Promise<Connection | undefined> {
+  if (!interactiveSession && !target) return undefined;
+  const epoch = startEpoch;
   const sessionId = await $.session.id();
+  if (epoch !== startEpoch || (target && target.epoch !== epoch)) return undefined;
+  if (target && target.sessionId !== sessionId) {
+    if (target === desktop) connection = undefined;
+    return undefined;
+  }
   // A cached endpoint can stay unreachable forever: Host restarts on a random
   // port and with a new token. Read discovery even while we have a generation.
   const descriptor = await readDescriptor($);
+  if (epoch !== startEpoch) return undefined;
   if (descriptor === undefined) {
-    showStatus($, "Orbis：正在等待本机 Host，启动后会自动连接…");
+    if (target) connection = undefined;
+    if (!target) showStatus($, "Orbis：正在等待本机 Host，启动后会自动连接…");
     return undefined;
   }
   if (connection?.sessionId === sessionId && sameDescriptor(connection.descriptor, descriptor)) return connection;
-  if (rejected !== undefined && sameDescriptor(rejected.descriptor, descriptor) && rejected.until > Date.now()) return undefined;
+  if (target) {
+    connection = undefined;
+    if (target.unsupported && sameDescriptor(target.unsupported, descriptor)) return undefined;
+    // A released terminal-only Host never receives a Desktop hello.
+    const probe = await request<{ desktop?: boolean }>($, DESKTOP_HELLO, { type: "probe" }, descriptor);
+    if (!probe.ok || probe.body?.desktop !== true || target.epoch !== startEpoch) {
+      if (probe.status === 404 || probe.status === 503) target.unsupported = descriptor;
+      return undefined;
+    }
+  } else if (rejected !== undefined && sameDescriptor(rejected.descriptor, descriptor) && rejected.until > Date.now()) {
+    return undefined;
+  }
   const version = await $.session.version();
   const cwd = await $.session.cwd();
   const configDir = await $.env.get("CLAUDE_CONFIG_DIR");
-  const launchId = await $.env.get("ORBIS_CLAUDE_LAUNCH_ID");
+  const launchId = target ? undefined : await $.env.get("ORBIS_CLAUDE_LAUNCH_ID");
   // process.run uses argv without a shell, so this child's parent is the native TUI.
   // A missing Node helper only disables remote close; the bridge still connects.
-  const processId = await $.process.run(["node", "-e", "process.stdout.write(String(process.ppid))"], { timeoutMs: 3000 })
+  const processId = target ? undefined : await $.process.run(["node", "-e", "process.stdout.write(String(process.ppid))"], { timeoutMs: 3000 })
     .then(result => result.exitCode === 0 ? Number(result.stdout.trim()) : undefined, () => undefined);
-  const response = await request<HelloReply>($, "/v1/claude/mods/hello", {
+  if (epoch !== startEpoch) return undefined;
+  const response = await request<HelloReply>($, target ? DESKTOP_HELLO : "/v1/claude/mods/hello", {
     type: "hello", instanceId: INSTANCE_ID, sessionId, cwd,
     ...(Number.isSafeInteger(processId) && processId! > 1 ? { processId } : {}),
     ...(configDir === undefined || configDir.length === 0 ? {} : { configDir }),
@@ -504,7 +571,9 @@ async function connectOnce($: Api): Promise<Connection | undefined> {
     interactive: true, claudeVersion: version.version, bridgeVersion: "4",
     capabilities: ["prompt.submit", "prompt.sendNow", "turn.abort", "session.append", "turn.start", "turn.complete", "turn.step.delta", "tool.call", "turn.step.identity", "agent.list", "configuration.turn", "configuration.observed", "configuration.effort.snapshot"],
   }, descriptor);
+  if (epoch !== startEpoch || (target && target.sessionId !== await $.session.id())) return undefined;
   if (!response.ok || response.body?.ok !== true) {
+    if (target) return undefined;
     const error = response.body !== undefined && "error" in response.body ? response.body.error : undefined;
     if (error !== undefined) {
       rejected = { error, until: Date.now() + REJECTED_RETRY_MS, descriptor };

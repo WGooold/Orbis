@@ -213,6 +213,7 @@ import { isKimiId, kimiKindFromId, KIMI_DESKTOP_KIND, KIMI_KIND, KimiLaunchBlock
 import { ClaudeArchiveStore, ClaudeSessionCatalog } from "./claude-catalog.js";
 import { ClaudeHookBridge } from "./claude-hook-bridge.js";
 import { TerminalClaudeLauncher, type ClaudeLauncher } from "./claude-launcher.js";
+import type { WindowsClaudeDesktopLauncher } from "./claude-desktop.js";
 import { CLAUDE_AUTH_FAILURE, CLAUDE_LOCAL_WAIT } from "./claude-worker.js";
 import { ClaudeModsBridge } from "./claude-mods-bridge.js";
 import { claudeConfigDir } from "./claude-transcript.js";
@@ -456,7 +457,7 @@ export type HostServiceOptions = {
    * Claude Code's transcript directory and phone-opened terminals (ADR-0033). Absent, Claude
    * Sessions appear only while an attached TUI reports in.
    */
-  claude?: { configDir?: string; launcher?: ClaudeLauncher };
+  claude?: { configDir?: string; launcher?: ClaudeLauncher; desktopLauncher?: WindowsClaudeDesktopLauncher };
   /** Explicit isolated fixture, or false to prevent inheriting a user's opt-in. */
   openClaw?: OpenClawConfig | false;
   openClawLauncher?: OpenClawLocalLauncher;
@@ -1380,6 +1381,7 @@ export class HostService {
         configDirs: () => [claudeConfig],
         catalog: new ClaudeSessionCatalog(),
         archive: new ClaudeArchiveStore(join(stateDir, "claude-archive.json")),
+        ...(claudeOptions.desktopLauncher ? { desktopLauncher: claudeOptions.desktopLauncher } : {}),
         launcher: claudeOptions.launcher ?? new TerminalClaudeLauncher({
           stateDir,
           configDir: () => options.providers ? options.providers.activeClaudeConfigDir() : claudeConfig,
@@ -3652,6 +3654,7 @@ export class HostService {
     }
 
     if (this.#options.loopback !== false) {
+      const desktopLauncher = this.#options.claude?.desktopLauncher;
       const loopback = new HostLoopbackServer({
         stateDir: this.#stateDir,
         hostId: this.#identity.hostId,
@@ -3715,6 +3718,10 @@ export class HostService {
           : {}),
         onClaudeHook: async (input, signal) => this.#disabledSources.has("claude") || this.#providerFactsClosing ? {} : this.#claudeBridge.accept(input, signal),
         onClaudeModsHello: input => this.#disabledSources.has("claude") || this.#providerFactsClosing ? { ok: false, error: "bridge_offline" } : this.#claudeModsBridge.hello(input),
+        ...(desktopLauncher ? {
+          onClaudeDesktopHello: (input: unknown, signal: AbortSignal) => desktopLauncher.hello(input, this.#claudeModsBridge,
+            () => !signal.aborted && !this.#disabledSources.has("claude") && !this.#providerFactsClosing),
+        } : {}),
         onClaudeModsPoll: input => this.#disabledSources.has("claude") || this.#providerFactsClosing ? { ok: false, error: "bridge_offline" } : this.#claudeModsBridge.pollRequest(input),
         onClaudeModsEvent: (input, signal) => this.#disabledSources.has("claude") || this.#providerFactsClosing ? "offline" : this.#claudeModsBridge.receiveRequestWithBoundaries(input, signal),
         onFileChangeBoundary: (input, signal) => this.#acceptFileChangeBoundary(input, signal),

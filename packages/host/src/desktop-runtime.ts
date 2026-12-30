@@ -120,6 +120,7 @@ import { openWindowsConsole, WindowsConsoleLaunchError } from "./windows-console
 import { updatePiIntegration } from "./pi-integration-install.js";
 import { findClaudeExecutable, updateClaudeIntegration } from "./claude-integration-install.js";
 import { TerminalClaudeLauncher, type ClaudeLauncher } from "./claude-launcher.js";
+import { WindowsClaudeDesktopLauncher } from "./claude-desktop.js";
 import { CLAUDE_MIN_VERSION, claudeVersionRequirement, readClaudeVersion } from "./claude-version.js";
 import { fetchClaudeLatestVersion, updateClaudeCode } from "./claude-update.js";
 import { CODEX_STARTUP_ARGS, PI_STARTUP_ENV, PI_WORKSPACE_APPROVAL_ARGS, codexWorkspaceApprovalArgs } from "./agent-startup.js";
@@ -1494,6 +1495,18 @@ export class DesktopRuntime {
    */
   async #claudeIntegrationSettled(): Promise<void> { await this.#claudeIntegrationTask; }
 
+  #claudeSessionOptions() {
+    // Only the paired-device backend can use Desktop. Host workers and the
+    // local setup/provider buttons continue to use the terminal launcher.
+    const launcher = this.#claudeLauncher();
+    if (this.#qa) return { launcher, configDir: join(this.#qa.home, ".claude") };
+    if (process.platform !== "win32" || orbisEnvironment(process.env, "CLAUDE_DESKTOP") !== "1") return { launcher };
+    return { launcher, desktopLauncher: new WindowsClaudeDesktopLauncher({
+      enabled: () => this.#claudeIntegrationPreference.claudeIntegrationEnabled !== false && this.#agentEnablement.allows("claude"),
+      prepare: () => this.#claudeIntegrationSettled(),
+    }) };
+  }
+
   #claudeLauncher(): ClaudeLauncher {
     const terminal = new TerminalClaudeLauncher({ stateDir: this.#stateDir, configDir: () => this.#providers.activeClaudeConfigDir() });
     return {
@@ -1933,7 +1946,7 @@ export class DesktopRuntime {
         ensureDshDesktopRuntime: () => connectDshDesktop(),
         recoverDshDesktopRuntime: () => connectDshDesktop(true),
         onDshDesktopOffline: reason => this.#dshDesktopLifecycle?.noteOffline(reason),
-        claude: { launcher: this.#claudeLauncher(), ...(this.#qa ? { configDir: join(this.#qa.home, ".claude") } : {}) },
+        claude: this.#claudeSessionOptions(),
         log: line => this.log(line),
         // 只有“当前这次连接”的链路状态才会到界面：暂停或重启后被作废的尝试还在收尾巴，
         // 它事后发出的 closed/reconnecting 会盖掉“已暂停”，把界面卡在“连接已断开”。

@@ -20,6 +20,8 @@ export function setup(on: On, options: { home?: string } = {}) {
   const discovery = discoveryPaths.at(-1);
   const world = {
     descriptor: { url: "ws://127.0.0.1:41001", token: "first-host-token-for-test" },
+    desktopEnabled: false,
+    processRuns: 0,
     descriptorPresent: true,
     sessionId: "same-native-session",
     model: "test-model",
@@ -67,6 +69,7 @@ export function setup(on: On, options: { home?: string } = {}) {
   on("session.version", () => ({ value: { version: "2.1.312", base: "2.1.312", builtAt: "2026-10-29" } }));
   on("session.cwd", () => ({ value: "/workspace" }));
   on("process.run", (_$, event) => {
+    world.processRuns++;
     expect(event.argv).toEqual(["node", "-e", "process.stdout.write(String(process.ppid))"]);
     return { value: { exitCode: 0, stdout: "4242", stderr: "", isStdoutTruncated: false, isStderrTruncated: false } };
   });
@@ -113,6 +116,9 @@ export function setup(on: On, options: { home?: string } = {}) {
     expect(event.url.startsWith(world.descriptor.url.replace(/^ws:/u, "http:"))).toBe(true);
     expect(event.init?.headers?.authorization).toBe(`Bearer ${world.descriptor.token}`);
     const reply = (status: number, value: unknown) => ({ value: { status, ok: status < 300, headers: {}, text: JSON.stringify(value) } });
+    if (event.url.endsWith("/desktop/hello") && body.type === "probe") {
+      return world.desktopEnabled ? reply(200, { ok: true, desktop: true }) : reply(503, { error: "claude_mods_unavailable" });
+    }
     if (event.url.endsWith("/hello")) return world.rejection
       ? reply(409, { ok: false, error: world.rejection })
       : reply(200, { ok: true, runtimeId: `claude:${body.sessionId}`, generation: world.generation, ...(world.resumed ? { resumed: true } : {}) });
@@ -130,5 +136,5 @@ export function setup(on: On, options: { home?: string } = {}) {
     }
     return reply(202, { result: "accepted" });
   });
-  return { clock, world, hellos: () => world.requests.filter(request => request.url.endsWith("/hello")) };
+  return { clock, world, hellos: () => world.requests.filter(request => request.url.endsWith("/hello") && request.body.type === "hello") };
 }

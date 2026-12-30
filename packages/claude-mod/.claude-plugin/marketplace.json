@@ -6,7 +6,7 @@
     {
       "name": "orbis-host-session-link",
       "source": "./",
-      "description": "Connect Claude Code TUI sessions to the local Orbis Host"
+      "description": "Connect Claude Code terminal sessions and opted-in Windows Desktop local Code sessions to Orbis"
     }
   ]
 }
