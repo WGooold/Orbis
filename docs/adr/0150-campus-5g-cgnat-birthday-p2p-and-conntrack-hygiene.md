@@ -74,7 +74,7 @@
    - 通过官方公开 API `ParcelFileDescriptor.fromDatagramSocket` + `android.system.Os.poll(StructPollfd[], 18)` 在**单条 `orbis-udp-bday-rx` 守护线程**内完成 96 路非阻塞轮询；一旦提名胜出套接字，立即释放其余 95 个套接字及全部 `dup` PFD，并在同一线程无缝切换为阻塞式内核 `receive()` 承载 60fps 视频与 KCP 数据流（无线程切换空窗；桌面 JVM 单测环境下自动切换轻量回退读线程）。
    - **1.5s 单调时钟物理网络快照缓存（`resolveCachedPhysicalNetworkSnapshot`）**：将 96 路建洞期间的 `ConnectivityManager` / `getifaddrs` 检查收敛为最多 1 次（耗时从 `5.5s` 降至 `< 120ms`），并在 `teardownBirthdayState` 中内置 `effectiveKeepSocket` TOCTOU 保护锁。
 2. **iOS `IP_BOUND_IF` + GCD `DispatchSourceRead` + `IP_TTL`（`RemoteDesktop.swift`）**：
-   - 96 路 POSIX `AF_INET` 辅助套接字直接继承物理蜂窝接口 `IP_BOUND_IF` 索引穿透 `utun` 代理，配合 `setsockopt(fd, IPPROTO_IP, IP_TTL, ...)` 执行相同的 `TTL = 5 -> 64` 生命周期与 `startSession` 预热。
+   - 96 路 POSIX `AF_INET` 辅助套接字直接继承物理蜂窝接口 `IP_BOUND_IF` 索引穿透 `utun` 代理，配合 `setsockopt(fd, IPPROTO_IP, IP_TTL, ...)` 执行相同的阶梯 `TTL = 3 -> 5 -> 7 -> 64` 生命周期与 `startSession` 预热。
 3. **全端 Fake-IP（`198.18.0.0/15` + `28.0.0.0/8`）拦截与并发 JSON DoH**：
    - Host、Android、iOS 统一将 `28.0.0.0/8` 纳入代理 Fake-IP 拒绝集；当系统 DNS 返回 Fake-IP 时并发竞速国内（`223.5.5.5`、`223.6.6.6`）与海外（`1.1.1.1`）HTTPS JSON DoH 并缓存 `10min`。
 
@@ -96,9 +96,9 @@
 
 为彻底消除多路径切换、通道复用、内核句柄所有权与多出口 NAT 采样下的边缘耦合缺陷，协议栈在四端强制维持以下 4 条不变量：
 
-1. **Invariant 1 — `PathEpoch` 路径作用域大包可达证明与同级路径收敛（Path-Scoped Large-Datagram Proof & Equal-Rank Stability）**：
-   - Path MTU 是**特定 `(localSocket, remoteIp, remotePort)` 物理路径纪元（`PathEpoch`）**的属性，而非会话全局布尔值。每次提名或切换活跃对端路径（统一覆盖 `PING`、`PONG`、`NACK`、`Control`、`KCP`、`MIC_AUDIO`、`CAMERA_VIDEO` 全部认证入站通道）均开启全新 `PathEpoch` 并重置 MTU 证明与 `1200B` 初始分片探针；在当前路径 `1.2s` 鲜活窗口内，仅严格更高优先级的路径（`<`）可抢占，杜绝多同级网卡反复抢占震荡。
-   - **通道正交性**：仅当本纪元内**整帧发完且最大分片 `> 940B` 的 UDP 帧自身收到精确 `frame.ack`** 时，才认定当前 `PathEpoch` 已证明全尺寸 MTU；E2EE 救援关键帧、`clearMediaExpected()`、后台或救援后的小帧（`<= 940B`）累计 ACK 及 `< 940B` 尾分片 `NACK` 均无权清零或伪造大包可达证明。触发 `940B` 缩包时同步清空 `#chunkCache` 历史 `1200B` 分片缓存。
+1. **Invariant 1 — `PathEpoch` 路径作用域大包可达证明、黑洞惩罚统一门禁与通道正交性**：
+   - Path MTU 与黑洞惩罚均绑定**特定 `(localSocket, remoteIp, remotePort)` 物理路径纪元（`PathEpoch`）**而非会话全局布尔值：每次切换活跃对端五元组均开启全新 `PathEpoch` 并重置 MTU 证明与 `1200B` 初始分片探针；`#isPeerPenalized` 媒体黑洞惩罚对 `v2` 与旧版全部入站激活入口统一生效。未协商 `host.p2p.v2` 的 `v0.1.37` 旧端会话在当前路径 `1.2s` 鲜活窗口内仅允许严格更高优先级（`<`）的探测包抢占（同级 `<=` 流包仅用于旧端单路漫游接管）；协商 `host.p2p.v2` 后则严格移交 `§2.6` 单端显式提名控制。
+   - **通道正交性与额度解耦**：仅当本纪元内**整帧发完且最大分片 `> 940B` 的活跃路径 UDP 帧自身收到精确 `frame.ack`** 时，才认定当前 `PathEpoch` 已证明全尺寸 MTU；E2EE 救援关键帧、`clearMediaExpected()`、小帧（`<= 940B`）累计 ACK 及 `< 940B` 尾分片 `NACK` 均无权清零或伪造大包可达证明。回退 E2EE 后，旧版客户端经受罚 UDP 路径送达的认证 `frame.ack` 仅允许释放 E2EE 在途帧窗口额度（`creditOnly`），绝不证明 UDP 存活或重置 PLI 计数。触发 `940B` 缩包时同步清空 `#chunkCache` 历史 `1200B` 分片缓存。
 2. **Invariant 2 — `(socket, pfd)` 同生命周期句柄与单调 `PROBING -> NOMINATED -> CLOSED` 状态机 + 有界开洞池**：
    - 在 Android API 26–28 上 `ParcelFileDescriptor.fromDatagramSocket` 共享底层 `fd` 所有权，因此 `BirthdayAuxEntry` 的 `(socket, pfd)` 强制绑定同生共死（严禁在保留 `socket` 时提前关闭 `pfd`），并在 `birthdayLock` 互斥锁内原子迁移至 `NOMINATED` 且通过存活 `pfd` 恢复单播 `IP_TTL = 64`，从根源阻断后台 `Wave 2 / Refresh` 协程将已晋升套接字的 `IP_TTL` 回写为短跳数 `5 / 7`。
    - 96 路生日辅助套接字池严格遵循有界生命周期：完成 5 轮保活刷新后宽限 `2.5s`（总计约 `10.5s`）若仍未命中，四端自动回收全部 96 个辅助套接字及轮询线程/事件源，并记录 `exhaustedBirthdaySignature`；常规 Relay `state.read` 遥测轮询在本地网卡候选未变化时绝不清除耗尽签名，仅在真实网卡变更、前台唤醒或新会话时重置。
@@ -109,32 +109,49 @@
    - `28.0.0.0/8` 与 `198.18.0.0/15` 在四端候选分类器、网卡嗅探器与两阶段引导 `hasPublicIpv4UdpCandidate` 判定中统一定义为不可路由代理 Fake-IP，防止客户端 `28.0.0.1` 虚拟网卡伪装成公网候选提前释放 Host `srflx`。
    - `100.64.0.0/10`（RFC 6598）按**所属网卡类型**（物理网卡 = 校园网 IPoE / 运营商 CGNAT，含次级物理网卡 STUN；虚拟隧道网卡 = Tailscale / WireGuard，含 iOS 分流 VPN `IP_BOUND_IF` + `overlaySock4`）绑定本地候选端口，并在发包选路时先于单网卡 `/24` 快路径执行物理主套接字 + Overlay 套接字双路 Happy-Eyeballs 探测。
 
-### 2.6 `host.p2p.v2`：候选代次与单端提名
+### 2.6 `host.p2p.v2`：单调候选代次、Controlling/Controlled 显式提名与连接实例级能力恢复
 
-- Host 在 `device.ready.hostFeatures` 公告，App 见到公告才回声明。App 出站扩展字段以当前握手为准，Relay 断线即停发扩展 JSON，但既有 UDP 会话按已认证的 Offer 继续提名；新 `device.ready` 确认不支持 v2 后才降为 `v0.1.37` 零标志 PING。
-- `candidateGeneration` 从 1 开始，仅本地重绑或网卡候选变化升代；显式 IPv4 绑定按地址复用存续网卡的 socket 与 STUN 样本，主次切换不重绑。同代 Trickle 取并集，新代替换，旧代丢弃。换网时 Host 从新绑定重探已知候选，App 对新代先发 CHECK，不拆存续路径；重握手恢复 `device.features` 后补发当前快照。未标代的 Cone 按公网 IPv4 淘汰旧端口。生日 opener 签名只取当前候选中该 IP 的有序去重端口。
-- App 为 Controlling：普通 CHECK 不选路，胜出路径立即及保活时发带 `ORBU_PROBE_FLAG_NOMINATE` 的 PING（AAD 第 5 字节，零基）。下行静默 ≥250ms 时，下一个探测 tick 用新序号重提名以穿过透明 NAT 重绑。Host 为 Controlled，会话内按 uint32 环序接受更新提名，超时也不回退；重复序号只在同一路径保活。有效流包仅可冷启动首条路径或刷新当前元组，黑洞惩罚对所有激活入口生效。回落后，旧客户端经受罚路径送达的认证帧 ACK 可释放 E2EE 在途额度，不证明 UDP 存活或 MTU。三端共用 `shared/p2p-state-machine-vectors.json` 校验地址、STUN、候选与提名转移。
+1. **能力门控与控制面/数据面降级解耦（`HOST_FEATURE_P2P_V2 = "host.p2p.v2"`）**：
+   - Host 在 `device.ready.hostFeatures` 公告 `host.p2p.v2`，移动端见到公告后声明并在封包出口按当前 Relay 握手状态过滤扩展 JSON 字段（Android `forRelayP2pVersion`、iOS `relayPayload`），保证重握手前排队的旧请求发往降级 `v0.1.37` Host 时 100% 满足 `z.strictObject`。
+   - Relay 临时断线（`relayHostSupportsP2pV2 = null`）仅立即停发 Relay 扩展 JSON，**不撤销**既有已认证 UDP Offer 的显式提名资格；仅在收到新 `device.ready` 明确确认对端不支持 `v2` 后，才降回 `v0.1.37` 零标志 `PING`。
+2. **单调候选代次（`candidateGeneration`）与显式 IPv4 绑定动态对账（`reconcileRemoteCandidates`）**：
+   - 彻底移除 Host `#latestRemotePortsByIp` 旁路累加表；`candidateGeneration` 从 `1` 单调递增，仅在本地端口重绑或物理网卡候选集合变化时升代。同代 Trickle 取并集，新代原子替换旧候选，乱序旧代直接丢弃；缺省代次视作 `v0.1.37` 的 `0` 代并在同一纯函数内保留 Cone 同公网 IPv4 换口淘汰旧端口；生日 opener 签名仅取当前代次候选中该 IP 的有序去重端口（`birthdayOpenerSignature`）。
+   - Host 物理网卡增删时按 IPv4 地址对账显式绑定套接字：存续网卡直接复用原 socket 端口与 STUN 样本（主次顺序切换不重绑）；活动网卡退役时升代重探已知远端候选并抑制 `interface_removed` 误销毁，移动端对新代先发非破坏性 `CHECK` 验证通过后再显式提名切路，保持原 `SessionP2P` KCP `conv` 不断流迁移。
+3. **ICE Controlling（App）与 Controlled（Host）显式 `CHECK` / `NOMINATE` 分离（`decidePathNomination`）**：
+   - **App（Controlling）**：普通 `CHECK`（`ORBU` `KIND_PING` `header[5] = 0x00`）仅测量连通性与 RTT；选定胜出路径立即及保活期发送带提名标志的 `PING`（`header[5] = 0x01`：`REMOTE_DESKTOP_UDP_PING_FLAG_NOMINATE` / `ORBU_PROBE_FLAG_NOMINATE` / `orbuProbeFlagNominate`，纳入 AES-256-GCM AAD 防篡改）；活跃路径下行静默 `>= 250ms` 时下一探测 tick 自动递增 `clientSeq` 重新提名，无需等超时即穿透透明 NAT 端口重绑。
+   - **Host（Controlled）**：`CHECK` 绝不切换 `#peer` 或刷新 `#lastVerifiedAt`；`NOMINATE` 按 RFC-1982 `uint32` 环序单调接受更新序号（超过 `1200ms` 保鲜窗亦绝不回退旧序号，重复同序号仅在 `sameTuple` 续命）；无序号 `stream` 包（KCP/媒体/控制/NACK）仅允许冷启动首条路径（`highest == 0 && ageMs === undefined`）或刷新 `sameTuple`，彻底消除跨元组流包越权抢路。
+4. **绑定真实认证连接实例的 `device.features` 原路应答与三端共享黄金向量**：
+   - 因 Host `#deviceFeatures` 按 `deviceId` 全局维护且在任意非 P2P 握手时清空（`host-service.ts`），移动端收到未确认 `device.ready` 时必须按**解密该帧的真实认证连接实例引用**（`FeatureRoute`：Relay/LAN 绑定具体 `E2eChannel` 实例，P2P 绑定具体 `SessionP2pTransport` 实例，禁止走优先命中旧 KCP 的普通业务 `send()`，亦禁止仅按 `"lan"` / `"relay"` 路径名字符串跨代去重）原路回传 `device.features`，并保留待确认快照直至收到完整确认 `device.ready`（连接退役仅使旧发送凭据失效，切路时自动补发）；Host 对已生效的重复声明幂等原路重确认并补发最新候选（`publishCandidates`）。
+   - `shared/p2p-state-machine-vectors.json` 作为跨端唯一事实源，直接驱动 TypeScript、Kotlin、Swift 三端生产地址分类、STUN 证伪、代次候选对账与路径提名转移测试。
 
 ---
 
 ## 3. 代码指针
 
-- `@orbis/protocol`：`packages/protocol/src/remote-desktop.ts`（`buildBirthdayScanPorts` 64 端口对齐 `1,008` 桶晶格、`<= 6` 多基址、Short-TTL 与错峰常量、Fake-IP `28.0.0.0/8` 分类）
+- `shared/`：`shared/p2p-state-machine-vectors.json`（三端共享的地址分类、STUN 证伪、候选代次对账与 `CHECK/NOMINATE/stream` 提名状态机黄金向量）
+- `@orbis/protocol`：
+  - `packages/protocol/src/remote-desktop.ts`（`CandidateGenerationSchema`、`buildBirthdayScanPorts` 64 端口对齐 `1,008` 桶晶格、`<= 6` 多基址、阶梯 Short-TTL `3 -> 5 -> 7 -> 64`、Fake-IP `28.0.0.0/8` 分类）
+  - `packages/protocol/src/session-p2p.ts`（`HOST_FEATURE_P2P_V2 = "host.p2p.v2"`、`candidateGeneration` 与 `supportsExplicitNomination` 严格 Schema 扩展）
 - `@orbis/host`：
-  - `packages/host/src/remote-desktop-udp.ts`（双向生日碰撞状态机、Short-TTL 开洞、`rebindPrimaryIpv4Port`、多基址 trickle 富集、DoH 缓存与 Tier-1 代理出口隔离）
-  - `packages/host/src/remote-desktop-manager.ts`（两阶段公网 `srflx` 引导 Offer 与出站先行打洞）
-  - `packages/host/src/session-p2p-manager.ts`、`host-service.ts`、`device-link.ts`（`520ms` 错峰扫描、`10.8s` 握手窗口、早期 trickle 候选在线冲刷、启动期 STUN DoH 预热与 `session.p2p` 结构化诊断落盘）
-- `Android`：`android/app/src/main/java/com/orbising/orbis/RemoteDesktop.kt`、`SessionP2pTransport.kt`（96 路 `MulticastSocket(0)` 物理网络直绑、单线程 `Os.poll` 多路复用、`TTL = 5 -> 64`、`1.5s` 物理网络快照缓存、TOCTOU 胜出套接字保护）
-- `iOS`：`ios/Orbis/Orbis/RemoteDesktop.swift`、`SessionP2PTransport.swift`、`OrbisStore.swift`（`IP_BOUND_IF` 96 路辅助 FD、`TTL = 5 -> 64`、64 端口 PBA 扫描器、冷启动 UDP 预热）
+  - `packages/host/src/remote-desktop-udp.ts`（`reconcileRemoteCandidates`、`decidePathNomination`、`birthdayOpenerSignature`、`REMOTE_DESKTOP_UDP_PING_FLAG_NOMINATE`、显式 IPv4 网卡绑定动态对账、双向生日碰撞状态机、阶梯 Short-TTL 开洞、`rebindPrimaryIpv4Port`、`940B` PMTU 缩包与 `#isPeerPenalized` 门禁）
+  - `packages/host/src/remote-desktop-manager.ts`（`updateDesktopUdp` 代次合并、两阶段公网 `srflx` 引导 Offer 与受罚路径 `creditOnly` `frame.ack` 解耦）
+  - `packages/host/src/session-p2p-manager.ts`、`host-service.ts`、`device-link.ts`（`host.p2p.v2` 协商与幂等重确认、`publishCandidates` / `refreshCandidates` 退役网卡热迁移、`520ms` 错峰扫描与 `10.8s` 握手窗口）
+- `Android`：
+  - `android/app/src/main/java/com/orbising/orbis/RemoteDesktop.kt`、`SessionP2pTransport.kt`（`decidePathNomination`、`ORBU_PROBE_FLAG_NOMINATE`、`>= 250ms` 静默重提名、`(socket, pfd)` 同生命周期 `BirthdayAuxEntry` + 单线程 `Os.poll` 多路复用、阶梯 `TTL = 3 -> 5 -> 7 -> 64`、`~10.5s` 96-FD 自动回收）
+  - `android/app/src/main/java/com/orbising/orbis/RelayClient.kt`、`LanTransport.kt`、`HostConnection.kt`（基于真实连接实例引用 `===` 的 `FeatureRoute` 原路 `device.features` 应答、断连失效重协商与封包期 `forRelayP2pVersion` 过滤）
+- `iOS`：
+  - `ios/Orbis/Orbis/RemoteDesktop.swift`、`SessionP2PTransport.swift`（`decidePathNomination`、`orbuProbeFlagNominate`、代次候选对账、`IP_BOUND_IF` + `overlaySock4` 双路并发、阶梯 `TTL = 3 -> 5 -> 7 -> 64` 与 96-FD 有界回收）
+  - `ios/Orbis/Orbis/WebSocketTransport.swift`、`OrbisStore.swift`（携带连接代次的 `FeatureRoute` 原路能力协商与封包期 `relayPayload` 过滤）
 
 ---
 
 ## 4. 验证记录
 
-1. **跨平台自动化测试套件**：
-   - `packages/protocol/src/remote-desktop.test.ts`、`packages/host/src/remote-desktop-campus-nat.test.ts`（18 项校园网/运营商 NAT 全矩阵，含同主机双端口 `ADM` vs 5G `APDM`、`Easy-Sym × Easy-Sym` 对角线对齐、`TTL = 3->5->7->64`、`940B` PMTU 黑洞缩包自愈、以及同公网出口校园网 `100.64.0.0/10` 防 Hairpin 穿透）、`packages/host/src/remote-desktop-manager.test.ts`（含 `UNREPLIED` `nf_conntrack` 污染仿真、`1.2s` 两阶段引导与 `>1.2s` 超时换口自愈）、`packages/host/src/session-p2p-manager.test.ts` 全部通过。
-   - Android `RemoteDesktopTest.kt`（含 64 端口 PBA 最大间隙 `<= 34` 抽屉覆盖断言、200 轮随机 CGNAT 蒙特卡洛碰撞率断言、`MulticastSocket` `sock.channel == null` 物理网卡直绑防回退断言、同主机双端口 `ADM` 识别与阶梯 `TTL` 断言及端到端媒体/KCP 晋升测试）全部通过。
-   - iOS `RemoteDesktopTests.swift` 全部通过。
+1. **跨平台自动化测试套件与回归门禁**：
+   - 统一回归门禁：`scripts/test-p2p-matrix.mjs`（`npm run test:p2p`，覆盖 TS / Swift / Android 多网络矩阵）与 `scripts/test-p2p-ios-simulator.mjs`（`npm run test:p2p:sim`，真实 iOS 模拟器双 Host NAT 重绑、黑洞回退 Relay、前台重打洞与 LAN 接管 `9/9` 全绿）。
+   - `packages/protocol/src/remote-desktop.test.ts`、`packages/protocol/src/session-p2p.test.ts`、`packages/host/src/remote-desktop-campus-nat.test.ts`（含 `shared/p2p-state-machine-vectors.json` 黄金向量、显式 IPv4 网卡增删对账、`CHECK/NOMINATE` `uint32` 环序、同主机双端口 `ADM` vs 5G `APDM`、`TTL = 3->5->7->64`、`940B` PMTU 缩包及同出口校园网 `100.64.0.0/10` 穿透）、`packages/host/src/remote-desktop-manager.test.ts`、`packages/host/src/session-p2p-manager.test.ts` 及跨端生产信令联测夹具 `packages/host/src/session-p2p-rehandshake.fixture.mjs`、`session-p2p-roaming.fixture.mjs`（含与 `v0.1.37` 四象限严格 Schema / UDP 交叉互通）全部通过。
+   - Android `RemoteDesktopTest.kt`、`SessionP2pTransportTest.kt`、`LanConnectionTest.kt`（含黄金向量、真实 `RelayClient + HostService` 退役网卡原 KCP 恢复与无 Relay 下 LAN 原地重连能力重声明）全部通过。
+   - iOS `RemoteDesktopTests.swift`、`SessionP2PTransportTests.swift`、`StoreTests.swift`（含黄金向量与真实 `RelayTransport + OrbisStore` 退役网卡原 KCP 恢复）全部通过。
 2. **校园网 × 中国移动 5G（双端开启 Clash TUN 代理）与线上 TestFlight iPad 实网连续验收**：
    - 环境 A（`NAT3 × 5G 多板卡 NAT4`）：Windows Host `Orbis WIN 9RVK58I9KJU`（`192.168.1.109 -> TL-XDR3010 -> 校园网边界防火墙 218.194.32.1 -> 218.194.32.101`，开启 Clash Meta TUN）× Android 真机（中国移动 5G `10.7.154.71 -> 39.144.137.197`，开启 Clash VPN `28.0.0.0/8` Fake-IP TUN，无端到端 IPv6）。从修复前连续 `0 / 23`（`0%`）提升至修复后 **`7 / 7 = 100%` 连续一把直连命中**（`SessionP2P` `1.77s ~ 3.85s` + `+3~14ms` KCP 握手；`RemoteDesktop` `2.82s ~ 4.36s`，跨 `7864`、`32422`、`60692`、`49511`、`23491`、`65152`、`35389` 等不同 CGNAT 板卡端口稳定传输）。
    - 环境 B（未升级的线上 TestFlight 版 iPad `v0.1.3 Build 24`，空候选 `start`）：外网 `171.213.189.185:40910` 连入校园网 `218.194.32.101:57917`，经两阶段引导 + 先行出站双包开墙后，从 `UDP ready` 到 **`RemoteDesktop UDP P2P activated` 全程仅 `85ms`**（收到 iPad 公网候选后 **`+15ms`** 1-RTT 锁死），`SessionP2P` **`235ms`** 直连成功。
@@ -145,12 +162,10 @@
 
 除上述已落地机制外，针对移动弱网切换、严格封锁 UDP 的政企/酒店网络、晚高峰跨省 UDP QoS 限速及极端双随机 CGNAT 场景，规划以下两项演进扩展与一项物理边界准则：
 
-### 5.1 切网零中断热迁移（Make-Before-Break Path Migration）
+### 5.1 弱网劣化前瞻双网卡预热迁移（Proactive Dual-Interface Pre-Warming）
 
-- **目标场景**：手机走出室内（`Wi‑Fi -> 5G`）、进入电梯或高铁连续跨基站重映射时，现有被动超时机制需等待 `liveness_timeout`（`360ms ~ 4s`）断流降级至 E2EE Relay 后再重打洞，产生 `1~3s` 码率切换顿挫。
-- **规划设计**：
-  1. 在移动端 `NWPathMonitor`（iOS）与 `ConnectivityManager.NetworkCallback`（Android）监听到新物理接口就绪（如 Wi‑Fi RSSI 劣化同时 5G 已激活，或默认路由切换的第 `0ms`）时，**不中断当前正在收发视频帧的旧套接字**，直接在后台创建绑定至新物理网卡的备用（Standby）UDP 传输实例并发起 STUN 与预打洞（复用当前会话 `sessionKey` 与 `token`）；
-  2. Host 侧支持同一会话下的 **Standby Candidate Pair 验证**：一旦备用路径完成双向 `ORBU` PING/PONG 验证，Host 与客户端在同一帧边界原子切换 `activePeerSocket` / `peer` 五元组（类似 QUIC Connection Migration），实现 `0` 丢帧、`0` 中继回退的无感热迁移。
+- **已落地协议底座**：同一会话下不拆旧路径的候选升代（`candidateGeneration`）、备用候选对非破坏性探测（`CHECK`）及单序号原子切路（`NOMINATE`）已在 `§2.6`（`host.p2p.v2`）落地，消除了默认路由切换后因新旧候选混淆或流包误抢占造成的断流。
+- **后续移动端增强目标**：手机走出室内（`Wi‑Fi -> 5G`）在系统默认路由真正切换前往往存在 `1~2s` 的 Wi‑Fi 边缘弱信号丢包期。后续可在移动端 `NWPathMonitor`（iOS）与 `ConnectivityManager.NetworkCallback`（Android）监测到 Wi‑Fi RSSI/RTT 劣化且蜂窝接口已就绪时，**先于 OS 默认路由切换**提前拉起蜂窝接口备用套接字并发起新代 `CHECK` 预打洞，在帧边界提前发出 `NOMINATE` 完成 `0` 丢帧热切。
 
 ### 5.2 封 UDP 网络与晚高峰跨省 UDP QoS 惩罚下的传输扩展（友好 UDP 端口、公网 TLS/TCP P2P 与 USB 有线直连）
 
