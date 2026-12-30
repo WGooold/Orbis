@@ -45,6 +45,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
@@ -217,6 +218,20 @@ internal fun SwipeBackLayer(
         return if (dragging && value > width) width + (value - width) * 0.18f else value
     }
     fun progress() = if (edgeBack) edgeProgress.value.coerceIn(0f, 1f) else (position() / width.coerceAtLeast(1)).coerceIn(0f, 1f)
+    suspend fun commitBack() {
+        currentOnBack()
+        // If onBack closes the page or swaps contentKey, DisposableEffect cancels this job
+        // before the recovery frames elapse; otherwise restore the layer so it cannot wedge.
+        repeat(2) { withFrameNanos { } }
+        if (edgeBack) {
+            offset.snapTo(width.toFloat())
+            edgeBack = false
+            edgeProgress.snapTo(0f)
+            edgeExit.snapTo(0f)
+        }
+        returning = false
+        offset.animateTo(0f, if (ValueAnimator.areAnimatorsEnabled()) OrbisMotion.swipeBack() else tween(0))
+    }
     fun settle(back: Boolean, velocity: Float) {
         val released = position()
         returning = back
@@ -230,7 +245,7 @@ internal fun SwipeBackLayer(
                 if (!ValueAnimator.areAnimatorsEnabled()) tween(0) else if (back) tween(InteractionMotion.Dismiss) else OrbisMotion.swipeBack(),
                 initialVelocity = velocity.coerceIn(-width * 4f, width * 4f),
             )
-            if (back) currentOnBack()
+            if (back) commitBack()
         }
     }
     PredictiveBackHandler(enabled = open && gestureEnabled) { events ->
@@ -250,7 +265,7 @@ internal fun SwipeBackLayer(
             settleJob = scope.launch {
                 edgeExit.snapTo(0f)
                 edgeExit.animateTo(1f, tween(InteractionMotion.duration(InteractionMotion.Dismiss)))
-                currentOnBack()
+                commitBack()
             }
         } catch (_: CancellationException) {
             settleJob = scope.launch {

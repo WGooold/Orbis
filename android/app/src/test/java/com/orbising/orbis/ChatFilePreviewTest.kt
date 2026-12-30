@@ -427,6 +427,86 @@ class ChatFilePreviewTest {
         thumbs.cancelQueued(sources[2])
         assertNull(thumbs.state(sources[2]))
     }
+
+    // Exiting a full-screen image preview mid-load (or after failure / thumbnail-only / direct full-screen)
+    // must always succeed, cancel in-flight transfers, and clear the selection so the page host can close.
+    @Test fun exitingFullScreenMidLoadCancelsTransferAndClearsSelection() = runBlocking {
+        val peer = Peer(this)
+        val receiver = peer.receiver
+        receiver.authenticated(supportsPreview = false, supportsNativePreview = true)
+        val thumb = byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xe0.toByte())
+        val pngHeader = byteArrayOf(137.toByte(), 80, 78, 71, 13, 10, 26, 10)
+        val pngBody = pngHeader + ByteArray(ChatFilePreview.RANGE_BYTES + 64) { 1 }
+
+        // 1. Mid-load exit after partial chunk delivery cancels the active transfer and drops late chunks.
+        val key = peer.key("user-photo.png", block = "u:0")
+        val id = checkNotNull(receiver.open(key, fullScreen = true, thumbnail = thumb))
+        val transfer = UUID.randomUUID().toString()
+        assertTrue(receiver.consume(buildJsonObject {
+            put("type", "file.preview.started"); put("protocolVersion", PROTOCOL_VERSION); put("runtimeId", "host")
+            put("commandId", peer.commandId); put("transferId", transfer); put("format", "png"); put("referenceId", peer.reference)
+            put("artifactId", UUID.randomUUID().toString()); put("size", pngBody.size); put("sha256", digest(pngBody))
+        }))
+        assertTrue(receiver.consume(peer.chunk(transfer, 0, pngBody.copyOf(ChatFilePreview.RANGE_BYTES))))
+        assertEquals(ChatFilePreview.Phase.LOADING, receiver.selection.value?.phase)
+        assertTrue(receiver.selection.value?.fullScreen == true)
+
+        assertTrue(receiver.setFullScreen(id, false))
+        assertNull(receiver.selection.value)
+        assertEquals(listOf(transfer), peer.cancels)
+        // Late chunk for retired transfer is absorbed without recreating selection.
+        assertTrue(receiver.consume(peer.chunk(transfer, ChatFilePreview.RANGE_BYTES, pngBody.copyOfRange(ChatFilePreview.RANGE_BYTES, pngBody.size))))
+        assertNull(receiver.selection.value)
+
+        // 2. Exit before file.preview.started arrives still succeeds and cancels the late started reply.
+        val earlyId = checkNotNull(receiver.open(key, fullScreen = true, thumbnail = thumb))
+        val earlyCommand = peer.commandId
+        assertTrue(receiver.setFullScreen(earlyId, false))
+        assertNull(receiver.selection.value)
+        val lateTransfer = UUID.randomUUID().toString()
+        assertTrue(receiver.consume(buildJsonObject {
+            put("type", "file.preview.started"); put("protocolVersion", PROTOCOL_VERSION); put("runtimeId", "host")
+            put("commandId", earlyCommand); put("transferId", lateTransfer); put("format", "png"); put("referenceId", peer.reference)
+            put("artifactId", UUID.randomUUID().toString()); put("size", pngBody.size); put("sha256", digest(pngBody))
+        }))
+        assertEquals(listOf(transfer, lateTransfer), peer.cancels)
+        assertNull(receiver.selection.value)
+
+        // 3. Failed full-screen image retaining fallback thumbnail still exits cleanly.
+        val failedId = checkNotNull(receiver.open(key, fullScreen = true, thumbnail = thumb))
+        assertTrue(receiver.consume(buildJsonObject {
+            put("type", "file.preview.failed"); put("protocolVersion", PROTOCOL_VERSION); put("runtimeId", "host")
+            put("commandId", peer.commandId); put("reason", "too_large")
+        }))
+        assertEquals(ChatFilePreview.Phase.TOO_LARGE, receiver.selection.value?.phase)
+        assertTrue(receiver.selection.value?.fullScreen == true)
+        assertTrue(receiver.setFullScreen(failedId, false))
+        assertNull(receiver.selection.value)
+
+        // 4. Direct full-screen image opened when native preview is unavailable still exits cleanly.
+        receiver.authenticated(supportsPreview = false, supportsNativePreview = false)
+        val unavailableId = checkNotNull(receiver.open(key, fullScreen = true, thumbnail = thumb))
+        assertEquals(ChatFilePreview.Phase.UNAVAILABLE, receiver.selection.value?.phase)
+        assertTrue(receiver.selection.value?.fullScreen == true)
+        assertTrue(receiver.setFullScreen(unavailableId, false))
+        assertNull(receiver.selection.value)
+
+        // 5. Direct full-screen image that completes to READY clears selection on exit.
+        receiver.authenticated(supportsPreview = false, supportsNativePreview = true)
+        val readyId = checkNotNull(receiver.open(key, fullScreen = true, thumbnail = thumb))
+        val readyTransfer = UUID.randomUUID().toString()
+        val smallPng = pngHeader + byteArrayOf(1, 2, 3, 4)
+        assertTrue(receiver.consume(buildJsonObject {
+            put("type", "file.preview.started"); put("protocolVersion", PROTOCOL_VERSION); put("runtimeId", "host")
+            put("commandId", peer.commandId); put("transferId", readyTransfer); put("format", "png"); put("referenceId", peer.reference)
+            put("artifactId", UUID.randomUUID().toString()); put("size", smallPng.size); put("sha256", digest(smallPng))
+        }))
+        assertTrue(receiver.consume(peer.chunk(readyTransfer, 0, smallPng)))
+        settle(receiver)
+        assertEquals(ChatFilePreview.Phase.READY, receiver.selection.value?.phase)
+        assertTrue(receiver.setFullScreen(readyId, false))
+        assertNull(receiver.selection.value)
+    }
 }
 
 private fun digest(data: ByteArray) = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }

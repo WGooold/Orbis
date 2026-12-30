@@ -102,7 +102,8 @@ internal class ChatFilePreview(
         val snapshot: Bitmap? = null,
         /** Optional Host-generated thumbnail shown while full image loads or for thumbnail-only formats. */
         val thumbnail: ByteArray? = null,
-        val thumbnailOnly: Boolean = false)
+        val thumbnailOnly: Boolean = false,
+        val fullScreenOnly: Boolean = false)
 
     private class Range(val id: String, val length: Int, val sentAt: Long, val retries: Int)
     private class Fetch(var transfer: String?, val resource: String?, val known: WebResource?, val issued: Long) {
@@ -193,12 +194,12 @@ internal class ChatFilePreview(
             stopLocked()
             val id = UUID.randomUUID().toString()
             if (!offersPreview(key.name)) {
-                mutable.value = Selection(key, id, Phase.UNAVAILABLE, fullScreen = fullScreen, thumbnail = thumbnail)
+                mutable.value = Selection(key, id, Phase.UNAVAILABLE, fullScreen = fullScreen, thumbnail = thumbnail, fullScreenOnly = fullScreen)
                 return@locked id
             }
             val opened = Active(id, key, format, now())
             active = opened
-            mutable.value = Selection(key, id, fullScreen = fullScreen, thumbnail = thumbnail)
+            mutable.value = Selection(key, id, fullScreen = fullScreen, thumbnail = thumbnail, fullScreenOnly = fullScreen)
             val fetch = Fetch(if (format.web) UUID.randomUUID().toString() else null, null,
                 if (format.web) cache[cacheKey(opened, null)] else null, now())
             issueLocked(opened, fetch)
@@ -213,7 +214,7 @@ internal class ChatFilePreview(
     fun openThumbnail(key: Key, data: ByteArray): String = locked {
         stopLocked()
         val id = UUID.randomUUID().toString()
-        mutable.value = Selection(key, id, Phase.READY, fullScreen = true, thumbnail = data, thumbnailOnly = true)
+        mutable.value = Selection(key, id, Phase.READY, fullScreen = true, thumbnail = data, thumbnailOnly = true, fullScreenOnly = true)
         id
     }
 
@@ -235,9 +236,19 @@ internal class ChatFilePreview(
         if (current?.key == key && current.id == id && current.phase == Phase.LOADING) failLocked(Phase.INTERRUPTED)
     }
 
-    fun setFullScreen(id: String, open: Boolean): Boolean = synchronized(lock) {
-        val current = mutable.value?.takeIf { it.id == id && it.phase == Phase.READY } ?: return false
-        mutable.value = current.copy(fullScreen = open)
+    fun setFullScreen(id: String, open: Boolean): Boolean = locked {
+        val current = mutable.value?.takeIf { it.id == id } ?: return@locked false
+        if (open) {
+            if (current.phase != Phase.READY) return@locked false
+            if (!current.fullScreen) mutable.value = current.copy(fullScreen = true)
+            return@locked true
+        }
+        if (current.phase != Phase.READY || current.thumbnailOnly || current.fullScreenOnly) {
+            stopLocked()
+            mutable.value = null
+            return@locked true
+        }
+        if (current.fullScreen) mutable.value = current.copy(fullScreen = false)
         true
     }
 

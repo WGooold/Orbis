@@ -198,6 +198,50 @@ class PageNavigationInstrumentedTest {
         assertEquals(1, sessionsDisposals)
     }
 
+    /** Defensive guard: if onBack declines to close open, SwipeBackLayer must recover rather than deadlock. */
+    @Test fun declinedOnBackRecoversSwipeBackLayerWithoutFreezing() {
+        var open by mutableStateOf(true)
+        var decline by mutableStateOf(true)
+        var backCalls = 0
+        compose.setContent {
+            OrbisTheme {
+                OrbisPageHost(
+                    open = open,
+                    onBack = {
+                        backCalls++
+                        if (!decline) open = false
+                    },
+                    underlay = { Text("Underlay") },
+                ) {
+                    Text("Hosted page")
+                }
+            }
+        }
+        compose.onNodeWithText("Hosted page").assertIsDisplayed()
+
+        // Swipe back while onBack declines: layer must recover to x=0 and accept subsequent back actions.
+        swipeBack()
+        compose.waitUntil(4_000) { backCalls == 1 }
+        compose.waitUntil(4_000) {
+            compose.onNodeWithText("Hosted page").fetchSemanticsNode().boundsInRoot.left <= 1f
+        }
+        compose.onNodeWithText("Hosted page").assertIsDisplayed()
+
+        // System back while onBack declines: layer must recover and remain responsive.
+        systemBack()
+        compose.waitUntil(4_000) { backCalls == 2 }
+        compose.waitUntil(4_000) {
+            compose.onNodeWithText("Hosted page").fetchSemanticsNode().boundsInRoot.left <= 1f
+        }
+        compose.onNodeWithText("Hosted page").assertIsDisplayed()
+
+        // Once onBack permits dismissal, swipe back closes cleanly to the underlay.
+        compose.runOnIdle { decline = false }
+        swipeBack()
+        compose.onNodeWithText("Underlay").assertIsDisplayed()
+        assertEquals(3, backCalls)
+    }
+
     private fun systemBack() = InstrumentationRegistry.getInstrumentation().runOnMainSync {
         val current = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
             .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED).single() as ComponentActivity

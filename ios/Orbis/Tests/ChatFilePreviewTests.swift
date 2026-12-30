@@ -417,4 +417,82 @@ struct ChatFilePreviewTests {
         thumbs.cancelQueued(sources[2])
         #expect(thumbs.state(for: sources[2]) == nil)
     }
+
+    // Exiting a full-screen image preview mid-load (or after failure / thumbnail-only / direct full-screen)
+    // must always succeed, cancel in-flight transfers, and clear selection so it never leaks or stalls.
+    @Test func exitingFullScreenMidLoadCancelsTransferAndClearsSelection() async throws {
+        let peer = Peer(), preview = peer.preview
+        peer.authenticate(web: false, native: true)
+        let thumb = Data([0xff, 0xd8, 0xff, 0xe0])
+        let pngHeader = Data([137, 80, 78, 71, 13, 10, 26, 10])
+        let pngBody = pngHeader + Data(repeating: 1, count: ChatFilePreview.rangeBytes + 64)
+        let key = peer.key("user-photo.png", block: "u:0")
+
+        // 1. Mid-load exit after partial chunk delivery cancels the active transfer and drops late chunks.
+        let id = try #require(preview.open(key, fullScreen: true, thumbnail: thumb))
+        let transfer = UUID().uuidString.lowercased()
+        #expect(preview.consume([
+            "type": "file.preview.started", "protocolVersion": orbisProtocolVersion, "runtimeId": "host",
+            "commandId": peer.commandID, "transferId": transfer, "referenceId": peer.reference,
+            "artifactId": UUID().uuidString.lowercased(), "format": "png",
+            "size": pngBody.count, "sha256": digest(pngBody),
+        ]))
+        #expect(preview.consume(peer.chunk(transfer, 0, pngBody.prefix(ChatFilePreview.rangeBytes))))
+        #expect(preview.current?.phase == .loading && preview.current?.fullScreen == true)
+
+        #expect(preview.setFullScreen(id, false))
+        #expect(preview.current == nil)
+        #expect(peer.cancels == [transfer])
+        #expect(preview.consume(peer.chunk(transfer, ChatFilePreview.rangeBytes, pngBody.dropFirst(ChatFilePreview.rangeBytes))))
+        #expect(preview.current == nil)
+
+        // 2. Exit before file.preview.started arrives still succeeds and cancels the late started reply.
+        let earlyId = try #require(preview.open(key, fullScreen: true, thumbnail: thumb))
+        let earlyCommand = peer.commandID
+        #expect(preview.setFullScreen(earlyId, false))
+        #expect(preview.current == nil)
+        let lateTransfer = UUID().uuidString.lowercased()
+        #expect(preview.consume([
+            "type": "file.preview.started", "protocolVersion": orbisProtocolVersion, "runtimeId": "host",
+            "commandId": earlyCommand, "transferId": lateTransfer, "referenceId": peer.reference,
+            "artifactId": UUID().uuidString.lowercased(), "format": "png",
+            "size": pngBody.count, "sha256": digest(pngBody),
+        ]))
+        #expect(peer.cancels == [transfer, lateTransfer])
+        #expect(preview.current == nil)
+
+        // 3. Failed full-screen image retaining fallback thumbnail still exits cleanly.
+        let failedId = try #require(preview.open(key, fullScreen: true, thumbnail: thumb))
+        #expect(preview.consume([
+            "type": "file.preview.failed", "protocolVersion": orbisProtocolVersion, "runtimeId": "host",
+            "commandId": peer.commandID, "reason": "too_large",
+        ]))
+        #expect(preview.current?.phase == .failed(.tooLarge) && preview.current?.fullScreen == true)
+        #expect(preview.setFullScreen(failedId, false))
+        #expect(preview.current == nil)
+
+        // 4. Direct full-screen image opened when native preview is unavailable still exits cleanly.
+        peer.authenticate(web: false, native: false)
+        let unavailableId = try #require(preview.open(key, fullScreen: true, thumbnail: thumb))
+        #expect(preview.current?.phase == .failed(.unavailable) && preview.current?.fullScreen == true)
+        #expect(preview.setFullScreen(unavailableId, false))
+        #expect(preview.current == nil)
+
+        // 5. Direct full-screen image that completes to ready clears selection on exit.
+        peer.authenticate(web: false, native: true)
+        let readyId = try #require(preview.open(key, fullScreen: true, thumbnail: thumb))
+        let readyTransfer = UUID().uuidString.lowercased()
+        let smallPng = pngHeader + Data([1, 2, 3, 4])
+        #expect(preview.consume([
+            "type": "file.preview.started", "protocolVersion": orbisProtocolVersion, "runtimeId": "host",
+            "commandId": peer.commandID, "transferId": readyTransfer, "referenceId": peer.reference,
+            "artifactId": UUID().uuidString.lowercased(), "format": "png",
+            "size": smallPng.count, "sha256": digest(smallPng),
+        ]))
+        #expect(preview.consume(peer.chunk(readyTransfer, 0, smallPng)))
+        try await settle(preview)
+        #expect(preview.current?.phase == .ready)
+        #expect(preview.setFullScreen(readyId, false))
+        #expect(preview.current == nil)
+    }
 }

@@ -113,12 +113,14 @@ final class ChatFilePreview {
         /// Optional Host-generated thumbnail shown while full-resolution image loads or for thumbnail-only formats.
         var thumbnail: Data? = nil
         var thumbnailOnly = false
+        var fullScreenOnly = false
         /// The inline card shows this still image of the rendered page instead of a live WebView.
         var snapshot: CGImage?
         static func == (left: Self, right: Self) -> Bool {
             left.id == right.id && left.phase == right.phase && left.fullScreen == right.fullScreen &&
                 left.progress == right.progress && left.snapshot === right.snapshot &&
-                left.thumbnailOnly == right.thumbnailOnly && (left.thumbnail != nil) == (right.thumbnail != nil)
+                left.thumbnailOnly == right.thumbnailOnly && left.fullScreenOnly == right.fullScreenOnly &&
+                (left.thumbnail != nil) == (right.thumbnail != nil)
         }
     }
 
@@ -214,12 +216,12 @@ final class ChatFilePreview {
         let id = UUID()
         guard offersPreview(key.name), let host else {
             selection.send(.init(key: key, id: id, phase: .failed(host == nil ? .interrupted : .unavailable),
-                                 fullScreen: fullScreen, thumbnail: thumbnail))
+                                 fullScreen: fullScreen, thumbnail: thumbnail, fullScreenOnly: fullScreen))
             return id
         }
         let opened = Active(id: id, host: host, key: key, format: format, now: now)
         active = opened
-        selection.send(.init(key: key, id: id, fullScreen: fullScreen, thumbnail: thumbnail))
+        selection.send(.init(key: key, id: id, fullScreen: fullScreen, thumbnail: thumbnail, fullScreenOnly: fullScreen))
         let fetch = Fetch(transfer: format.isWeb ? UUID().uuidString.lowercased() : nil, resource: nil,
                           known: format.isWeb ? cache[cacheKey(opened, nil)] : nil, now: now)
         guard issue(fetch, in: opened) else { fail(.interrupted); return id }
@@ -239,7 +241,7 @@ final class ChatFilePreview {
     func openThumbnail(_ key: Key, data: Data) -> UUID {
         close()
         let id = UUID()
-        selection.send(.init(key: key, id: id, phase: .ready, fullScreen: true, thumbnail: data, thumbnailOnly: true))
+        selection.send(.init(key: key, id: id, phase: .ready, fullScreen: true, thumbnail: data, thumbnailOnly: true, fullScreenOnly: true))
         return id
     }
     func close(key: Key? = nil) {
@@ -256,8 +258,18 @@ final class ChatFilePreview {
         if let current, current.key == key, current.id == id, current.phase == .loading { fail(.interrupted) }
     }
     func setFullScreen(_ id: UUID, _ open: Bool) -> Bool {
-        guard var current, current.id == id, current.phase == .ready else { return false }
-        if current.fullScreen != open { current.fullScreen = open; selection.send(current) }
+        guard var current, current.id == id else { return false }
+        if open {
+            guard current.phase == .ready else { return false }
+            if !current.fullScreen { current.fullScreen = true; selection.send(current) }
+            return true
+        }
+        if current.phase != .ready || current.thumbnailOnly || current.fullScreenOnly {
+            stop()
+            selection.send(nil)
+            return true
+        }
+        if current.fullScreen { current.fullScreen = false; selection.send(current) }
         return true
     }
     func setSnapshot(_ id: UUID, _ image: CGImage) {

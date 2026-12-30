@@ -38,9 +38,11 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
@@ -83,6 +85,8 @@ private class ThumbnailRegressionHost(scope: CoroutineScope) {
     private data class Spec(val width: Int, val height: Int, val title: String, val subtitle: String, val color: Int)
 
     val thumbnailRequestedKeys = CopyOnWriteArrayList<String>()
+    val cancelledTransfers = CopyOnWriteArrayList<String>()
+    @Volatile var stallAfterFirstChunk = false
     private val main = Handler(Looper.getMainLooper())
     private val fullTransfers = HashMap<String, ByteArray>()
 
@@ -182,19 +186,33 @@ private class ThumbnailRegressionHost(scope: CoroutineScope) {
         if (type == "artifact.read") {
             val transferId = message["transferId"]?.jsonPrimitive?.contentOrNull ?: return
             val body = fullTransfers[transferId] ?: return
-            main.post { preview.consume(ArtifactChunkFrame("host", transferId, 0L, body)) }
+            val offset = message["offset"]?.jsonPrimitive?.intOrNull ?: 0
+            val length = message["length"]?.jsonPrimitive?.intOrNull ?: (body.size - offset)
+            if (stallAfterFirstChunk && offset > 0) return
+            val end = minOf(body.size, offset + length)
+            if (offset in 0 until end) {
+                val slice = body.copyOfRange(offset, end)
+                main.post { preview.consume(ArtifactChunkFrame("host", transferId, offset.toLong(), slice)) }
+            }
             return
         }
         if (type != "runtime.command") return
         val command = message["command"]?.jsonObject ?: return
         val cmdType = command["type"]?.jsonPrimitive?.contentOrNull ?: return
+        if (cmdType == "artifact.cancel") {
+            command["transferId"]?.jsonPrimitive?.contentOrNull?.let { cancelledTransfers.add(it) }
+            return
+        }
         if (cmdType != "file.download" && cmdType != "artifact.download") return
         val commandId = message["commandId"]?.jsonPrimitive?.contentOrNull ?: return
         val ref = command["path"]?.jsonPrimitive?.contentOrNull
         val artId = command["artifactId"]?.jsonPrimitive?.contentOrNull
         val key = ref ?: artId ?: return
         val spec = specFor(key)
-        val fullPng = renderCardBytes(720, 480, "${spec.title} · 原图", "Full-res verified preview", spec.color, jpeg = false)
+        val rawPng = renderCardBytes(720, 480, "${spec.title} · 原图", "Full-res verified preview", spec.color, jpeg = false)
+        val fullPng = if (stallAfterFirstChunk && rawPng.size <= ChatFilePreview.RANGE_BYTES) {
+            rawPng + ByteArray(ChatFilePreview.RANGE_BYTES + 4096 - rawPng.size)
+        } else rawPng
         val transferId = UUID.randomUUID().toString()
         fullTransfers[transferId] = fullPng
         main.post {
@@ -385,6 +403,92 @@ class ChatImageThumbnailRegressionTest {
             ),
             host.thumbnailRequestedKeys.toSet(),
         )
+    }
+
+    /** Exiting a user-uploaded image halfway through full-res loading must never freeze the chat UI. */
+    @Test fun exitingHalfLoadedUserImageViaSwipeSystemBackOrHeaderKeepsChatInteractive() {
+        val userMessage = ChatMessage(
+            messageId = "thumb-mid-load", role = "user", timestamp = 1L,
+            content = listOf(
+                RemoteContent(type = "text", text = "输入的图片"),
+                RemoteContent(
+                    type = "render", text = "user-1.png", renderKind = "file_reference",
+                    file = MessageFileReference(fileName = "user-1.png", referenceId = ThumbnailRegressionHost.USER_1),
+                ),
+            ),
+        )
+        lateinit var host: ThumbnailRegressionHost
+        val downloadedNames = CopyOnWriteArrayList<String>()
+
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            val fake = remember(scope) { ThumbnailRegressionHost(scope).apply { stallAfterFirstChunk = true } }
+            val actions = remember(fake) {
+                FilePreviewActions(
+                    preview = fake.preview,
+                    session = "session-mid-load",
+                    open = { key -> fake.preview.open(key) },
+                    thumbnails = fake.thumbnails,
+                    openFullScreen = { key, thumb -> fake.preview.open(key, fullScreen = true, thumbnail = thumb) },
+                    openThumbnail = { key, bytes -> fake.preview.openThumbnail(key, bytes) },
+                )
+            }
+            SideEffect { host = fake }
+            OrbisTheme {
+                ChatFilePreviewHost(actions) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).systemBarsPadding(),
+                        contentPadding = PaddingValues(16.dp),
+                    ) {
+                        item(key = userMessage.messageId) {
+                            RegressionMessageCard(message = userMessage, onDownload = { downloadedNames.add(it) })
+                        }
+                    }
+                }
+            }
+        }
+
+        compose.waitUntil(10_000) {
+            host.thumbnails.state(ChatFilePreview.Source(reference = ThumbnailRegressionHost.USER_1)) is ChatImageThumbnails.EntryState.Ready
+        }
+
+        fun openUntilHalfLoaded() {
+            compose.onNodeWithContentDescription("user-1.png").performClick()
+            compose.waitUntil(5_000) {
+                val sel = host.preview.selection.value
+                sel != null && sel.fullScreen && sel.phase == ChatFilePreview.Phase.LOADING && (sel.progress?.received ?: 0) > 0
+            }
+            compose.onNodeWithTag("chat-file-preview-reader").assertIsDisplayed()
+        }
+
+        // 1. Exit mid-load via right swipe: page closes, transfer cancels, underlay download button still responds.
+        openUntilHalfLoaded()
+        compose.onRoot().performTouchInput { swipeRight(startX = width * 0.15f, endX = width * 0.92f, durationMillis = 300) }
+        compose.waitUntil(5_000) { host.preview.selection.value == null }
+        compose.onNodeWithTag("chat-file-preview-reader").assertDoesNotExist()
+        assertEquals(1, host.cancelledTransfers.size)
+        compose.onNodeWithTag("message-file-reference").performClick()
+        compose.runOnIdle { assertEquals(listOf("user-1.png"), downloadedNames) }
+
+        // 2. Exit mid-load via system back: page closes, transfer cancels, chat remains interactive.
+        openUntilHalfLoaded()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            compose.activity.onBackPressedDispatcher.onBackPressed()
+        }
+        compose.waitUntil(5_000) { host.preview.selection.value == null }
+        compose.onNodeWithTag("chat-file-preview-reader").assertDoesNotExist()
+        assertEquals(2, host.cancelledTransfers.size)
+        compose.onNodeWithTag("message-file-reference").performClick()
+        compose.runOnIdle { assertEquals(listOf("user-1.png", "user-1.png"), downloadedNames) }
+
+        // 3. Exit mid-load via top-bar back button: page closes, transfer cancels, chat remains interactive.
+        openUntilHalfLoaded()
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.waitUntil(5_000) { host.preview.selection.value == null }
+        compose.onNodeWithTag("chat-file-preview-reader").assertDoesNotExist()
+        assertEquals(3, host.cancelledTransfers.size)
+        compose.onNodeWithTag("message-file-reference").performClick()
+        compose.runOnIdle { assertEquals(listOf("user-1.png", "user-1.png", "user-1.png"), downloadedNames) }
     }
 }
 
