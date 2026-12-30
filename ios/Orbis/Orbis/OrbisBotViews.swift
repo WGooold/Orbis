@@ -4320,6 +4320,7 @@ struct OrbisBotSettingsSheet: View {
 
                     // Section 4: Work Software & Email Connectors (ADR-0117)
                     BotConnectorsSettingsSection(store: store, palette: palette, snap: snap)
+                        .orbisNested()
 
                     settingsActionsSection(palette: palette, snap: snap)
                 }
@@ -5077,7 +5078,8 @@ private func botConnectorStatusLabel(_ status: String) -> String {
 private func botConnectorStatusColor(_ status: String, palette: OrbisPalette) -> Color {
     switch status {
     case "connected": return palette.success
-    case "connecting", "idle": return palette.warning
+    case "connecting": return palette.warning
+    case "idle": return palette.secondary
     case "error": return palette.error
     default: return palette.faint
     }
@@ -5087,11 +5089,8 @@ private func botConnectorSafetyBadge(_ c: BotConnectorSummaryUi) -> String {
     if c.kind == "email" {
         return c.allowDirectSend ? L10n.tr("允许直发") : L10n.tr("仅草稿")
     }
-    switch c.whoCanAsk {
-    case "allowlist": return L10n.tr("指定成员")
-    case "anyone": return L10n.tr("全员可问")
-    default: return L10n.tr("仅限本人")
-    }
+    if c.whoCanAsk.contains("*") { return L10n.tr("全员可问") }
+    return c.whoCanAsk.isEmpty ? L10n.tr("仅限本人") : L10n.tr("指定成员")
 }
 
 private func botConnectorEmailPresetLabel(_ preset: String) -> String {
@@ -5108,260 +5107,203 @@ private func botConnectorEmailPresetLabel(_ preset: String) -> String {
     }
 }
 
+private let channelKinds = ["feishu", "wecom", "dingtalk", "email", "slack", "webhook"]
+
+private func channelSymbol(_ kind: String) -> String {
+    switch kind {
+    case "email": return "envelope"
+    case "webhook": return "link"
+    case "slack": return "number"
+    case "feishu": return "paperplane"
+    case "wecom": return "bubble.left.and.bubble.right"
+    default: return "message"
+    }
+}
+
+private struct ConnectorChoices: View {
+    let palette: OrbisPalette
+    let options: [String]
+    let selected: String?
+    let title: (String) -> String
+    let choose: (String) -> Void
+
+    var body: some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: options.count == 9 ? 3 : 2)
+        LazyVGrid(columns: columns, spacing: 8) {
+            ForEach(options, id: \.self) { option in
+                Button { choose(option) } label: {
+                    HStack(spacing: 6) {
+                        if selected == nil { Image(systemName: channelSymbol(option)) }
+                        Text(title(option)).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(selected == option ? palette.accent : palette.text)
+                    .padding(6).frame(maxWidth: .infinity, minHeight: 48)
+                    .neuSurface(inset: selected == option, radius: 12, concentric: false)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected == option ? .isSelected : [])
+            }
+        }
+    }
+}
+
+private struct ConnectorFeedback: View {
+    @ObservedObject var store: OrbisStore
+    let palette: OrbisPalette
+    let name: String
+
+    var body: some View {
+        if store.connectorTestBusy || store.connectorTestResult != nil {
+            let result = store.connectorTestResult
+            let tone = store.connectorTestBusy ? palette.secondary : (result?.ok == true ? palette.success : palette.error)
+            HStack(spacing: 8) {
+                OrbisStatusDot(tone: tone, working: store.connectorTestBusy)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(name).font(.orbisLabel(.semibold)).foregroundStyle(palette.text)
+                    if let result {
+                        Text(result.ok ? L10n.tr("连接测试通过") : L10n.tr("连接测试失败"))
+                        if let ms = result.latencyMs { Text(verbatim: "\(ms) ms").monospacedDigit() }
+                        if !result.detail.isEmpty { Text(result.detail).textSelection(.enabled) }
+                    } else {
+                        Text(L10n.tr("测试中…"))
+                    }
+                }
+                .font(.orbisLabel()).foregroundStyle(tone).frame(maxWidth: .infinity, alignment: .leading)
+                if result != nil {
+                    OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭"), action: store.clearConnectorTestResult)
+                }
+            }
+            .padding(12).background(palette.lift, in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+}
+
 struct BotConnectorsSettingsSection: View {
     @ObservedObject var store: OrbisStore
     let palette: OrbisPalette
     let snap: HostBotSnapshotUi?
-
-    @State private var editorPresented = false
-    @State private var editingConnector: BotConnectorSummaryUi? = nil
-    @State private var confirmDeleteTarget: BotConnectorSummaryUi? = nil
-    @State private var copiedSecret = false
+    @State private var editorKind: String?
+    @State private var editing: BotConnectorSummaryUi?
+    @State private var deleting: BotConnectorSummaryUi?
+    @State private var tested: String?
+    @State private var copied = false
 
     private var connectors: [BotConnectorSummaryUi] { snap?.connectors ?? [] }
-    private var secured: Bool { store.connection == .secured }
+    private var ready: Bool { store.connection == .secured && store.supportsHostBotConnectors && !store.botBusy && snap != nil }
+
+    private func open(_ kind: String, item: BotConnectorSummaryUi? = nil) {
+        tested = nil
+        store.clearConnectorTestResult()
+        editing = item
+        editorKind = kind
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.tr("工作渠道与邮箱"))
-                        .font(.orbisBody(.semibold))
-                        .foregroundStyle(palette.text)
-                    Text(L10n.tr("绑定飞书、企微、钉钉、Slack、邮箱或 Webhook，随时从工作软件直接找 Bot。"))
-                        .font(.orbisCaption())
-                        .foregroundStyle(palette.secondary)
-                }
-                Spacer(minLength: 6)
+            HStack(spacing: 8) {
+                Text(L10n.tr("工作渠道")).font(.orbisBody(.semibold)).foregroundStyle(palette.text)
+                Text(verbatim: "\(connectors.filter(\.enabled).count)/\(connectors.count)")
+                    .font(.orbisLabel()).foregroundStyle(palette.secondary)
+                Spacer(minLength: 4)
                 if store.supportsHostBotConnectors {
-                    Button {
-                        editingConnector = nil
-                        store.clearConnectorTestResult()
-                        editorPresented = true
-                    } label: {
-                        Text(L10n.tr("添加渠道"))
-                            .font(.orbisCaption(.semibold))
-                            .foregroundStyle(palette.accent)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 34)
-                            .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.45)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!secured || store.botBusy)
-                    .accessibilityIdentifier("orbis-bot-add-connector")
+                    OrbisIconButton(symbol: "plus", label: L10n.tr("添加渠道"), tint: palette.accent) { open("feishu") }
+                        .disabled(!ready).accessibilityIdentifier("orbis-bot-add-connector")
                 }
             }
-
             if !store.supportsHostBotConnectors {
-                Text(L10n.tr("需升级宿主机以使用工作渠道"))
-                    .font(.orbisCaption())
-                    .foregroundStyle(palette.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
+                Text(L10n.tr("需升级宿主机以使用工作渠道")).font(.orbisLabel()).foregroundStyle(palette.secondary)
+            } else if connectors.isEmpty {
+                ConnectorChoices(palette: palette, options: channelKinds, selected: nil, title: botConnectorKindLabel) { open($0) }
+                    .disabled(!ready)
             } else {
-                if let res = store.connectorTestResult {
+                ForEach(connectors) { item in
+                    connectorRow(item)
+                    if tested == item.id { ConnectorFeedback(store: store, palette: palette, name: item.label) }
+                }
+            }
+        }
+        .monospacedDigit().padding(16).neuSurface(radius: OrbisRadius.card)
+        .onChange(of: snap?.botId) { _, _ in editorKind = nil; deleting = nil; tested = nil }
+        .onChange(of: store.selectedHostId) { _, _ in editorKind = nil; deleting = nil; tested = nil; copied = false }
+        .orbisBottomSheet(isPresented: Binding(get: { editorKind != nil }, set: { if !$0 { editorKind = nil } })) {
+            if let editorKind {
+                BotConnectorEditorSheet(store: store, palette: palette, existing: editing, initialKind: editorKind) {
+                    self.editorKind = nil
+                }
+            }
+        }
+        .orbisBottomSheet(isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
+            if let target = deleting {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(L10n.tr("删除渠道")).font(.orbisTitle(.semibold)).foregroundStyle(palette.text)
+                    Text(L10n.tr("将移除「{0}」并清理已保存凭证。", target.label)).font(.orbisBody()).foregroundStyle(palette.secondary)
                     HStack(spacing: 8) {
-                        Circle()
-                            .fill(res.ok ? palette.success : palette.error)
-                            .frame(width: 7, height: 7)
-                        Text(verbatim: res.latencyMs.map { "\(res.detail) (\($0) ms)" } ?? res.detail)
-                            .font(.orbisCaption(.medium))
-                            .foregroundStyle(res.ok ? palette.success : palette.error)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button {
-                            store.clearConnectorTestResult()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.secondary)
-                        }
-                        .buttonStyle(.plain)
+                        OrbisTextButton(title: L10n.tr("取消"), tint: palette.text, fill: true) { deleting = nil }
+                        OrbisTextButton(title: L10n.tr("确认删除"), tint: palette.error, fill: true) {
+                            store.removeBotConnector(target.id)
+                            deleting = nil
+                        }.disabled(!ready)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-                }
-
-                if connectors.isEmpty {
-                    Text(L10n.tr("暂未配置外部渠道。添加飞书、企微、钉钉或邮箱后，无需打开 Orbis 也能随时协作。"))
-                        .font(.orbisCaption())
-                        .foregroundStyle(palette.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.3)
-                } else {
-                    VStack(spacing: 10) {
-                        ForEach(connectors) { connector in
-                            connectorCard(connector)
+                }.padding(16).orbisSheet([.medium, .large])
+            }
+        }
+        .orbisBottomSheet(isPresented: Binding(get: { store.generatedWebhookSecret != nil }, set: {
+            if !$0 { store.dismissGeneratedWebhookSecret(); copied = false }
+        })) {
+            if let secret = store.generatedWebhookSecret {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(L10n.tr("签名密钥（仅显示一次）")).font(.orbisTitle(.semibold)).foregroundStyle(palette.text)
+                    Text(verbatim: secret).textSelection(.enabled).font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(palette.text).padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(palette.lift, in: RoundedRectangle(cornerRadius: 12))
+                    HStack(spacing: 8) {
+                        OrbisTextButton(title: L10n.tr("关闭"), tint: palette.text) {
+                            store.dismissGeneratedWebhookSecret(); copied = false
+                        }
+                        OrbisTextButton(title: copied ? L10n.tr("已复制") : L10n.tr("复制密钥"),
+                                        symbol: copied ? "checkmark" : "doc.on.doc", fill: true) {
+                            UIPasteboard.general.string = secret
+                            copied = true
                         }
                     }
-                }
+                }.padding(16).orbisSheet([.medium, .large])
             }
-        }
-        .padding(16)
-        .neuSurface(inset: false, radius: OrbisRadius.card, intensity: 0.4)
-        .sheet(isPresented: $editorPresented) {
-            BotConnectorEditorSheet(
-                store: store,
-                palette: palette,
-                existing: editingConnector,
-                onDismiss: { editorPresented = false }
-            )
-        }
-        .confirmationDialog(
-            L10n.tr("删除工作渠道"),
-            isPresented: Binding(
-                get: { confirmDeleteTarget != nil },
-                set: { if !$0 { confirmDeleteTarget = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button(L10n.tr("确认删除"), role: .destructive) {
-                if let target = confirmDeleteTarget {
-                    store.removeBotConnector(target.id)
-                }
-                confirmDeleteTarget = nil
-            }
-            Button(L10n.tr("取消"), role: .cancel) { confirmDeleteTarget = nil }
-        } message: {
-            if let target = confirmDeleteTarget {
-                Text(L10n.tr("将移除「{0}」并清理已保存凭证。", target.label))
-            }
-        }
-        .alert(
-            L10n.tr("Webhook 签名密钥（仅显示一次）"),
-            isPresented: Binding(
-                get: { store.generatedWebhookSecret != nil },
-                set: { if !$0 { store.dismissGeneratedWebhookSecret(); copiedSecret = false } }
-            )
-        ) {
-            Button(copiedSecret ? L10n.tr("已复制") : L10n.tr("复制密钥")) {
-                if let secret = store.generatedWebhookSecret {
-                    UIPasteboard.general.string = secret
-                    copiedSecret = true
-                }
-                store.dismissGeneratedWebhookSecret()
-            }
-            Button(L10n.tr("我已保存"), role: .cancel) {
-                store.dismissGeneratedWebhookSecret()
-                copiedSecret = false
-            }
-        } message: {
-            Text(verbatim: (store.generatedWebhookSecret ?? "") + "\n" + L10n.tr("请立即复制保存，关闭后将不再明文显示。"))
         }
     }
 
-    @ViewBuilder
-    private func connectorCard(_ c: BotConnectorSummaryUi) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 8) {
-                Text(botConnectorKindLabel(c.kind))
-                    .font(.orbisCaption(.semibold))
-                    .foregroundStyle(palette.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .neuSurface(inset: true, radius: 8, intensity: 0.35)
-
-                Text(c.label)
-                    .font(.orbisBody(.semibold))
-                    .foregroundStyle(palette.text)
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
-
-                Toggle("", isOn: Binding(
-                    get: { c.enabled },
-                    set: { next in
-                        guard secured, !store.botBusy else { return }
-                        store.upsertBotConnector([
-                            "id": c.id,
-                            "kind": c.kind,
-                            "label": c.label,
-                            "enabled": next,
-                        ])
-                    }
-                ))
-                .labelsHidden()
-                .toggleStyle(NeuToggleStyle())
-                .disabled(!secured || store.botBusy)
-            }
-
+    private func connectorRow(_ item: BotConnectorSummaryUi) -> some View {
+        let status = item.enabled ? item.status : "disabled"
+        let tone = botConnectorStatusColor(status, palette: palette)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Circle()
-                    .fill(botConnectorStatusColor(c.status, palette: palette))
-                    .frame(width: 7, height: 7)
-                Text(botConnectorStatusLabel(c.status))
-                    .font(.orbisCaption(.medium))
-                    .foregroundStyle(botConnectorStatusColor(c.status, palette: palette))
-                Text("·")
-                    .font(.orbisCaption())
-                    .foregroundStyle(palette.faint)
-                Text(botConnectorSafetyBadge(c))
-                    .font(.orbisCaption(.medium))
-                    .foregroundStyle(c.kind == "email" && c.allowDirectSend ? palette.warning : palette.secondary)
+                Image(systemName: channelSymbol(item.kind)).foregroundStyle(palette.accent)
+                    .frame(width: 24, height: 24).accessibilityLabel(botConnectorKindLabel(item.kind))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.label).font(.orbisBody(.semibold)).foregroundStyle(palette.text)
+                    Text(item.account ?? botConnectorKindLabel(item.kind)).font(.orbisLabel()).foregroundStyle(palette.secondary)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                Toggle(item.label, isOn: Binding(get: { item.enabled }, set: { enabled in
+                    store.upsertBotConnector(["connectorId": item.id, "enabled": enabled, "label": item.label,
+                                              "config": item.config, "access": item.access])
+                })).labelsHidden().toggleStyle(NeuToggleStyle()).disabled(!ready)
             }
-
-            if let hint = c.howToAsk, !hint.isEmpty {
-                Text(hint)
-                    .font(.orbisCaption())
-                    .foregroundStyle(palette.secondary)
+            HStack(spacing: 8) {
+                OrbisStatusDot(tone: tone, working: status == "connecting", hollow: ["disabled", "idle"].contains(status))
+                Text(botConnectorStatusLabel(status)).foregroundStyle(tone)
+                Text(botConnectorSafetyBadge(item)).foregroundStyle(item.allowDirectSend || item.whoCanAsk.contains("*") ? palette.warning : palette.secondary)
+            }.font(.orbisLabel())
+            if status == "error", let error = item.lastError { Text(error).font(.orbisCaption()).foregroundStyle(palette.error) }
+            HStack(spacing: 8) {
+                OrbisTextButton(title: L10n.tr("测试"), tint: palette.accent) {
+                    tested = item.id
+                    store.testBotConnector(connectorId: item.id)
+                }.disabled(!ready || store.connectorTestBusy)
+                OrbisTextButton(title: L10n.tr("编辑"), tint: palette.text) { open(item.kind, item: item) }.disabled(!ready)
+                Spacer(minLength: 4)
+                OrbisIconButton(symbol: "trash", label: L10n.tr("删除渠道"), tint: palette.error) { deleting = item }.disabled(!ready)
             }
-
-            if let err = c.lastError, !err.isEmpty {
-                Text(err)
-                    .font(.orbisCaption(.medium))
-                    .foregroundStyle(palette.error)
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    store.testBotConnector(connectorId: c.id)
-                } label: {
-                    Text(store.connectorTestBusy ? L10n.tr("测试中…") : L10n.tr("测试"))
-                        .font(.orbisCaption(.semibold))
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 32)
-                        .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.4)
-                }
-                .buttonStyle(.plain)
-                .disabled(!secured || store.connectorTestBusy)
-
-                Button {
-                    editingConnector = c
-                    store.clearConnectorTestResult()
-                    editorPresented = true
-                } label: {
-                    Text(L10n.tr("编辑"))
-                        .font(.orbisCaption(.semibold))
-                        .foregroundStyle(palette.text)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 32)
-                        .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.4)
-                }
-                .buttonStyle(.plain)
-                .disabled(!secured || store.botBusy)
-
-                Spacer()
-
-                Button {
-                    confirmDeleteTarget = c
-                } label: {
-                    Text(L10n.tr("删除"))
-                        .font(.orbisCaption(.semibold))
-                        .foregroundStyle(palette.error)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 32)
-                        .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.4)
-                }
-                .buttonStyle(.plain)
-                .disabled(!secured || store.botBusy)
-            }
-            .padding(.top, 2)
-        }
-        .padding(12)
-        .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.35)
+        }.padding(12).neuSurface(radius: OrbisRadius.control, concentric: false)
     }
 }
 
@@ -5370,494 +5312,240 @@ private struct BotConnectorEditorSheet: View {
     let palette: OrbisPalette
     let existing: BotConnectorSummaryUi?
     let onDismiss: () -> Void
+    private static let presets = ["qq", "163", "126", "tencent_exmail", "aliyun_qiye", "feishu_mail", "gmail", "outlook", "custom"]
 
-    private static let allKinds = ["feishu", "wecom", "dingtalk", "email", "slack", "webhook"]
-    private static let emailPresets = ["qq", "163", "126", "tencent_exmail", "aliyun_qiye", "feishu_mail", "gmail", "outlook", "custom"]
+    @State private var kind: String
+    @State private var draftRevision: Int
+    @State private var label: String
+    @State private var enabled: Bool
+    @State private var values: [String: String]
+    @State private var flags: [String: Bool]
+    @State private var secrets: [String: String] = [:]
+    @State private var advanced: Bool
+    @State private var showAccess = false
+    @State private var help: String?
+    @State private var tested = false
+    @State private var error: String?
+    @FocusState private var focused: String?
 
-    @State private var kind: String = "feishu"
-    @State private var label: String = ""
-    @State private var enabled: Bool = true
-
-    // Public fields
-    @State private var appId: String = ""
-    @State private var corpId: String = ""
-    @State private var agentId: String = ""
-    @State private var botIdField: String = ""
-    @State private var emailPreset: String = "qq"
-    @State private var emailAddress: String = ""
-    @State private var allowDirectSend: Bool = false
-    @State private var imapHost: String = ""
-    @State private var imapPort: String = "993"
-    @State private var smtpHost: String = ""
-    @State private var smtpPort: String = "465"
-    @State private var webhookUrl: String = ""
-    @State private var inboundPath: String = ""
-
-    // Write-only secrets
-    @State private var secretPrimary: String = ""
-    @State private var secretSecondary: String = ""
-
-    // Access policy
-    @State private var showAdvanced: Bool = false
-    @State private var whoCanAsk: String = "owner_only"
-    @State private var ownerIdsText: String = ""
-    @State private var allowedChatIdsText: String = ""
-    @State private var nonOwnerDecisionMode: String = "manual"
-
-    private var isEdit: Bool { existing != nil }
-    private var secretPlaceholder: String {
-        isEdit ? L10n.tr("已保存（留空保持不变）") : L10n.tr("必填")
+    init(store: OrbisStore, palette: OrbisPalette, existing: BotConnectorSummaryUi?, initialKind: String, onDismiss: @escaping () -> Void) {
+        self.store = store
+        self.palette = palette
+        self.existing = existing
+        self.onDismiss = onDismiss
+        _kind = State(initialValue: initialKind)
+        _draftRevision = State(initialValue: store.botSnapshot?.revision ?? -1)
+        _label = State(initialValue: existing?.label ?? "")
+        _enabled = State(initialValue: existing?.enabled ?? true)
+        _advanced = State(initialValue: existing?.emailPreset == "custom")
+        var fields = ["domain": "feishu", "preset": "qq", "signatureHeader": "X-Orbis-Signature-256"]
+        let config = existing?.config ?? [:]
+        for (key, value) in config {
+            if let string = value as? String { fields[key] = string }
+            if let list = value as? [String] { fields[key] = list.joined(separator: ", ") }
+            if let number = value as? Int { fields[key] = String(number) }
+        }
+        fields["ownerIds"] = existing?.ownerIds.joined(separator: ", ")
+        fields["whoCanAsk"] = existing?.whoCanAsk.joined(separator: ", ")
+        fields["allowedChatIds"] = existing?.allowedChatIds.joined(separator: ", ")
+        fields["nonOwnerDecisionMode"] = existing?.nonOwnerDecisionMode ?? "manual"
+        _values = State(initialValue: fields)
+        _flags = State(initialValue: [
+            "requireGroupMention": config["requireGroupMention"] as? Bool ?? true,
+            "requireChannelMention": config["requireChannelMention"] as? Bool ?? true,
+            "requireSignature": config["requireSignature"] as? Bool ?? true,
+            "allowDirectSend": existing?.allowDirectSend ?? false,
+            "triggerOnUnread": config["triggerOnUnread"] as? Bool ?? false,
+        ])
     }
 
-    private func buildPayload() -> [String: Any] {
-        var publicCfg: [String: Any] = [:]
-        var secrets: [String: Any] = [:]
-        switch kind {
-        case "feishu":
-            if !appId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                publicCfg["appId"] = appId.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if !secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                secrets["appSecret"] = secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        case "wecom":
-            if !corpId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                publicCfg["corpId"] = corpId.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if !agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                publicCfg["agentId"] = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if !botIdField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                publicCfg["botId"] = botIdField.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if !secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                secrets["botSecret"] = secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        case "dingtalk":
-            if !appId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                publicCfg["appId"] = appId.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if !secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                secrets["clientSecret"] = secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        case "email":
-            publicCfg["preset"] = emailPreset
-            if !emailAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                publicCfg["email"] = emailAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            publicCfg["allowDirectSend"] = allowDirectSend
-            if emailPreset == "custom" {
-                if !imapHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    publicCfg["imapHost"] = imapHost.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                if let p = Int(imapPort.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                    publicCfg["imapPort"] = p
-                }
-                if !smtpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    publicCfg["smtpHost"] = smtpHost.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                if let p = Int(smtpPort.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                    publicCfg["smtpPort"] = p
-                }
-            }
-            if !secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                secrets["authCode"] = secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        case "slack":
-            if !secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                secrets["botToken"] = secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if !secretSecondary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                secrets["appToken"] = secretSecondary.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        case "webhook":
-            if !webhookUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                publicCfg["outboundUrl"] = webhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if !inboundPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                publicCfg["inboundPath"] = inboundPath.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if !secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                secrets["signingSecret"] = secretPrimary.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        default:
-            break
-        }
-
-        let ownerIds = ownerIdsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        let chatIds = allowedChatIdsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        var access: [String: Any] = [
-            "whoCanAsk": whoCanAsk,
-            "ownerIds": ownerIds,
-            "allowedChatIds": chatIds,
-            "nonOwnerDecisionMode": nonOwnerDecisionMode,
-        ]
-        if ownerIds.isEmpty { access.removeValue(forKey: "ownerIds") }
-        if chatIds.isEmpty { access.removeValue(forKey: "allowedChatIds") }
-
-        var payload: [String: Any] = [
-            "kind": kind,
-            "label": label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? botConnectorKindLabel(kind) : label.trimmingCharacters(in: .whitespacesAndNewlines),
-            "enabled": enabled,
-            "publicConfig": publicCfg,
-            "access": access,
-        ]
-        if let id = existing?.id { payload["id"] = id }
-        if !secrets.isEmpty { payload["secrets"] = secrets }
+    private func buildPayload() -> [String: Any]? {
+        let draft = BotConnectorDraft(existing: existing, kind: kind, draftRevision: draftRevision,
+                                      label: label, enabled: enabled, values: values, flags: flags, secrets: secrets)
+        var issue: String?
+        let payload = draft.buildPayload(error: &issue)
+        error = issue
         return payload
     }
 
+    @State private var pendingSaveId: String?
+    private var ready: Bool { store.connection == .secured && store.supportsHostBotConnectors && !store.botBusy && draftRevision >= 0 }
+
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Text(existing == nil ? L10n.tr("添加渠道") : L10n.tr("编辑工作渠道")).font(.orbisTitle()).foregroundStyle(palette.text)
+                Spacer(minLength: 4)
+                Toggle(L10n.tr("启用此渠道"), isOn: $enabled).labelsHidden().toggleStyle(NeuToggleStyle())
+            }
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if !isEdit {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(L10n.tr("渠道类型"))
-                                .font(.orbisCaption(.semibold))
-                                .foregroundStyle(palette.secondary)
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 8)], spacing: 8) {
-                                ForEach(Self.allKinds, id: \.self) { k in
-                                    Button {
-                                        kind = k
-                                        secretPrimary = ""
-                                        secretSecondary = ""
-                                    } label: {
-                                        Text(botConnectorKindLabel(k))
-                                            .font(.orbisCaption(kind == k ? .semibold : .medium))
-                                            .foregroundStyle(kind == k ? palette.accent : palette.text)
-                                            .frame(maxWidth: .infinity, minHeight: 36)
-                                            .neuSurface(inset: kind == k, radius: OrbisRadius.control, intensity: 0.45)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
+                VStack(alignment: .leading, spacing: 12) {
+                    if existing == nil {
+                        ConnectorChoices(palette: palette, options: channelKinds, selected: kind, title: botConnectorKindLabel) {
+                            guard kind != $0 else { return }
+                            kind = $0; tested = false; error = nil; help = nil; secrets.removeAll()
                         }
                     }
-
-                    fieldRow(title: L10n.tr("显示名称")) {
-                        TextField(botConnectorKindLabel(kind), text: $label)
-                            .textFieldStyle(.plain)
-                            .padding(10)
-                            .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-                    }
-
-                    Toggle(isOn: $enabled) {
-                        Text(L10n.tr("启用此渠道"))
-                            .font(.orbisBody(.semibold))
-                            .foregroundStyle(palette.text)
-                    }
-                    .toggleStyle(NeuToggleStyle())
-
+                    field("label", L10n.tr("显示名称（可选）"))
                     kindFields
-
-                    DisclosureGroup(L10n.tr("高级与权限设置"), isExpanded: $showAdvanced) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(L10n.tr("谁可以向 Bot 提问"))
-                                .font(.orbisCaption(.semibold))
-                                .foregroundStyle(palette.secondary)
-                            Picker(L10n.tr("谁可以向 Bot 提问"), selection: $whoCanAsk) {
-                                Text(L10n.tr("仅限本人")).tag("owner_only")
-                                Text(L10n.tr("指定成员 / 群聊")).tag("allowlist")
-                                Text(L10n.tr("全员可问")).tag("anyone")
-                            }
-                            .pickerStyle(.segmented)
-
-                            fieldRow(title: L10n.tr("主人 ID（逗号分隔）")) {
-                                TextField("ou_xxx, user@example.com", text: $ownerIdsText)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .textFieldStyle(.plain)
-                                    .padding(10)
-                                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-                            }
-
-                            if whoCanAsk == "allowlist" {
-                                fieldRow(title: L10n.tr("允许的群聊 / 会话 ID（逗号分隔）")) {
-                                    TextField("oc_xxx", text: $allowedChatIdsText)
-                                        .textInputAutocapitalization(.never)
-                                        .autocorrectionDisabled()
-                                        .textFieldStyle(.plain)
-                                        .padding(10)
-                                        .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-                                }
-                            }
-
-                            if whoCanAsk != "owner_only" {
-                                Text(L10n.tr("非本人提问时的审批策略"))
-                                    .font(.orbisCaption(.semibold))
-                                    .foregroundStyle(palette.secondary)
-                                Picker(L10n.tr("非本人提问时的审批策略"), selection: $nonOwnerDecisionMode) {
-                                    Text(L10n.tr("全部人工审批（推荐）")).tag("manual")
-                                    Text(L10n.tr("智能分级")).tag("smart")
-                                }
-                                .pickerStyle(.segmented)
-                            }
-                        }
-                        .padding(.top, 8)
-                    }
-                    .font(.orbisBody(.semibold))
-                    .tint(palette.secondary)
-                    .padding(12)
-                    .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.35)
-
-                    if let res = store.connectorTestResult {
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(res.ok ? palette.success : palette.error)
-                                .frame(width: 7, height: 7)
-                            Text(verbatim: res.latencyMs.map { "\(res.detail) (\($0) ms)" } ?? res.detail)
-                                .font(.orbisCaption(.medium))
-                                .foregroundStyle(res.ok ? palette.success : palette.error)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .padding(10)
-                        .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-                    }
-
-                    HStack(spacing: 12) {
-                        Button {
-                            store.testBotConnector(connectorId: existing?.id, connector: buildPayload())
-                        } label: {
-                            Text(store.connectorTestBusy ? L10n.tr("测试中…") : L10n.tr("测试连接"))
-                                .font(.orbisLabel(.semibold))
-                                .foregroundStyle(palette.secondary)
-                                .frame(maxWidth: .infinity, minHeight: 46)
-                                .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.45)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(store.connectorTestBusy)
-
-                        Button {
-                            store.upsertBotConnector(buildPayload())
-                            onDismiss()
-                        } label: {
-                            Text(L10n.tr("保存渠道"))
-                                .font(.orbisLabel(.semibold))
-                                .foregroundStyle(palette.accent)
-                                .frame(maxWidth: .infinity, minHeight: 46)
-                                .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.45)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(store.botBusy)
-                    }
-                }
-                .padding(16)
+                    accessFields
+                }.padding(.vertical, 4)
             }
-            .background(palette.base.ignoresSafeArea())
-            .navigationTitle(isEdit ? L10n.tr("编辑工作渠道") : L10n.tr("添加工作渠道"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.tr("取消")) { onDismiss() }
-                }
+            .scrollDismissesKeyboard(.interactively)
+            if let error { Text(error).foregroundStyle(palette.error).font(.orbisLabel()) }
+            if error == nil && tested && (store.connectorTestBusy || store.connectorTestResult != nil) {
+                ScrollView {
+                    ConnectorFeedback(store: store, palette: palette, name: label.isEmpty ? botConnectorKindLabel(kind) : label)
+                }.frame(maxHeight: 132)
             }
-            .onAppear {
-                if let c = existing {
-                    kind = c.kind
-                    label = c.label
-                    enabled = c.enabled
-                    appId = c.appId ?? ""
-                    corpId = c.corpId ?? ""
-                    agentId = c.agentId ?? ""
-                    botIdField = c.botIdField ?? ""
-                    emailPreset = c.emailPreset ?? "qq"
-                    emailAddress = c.emailAddress ?? ""
-                    allowDirectSend = c.allowDirectSend
-                    imapHost = c.imapHost ?? ""
-                    imapPort = c.imapPort.map(String.init) ?? "993"
-                    smtpHost = c.smtpHost ?? ""
-                    smtpPort = c.smtpPort.map(String.init) ?? "465"
-                    webhookUrl = c.webhookUrl ?? ""
-                    inboundPath = c.inboundPath ?? ""
-                    whoCanAsk = c.whoCanAsk
-                    ownerIdsText = c.ownerIds.joined(separator: ", ")
-                    allowedChatIdsText = c.allowedChatIds.joined(separator: ", ")
-                    nonOwnerDecisionMode = c.nonOwnerDecisionMode
-                }
+            HStack(spacing: 8) {
+                OrbisTextButton(title: L10n.tr("取消"), tint: palette.text, action: onDismiss)
+                Spacer(minLength: 4)
+                OrbisTextButton(title: L10n.tr("测试"), tint: palette.text) {
+                    guard let payload = buildPayload() else { return }
+                    tested = true
+                    store.testBotConnector(connectorId: existing?.id, connector: payload)
+                }.disabled(!ready || store.connectorTestBusy)
+                OrbisTextButton(title: L10n.tr("保存"), tint: palette.accent) {
+                    guard let payload = buildPayload() else { return }
+                    focused = nil
+                    pendingSaveId = store.activeConnection.upsertBotConnector(payload)
+                    if pendingSaveId == nil { error = L10n.tr("发送渠道配置失败") }
+                }.disabled(!ready)
             }
         }
+        .disabled(pendingSaveId != nil)
+        .onChange(of: store.activeConnection.connectorSaveResult) { _, result in
+            guard let result, result.requestId == pendingSaveId else { return }
+            pendingSaveId = nil
+            if let failure = result.error { error = failure }
+            else { onDismiss() }
+        }
+        .padding(16).monospacedDigit().orbisNested()
+        .background(palette.base.ignoresSafeArea())
     }
 
-    @ViewBuilder
-    private var kindFields: some View {
+    @ViewBuilder private var kindFields: some View {
         switch kind {
         case "feishu":
-            fieldRow(title: "App ID") {
-                TextField("cli_xxx", text: $appId)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
-            fieldRow(title: "App Secret") {
-                SecureField(secretPlaceholder, text: $secretPrimary)
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
+            ConnectorChoices(palette: palette, options: ["feishu", "lark"], selected: values["domain"],
+                             title: { $0 == "feishu" ? L10n.tr("飞书") : "Lark" }) { values["domain"] = $0 }
+            field("appId", "App ID")
+            field("appSecret", "App Secret", secret: true)
+            setting("requireGroupMention", L10n.tr("群聊仅 @Bot 触发"))
         case "wecom":
-            fieldRow(title: "Corp ID") {
-                TextField("ww_xxx", text: $corpId)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
-            fieldRow(title: "Bot ID / Agent ID") {
-                TextField("bot_xxx", text: $botIdField)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
-            fieldRow(title: "Secret") {
-                SecureField(secretPlaceholder, text: $secretPrimary)
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
+            info(L10n.tr("企业微信"), L10n.tr("使用官方微信插件可在个人微信中互通。"))
+            field("botId", "Bot ID")
+            field("botSecret", "Bot Secret", secret: true)
+            setting("requireGroupMention", L10n.tr("群聊仅 @Bot 触发"))
+            advancedButton
+            if advanced {
+                field("wsUrl", "WebSocket URL")
+                field("welcomeText", L10n.tr("进群欢迎语"))
             }
         case "dingtalk":
-            fieldRow(title: "Client ID / AppKey") {
-                TextField("ding_xxx", text: $appId)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
-            fieldRow(title: "Client Secret") {
-                SecureField(secretPlaceholder, text: $secretPrimary)
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
-        case "email":
-            fieldRow(title: L10n.tr("邮箱服务商")) {
-                Picker(L10n.tr("邮箱服务商"), selection: $emailPreset) {
-                    ForEach(Self.emailPresets, id: \.self) { p in
-                        Text(botConnectorEmailPresetLabel(p)).tag(p)
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-                .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
-            fieldRow(title: L10n.tr("邮箱地址")) {
-                TextField("you@example.com", text: $emailAddress)
-                    .keyboardType(.emailAddress)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
-            fieldRow(title: L10n.tr("授权码 / 应用专用密码")) {
-                SecureField(secretPlaceholder, text: $secretPrimary)
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
-            Text(L10n.tr("QQ/163/126 及企业邮箱请使用在网页端开启 IMAP/SMTP 后生成的授权码，而非登录密码。"))
-                .font(.orbisCaption())
-                .foregroundStyle(palette.secondary)
-
-            if emailPreset == "custom" {
-                HStack(spacing: 8) {
-                    fieldRow(title: "IMAP Host") {
-                        TextField("imap.example.com", text: $imapHost)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .textFieldStyle(.plain)
-                            .padding(10)
-                            .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-                    }
-                    fieldRow(title: "Port") {
-                        TextField("993", text: $imapPort)
-                            .keyboardType(.numberPad)
-                            .textFieldStyle(.plain)
-                            .padding(10)
-                            .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-                    }
-                    .frame(width: 84)
-                }
-                HStack(spacing: 8) {
-                    fieldRow(title: "SMTP Host") {
-                        TextField("smtp.example.com", text: $smtpHost)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .textFieldStyle(.plain)
-                            .padding(10)
-                            .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-                    }
-                    fieldRow(title: "Port") {
-                        TextField("465", text: $smtpPort)
-                            .keyboardType(.numberPad)
-                            .textFieldStyle(.plain)
-                            .padding(10)
-                            .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-                    }
-                    .frame(width: 84)
-                }
-            }
-
-            Toggle(isOn: $allowDirectSend) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.tr("允许直接发送邮件"))
-                        .font(.orbisBody(.semibold))
-                        .foregroundStyle(palette.text)
-                    Text(L10n.tr("默认关闭：Bot 仅在收件箱草稿箱生成草稿，由你确认后再发送。"))
-                        .font(.orbisCaption())
-                        .foregroundStyle(palette.secondary)
-                }
-            }
-            .toggleStyle(NeuToggleStyle())
+            field("clientId", "Client ID (AppKey)")
+            field("clientSecret", "Client Secret", secret: true)
+            field("robotCode", "Robot Code")
+            setting("requireGroupMention", L10n.tr("群聊仅 @Bot 触发"))
+        case "email": emailFields
         case "slack":
-            fieldRow(title: "Bot Token (xoxb-...)") {
-                SecureField(secretPlaceholder, text: $secretPrimary)
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
-            fieldRow(title: "App-Level Token (xapp-...)") {
-                SecureField(secretPlaceholder, text: $secretSecondary)
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
+            field("appToken", "App Token (xapp-)", secret: true)
+            field("botToken", "Bot Token (xoxb-)", secret: true)
+            setting("requireChannelMention", L10n.tr("频道仅 @Bot 触发"))
         case "webhook":
-            fieldRow(title: L10n.tr("回调地址（可选）")) {
-                TextField("https://...", text: $webhookUrl)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
-            fieldRow(title: L10n.tr("签名密钥（留空自动生成）")) {
-                SecureField(isEdit ? L10n.tr("已保存（留空保持不变）") : L10n.tr("留空将自动生成"), text: $secretPrimary)
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
-            }
-        default:
-            EmptyView()
+            field("hookTokenId", "Hook Token ID")
+            field("signatureHeader", L10n.tr("签名请求头"))
+            field("eventSummaryHint", L10n.tr("事件提示"))
+            setting("requireSignature", L10n.tr("强制 HMAC 签名校验"))
+            if existing != nil { setting("rotateSigningSecret", L10n.tr("保存时轮换签名密钥")) }
+            if flags["rotateSigningSecret"] != true { field("signingSecret", L10n.tr("签名密钥（留空自动生成）"), secret: true) }
+        default: EmptyView()
         }
     }
 
-    @ViewBuilder
-    private func fieldRow<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.orbisCaption(.semibold))
-                .foregroundStyle(palette.secondary)
-            content()
+    @ViewBuilder private var emailFields: some View {
+        ConnectorChoices(palette: palette, options: Self.presets, selected: values["preset"], title: botConnectorEmailPresetLabel) {
+            values["preset"] = $0
+            if $0 == "custom" { advanced = true }
         }
+        field("address", L10n.tr("邮箱地址"))
+        let key = existing?.emailCredentialKey ?? "password"
+        if key == "password" && !["custom", "gmail", "outlook"].contains(values["preset"] ?? "") {
+            info(L10n.tr("如何获取授权码"), L10n.tr("QQ/163/126 及企业邮箱请使用在网页端开启 IMAP/SMTP 后生成的授权码，而非登录密码。"))
+        }
+        field(key, key == "password" ? L10n.tr("授权码 / 密码") : L10n.tr("OAuth 访问令牌"), secret: true)
+        setting("triggerOnUnread", L10n.tr("自动检查未读邮件"))
+        setting("allowDirectSend", L10n.tr("允许直发"), hint: L10n.tr("开启后 Bot 可直接发信，关闭时只创建草稿。"))
+        advancedButton
+        if advanced {
+            field("imapHost", "IMAP Host")
+            field("imapPort", "IMAP Port")
+            field("smtpHost", "SMTP Host")
+            field("smtpPort", "SMTP Port")
+            field("username", L10n.tr("登录用户名"))
+            field("mailbox", L10n.tr("收件箱"))
+            field("draftsMailbox", L10n.tr("草稿箱"))
+            field("pollIntervalMinutes", L10n.tr("轮询间隔（分钟）"))
+            field("allowedSenders", L10n.tr("发件人白名单"))
+        }
+    }
+
+    private var advancedButton: some View {
+        OrbisTextButton(title: L10n.tr("高级设置"), symbol: advanced ? "chevron.down" : "chevron.right") { advanced.toggle() }
+    }
+
+    @ViewBuilder private var accessFields: some View {
+        OrbisTextButton(title: L10n.tr("谁可以提问"), symbol: showAccess ? "chevron.down" : "chevron.right") { showAccess.toggle() }
+        if showAccess {
+            field("ownerIds", L10n.tr("主人 ID（逗号分隔）"))
+            info(L10n.tr("允许提问的成员 ID"), L10n.tr("多个 ID 用逗号分隔。成员留空仅限主人，填 * 允许全员提问。"))
+            field("whoCanAsk", L10n.tr("成员 ID"))
+            field("allowedChatIds", L10n.tr("允许的群聊 / 会话 ID（逗号分隔）"))
+            ConnectorChoices(palette: palette, options: ["manual", "smart"], selected: values["nonOwnerDecisionMode"],
+                             title: { $0 == "manual" ? L10n.tr("手动审批") : L10n.tr("智能分级") }) { values["nonOwnerDecisionMode"] = $0 }
+        }
+    }
+
+    private func field(_ key: String, _ title: String, secret: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.orbisLabel()).foregroundStyle(palette.secondary)
+            Group {
+                if secret {
+                    let stored = existing?.configuredSecretKeys.contains(key) == true
+                    SecureField(stored ? L10n.tr("已保存（留空保持不变）") : "", text: Binding(get: { secrets[key] ?? "" }, set: { secrets[key] = $0 }))
+                } else if key == "label" {
+                    TextField("", text: $label)
+                } else {
+                    TextField("", text: Binding(get: { values[key] ?? "" }, set: { values[key] = $0 }))
+                }
+            }
+            .keyboardType(key == "address" ? .emailAddress : ["imapPort", "smtpPort", "pollIntervalMinutes"].contains(key) ? .numberPad : .default)
+            .textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.plain)
+            .font(.orbisBody()).foregroundStyle(palette.text).accessibilityLabel(title)
+            .focused($focused, equals: key).orbisInput(focused: focused == key)
+        }
+    }
+
+    @ViewBuilder private func info(_ title: String, _ hint: String) -> some View {
+        HStack(spacing: 8) {
+            Text(title).font(.orbisLabel()).foregroundStyle(palette.secondary)
+            Spacer()
+            OrbisIconButton(symbol: "info.circle", label: L10n.tr("说明")) { help = help == title ? nil : title }
+        }
+        if help == title { Text(hint).font(.orbisCaption()).foregroundStyle(palette.secondary) }
+    }
+
+    @ViewBuilder private func setting(_ key: String, _ title: String, hint: String? = nil) -> some View {
+        HStack(spacing: 8) {
+            Text(title).font(.orbisLabel()).foregroundStyle(palette.text)
+            Spacer()
+            if hint != nil {
+                OrbisIconButton(symbol: "info.circle", label: L10n.tr("说明")) { help = help == title ? nil : title }
+            }
+            Toggle(title, isOn: Binding(get: { flags[key] ?? false }, set: { flags[key] = $0 })).labelsHidden().toggleStyle(NeuToggleStyle())
+        }
+        if let hint, help == title { Text(hint).font(.orbisCaption()).foregroundStyle(palette.secondary) }
     }
 }
 

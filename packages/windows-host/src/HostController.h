@@ -552,6 +552,7 @@ signals:
     void botItemPreviewReady(int generation, const QString &itemId, const QVariantMap &preview);
     void selectedBotIdChanged();
     void botConnectorTestChanged();
+    void botConnectorSaveFinished(const QString &error);
     void botConnectorSecretGenerated();
     void notification(const QString &title, const QString &body);
     void exitConfirmationRequested();

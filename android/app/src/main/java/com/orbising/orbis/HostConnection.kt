@@ -1863,7 +1863,7 @@ internal class HostConnection(
         updateState { cur ->
             val prevSelectedRt = cur.selectedRuntimeId
             val viewingAnyBot = isSelectedAnyBotMainRuntime(prevSelectedRt, cur.botSnapshot?.runtimeId, cur.runtimes, cur.botSnapshot)
-            val projected = botRequests.select(cur, target)
+            val projected = botRequests.select(if (target == selectedBotId) cur else cur.clearConnectorTest(), target)
             selectedBotId = target
             targetRtId = projected.targetRuntimeId
             shouldSelectTarget = targetRtId != null && (prevSelectedRt == null || viewingAnyBot) && prevSelectedRt != targetRtId
@@ -2101,11 +2101,12 @@ internal class HostConnection(
         access: BotConnectorAccessPolicyUi? = null,
         secrets: Map<String, String?>? = null,
         rotateSigningSecret: Boolean = false,
-    ) {
+    ): BotConnectorSave? {
         val c = mutableState.value
-        if (!c.e2eReady || !c.supportsHostBotConnectors) return
-        val reqId = "host-bot:${connectionRequestId()}"
-        updateState { botRequests.begin(it, reqId) }
+        if (!c.e2eReady || !c.supportsHostBotConnectors || c.botBusy) return null
+        val reqId = "host-bot:conn-upsert:${connectionRequestId()}"
+        val save = BotConnectorSave(reqId)
+        updateState { botRequests.beginConnectorSave(it, save) }
         val sent = relay.sendDeviceMessage(
             buildHostBotConnectorUpsertPayload(
                 PROTOCOL_VERSION, reqId, expectedRevision, config,
@@ -2113,6 +2114,11 @@ internal class HostConnection(
             ),
         )
         if (!sent) updateState { botRequests.finish(it, reqId, L10n.tr("发送渠道配置失败")) }
+        else scope.launch {
+            delay(25_000)
+            updateState { botRequests.finish(it, reqId, L10n.tr("操作未完成，请稍后重试")) }
+        }
+        return save
     }
 
     fun removeBotConnector(expectedRevision: Int, connectorId: String) {
@@ -2134,27 +2140,21 @@ internal class HostConnection(
         val c = mutableState.value
         if (!c.e2eReady || !c.supportsHostBotConnectors) return
         val reqId = "$BOT_CONNECTOR_TEST_PREFIX${connectionRequestId()}"
-        updateState { it.copy(connectorTestBusy = true, connectorTestResult = null) }
+        updateState { it.copy(connectorTestRequestId = reqId, connectorTestResult = null) }
         val sent = relay.sendDeviceMessage(
             buildHostBotConnectorTestPayload(PROTOCOL_VERSION, reqId, connectorId, config, secrets, selectedBotId),
         )
         if (!sent) {
-            updateState {
-                it.copy(
-                    connectorTestBusy = false,
-                    connectorTestResult = BotConnectorTestResultUi(
-                        kind = "unknown",
-                        ok = false,
-                        latencyMs = 0,
-                        detail = L10n.tr("无法发送测试请求"),
-                    ),
-                )
-            }
+            updateState { it.failConnectorTest(reqId, L10n.tr("无法发送测试请求")) }
+        } else scope.launch {
+            delay(25_000)
+            if (mutableState.value.connectorTestRequestId != reqId) return@launch
+            updateState { it.failConnectorTest(reqId, L10n.tr("连接测试超时，请稍后重试")) }
         }
     }
 
     fun clearConnectorTestResult() {
-        updateState { it.copy(connectorTestBusy = false, connectorTestResult = null) }
+        updateState { it.clearConnectorTest() }
     }
 
     fun dismissGeneratedWebhookSecret() {

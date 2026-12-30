@@ -1,5 +1,7 @@
 package com.orbising.orbis
 
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -1836,6 +1838,113 @@ class HostBotTest {
     }
 
     @Test
+    fun `connectors only settle their own save after another operation succeeds and the save times out`() = runBlocking {
+        val requests = HostBotRequests()
+        var state = folderState()
+        fun start(id: String) = BotConnectorSave("host-bot:conn-upsert:$id").also {
+            state = requests.beginConnectorSave(state, it)
+        }
+        fun receive(message: JsonObject) {
+            state = requireNotNull(requests.receive(state, message, "dev", "failed") { fail() }).nextState
+        }
+        val first = start("first")
+        receive(openResult("${BOT_SCHEDULE_REQUEST_PREFIX}other", "other"))
+        assertEquals("applied", state.botLastResultStatus)
+        assertEquals(first.requestId, requests.pendingId)
+        state = requests.finish(state, first.requestId, "timeout")
+        assertEquals("timeout", withTimeout(1000) { first.awaitFailure() })
+
+        val second = start("second")
+        receive(openResult(first.requestId, "dev"))
+        assertEquals(second.requestId, requests.pendingId)
+        receive(botError(second.requestId))
+        assertEquals("late error", withTimeout(1000) { second.awaitFailure() })
+        val retry = start("retry")
+        receive(openResult(retry.requestId, "dev", "unchanged"))
+        assertNull(withTimeout(1000) { retry.awaitFailure() })
+        val cancelled = start("cancelled")
+        requests.reset()
+        assertNotNull(withTimeout(1000) { cancelled.awaitFailure() })
+    }
+
+    @Test
+    fun `connectors validate draft boundaries before test and save`() {
+        fun error(address: String = "a@b", label: String = "", access: BotConnectorAccessPolicyUi = BotConnectorAccessPolicyUi(),
+                  secrets: Map<String, String> = emptyMap()) = connectorDraftError(label, buildJsonObject {
+            put("kind", "email"); put("preset", "qq"); put("address", address)
+        }, access, secrets)
+        for (address in listOf("@", "a@", "@b", "a@@b", "a b@c", "a".repeat(255) + "@b")) assertNotNull(error(address))
+        assertNotNull(error(label = "x".repeat(129)))
+        fun ids(count: Int) = List(count) { it.toString() }
+        assertNull(error(label = "x".repeat(128), access = BotConnectorAccessPolicyUi(ids(32), ids(256), ids(128))))
+        assertNotNull(error(access = BotConnectorAccessPolicyUi(ownerIds = ids(33))))
+        assertNotNull(error(access = BotConnectorAccessPolicyUi(whoCanAsk = ids(257))))
+        assertNotNull(error(access = BotConnectorAccessPolicyUi(allowedChatIds = ids(129))))
+        assertNotNull(error(access = BotConnectorAccessPolicyUi(ownerIds = listOf("x".repeat(161)))))
+        val key = emailCredentialKey("xoauth2")
+        assertEquals("oauthAccessToken", key)
+        assertNull(error(secrets = mapOf(key to "x".repeat(4096))))
+        assertNotNull(error(secrets = mapOf(key to "x".repeat(4097))))
+        assertNotNull(error(secrets = mapOf(emailCredentialKey(null) to "x".repeat(513))))
+        val config = buildJsonObject {
+            put("kind", "email"); put("preset", "qq"); put("address", "a@b"); put("authMethod", "xoauth2")
+        }
+        val patch = mapOf(key to "fixture")
+        val save = buildHostBotConnectorUpsertPayload(19, "save", 1, config, "mail", secrets = patch)
+        val probe = buildHostBotConnectorTestPayload(19, "test", "mail", config, patch)
+        for (message in listOf(save, probe)) {
+            assertEquals(config, message["config"])
+            assertEquals(buildJsonObject { put("oauthAccessToken", "fixture") }, message["secrets"])
+        }
+    }
+
+    @Test
+    fun `connectors discard cancelled or superseded probes and never roll revisions back`() {
+        val old = "${BOT_CONNECTOR_TEST_PREFIX}1"
+        val active = "${BOT_CONNECTOR_TEST_PREFIX}2"
+        fun snapshot(rev: Int) = buildJsonObject {
+            put("botId", "default"); put("revision", rev); put("name", "Bot"); put("homeDir", "/tmp/bot")
+            put("enabled", true); put("status", "idle"); put("items", buildJsonArray {})
+        }
+        fun reply(state: RemoteState, id: String, rev: Int) = requireNotNull(reduceHostBotWireMessage(state, buildJsonObject {
+            put("type", "host.bot.result"); put("requestId", id); put("status", "applied"); put("snapshot", snapshot(rev))
+        }, null, "err")).nextState
+        val visible = requireNotNull(parseHostBotSnapshot(snapshot(7)))
+        val pending = RemoteState(connectorTestRequestId = active, botSnapshot = visible,
+            botSnapshotsById = mapOf("default" to visible.copy(revision = 9)))
+        assertEquals(pending, reply(pending, old, 12))
+        assertEquals(pending, pending.failConnectorTest(old, "timeout"))
+        val offline = RelayReducer(publishHome = false).reduce(pending, """{"type":"host.offline"}""")
+        assertFalse(offline.connectorTestBusy)
+        assertEquals(offline, reply(offline, active, 12))
+        val disconnected = pending.markReconnecting()
+        assertFalse(disconnected.connectorTestBusy)
+        assertEquals(disconnected, reply(disconnected, active, 12))
+        fun protocolError(id: String) = requireNotNull(reduceHostBotWireMessage(pending, buildJsonObject {
+            put("type", "protocol.error"); put("requestId", id); put("message", "failed")
+        }, null, "err")).nextState
+        assertEquals(pending, protocolError(old))
+        assertFalse(protocolError(active).connectorTestBusy)
+        assertEquals("failed", protocolError(active).connectorTestResult?.detail)
+        val cancelled = pending.clearConnectorTest()
+        assertEquals(cancelled, reply(cancelled, active, 12))
+        val expired = pending.failConnectorTest(active, "timeout")
+        assertEquals(expired, reply(expired, active, 12))
+        val staleVisible = reply(pending.copy(botSnapshotsById = emptyMap()), active, 6)
+        assertEquals(visible, staleVisible.botSnapshot)
+        assertTrue(staleVisible.botSnapshotsById.isEmpty())
+        val stale = reply(pending, active, 8)
+        assertFalse(stale.connectorTestBusy)
+        assertEquals(true, stale.connectorTestResult?.ok)
+        assertEquals(7, stale.botSnapshot?.revision)
+        assertEquals(9, stale.botSnapshotsById["default"]?.revision)
+        assertEquals(stale, reply(stale, old, 13))
+        val fresh = reply(pending, active, 10)
+        assertEquals(10, fresh.botSnapshot?.revision)
+        assertEquals(10, fresh.botSnapshotsById["default"]?.revision)
+    }
+
+    @Test
     fun `ADR-0117 negotiates host bot connectors parses snapshot results and builds connector payloads`() {
         val modernReady = buildJsonObject {
             put("hostFeatures", buildJsonArray { add("device.features"); add(HOST_FEATURE_BOT); add(HOST_FEATURE_BOT_CONNECTORS) })
@@ -1918,7 +2027,7 @@ class HostBotTest {
             }
             """.trimIndent(),
         ).jsonObject
-        val reducedTest = requireNotNull(reduceHostBotWireMessage(RemoteState(connectorTestBusy = true), testWire, null, "err"))
+        val reducedTest = requireNotNull(reduceHostBotWireMessage(RemoteState(connectorTestRequestId = "${BOT_CONNECTOR_TEST_PREFIX}1"), testWire, null, "err"))
         assertFalse(reducedTest.nextState.connectorTestBusy)
         assertEquals(true, reducedTest.nextState.connectorTestResult?.ok)
         assertEquals(142, reducedTest.nextState.connectorTestResult?.latencyMs)

@@ -311,6 +311,36 @@ class OrbisBotAndResourcesInstrumentedTest {
         compose.runOnIdle { assertEquals(listOf("item:s", "watch:external:true", "external:remote"), actions) }
     }
 
+    @Test
+    fun connectorsScrollWithSettingsAndKeepSaveVisible() {
+        val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "connector-scroll")
+        val owner = ViewModelStore()
+        val model = RemoteViewModel(app)
+        owner.put("connector-scroll", model)
+        var count by mutableStateOf(0)
+        val snapshot = sampleBotSnapshot()
+        try {
+            compose.setContent {
+                OrbisTheme(darkTheme = false) {
+                    val rows = List(count) { BotConnectorSummaryUi("mail-$it", "email", "Mailbox $it") }
+                    OrbisBotSettingsSheet(RemoteState(e2eReady = true, supportsHostBot = true, supportsHostBotConnectors = true,
+                        botSnapshot = snapshot.copy(connectors = rows)), model) {}
+                }
+            }
+            val save = compose.onNodeWithTag("orbis-bot-save")
+            for (size in listOf(0, 1, 12)) {
+                compose.runOnIdle { count = size }
+                val before = save.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                val target = if (size == 0) "connector-choice-webhook" else "connector-edit-mail-${size - 1}"
+                compose.onNodeWithTag(target).performScrollTo().assertIsDisplayed().assertHasClickAction()
+                assertEquals(before, save.assertIsDisplayed().fetchSemanticsNode().boundsInRoot)
+            }
+        } finally {
+            owner.clear()
+            app.dispose()
+        }
+    }
+
     private fun verifyOrbisBot(dark: Boolean) {
         val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "orbis-bot-$dark")
         val owner = ViewModelStore()

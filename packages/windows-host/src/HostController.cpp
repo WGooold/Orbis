@@ -876,6 +876,9 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
             else if (method == "selectAgentEntry") emit agentEntryFinished(params.value("kind").toString(), line.value("error").toString());
             else if (method == "provider.accounts.state" || method == "provider.autoSwitch.state" || method == "agy.accounts.list") {
                 // Background account catalog reads fail quietly against older bridges or fixtures.
+            } else if (method == "bot.connector.upsert") {
+                const auto error = line.value("error").toString();
+                emit botConnectorSaveFinished(error.isEmpty() ? QStringLiteral("保存渠道配置失败") : error);
             } else if (method == "bot.connector.test") {
                 m_botConnectorTestBusy = false;
                 m_botConnectorTestResult = {
@@ -2869,6 +2872,7 @@ void HostController::selectBot(const QString &botId) {
             optimistic.remove(QStringLiteral("memory"));
             optimistic.remove(QStringLiteral("memoryTopics"));
             optimistic.remove(QStringLiteral("schedules"));
+            optimistic.remove(QStringLiteral("connectors"));
             optimistic.remove(QStringLiteral("asyncDecisions"));
         }
         if (!optimistic.isEmpty()) {
@@ -2961,25 +2965,29 @@ void HostController::saveBot(const QVariantMap &draft) {
     });
 }
 void HostController::upsertBotConnector(const QVariantMap &payload) {
-    if (!m_bridgeReady) return;
+    if (!m_bridgeReady) { emit botConnectorSaveFinished(QStringLiteral("Host 核心尚未就绪")); return; }
     QJsonObject params = QJsonObject::fromVariantMap(payload);
     if (!params.contains("botId")) params.insert("botId", m_selectedBotId);
     if (!params.contains("expectedRevision") && m_hostBot.contains("revision"))
         params.insert("expectedRevision", m_hostBot.value("revision").toDouble());
-    command("bot.connector.upsert", params, [this](const QJsonValue &value) {
+    const int id = command("bot.connector.upsert", params, [this](const QJsonValue &value) {
         const auto res = value.toObject();
         if (res.contains("snapshot")) applyHostBot(res.value("snapshot").toObject());
+        const auto status = res.value("status").toString();
+        const auto msg = res.value("message").toString();
+        const bool saved = status == "applied" || status == "unchanged";
+        const QString fallback = status == "conflict" ? QStringLiteral("Bot 配置已在其他端更新，请刷新后重试")
+            : saved ? QStringLiteral("渠道配置已保存") : QStringLiteral("保存渠道配置失败");
+        const QString message = msg.isEmpty() ? fallback : msg;
+        setMessage(message);
+        emit botConnectorSaveFinished(saved ? QString() : message);
         const auto generated = res.value("generatedSigningSecret").toString();
         if (!generated.isEmpty()) {
             m_lastGeneratedWebhookSecret = generated;
             emit botConnectorSecretGenerated();
         }
-        const auto status = res.value("status").toString();
-        const auto msg = res.value("message").toString();
-        if (status == "conflict") setMessage(msg.isEmpty() ? "Bot 配置已在其他端更新，请刷新后重试" : msg);
-        else if (status == "error") setMessage(msg.isEmpty() ? "保存渠道配置失败" : msg);
-        else setMessage(msg.isEmpty() ? "渠道配置已保存" : msg);
     });
+    if (id < 0) emit botConnectorSaveFinished(QStringLiteral("保存渠道配置失败"));
 }
 void HostController::removeBotConnector(const QString &connectorId) {
     if (!m_bridgeReady || connectorId.trimmed().isEmpty()) return;

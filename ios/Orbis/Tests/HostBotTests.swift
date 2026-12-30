@@ -2374,6 +2374,84 @@ extension HostBotTests {
         #expect(dismissMsg["optionIds"] == nil)
     }
 
+    @Test("Only the exact connector upsert can close its draft, even after another Bot operation succeeds")
+    @MainActor
+    func connectorSaveReceipts() async throws {
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        await transport.emit(["type": "device.ready", "protocolVersion": orbisProtocolVersion,
+                              "modelEpoch": "epoch-1", "runtimes": [], "dshDesktop": NSNull(),
+                              "hostFeatures": ["device.features", hostBotFeature, hostBotConnectorsFeature],
+                              "deviceFeatures": [hostBotFeature, hostBotConnectorsFeature]])
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": Self.makeSnapshotRaw()])
+        let host = store.activeConnection
+        let draft: [String: Any] = ["config": ["kind": "email", "address": "a@b", "preset": "qq"]]
+        host.botControlTimeoutNanoseconds = 150_000_000
+        let first = try #require(host.upsertBotConnector(draft))
+        #expect(transport.sent.last?["requestId"] as? String == first)
+        host.botControlTimeoutNanoseconds = 20_000_000_000
+        await transport.emit(["type": "host.bot.result", "requestId": "host-bot-sched:other", "status": "applied"])
+        #expect(host.botLastResultStatus == "applied")
+        #expect(host.connectorSaveResult == nil)
+        for _ in 0..<100 where host.connectorSaveResult == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        let timeout = try #require(host.connectorSaveResult)
+        #expect(timeout.requestId == first)
+        #expect(timeout.error == L10n.tr("操作未完成，请稍后重试"))
+        let second = try #require(host.upsertBotConnector(draft))
+        await transport.emit(["type": "host.bot.result", "requestId": first, "status": "applied"])
+        #expect(host.botBusy && host.connectorSaveResult == timeout)
+        await transport.emit(["type": "protocol.error", "requestId": second, "code": "agent_feature_required", "message": "denied"])
+        #expect(host.connectorSaveResult?.requestId == second)
+        #expect(host.connectorSaveResult?.error == "denied")
+        let retry = try #require(host.upsertBotConnector(draft))
+        await transport.emit(["type": "host.bot.result", "requestId": retry, "status": "unchanged"])
+        #expect(host.connectorSaveResult?.requestId == retry)
+        #expect(host.connectorSaveResult?.error == nil)
+    }
+
+    @Test("Connector draft rejects invalid limits before save and test, preserving XOAUTH2")
+    func connectorDraftBoundaries() throws {
+        let existing = try #require(parseBotConnectors([["id": "mail", "kind": "email",
+            "config": ["kind": "email", "preset": "qq", "authMethod": "xoauth2"]]]).first)
+        func build(_ fields: [String: String] = [:], label: String = "", token: String = "") -> [String: Any]? {
+            let draft = BotConnectorDraft(existing: existing, kind: "email", draftRevision: 2, label: label, enabled: true,
+                values: ["address": "a@b", "preset": "qq"].merging(fields) { _, new in new }, flags: [:],
+                secrets: ["oauthAccessToken": token, "password": "ignored"])
+            var issue: String?
+            let result = draft.buildPayload(error: &issue)
+            #expect((result == nil) == (issue != nil))
+            return result
+        }
+        for invalid in ["@", "a@", "@b", "a@@b", "a b@c", String(repeating: "a", count: 255) + "@b"] {
+            #expect(build(["address": invalid]) == nil)
+        }
+        #expect(build(label: String(repeating: "a", count: 129)) == nil)
+        #expect(build(label: String(repeating: "😀", count: 65)) == nil)
+        for (key, limit) in [("ownerIds", 32), ("whoCanAsk", 256), ("allowedChatIds", 128), ("allowedSenders", 128)] {
+            let ids = (0..<limit).map(String.init).joined(separator: ",")
+            #expect(build([key: ids]) != nil)
+            #expect(build([key: ids + ",extra"]) == nil)
+        }
+        for (key, value) in [("ownerIds", String(repeating: "a", count: 161)), ("imapPort", "0"), ("smtpPort", "65536"),
+                             ("pollIntervalMinutes", "1441"), ("username", String(repeating: "a", count: 257))] {
+            #expect(build([key: value]) == nil)
+        }
+        #expect(build()?["secrets"] == nil)
+        let token = String(repeating: "t", count: 4096)
+        let payload = try #require(build(token: token))
+        let messages = [
+            buildHostBotConnectorUpsertMessage(protocolVersion: orbisProtocolVersion, requestId: "save", expectedRevision: 2, connector: payload),
+            buildHostBotConnectorTestMessage(protocolVersion: orbisProtocolVersion, requestId: "test", connectorId: existing.id, connector: payload),
+        ]
+        for message in messages {
+            #expect(JSONSerialization.isValidJSONObject(message))
+            #expect((message["config"] as? [String: Any])?["authMethod"] as? String == "xoauth2")
+            #expect(message["secrets"] as? [String: String] == ["oauthAccessToken": token])
+        }
+        #expect(build(token: token + "t") == nil)
+    }
+
     @Test("Negotiates host.bot.connectors.v1, parses connector snapshots/results, and builds upsert/remove/test payloads (ADR-0117)")
     func botConnectorsProtocolAndParsing() throws {
         let readyWith: [String: Any] = [
@@ -2405,17 +2483,21 @@ extension HostBotTests {
                     "enabled": true,
                     "status": "connected",
                     "howToAsk": "直接向 me@qq.com 发邮件或在草稿箱查看回复",
-                    "publicConfig": [
+                    "config": [
+                        "kind": "email",
+                        "allowedSenders": ["friend@example.com"],
+                        "imapPort": 993,
                         "preset": "qq",
-                        "email": "me@qq.com",
+                        "address": "me@qq.com",
                         "allowDirectSend": false,
                     ],
                     "access": [
-                        "whoCanAsk": "owner_only",
+                        "whoCanAsk": ["friend"],
                         "ownerIds": ["me@qq.com"],
                         "nonOwnerDecisionMode": "manual",
                     ],
-                    "secretStatus": ["authCode": true],
+                    "configuredSecretKeys": ["password"],
+                    "hasSecrets": true,
                 ],
             ],
             "bots": [
@@ -2442,30 +2524,47 @@ extension HostBotTests {
         #expect(testRes.detail == "IMAP & SMTP 认证通过")
         #expect(testRes.latencyMs == 142)
 
+        // A toggle must preserve the complete public record and policy without sending a secret.
+        #expect(c.account == "me@qq.com")
+        #expect(c.whoCanAsk == ["friend"])
+        #expect(c.config["allowedSenders"] as? [String] == ["friend@example.com"])
+        #expect(c.config["imapPort"] as? Int == 993)
         let upsertMsg = buildHostBotConnectorUpsertMessage(
             protocolVersion: orbisProtocolVersion,
-            requestId: "req-up",
+            requestId: "req-up", expectedRevision: snap.revision,
             botId: "default",
-            connector: ["kind": "feishu", "label": "飞书"]
+            connector: ["connectorId": c.id, "enabled": false, "config": c.config, "access": c.access]
         )
         #expect(upsertMsg["type"] as? String == "host.bot.connector.upsert")
         #expect(upsertMsg["botId"] as? String == "default")
 
+        #expect(upsertMsg["expectedRevision"] as? Int == 15)
+        #expect(upsertMsg["connector"] == nil && upsertMsg["secrets"] == nil)
+        #expect(upsertMsg["connectorId"] as? String == c.id)
+        #expect(JSONSerialization.isValidJSONObject(upsertMsg))
+        let json = try JSONSerialization.jsonObject(with: JSONSerialization.data(withJSONObject: upsertMsg)) as? [String: Any]
+        #expect((json?["config"] as? [String: Any])?["address"] as? String == "me@qq.com")
+        #expect((json?["access"] as? [String: Any])?["whoCanAsk"] as? [String] == ["friend"])
         let removeMsg = buildHostBotConnectorRemoveMessage(
             protocolVersion: orbisProtocolVersion,
-            requestId: "req-rm",
+            requestId: "req-rm", expectedRevision: snap.revision,
             connectorId: "conn-email-1",
             botId: "default"
         )
         #expect(removeMsg["type"] as? String == "host.bot.connector.remove")
         #expect(removeMsg["connectorId"] as? String == "conn-email-1")
 
+        #expect(removeMsg["expectedRevision"] as? Int == 15)
         let testMsg = buildHostBotConnectorTestMessage(
             protocolVersion: orbisProtocolVersion,
             requestId: "req-test",
             botId: "default",
-            connectorId: "conn-email-1"
+            connectorId: "conn-email-1",
+            connector: ["config": c.config, "secrets": ["password": "fixture"], "enabled": true, "access": c.access]
         )
+        #expect(testMsg["access"] == nil && testMsg["enabled"] == nil && testMsg["connector"] == nil)
+        #expect((testMsg["secrets"] as? [String: String])?["password"] == "fixture")
+        #expect(testMsg["config"] != nil)
         #expect(testMsg["type"] as? String == "host.bot.connector.test")
         #expect(testMsg["connectorId"] as? String == "conn-email-1")
     }
