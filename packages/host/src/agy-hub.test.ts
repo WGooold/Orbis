@@ -33,7 +33,7 @@ import {
   encodeConnectJsonEnvelope,
 } from "./agy-hub-client.js";
 import { parseAgyWorkspaceUris } from "./agy-desktop-catalog.js";
-import { AGY_HUB_EXTENSION_ID, buildAgyHubInteraction } from "./agy-hub-projection.js";
+import { AGY_HUB_EXTENSION_ID, buildAgyHubInteraction, projectAgyHubSteps } from "./agy-hub-projection.js";
 import { AgyHubWorkspaceTracker, type AgyHubServiceConnection } from "./agy-hub-service.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import { queryAgySubscriptionQuotaFromTokenSource } from "./agy-usage.js";
@@ -2102,4 +2102,271 @@ if (args[0] === "__daemon__") {
       await rm(stateDir, { recursive: true, force: true });
     }
   });
+
+  // Regression: in-flight tool steps, streaming planner responses, and out-of-order parallel tool waves
+  // must stay behind the monotone live frontier instead of prematurely mutating canonical entries and
+  // rotating sourceEpoch on every tool call.
+  it("holds in-flight tools and parallel waves in liveMessages and advances canonically with zero sourceEpoch rotations", async () => {
+    // 1. Pure projection unit check: parallel wave [s2 RUNNING, s3 DONE, s4 PENDING] all stay in liveMessages
+    // until s2 finishes, then s2+s3 commit together in order while s4 stays live; idle flushes all remaining.
+    const stepMap = new Map<number, Record<string, unknown>>([
+      [0, { type: "CORTEX_STEP_TYPE_USER_INPUT", status: "CORTEX_STEP_STATUS_DONE", userInput: { items: [{ text: "Fix layout" }] } }],
+      [1, { type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE", status: "CORTEX_STEP_STATUS_DONE", plannerResponse: { thinking: "Plan", response: "Checking files" } }],
+      [2, { type: "CORTEX_STEP_TYPE_RUN_COMMAND", status: "CORTEX_STEP_STATUS_RUNNING", runCommand: { commandLine: "npm test" } }],
+      [3, { type: "CORTEX_STEP_TYPE_VIEW_FILE", status: "CORTEX_STEP_STATUS_DONE", viewFile: { absolutePathUri: "file:///a.ts", content: "ok" } }],
+      [4, { type: "CORTEX_STEP_TYPE_GREP_SEARCH", status: "CORTEX_STEP_STATUS_PENDING", grepSearch: { query: "foo" } }],
+    ]);
+    const wave1 = projectAgyHubSteps({
+      stepsByIndex: stepMap,
+      sessionId: "agy:s1",
+      hostId: "host-1",
+      cascadeRunning: true,
+      toolContentReadable: true,
+    });
+    expect(wave1.entries.map(e => e.entryId)).toEqual([
+      "agy-hub-entry:s0:u",
+      "agy-hub-entry:s1:th:0",
+      "agy-hub-entry:s1:a:0",
+    ]);
+    expect(wave1.liveMessages.map(m => [m.stepIndex, m.kind, m.message.toolSummary?.phase, m.message.toolSummary?.entryId])).toEqual([
+      [2, "tool", "running", undefined],
+      [3, "tool", "finished", undefined],
+      [4, "tool", "started", undefined],
+    ]);
+    // Tools remain readable via ToolContentReader even while held in liveMessages.
+    expect(wave1.tools.size).toBe(3);
+
+    stepMap.set(2, {
+      type: "CORTEX_STEP_TYPE_RUN_COMMAND",
+      status: "CORTEX_STEP_STATUS_DONE",
+      runCommand: { commandLine: "npm test", exitCode: 0, stdoutOutput: "PASS" },
+    });
+    const wave2 = projectAgyHubSteps({
+      stepsByIndex: stepMap,
+      sessionId: "agy:s1",
+      hostId: "host-1",
+      cascadeRunning: true,
+      toolContentReadable: true,
+    });
+    expect(wave2.entries.map(e => e.entryId)).toEqual([
+      "agy-hub-entry:s0:u",
+      "agy-hub-entry:s1:th:0",
+      "agy-hub-entry:s1:a:0",
+      "agy-hub-entry:s2:tool",
+      "agy-hub-entry:s3:tool",
+    ]);
+    expect(wave2.liveMessages.map(m => [m.stepIndex, m.kind])).toEqual([[4, "tool"]]);
+
+    // Idle flush commits even a dangling pending step cleanly.
+    const flushed = projectAgyHubSteps({
+      stepsByIndex: stepMap,
+      sessionId: "agy:s1",
+      hostId: "host-1",
+      cascadeRunning: false,
+      toolContentReadable: true,
+    });
+    expect(flushed.liveMessages).toEqual([]);
+    expect(flushed.entries.map(e => e.entryId)).toContain("agy-hub-entry:s4:tool");
+
+    // 2. End-to-end AgyRuntime check across 70+ sequential/parallel tool calls with interleaved commentary:
+    // sourceEpoch must stay strictly constant (1 epoch, 0 ready=false resets) and a single folded preview
+    // must keep the user prompt and fold all 70+ tools into 1 span.
+    const server = new MockHubServer();
+    await server.start();
+    const root = await mkdtemp(join(tmpdir(), "orbis-agy-hub-frontier-"));
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "state");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+
+    try {
+      const client = new AgyHubClient({ origin: server.origin, token: "csrf-fixture-token" });
+      const hubConn: AgyHubServiceConnection = {
+        transport: "hub",
+        owner: "orbis",
+        client,
+        workspaces: new AgyHubWorkspaceTracker(client),
+        origin: server.origin,
+        pid: 9012,
+        mintBootstrapUrl: () => client.mintBootstrapUrl(),
+        stop: async () => client.close(),
+      };
+      const runtime = new AgyRuntime(async () => hubConn, "host-frontier");
+      const toolStore = await ToolContentStore.create({ directory: stateDir, producerId: "agy-frontier" });
+      runtime.setToolContentStore(toolStore, "host-frontier");
+
+      const events: RuntimeEvent[] = [];
+      const observedEpochs = new Set<string>();
+      const unknownResetPatches: { seq: number; epoch: string; head: string | null; prevPatchEntries: number }[] = [];
+      let lastPatchEntries = 0;
+      runtime.setEventSink(event => {
+        RuntimeEventSchema.parse(event);
+        events.push(event);
+        if (event.type === "session.patch") {
+          observedEpochs.add(event.source.epoch);
+          if (!event.source.ready) {
+            unknownResetPatches.push({
+              seq: event.source.seq,
+              epoch: event.source.epoch,
+              head: event.head.leafId,
+              prevPatchEntries: lastPatchEntries,
+            });
+          } else {
+            lastPatchEntries = event.entries?.length ?? 0;
+          }
+        }
+      });
+
+      await runtime.start();
+      const activated = await runtime.activate({ type: "new", cwd: workspace });
+      const sessionId = activated.sessionId!;
+      expect(sessionId).toBeTruthy();
+      const nativeId = sessionId.slice(4);
+      await vi.waitFor(() => expect((server.stateSubscribers.get(nativeId)?.size ?? 0) > 0).toBe(true));
+
+      const pushSteps = (
+        indices: number[],
+        steps: Record<string, unknown>[],
+        totalLength: number,
+        running = true,
+      ) => {
+        server.pushStateUpdate(nativeId, {
+          conversationId: nativeId,
+          trajectoryId: nativeId,
+          status: running ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_IDLE",
+          fullyIdle: !running,
+          mainTrajectoryUpdate: {
+            stepsUpdate: { indices, steps, totalLength },
+          },
+        });
+      };
+
+      pushSteps(
+        [0],
+        [{ type: "CORTEX_STEP_TYPE_USER_INPUT", status: "CORTEX_STEP_STATUS_DONE", userInput: { items: [{ text: "Optimize native sheet" }] } }],
+        1,
+        true,
+      );
+
+      let nextIdx = 1;
+      for (let i = 0; i < 40; i++) {
+        const plannerIdx = nextIdx++;
+        const toolA = nextIdx++;
+        const toolB = nextIdx++;
+        // Streaming planner thinking + commentary text while GENERATING -> DONE
+        pushSteps(
+          [plannerIdx],
+          [{
+            type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            status: "CORTEX_STEP_STATUS_GENERATING",
+            metadata: { createdAt: 1798300000000 + plannerIdx * 1000 },
+            plannerResponse: { thinking: `Thinking round ${i}`, response: `iOS Simulator check ${i}` },
+          }],
+          plannerIdx + 1,
+          true,
+        );
+        pushSteps(
+          [plannerIdx, toolA, toolB],
+          [
+            {
+              type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+              status: "CORTEX_STEP_STATUS_DONE",
+              metadata: { createdAt: 1798300000000 + plannerIdx * 1000, completedAt: 1798300000000 + plannerIdx * 1000 + 200 },
+              plannerResponse: { thinking: `Thinking round ${i}`, response: `iOS Simulator check ${i}` },
+            },
+            {
+              type: "CORTEX_STEP_TYPE_RUN_COMMAND",
+              status: "CORTEX_STEP_STATUS_RUNNING",
+              metadata: { createdAt: 1798300000000 + toolA * 1000 },
+              runCommand: { commandLine: `echo run-${i}`, stdoutOutput: "partial" },
+            },
+            {
+              type: "CORTEX_STEP_TYPE_VIEW_FILE",
+              status: "CORTEX_STEP_STATUS_DONE",
+              metadata: { createdAt: 1798300000000 + toolB * 1000, completedAt: 1798300000000 + toolB * 1000 + 80 },
+              viewFile: { absolutePathUri: `file://${workspace}/f${i}.ts`, content: "const ok = 1;" },
+            },
+          ],
+          toolB + 1,
+          true,
+        );
+
+        // Verify live tool snapshot on round 0: toolA (running) & toolB (behind toolA) live in `live.messages`.
+        if (i === 0) {
+          await vi.waitFor(() => {
+            const syncBefore = events.length;
+            runtime.dispatchCommand(sessionId, "cmd-live-check", {
+              type: "session.sync",
+              sessionId,
+              syncId: "sync-live-check",
+              range: "preview",
+              maxEntries: 30,
+            });
+            const snap = events
+              .slice(syncBefore)
+              .find((e): e is Extract<RuntimeEvent, { type: "session.snapshot" }> => e.type === "session.snapshot" && e.syncId === "sync-live-check");
+            expect(snap?.live?.messages.some(m => m.message.role === "tool" && m.message.toolSummary?.phase === "running")).toBe(true);
+            expect(snap?.entries.some(e => e.entryId === `agy-hub-entry:s${toolA}:tool`)).toBe(false);
+            expect(snap?.entries.some(e => e.entryId === `agy-hub-entry:s${toolB}:tool`)).toBe(false);
+          });
+        }
+
+        // Complete toolA -> both toolA and toolB advance cleanly into canonical entries!
+        pushSteps(
+          [toolA],
+          [{
+            type: "CORTEX_STEP_TYPE_RUN_COMMAND",
+            status: "CORTEX_STEP_STATUS_DONE",
+            metadata: { createdAt: 1798300000000 + toolA * 1000, completedAt: 1798300000000 + toolA * 1000 + 150 },
+            runCommand: { commandLine: `echo run-${i}`, exitCode: 0, stdoutOutput: `done-${i}` },
+          }],
+          toolB + 1,
+          true,
+        );
+      }
+
+      const finalIdx = nextIdx++;
+      pushSteps(
+        [finalIdx],
+        [{
+          type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+          status: "CORTEX_STEP_STATUS_DONE",
+          metadata: { createdAt: 1798300500000, completedAt: 1798300500500 },
+          plannerResponse: { response: "原生模式应用上拉栏已优化完成。" },
+        }],
+        finalIdx + 1,
+        false,
+      );
+
+      await vi.waitFor(() => {
+        const before = events.length;
+        runtime.dispatchCommand(sessionId, "cmd-fold-final", {
+          type: "session.sync",
+          sessionId,
+          syncId: `sync-fold-final-${before}`,
+          range: "preview",
+          maxEntries: 30,
+          processFold: "fold",
+        });
+        const snap = events
+          .slice(before)
+          .find((e): e is Extract<RuntimeEvent, { type: "session.snapshot" }> => e.type === "session.snapshot" && e.syncId === `sync-fold-final-${before}`);
+        expect(snap?.entries.some(e => e.entryId === `agy-hub-entry:s${finalIdx}:a:0`)).toBe(true);
+        // Entire 80-tool turn with 40 interleaved commentaries collapses into 1 span and keeps the user prompt!
+        expect(snap?.entries.some(e => e.entryId === "agy-hub-entry:s0:u")).toBe(true);
+        expect(snap?.complete).toBe(true);
+        expect(snap?.hasOlder).toBe(false);
+        expect(snap?.foldedSpans).toHaveLength(1);
+        expect(snap?.foldedSpans?.[0]?.toolCount).toBe(79); // 80 tools minus anchor bookend
+      });
+
+      expect(unknownResetPatches).toEqual([]);
+      expect(observedEpochs.size).toBe(1);
+
+      await runtime.stop();
+    } finally {
+      await server.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

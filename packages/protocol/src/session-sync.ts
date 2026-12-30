@@ -67,11 +67,56 @@ function isAutonomousTurnStartEntryId(entryId: string): boolean {
     entryId.includes(":bot-turn");
 }
 
+const CHAT_COMMENTARY_MAX_CODE_POINTS = 200;
+const CHAT_COMMENTARY_MAX_LINES = 4;
+const SPLIT_ASSISTANT_SEGMENT_REGEX = /^(agy-(?:desktop|hub)-msg:s\d+:a:)(\d+)$/u;
+
+function isContinuationTailMessageId(messageId: string): boolean {
+  const match = SPLIT_ASSISTANT_SEGMENT_REGEX.exec(messageId);
+  if (!match) return false;
+  const idx = Number.parseInt(match[2]!, 10);
+  return Number.isInteger(idx) && idx > 0;
+}
+
+function isMarkdownHeadingLine(line: string): boolean {
+  return /^#{1,6}\s/u.test(line);
+}
+
+function isMarkdownTableDelimiterLine(line: string): boolean {
+  return line.includes("|") && line.includes("-") && /^[|:\- \t]+$/u.test(line);
+}
+
+/**
+ * Mirrors mobile ADR-0136 §6 (`MessagePresentation.kt` / `Presentation.swift`) lightweight
+ * commentary text classification so folded history spans stay aligned with the UI capsule.
+ */
+export function isLightweightCommentaryText(rawText: string | undefined): boolean {
+  const trimmed = (rawText ?? "").trim();
+  if (trimmed.length === 0) return false;
+  if ([...trimmed].length > CHAT_COMMENTARY_MAX_CODE_POINTS) return false;
+  if (trimmed.includes("```") || trimmed.includes("~~~")) return false;
+  const nonEmptyLines = trimmed
+    .split(/\r?\n|\r/u)
+    .map(line => line.trim())
+    .filter(line => line.length > 0);
+  if (nonEmptyLines.length === 0 || nonEmptyLines.length > CHAT_COMMENTARY_MAX_LINES) return false;
+  if (nonEmptyLines.some(isMarkdownHeadingLine)) return false;
+  if (nonEmptyLines.some(isMarkdownTableDelimiterLine)) return false;
+  return true;
+}
+
+type RawFoldClassification =
+  | "process"
+  | "interior_meta"
+  | "commentary_pure"
+  | "commentary_trailing_mixed"
+  | "none";
+
 function classifyFoldableCandidate(
   entry: RemoteSessionEntry,
   displayRow: DisplayEntry | undefined,
   windowStart: string | null,
-): "process" | "interior_meta" | "none" {
+): RawFoldClassification {
   if (entry.entryId === windowStart) return "none";
   if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "custom_message") return "none";
   if (isAutonomousTurnStartEntryId(entry.entryId)) return "none";
@@ -86,9 +131,80 @@ function classifyFoldableCandidate(
   if (msg.role !== "assistant" || msg.content.length === 0) return "none";
   const pureToolCarrier = msg.content.every(block => block.type === "tool_call");
   if (msg.isError === true && !pureToolCarrier) return "none";
-  return msg.content.every(block =>
+  if (msg.content.every(block =>
     (block.type === "thinking" && block.truncated !== true) || block.type === "tool_call",
-  ) ? "process" : "none";
+  )) {
+    return "process";
+  }
+  if (msg.isError === true || isContinuationTailMessageId(msg.messageId)) return "none";
+  let hasProcessBlock = false;
+  let hasCommentaryBlock = false;
+  let lastVisibleKind: "process" | "commentary" | null = null;
+  for (const block of msg.content) {
+    if (block.type === "tool_call") {
+      hasProcessBlock = true;
+      lastVisibleKind = "process";
+    } else if (block.type === "thinking") {
+      if (block.truncated === true) return "none";
+      if (block.text.trim().length > 0) {
+        hasProcessBlock = true;
+        lastVisibleKind = "process";
+      }
+    } else if (block.type === "text") {
+      if (block.truncated === true) return "none";
+      if (block.text.trim().length === 0) continue;
+      if (!isLightweightCommentaryText(block.text)) return "none";
+      hasCommentaryBlock = true;
+      lastVisibleKind = "commentary";
+    } else {
+      return "none";
+    }
+  }
+  if (!hasCommentaryBlock) return hasProcessBlock ? "process" : "none";
+  if (hasProcessBlock) {
+    return lastVisibleKind === "process" ? "process" : "commentary_trailing_mixed";
+  }
+  return "commentary_pure";
+}
+
+function resolveFoldClassifications(
+  prepared: PreparedSessionSync,
+  candidates: readonly RemoteSessionEntry[],
+  windowStart: string | null,
+  minFoldIndex: number,
+): Array<"process" | "interior_meta" | "none"> {
+  const raw: RawFoldClassification[] = candidates.map((entry, idx) =>
+    idx < minFoldIndex
+      ? "none"
+      : classifyFoldableCandidate(entry, prepared.displayByEntryId.get(entry.entryId)?.entry, windowStart),
+  );
+  const resolved: Array<"process" | "interior_meta" | "none"> = new Array(candidates.length).fill("none");
+  let nextNonCandidateIsProcess = false;
+  for (let idx = candidates.length - 1; idx >= minFoldIndex; idx--) {
+    const cls = raw[idx]!;
+    if (cls === "process") {
+      resolved[idx] = "process";
+      nextNonCandidateIsProcess = true;
+    } else if (cls === "commentary_pure") {
+      // Pure lightweight narration before a process step becomes interior metadata:
+      // inter-tool commentary folds seamlessly into the process span, while any leading
+      // preamble before the first process entry is trimmed out as `p_first` stays pure process.
+      resolved[idx] = nextNonCandidateIsProcess ? "interior_meta" : "none";
+    } else if (cls === "commentary_trailing_mixed") {
+      if (nextNonCandidateIsProcess) {
+        resolved[idx] = "process";
+      } else {
+        resolved[idx] = "none";
+        nextNonCandidateIsProcess = false;
+      }
+    } else if (cls === "interior_meta") {
+      resolved[idx] = "interior_meta";
+    } else {
+      resolved[idx] = "none";
+      nextNonCandidateIsProcess = false;
+    }
+  }
+  return resolved;
 }
 
 function collectEntryTimings(
@@ -485,9 +601,7 @@ export function selectPreparedSessionSync(
     const windowStart = displayProjection.windowStart;
     const windowStartIndex = windowStart === null ? -1 : candidates.findIndex(entry => entry.entryId === windowStart);
     const minFoldIndex = Math.max(0, windowStartIndex);
-    const classifications = candidates.map((entry, idx) =>
-      idx < minFoldIndex ? "none" : classifyFoldableCandidate(entry, prepared.displayByEntryId.get(entry.entryId)?.entry, windowStart),
-    );
+    const classifications = resolveFoldClassifications(prepared, candidates, windowStart, minFoldIndex);
     let cursor = candidates.length - 1;
     while (cursor >= 0 && selected.length < maxEntries) {
       if (classifications[cursor] === "process" && maxEntries - selected.length >= 2) {

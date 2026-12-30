@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  RuntimeEventSchema, RuntimeWireEventSchema, selectSessionSyncSnapshot, SESSION_SYNC_PAGE_BYTES,
-  SESSION_SYNC_TARGET_PAGE_BYTES, SESSION_SYNC_WRAPPER_BYTES, SessionSyncPreparer, WIRE_ENTRY_LIMIT_BYTES,
-  type RemoteSessionEntry, type RuntimeTurnTiming,
+  isLightweightCommentaryText, RuntimeEventSchema, RuntimeWireEventSchema, selectSessionSyncSnapshot,
+  SESSION_SYNC_PAGE_BYTES, SESSION_SYNC_TARGET_PAGE_BYTES, SESSION_SYNC_WRAPPER_BYTES, SessionSyncPreparer,
+  WIRE_ENTRY_LIMIT_BYTES, type RemoteSessionEntry, type RuntimeTurnTiming,
 } from "./index.js";
 
 const entries = (count: number, text = ""): RemoteSessionEntry[] => Array.from({ length: count }, (_, index) => ({
@@ -359,6 +359,166 @@ describe("ADR-0137 folded process spans and on-demand expansion", () => {
     expect(rest.hasOlder).toBe(false);
     expect(rest.complete).toBe(true);
     expect(rest.foldedSpans).toBeUndefined();
+  });
+
+  // ADR-0136 §6 / ADR-0137 alignment: pre-tool lightweight commentary must bridge inside folded process
+  // spans so a 123-step turn with frequent progress notes still fits in a single 30-entry preview with its
+  // user prompt, while final replies and substantive mid-turn prose stay unfolded.
+  it("folds inter-tool lightweight commentary inside a single span while keeping final and substantive prose unfolded", () => {
+    expect(isLightweightCommentaryText("Checking iOS Simulator logs...")).toBe(true);
+    expect(isLightweightCommentaryText("line1\nline2\nline3\nline4")).toBe(true);
+    expect(isLightweightCommentaryText("line1\nline2\nline3\nline4\nline5")).toBe(false);
+    expect(isLightweightCommentaryText("## Heading\nsummary")).toBe(false);
+    expect(isLightweightCommentaryText("```ts\nconst x = 1;\n```")).toBe(false);
+    expect(isLightweightCommentaryText("| A | B |\n| --- | --- |\n| 1 | 2 |")).toBe(false);
+    expect(isLightweightCommentaryText("a".repeat(201))).toBe(false);
+    expect(isLightweightCommentaryText("   ")).toBe(false);
+
+    const tree: RemoteSessionEntry[] = [];
+    let parentId: string | null = null;
+    const push = (entryId: string, message: Record<string, unknown>) => {
+      tree.push({ entryId, parentId, type: "message", timestamp: "2026-12-30T14:00:00.000Z", data: { message } });
+      parentId = entryId;
+    };
+
+    push("u-1", { messageId: "u-1", role: "user", timestamp: 1000, content: [{ type: "text", text: "优化原生模式应用上拉栏" }] });
+    push("th-0", { messageId: "th-0", role: "assistant", timestamp: 1001, content: [{ type: "thinking", text: "initial analysis" }] });
+    for (let step = 1; step <= 123; step++) {
+      if (step % 3 === 1) {
+        push(`note-${step}`, {
+          messageId: `note-${step}`,
+          role: "assistant",
+          timestamp: 1000 + step * 10,
+          content: [{ type: "text", text: `iOS Simulator step ${step} check` }],
+        });
+      }
+      const callId = `agy-tool-${step}`;
+      const failed = step === 40;
+      push(`tool-${step}`, {
+        messageId: callId,
+        role: "tool",
+        toolCallId: callId,
+        toolName: step % 2 === 0 ? "run_command" : "view_file",
+        ...(failed ? { isError: true } : {}),
+        toolSummary: makeSummary(callId, step % 2 === 0 ? "run_command" : "view_file", failed, 100),
+        content: [],
+        timestamp: 1000 + step * 10 + 5,
+      });
+    }
+    push("final-short", {
+      messageId: "final-short",
+      role: "assistant",
+      timestamp: 5000,
+      content: [{ type: "text", text: "已完成优化。" }],
+    });
+
+    const preview = selectSessionSyncSnapshot(tree, "s", tree.at(-1)!.entryId, {
+      sessionId: "s", syncId: "fold-commentary-123", range: "preview", maxEntries: 30, processFold: "fold",
+    });
+    expect(RuntimeWireEventSchema.safeParse(preview).success).toBe(true);
+    expect(preview.complete).toBe(true);
+    expect(preview.hasOlder).toBe(false);
+    // Entire 123-step turn with 41 inter-tool commentaries collapses to [u-1, th-0, tool-123, final-short]!
+    expect(preview.entries.map(e => e.entryId)).toEqual(["u-1", "th-0", "tool-123", "final-short"]);
+    expect(preview.foldedSpans).toHaveLength(1);
+    const span = preview.foldedSpans![0]!;
+    expect(span.parentEntryId).toBe("th-0");
+    expect(span.firstEntryId).toBe("note-1");
+    expect(span.anchorEntryId).toBe("tool-123");
+    // 122 interior tools + 41 interior commentary notes = 163 omitted entries; bookend tool-123 is outside.
+    expect(span.entryCount).toBe(122 + 41);
+    expect(span.toolCount).toBe(122);
+    expect(span.failed).toBe(true);
+    expect(span.durationMs).toBe(122 * 100);
+
+    // Expanding the folded span restores inter-tool commentary verbatim in chronological order.
+    const expanded = selectSessionSyncSnapshot(tree, "s", tree.at(-1)!.entryId, {
+      sessionId: "s",
+      syncId: "exp-commentary-1",
+      range: "history",
+      beforeEntryId: span.anchorEntryId,
+      stopAtEntryId: span.firstEntryId,
+      maxEntries: 50,
+      processFold: "expand",
+    });
+    expect(expanded.entries.some(e => e.entryId === "note-121")).toBe(true);
+
+    // Active turn ending on trailing commentary (next thinking still in live.messages):
+    // trailing commentary stays visible outside the span for capsule subtitle while all 123 prior steps fold into 1 span.
+    const trailingCommentaryTree = [
+      ...tree.slice(0, -1),
+      {
+        entryId: "note-tail",
+        parentId: "tool-123",
+        type: "message",
+        timestamp: "2026-12-30T14:05:00.000Z",
+        data: { message: { messageId: "note-tail", role: "assistant", timestamp: 5000, content: [{ type: "text", text: "iOS Simulator 正在核对" }] } },
+      },
+    ];
+    const activePreview = selectSessionSyncSnapshot(trailingCommentaryTree, "s", "note-tail", {
+      sessionId: "s", syncId: "fold-active-tail", range: "preview", maxEntries: 30, processFold: "fold",
+    });
+    expect(activePreview.entries.map(e => e.entryId)).toEqual(["u-1", "th-0", "tool-123", "note-tail"]);
+    expect(activePreview.foldedSpans).toHaveLength(1);
+    expect(activePreview.foldedSpans![0]!.toolCount).toBe(122);
+  });
+
+  it("keeps substantive mid-turn prose and mixed trailing answers unfolded while folding pre-tool mixed commentary", () => {
+    const tree: RemoteSessionEntry[] = [];
+    let parentId: string | null = null;
+    const push = (entryId: string, message: Record<string, unknown>) => {
+      tree.push({ entryId, parentId, type: "message", timestamp: "2026-12-30T14:00:00.000Z", data: { message } });
+      parentId = entryId;
+    };
+
+    push("u-1", { messageId: "u-1", role: "user", timestamp: 1000, content: [{ type: "text", text: "audit" }] });
+    for (let i = 1; i <= 5; i++) {
+      push(`mixed-pre-${i}`, {
+        messageId: `mixed-pre-${i}`,
+        role: "assistant",
+        timestamp: 1000 + i * 2,
+        content: [
+          { type: "text", text: `Reading file ${i}` },
+          { type: "tool_call", toolCallId: `c-${i}`, toolName: "read_file", summary: makeSummary(`c-${i}`, "read_file", false, 50) },
+        ],
+      });
+    }
+    push("mid-prose", {
+      messageId: "mid-prose",
+      role: "assistant",
+      timestamp: 1500,
+      content: [{ type: "text", text: "## Findings\nSubstantive section header" }],
+    });
+    for (let i = 6; i <= 10; i++) {
+      push(`tool-${i}`, {
+        messageId: `c-${i}`,
+        role: "tool",
+        toolCallId: `c-${i}`,
+        toolName: "run_command",
+        toolSummary: makeSummary(`c-${i}`, "run_command", false, 50),
+        content: [],
+        timestamp: 1500 + i * 2,
+      });
+    }
+    push("mixed-final", {
+      messageId: "mixed-final",
+      role: "assistant",
+      timestamp: 2000,
+      content: [
+        { type: "tool_call", toolCallId: "c-11", toolName: "run_command", summary: makeSummary("c-11", "run_command", false, 50) },
+        { type: "text", text: "Done." },
+      ],
+    });
+
+    const preview = selectSessionSyncSnapshot(tree, "s", "mixed-final", {
+      sessionId: "s", syncId: "fold-mixed", range: "preview", maxEntries: 30, processFold: "fold",
+    });
+    expect(preview.entries.map(e => e.entryId)).toEqual([
+      "u-1", "mixed-pre-1", "mixed-pre-5", "mid-prose", "tool-6", "tool-10", "mixed-final",
+    ]);
+    expect(preview.foldedSpans).toHaveLength(2);
+    expect(preview.foldedSpans![0]!.toolCount).toBe(3); // c-2..c-4
+    expect(preview.foldedSpans![1]!.toolCount).toBe(3); // c-7..c-9
   });
 });
 

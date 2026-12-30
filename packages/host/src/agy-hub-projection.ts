@@ -470,7 +470,7 @@ export interface AgyHubQueuedUserStep {
 
 export interface AgyHubLiveMessage {
   readonly stepIndex: number;
-  readonly kind: "thinking" | "text";
+  readonly kind: "thinking" | "text" | "tool" | "user";
   readonly message: ChatMessage;
 }
 
@@ -837,6 +837,17 @@ function parseStepToolFacts(
   return undefined;
 }
 
+const MAX_DEFERRED_LIVE_STEPS = 32;
+
+function isInFlightStepStatus(status: string): boolean {
+  return (
+    status === "CORTEX_STEP_STATUS_PENDING" ||
+    status === "CORTEX_STEP_STATUS_WAITING" ||
+    status === "CORTEX_STEP_STATUS_RUNNING" ||
+    status === "CORTEX_STEP_STATUS_GENERATING"
+  );
+}
+
 function mapStepPhase(status: string): ToolSummary["phase"] {
   switch (status) {
     case "CORTEX_STEP_STATUS_PENDING":
@@ -880,7 +891,6 @@ export function projectAgyHubSteps(options: {
   ) => { messageId: string; clientMessageId?: string | undefined } | undefined) | undefined;
 }): AgyHubProjectedState {
   const orderedIndices = [...options.stepsByIndex.keys()].sort((a, b) => a - b);
-  const maxStepIndex = orderedIndices.at(-1) ?? -1;
 
   const entries: RemoteSessionEntry[] = [];
   const tools = new Map<string, AgyHubToolRecord>();
@@ -897,6 +907,75 @@ export function projectAgyHubSteps(options: {
     agentKind: "agy",
     sessionId: options.sessionId,
   };
+
+  // Pre-compute the monotone prefix commit frontier while the cascade is active:
+  // starting at the earliest in-flight step after the last user input (bounded to
+  // the trailing MAX_DEFERRED_LIVE_STEPS renderable steps so live patches stay well
+  // within wire limits even if a background command stays running), every step from
+  // the frontier onward stays in `liveMessages` instead of prematurely mutating
+  // canonical entries and rotating `sourceEpoch` on status/output transitions.
+  const parsedToolFactsByIndex = new Map<number, ReturnType<typeof parseStepToolFacts>>();
+  let liveFrontierStepIndex = Number.POSITIVE_INFINITY;
+  if (options.cascadeRunning) {
+    const renderable: { stepIndex: number; isUser: boolean; inFlight: boolean }[] = [];
+    for (const stepIndex of orderedIndices) {
+      const step = options.stepsByIndex.get(stepIndex)!;
+      const stepType = asString(step.type);
+      const status = asString(step.status);
+      if (status === "CORTEX_STEP_STATUS_CLEARED" || status === "CORTEX_STEP_STATUS_INVALID") {
+        continue;
+      }
+      const inFlight = isInFlightStepStatus(status);
+      if (stepType === "CORTEX_STEP_TYPE_UNSPECIFIED" && !isRecord(step.generic)) {
+        if (inFlight) renderable.push({ stepIndex, isUser: false, inFlight: true });
+        continue;
+      }
+      if (INTERNAL_SKIP_STEP_TYPES.has(stepType) && !isRecord(step.generic)) {
+        continue;
+      }
+      if (isRecord(step.userInput) || stepType === "CORTEX_STEP_TYPE_USER_INPUT") {
+        if (status === "CORTEX_STEP_STATUS_QUEUED") continue;
+        const ui = isRecord(step.userInput) ? step.userInput : {};
+        if (!extractHubUserInputText(ui)) continue;
+        renderable.push({ stepIndex, isUser: true, inFlight: false });
+        continue;
+      }
+      if (isRecord(step.plannerResponse) || stepType === "CORTEX_STEP_TYPE_PLANNER_RESPONSE") {
+        renderable.push({ stepIndex, isUser: false, inFlight });
+        continue;
+      }
+      if (isRecord(step.errorMessage) || stepType === "CORTEX_STEP_TYPE_ERROR_MESSAGE") {
+        const em = isRecord(step.errorMessage) ? step.errorMessage : {};
+        const errObj = isRecord(em.error) ? em.error : isRecord(step.error) ? step.error : {};
+        if (em.shouldShowUser === false || errObj.isBenign === true) continue;
+        renderable.push({ stepIndex, isUser: false, inFlight });
+        continue;
+      }
+      const facts = parseStepToolFacts(step, stepIndex);
+      parsedToolFactsByIndex.set(stepIndex, facts);
+      if (!facts && !inFlight) continue;
+      const phase = mapStepPhase(status);
+      renderable.push({
+        stepIndex,
+        isUser: false,
+        inFlight: inFlight || phase === "started" || phase === "running",
+      });
+    }
+    let lastUserPos = -1;
+    for (let i = renderable.length - 1; i >= 0; i--) {
+      if (renderable[i]!.isUser) {
+        lastUserPos = i;
+        break;
+      }
+    }
+    const minFrontierPos = Math.max(lastUserPos + 1, renderable.length - MAX_DEFERRED_LIVE_STEPS);
+    for (let i = minFrontierPos; i < renderable.length; i++) {
+      if (renderable[i]!.inFlight) {
+        liveFrontierStepIndex = renderable[i]!.stepIndex;
+        break;
+      }
+    }
+  }
 
   const pushEntry = (entryId: string, message: ChatMessage) => {
     entries.push({
@@ -919,6 +998,7 @@ export function projectAgyHubSteps(options: {
       continue;
     }
 
+    const deferToLive = stepIndex >= liveFrontierStepIndex;
     const metadata = isRecord(step.metadata) ? step.metadata : {};
     const createdAtMs = parseTimestampMs(metadata.createdAt ?? metadata.startedAt, 0);
     const completedAtMs = parseTimestampMs(metadata.completedAt, 0);
@@ -949,13 +1029,18 @@ export function projectAgyHubSteps(options: {
             ? (matched?.messageId ?? clientMessageId ?? `agy-hub-msg:s${stepIndex}:u:0`)
             : `agy-hub-msg:s${stepIndex}:u:${segIdx}`;
         const effectiveClientId = segIdx === 0 ? (matched?.clientMessageId ?? clientMessageId) : undefined;
-        pushEntry(entryId, {
+        const message: ChatMessage = {
           messageId,
           ...(effectiveClientId ? { clientMessageId: effectiveClientId } : {}),
           role: "user",
           content: [{ type: "text", text: seg }],
           timestamp: createdAtMs,
-        });
+        };
+        if (deferToLive) {
+          liveMessages.push({ stepIndex, kind: "user", message });
+        } else {
+          pushEntry(entryId, message);
+        }
       });
       continue;
     }
@@ -997,34 +1082,21 @@ export function projectAgyHubSteps(options: {
 
       const thinkingText = (asString(pr.thinking) || asString(pr.rawThinking)).trim();
       const replyText = (asString(pr.modifiedResponse) || asString(pr.response)).trim();
-      const isLiveTail =
-        options.cascadeRunning &&
-        stepIndex === maxStepIndex &&
-        (status === "CORTEX_STEP_STATUS_GENERATING" ||
-          status === "CORTEX_STEP_STATUS_RUNNING" ||
-          status === "CORTEX_STEP_STATUS_PENDING");
 
       if (thinkingText) {
         const thSegments = splitUtf8Segments(thinkingText, SEGMENT_MAX_BYTES);
-        if (isLiveTail && !replyText) {
-          thSegments.slice(0, -1).forEach((seg, segIdx) => {
-            pushEntry(`agy-hub-entry:s${stepIndex}:th:${segIdx}`, {
-              messageId: `agy-hub-msg:s${stepIndex}:th:${segIdx}`,
-              role: "assistant",
-              content: [{ type: "thinking", text: seg }],
-              timestamp: createdAtMs,
+        if (deferToLive) {
+          thSegments.forEach((seg, segIdx) => {
+            liveMessages.push({
+              stepIndex,
+              kind: "thinking",
+              message: {
+                messageId: `agy-hub-msg:s${stepIndex}:th:${segIdx}`,
+                role: "assistant",
+                content: [{ type: "thinking", text: seg }],
+                timestamp: createdAtMs,
+              },
             });
-          });
-          const lastIdx = thSegments.length - 1;
-          liveMessages.push({
-            stepIndex,
-            kind: "thinking",
-            message: {
-              messageId: `agy-hub-msg:s${stepIndex}:th:${lastIdx}`,
-              role: "assistant",
-              content: [{ type: "thinking", text: thSegments[lastIdx]! }],
-              timestamp: createdAtMs || Date.now(),
-            },
           });
         } else {
           thSegments.forEach((seg, segIdx) => {
@@ -1040,25 +1112,18 @@ export function projectAgyHubSteps(options: {
 
       if (replyText) {
         const repSegments = splitUtf8Segments(replyText, SEGMENT_MAX_BYTES);
-        if (isLiveTail) {
-          repSegments.slice(0, -1).forEach((seg, segIdx) => {
-            pushEntry(`agy-hub-entry:s${stepIndex}:a:${segIdx}`, {
-              messageId: `agy-hub-msg:s${stepIndex}:a:${segIdx}`,
-              role: "assistant",
-              content: [{ type: "text", text: seg }],
-              timestamp: createdAtMs,
+        if (deferToLive) {
+          repSegments.forEach((seg, segIdx) => {
+            liveMessages.push({
+              stepIndex,
+              kind: "text",
+              message: {
+                messageId: `agy-hub-msg:s${stepIndex}:a:${segIdx}`,
+                role: "assistant",
+                content: [{ type: "text", text: seg }],
+                timestamp: completedAtMs || createdAtMs,
+              },
             });
-          });
-          const lastIdx = repSegments.length - 1;
-          liveMessages.push({
-            stepIndex,
-            kind: "text",
-            message: {
-              messageId: `agy-hub-msg:s${stepIndex}:a:${lastIdx}`,
-              role: "assistant",
-              content: [{ type: "text", text: repSegments[lastIdx]! }],
-              timestamp: createdAtMs || Date.now(),
-            },
           });
         } else {
           repSegments.forEach((seg, segIdx) => {
@@ -1086,18 +1151,25 @@ export function projectAgyHubSteps(options: {
       if (!errText) continue;
       const segments = splitUtf8Segments(`错误：${errText}`, SEGMENT_MAX_BYTES);
       segments.forEach((seg, segIdx) => {
-        pushEntry(`agy-hub-entry:s${stepIndex}:err:${segIdx}`, {
+        const message: ChatMessage = {
           messageId: `agy-hub-msg:s${stepIndex}:err:${segIdx}`,
           role: "assistant",
           content: [{ type: "text", text: seg }],
           timestamp: completedAtMs || createdAtMs,
-        });
+        };
+        if (deferToLive) {
+          liveMessages.push({ stepIndex, kind: "text", message });
+        } else {
+          pushEntry(`agy-hub-entry:s${stepIndex}:err:${segIdx}`, message);
+        }
       });
       continue;
     }
 
     // 4. Tool Execution Steps
-    const toolFacts = parseStepToolFacts(step, stepIndex);
+    const toolFacts = parsedToolFactsByIndex.has(stepIndex)
+      ? parsedToolFactsByIndex.get(stepIndex)
+      : parseStepToolFacts(step, stepIndex);
     if (!toolFacts) continue;
 
     const toolCallId = `agy-tool:${createHash("sha256")
@@ -1145,7 +1217,7 @@ export function projectAgyHubSteps(options: {
       toolName: toolFacts.toolName,
       phase,
       order: currentOrder,
-      entryId,
+      ...(deferToLive ? {} : { entryId }),
       messageId: toolCallId,
       ...(isError !== undefined ? { isError } : {}),
       ...(toolFacts.exitCode !== undefined ? { exitCode: toolFacts.exitCode } : {}),
@@ -1169,7 +1241,7 @@ export function projectAgyHubSteps(options: {
       summary,
     });
 
-    pushEntry(entryId, {
+    const toolMessage: ChatMessage = {
       messageId: toolCallId,
       role: "tool",
       toolCallId,
@@ -1178,7 +1250,12 @@ export function projectAgyHubSteps(options: {
       content: [],
       toolSummary: summary,
       timestamp: completedAtMs || createdAtMs,
-    });
+    };
+    if (deferToLive) {
+      liveMessages.push({ stepIndex, kind: "tool", message: toolMessage });
+    } else {
+      pushEntry(entryId, toolMessage);
+    }
   }
 
   return {

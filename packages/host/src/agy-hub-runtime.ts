@@ -154,6 +154,7 @@ interface ActiveHubSession {
   readonly matchedSteps: Map<number, { messageId: string; clientMessageId?: string | undefined }>;
   readonly liveOptimisticUsers: Map<string, ChatMessage>;
   readonly liveStreamedTexts: Map<string, { kind: "thinking" | "text"; text: string }>;
+  liveProjectedMessages: Map<string, string>;
   readonly finishedMessageIds: Set<string>;
   readonly deliveries: Map<string, QueueEvent>;
   readonly localQueuedFollowUps: Map<
@@ -183,6 +184,7 @@ interface ActiveHubSession {
   observedModel?: RuntimeModelInfo | undefined;
   contextUsage?: RuntimeContextUsage | undefined;
   configRevision: number;
+  sourceRevision: number;
   configuring: boolean;
   workerFirstPending?: boolean | undefined;
   generation: string;
@@ -1605,6 +1607,7 @@ export class AgyHubRuntime implements AgentBackend {
       matchedSteps: new Map(),
       liveOptimisticUsers: new Map(),
       liveStreamedTexts: new Map(),
+      liveProjectedMessages: new Map(),
       finishedMessageIds: new Set(),
       deliveries: new Map(),
       localQueuedFollowUps: new Map(),
@@ -1622,6 +1625,7 @@ export class AgyHubRuntime implements AgentBackend {
       explicitModelConfigured: hasExplicitModelConfig,
       lastAdoptedModelStepIndex: -1,
       configRevision: 0,
+      sourceRevision: 0,
       configuring: false,
       generation: randomUUID(),
       steerEscalated: false,
@@ -1680,6 +1684,20 @@ export class AgyHubRuntime implements AgentBackend {
 
     source.transaction(() => {
       source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null);
+      for (const live of initialProjected.liveMessages) {
+        const msgId = live.message.messageId;
+        session.liveProjectedMessages.set(msgId, JSON.stringify(live.message));
+        if (live.kind === "thinking" || live.kind === "text") {
+          const block = live.message.content[0];
+          const curText = block && "text" in block ? block.text : "";
+          session.liveStreamedTexts.set(msgId, { kind: live.kind, text: curText });
+        }
+        source.upsertMessage({
+          message: live.message,
+          finished: false,
+          contentComplete: live.kind !== "thinking" && live.kind !== "text",
+        });
+      }
       source.setAvailability(true, true);
     });
     if (initialRunning) {
@@ -2194,20 +2212,21 @@ export class AgyHubRuntime implements AgentBackend {
       }
     }
 
+    const matchedOptIds: string[] = [];
     for (const [optId] of [...session.liveOptimisticUsers]) {
       const matched = session.optimisticSends.some(item => item.messageId === optId && item.matchedStepIndex !== undefined);
       if (matched) {
         session.liveOptimisticUsers.delete(optId);
-        session.source.discardLiveMessage(optId);
+        matchedOptIds.push(optId);
       }
     }
 
+    const merged = this.#mergeCanonicalEntries(session.entries, projected.entries);
     const nextLiveIds = new Set(projected.liveMessages.map(l => l.message.messageId));
     for (const [prevMsgId] of [...session.liveStreamedTexts]) {
       if (!nextLiveIds.has(prevMsgId)) {
         session.liveStreamedTexts.delete(prevMsgId);
-        session.source.discardLiveMessage(prevMsgId);
-        const committed = projected.entries.find(
+        const committed = merged.entries.find(
           e => (e.data.message as ChatMessage | undefined)?.messageId === prevMsgId,
         );
         if (committed && !session.finishedMessageIds.has(prevMsgId)) {
@@ -2223,45 +2242,83 @@ export class AgyHubRuntime implements AgentBackend {
       }
     }
 
-    session.entries = projected.entries;
-    if (session.row.messageCount !== session.entries.length) {
-      session.row = { ...session.row, messageCount: session.entries.length, modifiedAt: Date.now() };
-      metaChanged = true;
-    }
-
-    session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null);
-
+    const nextLiveMap = new Map<string, string>();
+    const toUpsert: typeof projected.liveMessages = [];
     for (const live of projected.liveMessages) {
       const msgId = live.message.messageId;
-      const block = live.message.content[0];
-      const curText = block && "text" in block ? block.text : "";
-      const prev = session.liveStreamedTexts.get(msgId);
-      if (!prev) {
-        this.#emit(session, { type: "message.started", message: { ...live.message, content: [] } });
-        if (curText) {
+      const sig = JSON.stringify(live.message);
+      nextLiveMap.set(msgId, sig);
+      if (session.liveProjectedMessages.get(msgId) !== sig) {
+        toUpsert.push(live);
+      }
+      if (live.kind === "thinking" || live.kind === "text") {
+        const block = live.message.content[0];
+        const curText = block && "text" in block ? block.text : "";
+        const prev = session.liveStreamedTexts.get(msgId);
+        if (!prev) {
+          this.#emit(session, { type: "message.started", message: { ...live.message, content: [] } });
+          if (curText) {
+            this.#emit(session, {
+              type: "message.delta",
+              messageId: msgId,
+              contentType: live.kind,
+              contentIndex: 0,
+              delta: curText,
+            });
+          }
+        } else if (curText.length > prev.text.length && curText.startsWith(prev.text)) {
           this.#emit(session, {
             type: "message.delta",
             messageId: msgId,
             contentType: live.kind,
             contentIndex: 0,
-            delta: curText,
+            delta: curText.slice(prev.text.length),
           });
         }
-      } else if (curText.length > prev.text.length && curText.startsWith(prev.text)) {
-        this.#emit(session, {
-          type: "message.delta",
-          messageId: msgId,
-          contentType: live.kind,
-          contentIndex: 0,
-          delta: curText.slice(prev.text.length),
-        });
+        session.liveStreamedTexts.set(msgId, { kind: live.kind, text: curText });
       }
-      session.liveStreamedTexts.set(msgId, { kind: live.kind, text: curText });
-      session.source.upsertMessage({
-        message: live.message,
-        finished: false,
-        contentComplete: false,
+    }
+
+    const toDiscard: string[] = [];
+    for (const prevId of session.liveProjectedMessages.keys()) {
+      if (!nextLiveMap.has(prevId)) toDiscard.push(prevId);
+    }
+
+    const liveChanged = matchedOptIds.length > 0 || toUpsert.length > 0 || toDiscard.length > 0;
+    if (merged.changed) {
+      session.sourceRevision++;
+      session.entries = merged.entries;
+      if (session.row.messageCount !== session.entries.length) {
+        session.row = { ...session.row, messageCount: session.entries.length, modifiedAt: Date.now() };
+        metaChanged = true;
+      }
+    }
+    session.liveProjectedMessages = nextLiveMap;
+
+    if (merged.changed || liveChanged) {
+      session.source.transaction(() => {
+        for (const optId of matchedOptIds) {
+          session.source.discardLiveMessage(optId);
+        }
+        if (merged.changed) {
+          session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null);
+        }
+        for (const prevId of toDiscard) {
+          session.source.discardLiveMessage(prevId);
+        }
+        for (const live of toUpsert) {
+          session.source.upsertMessage({
+            message: live.message,
+            finished: false,
+            contentComplete: live.kind !== "thinking" && live.kind !== "text",
+          });
+        }
       });
+      // Flush canonical step commits immediately instead of letting rapid tool completions
+      // pile up inside the 40ms token-coalesce window and trip the 64 KiB batch ceiling.
+      if (merged.changed) {
+        session.source.flushPending();
+      }
     }
 
     this.#reconcileWaitingInteractions(session, conn, waitingIndices);
@@ -2469,15 +2526,6 @@ export class AgyHubRuntime implements AgentBackend {
       this.#result(session, stopCmdId, stopStatus);
     }
 
-    for (const [optId] of [...session.liveOptimisticUsers]) {
-      session.liveOptimisticUsers.delete(optId);
-      session.source.discardLiveMessage(optId);
-    }
-    for (const [msgId] of [...session.liveStreamedTexts]) {
-      session.liveStreamedTexts.delete(msgId);
-      session.source.discardLiveMessage(msgId);
-    }
-
     const finished: RuntimeEvent = {
       type: "turn.finished",
       turnId,
@@ -2493,8 +2541,36 @@ export class AgyHubRuntime implements AgentBackend {
               : "unknown",
       persistedMessages: [],
     };
+    const hadDeferredLive = session.liveProjectedMessages.size > 0;
+    const flushedProjection = publishAfter && hadDeferredLive ? this.#projectSession(session) : undefined;
+    const flushedMerged = flushedProjection ? this.#mergeCanonicalEntries(session.entries, flushedProjection.entries) : undefined;
+    if (flushedProjection && flushedMerged) {
+      session.tools = flushedProjection.tools;
+      if (flushedMerged.changed) {
+        session.sourceRevision++;
+        session.entries = flushedMerged.entries;
+        session.row = { ...session.row, messageCount: session.entries.length, modifiedAt: Date.now() };
+      }
+    }
+    session.source.transaction(() => {
+      for (const [optId] of [...session.liveOptimisticUsers]) {
+        session.liveOptimisticUsers.delete(optId);
+        session.source.discardLiveMessage(optId);
+      }
+      if (flushedMerged?.changed) {
+        session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null);
+      }
+      for (const [msgId] of [...session.liveProjectedMessages]) {
+        session.liveProjectedMessages.delete(msgId);
+        session.source.discardLiveMessage(msgId);
+      }
+      for (const [msgId] of [...session.liveStreamedTexts]) {
+        session.liveStreamedTexts.delete(msgId);
+        session.source.discardLiveMessage(msgId);
+      }
+      session.source.observe(finished);
+    });
     this.#emit(session, finished);
-    session.source.observe(finished);
 
     if (publishAfter && this.isReady() && !session.closing) {
       this.#publish(session);
@@ -2845,6 +2921,7 @@ export class AgyHubRuntime implements AgentBackend {
             leafId: session.entries.at(-1)?.entryId ?? null,
             request: command,
             source: session.source.published(),
+            revision: session.sourceRevision,
           }),
         );
         this.#emitCapabilities(session);
@@ -3768,6 +3845,36 @@ export class AgyHubRuntime implements AgentBackend {
 
   #emit(session: ActiveHubSession, event: RuntimeEvent): void {
     this.#sink(event, session.publicId);
+  }
+
+  /**
+   * Preserves unchanged canonical entry object references across updates (ADR-0035 §2)
+   * so `RecoverableSessionSource.reconcile` skips O(N) fingerprinting on unchanged prefixes.
+   */
+  #mergeCanonicalEntries(
+    prev: readonly RemoteSessionEntry[],
+    next: readonly RemoteSessionEntry[],
+  ): { entries: RemoteSessionEntry[]; changed: boolean } {
+    let changed = prev.length !== next.length;
+    const merged: RemoteSessionEntry[] = new Array(next.length);
+    for (let i = 0; i < next.length; i++) {
+      const incoming = next[i]!;
+      const existing = prev[i];
+      if (
+        existing !== undefined &&
+        existing.entryId === incoming.entryId &&
+        existing.parentId === incoming.parentId &&
+        existing.type === incoming.type &&
+        existing.timestamp === incoming.timestamp &&
+        JSON.stringify(existing.data) === JSON.stringify(incoming.data)
+      ) {
+        merged[i] = existing;
+      } else {
+        merged[i] = incoming;
+        changed = true;
+      }
+    }
+    return { entries: merged, changed };
   }
 
   #publish(session: ActiveHubSession): void {
