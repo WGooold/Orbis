@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readFile, stat } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { SubscriptionQuota, SubscriptionQuotaPool, SubscriptionQuotaWindow } from "@orbis/protocol";
 import { agyAcpTokenPath, agyHubTokenPath, agyProfile, parseAgyOAuthTokenMetadata, tokensHaveConflictingIdentity, type AgyOAuthTokenMetadata } from "./agy-auth.js";
@@ -337,6 +337,127 @@ async function buildAgyUsageEnv(baseEnv: NodeJS.ProcessEnv = process.env): Promi
   return env;
 }
 
+type CachedAgyCliVersion = {
+  signature: string;
+  expiresAt: number;
+  version: [number, number, number];
+};
+
+const MAX_AGY_VERSION_CACHE_ENTRIES = 16;
+const AGY_VERSION_CACHE_TTL_MS = 10 * 60_000;
+const agyCliVersionCache = new Map<string, CachedAgyCliVersion>();
+const agyCliVersionInFlight = new Map<string, Promise<[number, number, number] | undefined>>();
+
+export function clearAgyCliVersionCacheForTests(): void {
+  agyCliVersionCache.clear();
+  agyCliVersionInFlight.clear();
+}
+
+export function isNativeExecutableHeader(header: Uint8Array): boolean {
+  if (header.length < 2) return false;
+  // Windows PE ("MZ")
+  if (header[0] === 0x4d && header[1] === 0x5a) return true;
+  if (header.length < 4) return false;
+  // Linux ELF ("\x7fELF")
+  if (
+    header[0] === 0x7f &&
+    header[1] === 0x45 &&
+    header[2] === 0x4c &&
+    header[3] === 0x46
+  ) {
+    return true;
+  }
+  const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
+  const magic = view.getUint32(0, false);
+  if (
+    magic === 0xfeedface ||
+    magic === 0xcefaedfe ||
+    magic === 0xfeedfacf ||
+    magic === 0xcffaedfe
+  ) {
+    return true;
+  }
+  // macOS Universal Mach-O fat binary (nfat_arch in 1..16, distinguishing from Java 0xCAFEBABE class files).
+  if ((magic === 0xcafebabe || magic === 0xbebafeca) && header.length >= 8) {
+    const nfatArch = view.getUint32(4, magic === 0xbebafeca);
+    return nfatArch >= 1 && nfatArch <= 16;
+  }
+  return false;
+}
+
+async function nativeBinarySignature(
+  command: string,
+  prefixArgs: readonly string[],
+): Promise<string | undefined> {
+  // Wrapper scripts or Node shims (`prefixArgs.length > 0` or `#!` text scripts) may delegate to
+  // another downstream binary whose upgrades/downgrades do not alter the wrapper file's own stat;
+  // only cache persistently when `command` itself is a compiled native executable.
+  if (prefixArgs.length > 0) return undefined;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(command, "r");
+    const info = await handle.stat();
+    if (!info.isFile()) return undefined;
+    const header = Buffer.alloc(8);
+    const { bytesRead } = await handle.read(header, 0, 8, 0);
+    if (!isNativeExecutableHeader(header.subarray(0, bytesRead))) {
+      return undefined;
+    }
+    return `${info.dev}:${info.ino}:${info.mtimeMs}:${info.ctimeMs}:${info.size}`;
+  } catch {
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function resolveVerifiedAgyCliVersion(
+  command: string,
+  prefixArgs: readonly string[],
+  childEnv: NodeJS.ProcessEnv,
+): Promise<[number, number, number] | undefined> {
+  const cacheKey = [command, ...prefixArgs].join("\0");
+  const nativeSig = await nativeBinarySignature(command, prefixArgs);
+  const nowMs = Date.now();
+  if (nativeSig !== undefined) {
+    const cached = agyCliVersionCache.get(cacheKey);
+    if (cached && cached.signature === nativeSig && nowMs < cached.expiresAt) {
+      return cached.version;
+    }
+  }
+  const inFlightKey = nativeSig !== undefined ? `${cacheKey}\0${nativeSig}` : cacheKey;
+  const existing = agyCliVersionInFlight.get(inFlightKey);
+  if (existing) return existing;
+  const probe = (async (): Promise<[number, number, number] | undefined> => {
+    const versionOut = await execute(command, [...prefixArgs, "--version"], {
+      env: childEnv,
+      timeout: AGY_CLI_VERSION_TIMEOUT_MS,
+      maxBuffer: 64_000,
+      windowsHide: true,
+    });
+    const parsedVersion = parseAgyCliVersion(versionOut.stdout);
+    if (parsedVersion && nativeSig !== undefined) {
+      if (agyCliVersionCache.size >= MAX_AGY_VERSION_CACHE_ENTRIES) {
+        agyCliVersionCache.clear();
+      }
+      agyCliVersionCache.set(cacheKey, {
+        signature: nativeSig,
+        expiresAt: Date.now() + AGY_VERSION_CACHE_TTL_MS,
+        version: parsedVersion,
+      });
+    }
+    return parsedVersion;
+  })();
+  agyCliVersionInFlight.set(inFlightKey, probe);
+  try {
+    return await probe;
+  } finally {
+    if (agyCliVersionInFlight.get(inFlightKey) === probe) {
+      agyCliVersionInFlight.delete(inFlightKey);
+    }
+  }
+}
+
 async function queryAgyQuotaViaCli(now: number, env: NodeJS.ProcessEnv = process.env): Promise<SubscriptionQuota | undefined> {
   let command: string;
   let prefixArgs: string[];
@@ -349,13 +470,7 @@ async function queryAgyQuotaViaCli(now: number, env: NodeJS.ProcessEnv = process
   }
   const childEnv = await buildAgyUsageEnv(env);
   try {
-    const versionOut = await execute(command, [...prefixArgs, "--version"], {
-      env: childEnv,
-      timeout: AGY_CLI_VERSION_TIMEOUT_MS,
-      maxBuffer: 64_000,
-      windowsHide: true,
-    });
-    const parsedVersion = parseAgyCliVersion(versionOut.stdout);
+    const parsedVersion = await resolveVerifiedAgyCliVersion(command, prefixArgs, childEnv);
     // Avoid querying agy < 1.5.28 under Unified Google Session (may report a previous account's quota).
     if (!parsedVersion || !isAgyVersionAtLeast(parsedVersion)) return undefined;
   } catch {

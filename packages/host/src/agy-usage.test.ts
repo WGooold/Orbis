@@ -1,13 +1,15 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { SubscriptionQuotaSchema } from "@orbis/protocol";
 import { agyProfile, DEFAULT_AGY_AUTH, type AgyAuthConfig } from "./agy-auth.js";
 import {
+  clearAgyCliVersionCacheForTests,
   decodeAgyKeyringSecret,
   decodeMacosSecuritySecret,
   isAgyVersionAtLeast,
+  isNativeExecutableHeader,
   parseAgyCliUsageJson,
   parseAgyCliVersion,
   queryAgySubscriptionQuota,
@@ -234,4 +236,82 @@ describe("AGY-23 subscription quota", () => {
     expect(parseAgyCliUsageJson(JSON.stringify({ status: "ERROR" }), now)).toBeUndefined();
     expect(parseAgyCliUsageJson(JSON.stringify({ status: "SUCCESS", command: { data: { groups: [] } } }), now)).toBeUndefined();
   });
+
+  it("distinguishes compiled native binaries from wrapper scripts and Java class headers", () => {
+    expect(isNativeExecutableHeader(Buffer.from([0xcf, 0xfa, 0xed, 0xfe]))).toBe(true); // Mach-O 64 LE
+    expect(isNativeExecutableHeader(Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2]))).toBe(true); // Universal Mach-O BE
+    expect(isNativeExecutableHeader(Buffer.from([0xbe, 0xba, 0xfe, 0xca, 2, 0, 0, 0]))).toBe(true); // Universal Mach-O LE
+    expect(isNativeExecutableHeader(Buffer.from([0xbe, 0xba, 0xfe, 0xca]))).toBe(false); // Truncated fat header
+    expect(isNativeExecutableHeader(Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 65]))).toBe(false); // Java .class
+    expect(isNativeExecutableHeader(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))).toBe(true); // ELF
+    expect(isNativeExecutableHeader(Buffer.from([0x4d, 0x5a, 0x90, 0x00]))).toBe(true); // PE .exe
+    expect(isNativeExecutableHeader(Buffer.from("#!/bin/sh\n", "utf8"))).toBe(false); // Shell wrapper
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "coalesces concurrent cold-start version probes and re-verifies fixed wrapper scripts when downstream CLI downgrades",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "orbis-agy-cli-cache-"));
+      const previousEntry = process.env.ORBIS_AGY_ENTRY;
+      clearAgyCliVersionCacheForTests();
+      try {
+        const logFile = join(root, "calls.log");
+        const downstreamVersionFile = join(root, "downstream-version.txt");
+        const cliPath = join(root, "fake-agy-wrapper");
+        const usagePayload = JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: 0.88 }],
+                },
+              ],
+            },
+          },
+        });
+        // Fixed wrapper script never changes its own bytes, size, or mtime; downstream version changes independently.
+        const wrapperScript = [
+          "#!/bin/sh",
+          `printf '%s\\n' "$*" >> ${JSON.stringify(logFile)}`,
+          'if [ "$1" = "--version" ]; then',
+          "  sleep 0.05",
+          `  printf 'agy %s\\n' "$(cat ${JSON.stringify(downstreamVersionFile)})"`,
+          "  exit 0",
+          "fi",
+          `printf '%s\\n' ${JSON.stringify(usagePayload)}`,
+        ].join("\n");
+        await writeFile(downstreamVersionFile, "1.6.6", "utf8");
+        await writeFile(cliPath, wrapperScript, "utf8");
+        await chmod(cliPath, 0o755);
+        const fixedStamp = new Date(1_700_000_100 * 1000);
+        await utimes(cliPath, fixedStamp, fixedStamp);
+        process.env.ORBIS_AGY_ENTRY = cliPath;
+
+        // Concurrent cold-start queries coalesce `--version` into 1 spawn even for wrapper scripts.
+        const [first, second] = await Promise.all([
+          queryAgySubscriptionQuota(root, personal),
+          queryAgySubscriptionQuota(root, personal),
+        ]);
+        expect(first.windows[0]?.remainingPercent).toBe(88);
+        expect(second.windows[0]?.remainingPercent).toBe(88);
+        const callsAfterTwo = (await readFile(logFile, "utf8")).trim().split("\n");
+        expect(callsAfterTwo.filter((line) => line === "--version")).toHaveLength(1);
+        expect(callsAfterTwo.filter((line) => line === "usage --json")).toHaveLength(2);
+
+        // Downstream CLI downgrades to `< 1.5.28` WITHOUT touching the wrapper script at all -> still caught!
+        await writeFile(downstreamVersionFile, "1.5.27", "utf8");
+        await expect(queryAgySubscriptionQuota(root, personal)).rejects.toThrow();
+        const callsAfterDowngrade = (await readFile(logFile, "utf8")).trim().split("\n");
+        expect(callsAfterDowngrade.filter((line) => line === "--version")).toHaveLength(2);
+        expect(callsAfterDowngrade.filter((line) => line === "usage --json")).toHaveLength(2);
+      } finally {
+        clearAgyCliVersionCacheForTests();
+        if (previousEntry === undefined) delete process.env.ORBIS_AGY_ENTRY;
+        else process.env.ORBIS_AGY_ENTRY = previousEntry;
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 });

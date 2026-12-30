@@ -16,6 +16,8 @@ import { BotManager, type BotHostCallbacks } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
 import {
   BotQuotaAwarenessCache,
+  DEFAULT_AGY_QUOTA_QUERY_TIMEOUT_MS,
+  DEFAULT_QUOTA_QUERY_TIMEOUT_MS,
   dispatchableSubscriptionAgents,
   evaluateAgentQuota,
   evaluateDispatchQuotaDecision,
@@ -370,6 +372,48 @@ describe("bot-quota-awareness unit helpers & cache", () => {
     expect(joined).toContain("claude [额度不足]");
     expect(joined).toContain("15%");
     expect(joined).toContain("配额告警：codex (0%) 已耗尽；当前仍可用：claude (最低剩余 15%)、pi。");
+  });
+
+  it("gives agy a 12s default CLI quota budget while keeping 2.8s for fast HTTP agents", async () => {
+    expect(DEFAULT_QUOTA_QUERY_TIMEOUT_MS).toBe(2_800);
+    expect(DEFAULT_AGY_QUOTA_QUERY_TIMEOUT_MS).toBe(12_000);
+    vi.useFakeTimers();
+    try {
+      const cache = new BotQuotaAwarenessCache({ now: () => 1_000 });
+      const queryFn = vi.fn(async (args?: { agentKind?: string }) => {
+        await new Promise((resolve) => setTimeout(resolve, 5_600));
+        return {
+          checkedAt: 1_000,
+          results: [
+            {
+              agentKind: args?.agentKind ?? "agy",
+              status: "ok" as const,
+              quota: makeWindowQuota(91, 79),
+            },
+          ],
+        };
+      });
+
+      const codexPromise = cache.getOne("codex", queryFn);
+      const agyPromise = cache.getOne("agy", queryFn);
+      await vi.advanceTimersByTimeAsync(3_000);
+      const codexResult = await codexPromise;
+      expect(codexResult).toMatchObject({
+        agentKind: "codex",
+        status: "error",
+        error: "订阅配额查询超时",
+      });
+
+      await vi.advanceTimersByTimeAsync(3_000);
+      const agyResult = await agyPromise;
+      expect(agyResult).toMatchObject({
+        agentKind: "agy",
+        status: "ok",
+        minRemainingPercent: 79,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

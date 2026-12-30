@@ -1,8 +1,28 @@
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import {
+  link,
+  mkdtemp,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProviderManager, type ProviderHooks } from "./provider-manager.js";
+import {
+  ProviderManager,
+  publishProviderLockFile,
+  unlockProviderLockFile,
+  type LockFsOps,
+  type ProviderHooks,
+} from "./provider-manager.js";
 import { applyProviderFields, newProviderConfig, providerFields } from "./provider-form.js";
 import { parseProviderRequest, providerResult } from "./provider-messages.js";
 import { PROTOCOL_VERSION } from "@orbis/protocol";
@@ -350,6 +370,276 @@ describe("CC Switch provider configuration semantics", () => {
     expect(liveClaude.effortLevel).toBe("high");
     expect(liveClaude.env.CLAUDE_CODE_SUBAGENT_MODEL).toBe("claude-haiku-4-5");
     expect(JSON.stringify(liveClaude.hooks).length).toBeGreaterThan(50_000);
+  });
+
+  it("reclaims stale 0-byte and dead-PID locks while respecting fresh unreadable and live-PID locks", async () => {
+    const { manager, root } = await fixture();
+    const stateDir = join(root, "state");
+    const lockPath = join(stateDir, "providers.json.lock");
+    await mkdir(stateDir, { recursive: true });
+
+    // 1. Stale 0-byte orphan lock (>= 15s old) is automatically reclaimed.
+    await writeFile(lockPath, "");
+    const twentySecondsAgo = new Date(Date.now() - 20_000);
+    await utimes(lockPath, twentySecondsAgo, twentySecondsAgo);
+    expect(await manager.list("pi")).toEqual([]);
+    expect((await readdir(stateDir)).filter((name) => name.includes(".lock"))).toEqual([]);
+
+    // 2. Fresh 0-byte lock (< 15s old) is preserved as in-flight writer contention.
+    await writeFile(lockPath, "");
+    await expect(manager.list("pi")).rejects.toThrow("供应商配置正被另一个 Host 修改");
+    await rm(lockPath, { force: true });
+
+    // 3. Dead-PID lock (exited child process) is reclaimed cleanly.
+    const exitedPid = await new Promise<number>((resolve, reject) => {
+      const child = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+      child.once("error", reject);
+      child.once("exit", () => resolve(child.pid!));
+    });
+    await writeFile(lockPath, JSON.stringify({ pid: exitedPid, id: "crashed-lock" }));
+    expect(await manager.list("pi")).toEqual([]);
+    expect((await readdir(stateDir)).filter((name) => name.includes(".lock"))).toEqual([]);
+
+    // 4. Live-PID lock (current process) is respected and never overwritten.
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, id: "live-lock" }));
+    await expect(manager.list("pi")).rejects.toThrow("供应商配置正被另一个 Host 修改");
+    expect(JSON.parse(await readFile(lockPath, "utf8"))).toEqual({
+      pid: process.pid,
+      id: "live-lock",
+    });
+    await rm(lockPath, { force: true });
+  });
+
+  it("serializes concurrent orphan lock reclamation without double-entering the critical section", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-lock-race-"));
+    roots.push(root);
+    const paths = { pi: join(root, "pi"), codex: join(root, "codex"), dsh: join(root, "dsh") };
+    for (const p of Object.values(paths)) await mkdir(p, { recursive: true });
+    const stateDir = join(root, "state");
+    await mkdir(stateDir, { recursive: true });
+    const lockPath = join(stateDir, "providers.json.lock");
+
+    // Seed BOTH a dead-PID orphan lock AND a dead-PID orphan `.recover/*.owner` directory.
+    const exitedPid = await new Promise<number>((resolve, reject) => {
+      const child = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+      child.once("error", reject);
+      child.once("exit", () => resolve(child.pid!));
+    });
+    await writeFile(lockPath, JSON.stringify({ pid: exitedPid, id: "orphan" }));
+    const staleRecoverDir = `${lockPath}.recover`;
+    await mkdir(staleRecoverDir, { recursive: true });
+    await writeFile(
+      join(staleRecoverDir, "crashed-reclaimer.owner"),
+      JSON.stringify({ pid: exitedPid, id: "crashed-reclaimer" }),
+    );
+
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const makeHooks = (): ProviderHooks => ({
+      beforeApply: async () => {
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      },
+      afterApply: async () => {
+        inFlight -= 1;
+      },
+    });
+    const m1 = new ProviderManager(stateDir, paths, makeHooks());
+    const m2 = new ProviderManager(stateDir, paths, makeHooks());
+
+    const results = await Promise.allSettled([
+      m1.save("pi", "p1", "P1", { models: [{ id: "m1" }] }, true),
+      m2.save("pi", "p2", "P2", { models: [{ id: "m2" }] }, true),
+    ]);
+    expect(maxConcurrent).toBe(1);
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    expect(fulfilled.length).toBeGreaterThanOrEqual(1);
+    expect((await readdir(stateDir)).filter((name) => name.includes(".lock"))).toEqual([]);
+  });
+
+  it("handles Windows exFAT EISDIR link fallback, temp unlink errors, and transient unlock I/O recovery", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-lock-faults-"));
+    roots.push(root);
+    const baseOps: LockFsOps = {
+      link,
+      mkdir,
+      open,
+      readdir,
+      readFile,
+      rename,
+      rm,
+      rmdir,
+      stat,
+      writeFile,
+    };
+
+    // 1. Windows exFAT EISDIR on link falls back cleanly under recoverDir when target is not a directory.
+    const exfatLock = join(root, "exfat.lock");
+    const exfatPayload = JSON.stringify({ pid: process.pid, id: "exfat-id" });
+    await publishProviderLockFile(exfatLock, exfatPayload, "exfat-id", {
+      ...baseOps,
+      link: async () => {
+        throw Object.assign(new Error("UV_EISDIR on exFAT"), { code: "EISDIR" });
+      },
+    });
+    expect(JSON.parse(await readFile(exfatLock, "utf8"))).toEqual({
+      pid: process.pid,
+      id: "exfat-id",
+    });
+    await rm(exfatLock, { force: true });
+
+    // 2. Real directory conflict on EISDIR still throws EISDIR instead of masking it.
+    const dirTarget = join(root, "real-dir.lock");
+    await mkdir(dirTarget);
+    await expect(
+      publishProviderLockFile(dirTarget, exfatPayload, "dir-id", {
+        ...baseOps,
+        link: async () => {
+          throw Object.assign(new Error("target is directory"), { code: "EISDIR" });
+        },
+      }),
+    ).rejects.toMatchObject({ code: "EISDIR" });
+    await rm(dirTarget, { recursive: true, force: true });
+
+    // 3. Temp file removal failure AFTER link succeeded does not throw or leak the acquired lock.
+    const tempFailLock = join(root, "temp-fail.lock");
+    const tempPayload = JSON.stringify({ pid: process.pid, id: "temp-ok" });
+    await expect(
+      publishProviderLockFile(tempFailLock, tempPayload, "temp-ok", {
+        ...baseOps,
+        rm: async () => {
+          throw Object.assign(new Error("EBUSY on temp"), { code: "EBUSY" });
+        },
+      }),
+    ).resolves.toBeUndefined();
+    expect(JSON.parse(await readFile(tempFailLock, "utf8"))).toEqual({
+      pid: process.pid,
+      id: "temp-ok",
+    });
+    await rm(tempFailLock, { force: true });
+
+    // 4. Single transient EBUSY on unlock retries and removes lock; persistent EBUSY retires lockId
+    // so the very next ProviderManager call in the same process reclaims its own leaked lock.
+    const stateDir = join(root, "state");
+    const paths = { pi: join(root, "pi"), codex: join(root, "codex"), dsh: join(root, "dsh") };
+    for (const p of [...Object.values(paths), stateDir]) await mkdir(p, { recursive: true });
+    const lockPath = join(stateDir, "providers.json.lock");
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, id: "transient-unlock" }));
+    let readAttempts = 0;
+    await unlockProviderLockFile(lockPath, "transient-unlock", {
+      ...baseOps,
+      readFile: (async (...args: Parameters<typeof readFile>) => {
+        readAttempts += 1;
+        if (readAttempts === 1) {
+          throw Object.assign(new Error("transient EBUSY"), { code: "EBUSY" });
+        }
+        return readFile(...args);
+      }) as typeof readFile,
+    });
+    expect(readAttempts).toBe(2);
+    expect((await readdir(stateDir)).filter((name) => name.includes(".lock"))).toEqual([]);
+
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, id: "persistent-unlock-fail" }));
+    await unlockProviderLockFile(lockPath, "persistent-unlock-fail", {
+      ...baseOps,
+      readFile: (async () => {
+        throw Object.assign(new Error("persistent EBUSY"), { code: "EBUSY" });
+      }) as typeof readFile,
+    });
+    // File is still on disk with process.pid, yet marked retired so ProviderManager reclaims it cleanly.
+    const manager = new ProviderManager(stateDir, paths);
+    expect(await manager.list("pi")).toEqual([]);
+    expect((await readdir(stateDir)).filter((name) => name.includes(".lock"))).toEqual([]);
+
+    // 5. While unlockProviderLockFile is mid-retry (after 1st failure, before 2nd retry), lockId is NOT
+    // prematurely marked retired — asserted outside readFile via explicit synchronization barriers.
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, id: "in-flight-unlock" }));
+    let retryChecks = 0;
+    let notifyFirstFailed!: () => void;
+    const firstFailed = new Promise<void>((resolve) => {
+      notifyFirstFailed = resolve;
+    });
+    let allowSecondRetry!: () => void;
+    const secondRetryGate = new Promise<void>((resolve) => {
+      allowSecondRetry = resolve;
+    });
+    const unlockPromise = unlockProviderLockFile(lockPath, "in-flight-unlock", {
+      ...baseOps,
+      readFile: (async (...args: Parameters<typeof readFile>) => {
+        retryChecks += 1;
+        if (retryChecks === 1) {
+          queueMicrotask(notifyFirstFailed);
+          throw Object.assign(new Error("transient hiccup"), { code: "EBUSY" });
+        }
+        await secondRetryGate;
+        return readFile(...args);
+      }) as typeof readFile,
+    });
+    await firstFailed;
+    await expect(manager.list("pi")).rejects.toThrow("供应商配置正被另一个 Host 修改");
+    allowSecondRetry();
+    await unlockPromise;
+    expect(await manager.list("pi")).toEqual([]);
+
+    // 6. exFAT fallback `.recover/*.owner` release: single EBUSY retries cleanly, and persistent EBUSY
+    // retires recoverId so subsequent exFAT lock acquisitions self-heal instead of deadlocking.
+    const exfatFallbackLock = join(root, "exfat-recover.lock");
+    let ownerRmFails = 1;
+    await publishProviderLockFile(
+      exfatFallbackLock,
+      JSON.stringify({ pid: process.pid, id: "exfat-r1" }),
+      "exfat-r1",
+      {
+        ...baseOps,
+        link: async () => {
+          throw Object.assign(new Error("UV_EISDIR"), { code: "EISDIR" });
+        },
+        rm: (async (target: Parameters<typeof rm>[0], opts?: Parameters<typeof rm>[1]) => {
+          if (String(target).endsWith(".owner") && ownerRmFails > 0) {
+            ownerRmFails -= 1;
+            throw Object.assign(new Error("transient owner EBUSY"), { code: "EBUSY" });
+          }
+          return rm(target, opts);
+        }) as typeof rm,
+      },
+    );
+    await unlockProviderLockFile(exfatFallbackLock, "exfat-r1", baseOps);
+    expect((await readdir(root)).filter((n) => n.startsWith("exfat-recover.lock"))).toEqual([]);
+
+    // Persistent EBUSY across all 3 `.owner` rm attempts retires recoverId, so the next exFAT publish recovers!
+    await publishProviderLockFile(
+      exfatFallbackLock,
+      JSON.stringify({ pid: process.pid, id: "exfat-r2" }),
+      "exfat-r2",
+      {
+        ...baseOps,
+        link: async () => {
+          throw Object.assign(new Error("UV_EISDIR"), { code: "EISDIR" });
+        },
+        rm: (async (target: Parameters<typeof rm>[0], opts?: Parameters<typeof rm>[1]) => {
+          if (String(target).endsWith(".owner")) {
+            throw Object.assign(new Error("persistent owner EBUSY"), { code: "EBUSY" });
+          }
+          return rm(target, opts);
+        }) as typeof rm,
+      },
+    );
+    await unlockProviderLockFile(exfatFallbackLock, "exfat-r2", baseOps);
+    // `.recover/*.owner` is still on disk with process.pid, yet next exFAT publish reclaims it cleanly!
+    await publishProviderLockFile(
+      exfatFallbackLock,
+      JSON.stringify({ pid: process.pid, id: "exfat-r3" }),
+      "exfat-r3",
+      {
+        ...baseOps,
+        link: async () => {
+          throw Object.assign(new Error("UV_EISDIR"), { code: "EISDIR" });
+        },
+      },
+    );
+    await unlockProviderLockFile(exfatFallbackLock, "exfat-r3", baseOps);
+    expect((await readdir(root)).filter((n) => n.startsWith("exfat-recover.lock"))).toEqual([]);
   });
 });
 

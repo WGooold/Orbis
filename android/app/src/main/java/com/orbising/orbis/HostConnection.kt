@@ -1116,8 +1116,28 @@ internal class HostConnection(
         }
         val sent = relay.sendDeviceMessage(body)
         if (sent && modelScope == "host" && "catalog" in domains) catalogModelRead = CatalogModelRead(requestId, body, now)
-        if (!sent) updateState { it.failHomeRead(requestId, L10n.tr("会话读取未能发送，请重试")).copy(
-            agentStateRequests = it.agentStateRequests - requestId) }
+        if (!sent) {
+            updateState { state ->
+                val settled = if (modelScope == "host" && "providers" in subscribedDomains) {
+                    state.settleProviderDomainRead().copy(agentStateReads = state.agentStateReads - requestId)
+                } else {
+                    state.failHomeRead(requestId, L10n.tr("会话读取未能发送，请重试"))
+                }
+                settled.copy(agentStateRequests = settled.agentStateRequests - requestId)
+            }
+        }
+        if (sent && modelScope == "host" && "providers" in subscribedDomains) scope.launch {
+            delay(20_000)
+            updateState { state ->
+                val pending = state.agentStateReads[requestId]
+                if (pending?.pendingDomains?.contains("providers") == true) {
+                    state.settleProviderDomainRead().copy(
+                        agentStateReads = state.agentStateReads +
+                            (requestId to pending.copy(pendingDomains = pending.pendingDomains - "providers")),
+                    )
+                } else state
+            }
+        }
         if (sent && modelScope == "agent") scope.launch {
             delay(12_000)
             updateState { state ->
@@ -2755,17 +2775,37 @@ internal class HostConnection(
     }
 
     fun loadAgentProviders(kind: String) {
-        if (kind !in setOf("pi", "codex", "dsh", "claude") || mutableState.value.agentProviders.requestId != null ||
-            mutableState.value.agentProviders.pendingRemovals.isNotEmpty()) return
-        updateState { it.copy(agentProviders = it.agentProviders.copy(kind = kind, hostId = it.hostId,
-            providers = it.agentProviders.providers.takeIf { _ -> it.agentProviders.kind == kind }.orEmpty(),
-            loading = true, error = null, notice = null)) }
-        refreshProviderModel()
+        if (kind !in DIAL_PROVIDER_GROUPS) return
+        var accepted = false
+        updateState { state ->
+            if (state.agentProviders.hasActiveMutation ||
+                state.connection != RelayConnection.ONLINE ||
+                state.hostId.isNullOrBlank() ||
+                !state.e2eReady
+            ) {
+                state
+            } else {
+                accepted = true
+                state.copy(
+                    agentProviders = state.agentProviders.copy(
+                        kind = kind,
+                        hostId = state.hostId,
+                        providers = state.providersForKind(kind),
+                        loading = true,
+                        error = null,
+                        notice = null,
+                    ),
+                )
+            }
+        }
+        if (accepted) refreshProviderModel()
     }
 
     fun switchAgentProvider(provider: AgentProvider, expectedHostId: String?) {
         val current = mutableState.value
-        if (expectedHostId == null || expectedHostId != current.hostId || current.agentProviders.loading || provider !in current.providersForKind(provider.kind)) {
+        if (expectedHostId == null || expectedHostId != current.hostId ||
+            current.agentProviders.hasActiveMutation || provider !in current.providersForKind(provider.kind)
+        ) {
             updateState { it.copy(agentProviders = it.agentProviders.copy(error = L10n.tr("目标电脑或供应商列表已变化，请刷新后重试"))) }
             return
         }
@@ -2773,12 +2813,20 @@ internal class HostConnection(
     }
 
     fun querySubscription(provider: AgentProvider, expectedHostId: String?) {
-        val current = mutableState.value
-        if (expectedHostId == null || current.hostId != expectedHostId ||
-            !current.canUseProviders(provider.kind) || provider !in current.providersForKind(provider.kind) ||
-            !provider.enabled || !provider.subscriptionSupported) return
         val request = UUID.randomUUID().toString()
-        updateState { it.beginSubscriptionQuery(provider, request) }
+        var accepted = false
+        updateState { state ->
+            if (expectedHostId == null || state.hostId != expectedHostId ||
+                !state.canUseProviders(provider.kind) || provider !in state.providersForKind(provider.kind) ||
+                !provider.enabled || !provider.subscriptionSupported
+            ) {
+                state
+            } else {
+                accepted = true
+                state.beginSubscriptionQuery(provider, request)
+            }
+        }
+        if (!accepted) return
         val sent = relay.sendDeviceMessage(buildJsonObject {
             put("type", "provider.subscription"); put("protocolVersion", PROTOCOL_VERSION)
             put("requestId", request); put("kind", provider.kind); put("id", provider.id)
@@ -2827,10 +2875,22 @@ internal class HostConnection(
             return
         }
         val requestId = UUID.randomUUID().toString()
-        updateState { it.clearProviderQuota(kind).copy(agentProviders = it.agentProviders.copy(kind = kind, hostId = hostId, requestId = requestId,
-            quotaRequestId = null, quotaProviderId = null, quotaKind = null, quota = null, quotaError = null,
-            loading = true, error = null, notice = null,
-            providers = if (it.agentProviders.kind == kind && it.agentProviders.hostId == hostId) it.agentProviders.providers else emptyList())) }
+        updateState {
+            val cleared = it.clearProviderQuota(kind)
+            cleared.copy(
+                agentProviders = cleared.agentProviders.copy(
+                    kind = kind,
+                    hostId = hostId,
+                    requestId = requestId,
+                    loading = true,
+                    error = null,
+                    notice = null,
+                    providers = if (cleared.agentProviders.kind == kind && cleared.agentProviders.hostId == hostId) {
+                        cleared.agentProviders.providers
+                    } else emptyList(),
+                ),
+            )
+        }
         val sent = relay.sendDeviceMessage(buildJsonObject {
             put("type", if (id == null) "provider.list" else "provider.switch")
             put("protocolVersion", PROTOCOL_VERSION); put("requestId", requestId); put("kind", kind)
@@ -5520,7 +5580,9 @@ internal class HostConnection(
                                 }
                                 if (interactiveChannel != null && messageType == "provider.changed") {
                                     val kind = message["kind"]?.jsonPrimitive?.contentOrNull
-                                    if (kind == reduced.agentProviders.kind && !reduced.agentProviders.loading) scope.launch { refreshProviderModel() }
+                                    if (kind != null && kind in DIAL_PROVIDER_GROUPS && !reduced.agentProviders.hasActiveMutation) {
+                                        scope.launch { refreshProviderModel() }
+                                    }
                                     if (kind in setOf("pi", "codex", "dsh")) scope.launch { refreshSessions() }
                                 }
                                 if (interactiveChannel != null && messageType == "provider.result" && message?.get("notice")?.jsonPrimitive?.contentOrNull?.isNotBlank() == true) scope.launch { refreshSessions() }
@@ -6481,6 +6543,9 @@ internal class HostConnection(
             if ((!next.e2eReady || next.connection != RelayConnection.ONLINE) &&
                 (next.agentProviders.requestId != null || next.agentProviders.pendingRemovals.isNotEmpty())) {
                 next = next.copy(agentProviders = next.agentProviders.stopOperation(L10n.tr("连接已断开，请刷新以确认操作结果")))
+            }
+            if (!next.e2eReady || next.connection != RelayConnection.ONLINE) {
+                next = next.settleProviderDomainRead()
             }
             if ((!next.e2eReady || next.connection != RelayConnection.ONLINE) && next.agentProviders.quotaRequestId != null) {
                 next = next.interruptSubscriptionQuery()

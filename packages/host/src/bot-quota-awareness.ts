@@ -28,6 +28,7 @@ export const LOW_QUOTA_THRESHOLD_PERCENT = 20;
 export const DEFAULT_QUOTA_OK_TTL_MS = 90_000;
 export const DEFAULT_QUOTA_ERROR_TTL_MS = 20_000;
 export const DEFAULT_QUOTA_QUERY_TIMEOUT_MS = 2_800;
+export const DEFAULT_AGY_QUOTA_QUERY_TIMEOUT_MS = 12_000;
 
 export type QuotaHealthLevel = "ok" | "low" | "exhausted" | "unknown";
 
@@ -1288,6 +1289,7 @@ export class BotQuotaAwarenessCache {
   readonly #errorTtlMs: number;
   readonly #timeoutMs: number;
   readonly #now: () => number;
+  readonly #hasExplicitTimeout: boolean;
   readonly #entries = new Map<
     SubscriptionQuotaAgentKind,
     { value: EvaluatedAgentQuota; expiresAt: number }
@@ -1299,8 +1301,14 @@ export class BotQuotaAwarenessCache {
   constructor(options?: BotQuotaCacheOptions) {
     this.#okTtlMs = Math.max(0, options?.okTtlMs ?? DEFAULT_QUOTA_OK_TTL_MS);
     this.#errorTtlMs = Math.max(0, options?.errorTtlMs ?? DEFAULT_QUOTA_ERROR_TTL_MS);
+    this.#hasExplicitTimeout = options?.timeoutMs !== undefined;
     this.#timeoutMs = Math.max(50, options?.timeoutMs ?? DEFAULT_QUOTA_QUERY_TIMEOUT_MS);
     this.#now = options?.now ?? (() => Date.now());
+  }
+
+  #timeoutMsFor(kind: SubscriptionQuotaAgentKind): number {
+    if (this.#hasExplicitTimeout) return this.#timeoutMs;
+    return kind === "agy" ? DEFAULT_AGY_QUOTA_QUERY_TIMEOUT_MS : this.#timeoutMs;
   }
 
   clear(): void {
@@ -1420,11 +1428,12 @@ export class BotQuotaAwarenessCache {
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const timeoutSentinel = Symbol("quota-timeout");
+    const timeoutMs = this.#timeoutMsFor(kind);
     try {
       const raced = await Promise.race([
         queryFn({ agentKind: kind }),
         new Promise<typeof timeoutSentinel>((resolve) => {
-          timer = setTimeout(() => resolve(timeoutSentinel), this.#timeoutMs);
+          timer = setTimeout(() => resolve(timeoutSentinel), timeoutMs);
           timer.unref?.();
         }),
       ]);

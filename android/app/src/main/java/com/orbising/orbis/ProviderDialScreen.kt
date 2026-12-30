@@ -956,9 +956,13 @@ private fun ProviderQuotaPair(state: RemoteState, kind: String, provider: AgentP
     val operation = state.agentProviders
     val loading = operation.quotaRequestId != null && operation.quotaProviderId == provider?.id && operation.quotaKind == kind
     val available = provider?.let { it.enabled && it.official && it.subscriptionSupported } == true
-    var queried by remember(state.hostId, kind, provider?.id) { mutableStateOf(false) }
-    LaunchedEffect(canQuery, provider?.id, available) {
-        if (canQuery && available && !queried && snapshot == null && !loading) { queried = true; provider?.let(onQuery) }
+    val quotaGeneration = operation.quotaGenerations[kind] ?: 0L
+    var queried by remember(state.hostId, kind, provider?.id, quotaGeneration) { mutableStateOf(false) }
+    LaunchedEffect(canQuery, provider?.id, available, quotaGeneration) {
+        if (canQuery && available && !queried && snapshot == null && !loading) {
+            queried = true
+            provider?.let(onQuery)
+        }
     }
     Box(Modifier.fillMaxWidth().heightIn(min = 112.dp).testTag("provider-quota-pair"), contentAlignment = Alignment.CenterStart) {
         if (!available) StatusWithInfo(L10n.tr("配额不可用"),

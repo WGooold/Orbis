@@ -243,8 +243,15 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
                 runCatching { json.decodeFromJsonElement<GeminiWebAttach>(it) }.getOrNull()
             }?.takeIf { it.valid } else null)
     }
-    domains["providers"]?.takeIf { it.availability == "ready" }?.value?.let { element ->
-        val rows = ((element as? JsonObject)?.get("providers") as? JsonArray) ?: return@let
+    domains["providers"]?.let { providersDomain ->
+        if (providersDomain.availability != "ready") {
+            state = state.settleProviderDomainRead()
+            return@let
+        }
+        val rows = ((providersDomain.value as? JsonObject)?.get("providers") as? JsonArray) ?: run {
+            state = state.settleProviderDomainRead()
+            return@let
+        }
         val current = mutableMapOf<String, String>()
         val catalogs = mutableMapOf<String, List<AgentProvider>>()
         val authenticated = mutableMapOf<String, Boolean?>()
@@ -271,9 +278,10 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
             catalogs[kind] = providers
             if (row["switching"]?.jsonPrimitive?.booleanOrNull == true) problems[kind] = L10n.tr("电脑正在切换供应商")
         }
-        var providerState = state.agentProviders
-        catalogs[providerState.kind]?.let { providers -> providerState = providerState.copy(providers = providers,
-            loading = providerState.requestId != null || providerState.pendingRemovals.isNotEmpty()) }
+        var providerState = state.agentProviders.settleDomainRead()
+        catalogs[providerState.kind]?.let { providers ->
+            providerState = providerState.copy(providers = providers)
+        }
         state = state.copy(currentProviders = current, providerCatalogs = catalogs, providerAuthenticated = authenticated,
             providerCatalogProblems = problems, agentProviders = providerState)
         // The Host's provider projection is partial. Only a verified list for this Agent can invalidate its quota owner.

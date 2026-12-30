@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile, open } from "node:fs/promises";
+import { link, mkdir, open, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -180,6 +180,306 @@ function parseObject(text: string | null, label: string): ObjectValue {
   try { const value: unknown = JSON.parse(text); if (object(value)) return value; } catch { /* Never include source text or credentials in errors. */ }
   throw new ProviderError(`${label} 必须是有效的 JSON 对象`);
 }
+
+const STALE_UNREADABLE_LOCK_MS = 15_000;
+const MAX_RETIRED_LOCK_IDS = 64;
+const retiredOwnLockIds = new Set<string>();
+const LINK_UNSUPPORTED_CODES = new Set([
+  "EPERM",
+  "EXDEV",
+  "ENOTSUP",
+  "EOPNOTSUPP",
+  "ENOSYS",
+  "EINVAL",
+]);
+
+function rememberRetiredOwnLockId(lockId: string): void {
+  if (retiredOwnLockIds.size >= MAX_RETIRED_LOCK_IDS) {
+    const oldest = retiredOwnLockIds.values().next().value;
+    if (oldest !== undefined) retiredOwnLockIds.delete(oldest);
+  }
+  retiredOwnLockIds.add(lockId);
+}
+
+function parseLockOwner(raw: string): { pid: number; id?: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!object(parsed)) return null;
+    const pid = parsed.pid;
+    if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return null;
+    const id = typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;
+    return id !== undefined ? { pid, id } : { pid };
+  } catch {
+    return null;
+  }
+}
+
+function isDeadLockPid(pid: number): boolean {
+  if (pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (probe) {
+    return object(probe) && probe.code === "ESRCH";
+  }
+}
+
+function isStaleLockSnapshot(raw: string, mtimeMs: number, nowMs = Date.now()): boolean {
+  const owner = parseLockOwner(raw);
+  if (owner !== null) {
+    if (owner.pid === process.pid) {
+      return owner.id !== undefined && retiredOwnLockIds.has(owner.id);
+    }
+    return isDeadLockPid(owner.pid);
+  }
+  return nowMs - mtimeMs >= STALE_UNREADABLE_LOCK_MS;
+}
+
+export interface LockFsOps {
+  link: typeof link;
+  mkdir: typeof mkdir;
+  open: typeof open;
+  readdir: typeof readdir;
+  readFile: typeof readFile;
+  rename: typeof rename;
+  rm: typeof rm;
+  rmdir: typeof rmdir;
+  stat: typeof stat;
+  writeFile: typeof writeFile;
+}
+
+const defaultLockFs: LockFsOps = {
+  link,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  writeFile,
+};
+
+async function isLinkUnsupportedError(
+  error: unknown,
+  targetPath: string,
+  fsOps: LockFsOps,
+): Promise<boolean> {
+  if (!object(error) || typeof error.code !== "string") return false;
+  if (LINK_UNSUPPORTED_CODES.has(error.code)) return true;
+  // Windows libuv maps ERROR_INVALID_FUNCTION on exFAT/FAT32 CreateHardLinkW to UV_EISDIR (Node #65817).
+  if (error.code === "EISDIR") {
+    const existing = await fsOps.stat(targetPath).catch((err) =>
+      missing(err) ? null : Promise.reject(err),
+    );
+    return existing?.isDirectory() !== true;
+  }
+  return false;
+}
+
+async function readWithOps(targetPath: string, fsOps: LockFsOps): Promise<string | null> {
+  try {
+    return await fsOps.readFile(targetPath, "utf8");
+  } catch (error) {
+    if (missing(error)) return null;
+    throw error;
+  }
+}
+
+async function cleanupStaleRecoverDir(
+  recoverDir: string,
+  fsOps: LockFsOps = defaultLockFs,
+): Promise<boolean> {
+  const dirStat = await fsOps.stat(recoverDir).catch((err) =>
+    missing(err) ? null : Promise.reject(err),
+  );
+  if (dirStat === null) return true;
+  const entries = await fsOps.readdir(recoverDir).catch((err) =>
+    missing(err) ? null : Promise.reject(err),
+  );
+  if (entries === null) return true;
+  const nowMs = Date.now();
+  if (entries.length === 0) {
+    if (nowMs - dirStat.mtimeMs < STALE_UNREADABLE_LOCK_MS) return false;
+    return fsOps.rmdir(recoverDir).then(() => true, () => false);
+  }
+  let allStale = true;
+  for (const name of entries) {
+    const entryPath = join(recoverDir, name);
+    const entryStat = await fsOps.stat(entryPath).catch((err) =>
+      missing(err) ? null : Promise.reject(err),
+    );
+    if (entryStat === null) continue;
+    const raw = await readWithOps(entryPath, fsOps).catch(() => null);
+    if (raw === null) continue;
+    if (isStaleLockSnapshot(raw, entryStat.mtimeMs, nowMs)) {
+      await fsOps.rm(entryPath, { force: true }).catch(() => {});
+    } else {
+      allStale = false;
+    }
+  }
+  if (!allStale) return false;
+  return fsOps.rmdir(recoverDir).then(() => true, () => false);
+}
+
+type AcquiredRecoverDir = {
+  ownerPath: string;
+  recoverId: string;
+};
+
+async function acquireRecoverDir(
+  recoverDir: string,
+  fsOps: LockFsOps = defaultLockFs,
+): Promise<AcquiredRecoverDir | null> {
+  const recoverId = randomUUID();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // Stage a non-empty directory first and publish via rename so recoverDir is never born empty.
+    const stagingDir = `${recoverDir}.${process.pid}.${recoverId}.${attempt}.tmp`;
+    const stagedOwner = join(stagingDir, `${recoverId}.owner`);
+    await fsOps.mkdir(stagingDir, { mode: 0o700 });
+    try {
+      await fsOps.writeFile(stagedOwner, json({ pid: process.pid, id: recoverId }), {
+        mode: 0o600,
+        flag: "wx",
+      });
+      await fsOps.rename(stagingDir, recoverDir);
+      return { ownerPath: join(recoverDir, `${recoverId}.owner`), recoverId };
+    } catch (error) {
+      await fsOps.rm(stagedOwner, { force: true }).catch(() => {});
+      await fsOps.rmdir(stagingDir).catch(() => {});
+      if (
+        !object(error) ||
+        (error.code !== "EEXIST" &&
+          error.code !== "ENOTEMPTY" &&
+          error.code !== "EPERM" &&
+          error.code !== "EACCES")
+      ) {
+        throw error;
+      }
+      if (!(await cleanupStaleRecoverDir(recoverDir, fsOps))) return null;
+    }
+  }
+  return null;
+}
+
+export async function releaseRecoverDir(
+  recoverDir: string,
+  acquired: AcquiredRecoverDir,
+  fsOps: LockFsOps = defaultLockFs,
+): Promise<void> {
+  let ownerRemoved = false;
+  for (let attempt = 0; attempt < 3 && !ownerRemoved; attempt++) {
+    try {
+      await fsOps.rm(acquired.ownerPath, { force: true });
+      retiredOwnLockIds.delete(acquired.recoverId);
+      ownerRemoved = true;
+    } catch {
+      if (attempt === 2) {
+        // Retire recoverId only after all owner removal attempts end so subsequent acquisitions can reclaim it.
+        rememberRetiredOwnLockId(acquired.recoverId);
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+      }
+    }
+  }
+  await fsOps.rmdir(recoverDir).catch(() => {});
+}
+
+export async function unlockProviderLockFile(
+  targetPath: string,
+  lockId: string,
+  fsOps: LockFsOps = defaultLockFs,
+): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const raw = await readWithOps(targetPath, fsOps);
+      if (raw === null) {
+        retiredOwnLockIds.delete(lockId);
+        return;
+      }
+      if (parseLockOwner(raw)?.id !== lockId) {
+        retiredOwnLockIds.delete(lockId);
+        return;
+      }
+      await fsOps.rm(targetPath, { force: true });
+      retiredOwnLockIds.delete(lockId);
+      return;
+    } catch {
+      if (attempt === 2) {
+        // Mark lockId retired only after all unlock attempts have ended so no in-flight rm can race a reclaimer.
+        rememberRetiredOwnLockId(lockId);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+    }
+  }
+}
+
+export async function publishProviderLockFile(
+  targetPath: string,
+  payload: string,
+  lockId: string,
+  fsOps: LockFsOps = defaultLockFs,
+  holdingRecoverDir = false,
+): Promise<void> {
+  const temp = `${targetPath}.${process.pid}.${lockId}.tmp`;
+  await fsOps.writeFile(temp, payload, { mode: 0o600, flag: "wx" });
+  let linked = false;
+  try {
+    await fsOps.link(temp, targetPath);
+    linked = true;
+  } catch (error) {
+    await fsOps.rm(temp, { force: true }).catch(() => {});
+    if (!(await isLinkUnsupportedError(error, targetPath, fsOps))) {
+      throw error;
+    }
+    const recoverDir = `${targetPath}.recover`;
+    const acquiredOwner = holdingRecoverDir ? null : await acquireRecoverDir(recoverDir, fsOps);
+    if (!holdingRecoverDir && acquiredOwner === null) {
+      throw Object.assign(new Error("Lock recovery busy during fallback write"), {
+        code: "EEXIST",
+      });
+    }
+    try {
+      const handle = await fsOps.open(targetPath, "wx", 0o600);
+      let wrotePayload = false;
+      let closed = false;
+      try {
+        await handle.writeFile(payload);
+        wrotePayload = true;
+        await handle.close();
+        closed = true;
+      } catch (writeError) {
+        if (!closed) await handle.close().catch(() => {});
+        let removed = false;
+        for (let attempt = 0; attempt < 3 && !removed; attempt++) {
+          try {
+            await fsOps.rm(targetPath, { force: true });
+            removed = true;
+          } catch {
+            if (attempt < 2) {
+              await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+            }
+          }
+        }
+        if (!removed && wrotePayload) {
+          rememberRetiredOwnLockId(lockId);
+        }
+        throw writeError;
+      }
+      return;
+    } finally {
+      if (acquiredOwner !== null) {
+        await releaseRecoverDir(recoverDir, acquiredOwner, fsOps);
+      }
+    }
+  }
+  if (linked) {
+    // Ownership of targetPath is already established; best-effort temp cleanup must never leak targetPath.
+    await fsOps.rm(temp, { force: true }).catch(() => {});
+  }
+}
 function validateConfig(kind: AgentKind, config: unknown): asserts config is ObjectValue {
   if (!object(config) || Buffer.byteLength(json(config)) > 1_048_576) throw new ProviderError("配置必须是 JSON 对象，且不能超过 1 MB");
   if (kind === "codex") {
@@ -242,31 +542,88 @@ export class ProviderManager {
   #run<T>(work: () => Promise<T>): Promise<T> {
     const next = this.#queue.then(async () => {
       await mkdir(dirname(this.#file), { recursive: true });
-      const lock = await this.#lock();
-      try { await this.#recover(); this.#revisions.clear(); return await work(); }
-      finally { await lock.close(); await rm(`${this.#file}.lock`, { force: true }); }
+      const lockId = await this.#lock();
+      try {
+        await this.#recover();
+        this.#revisions.clear();
+        return await work();
+      } finally {
+        await this.#unlock(lockId);
+      }
     });
     this.#queue = next.catch(() => {});
     return next;
   }
-  async #lock(): Promise<Awaited<ReturnType<typeof open>>> {
+  async #unlock(lockId: string): Promise<void> {
+    await unlockProviderLockFile(`${this.#file}.lock`, lockId);
+  }
+  async #reclaimAndPublishLock(
+    path: string,
+    payload: string,
+    lockId: string,
+    expectedRaw: string,
+    expectedMtimeMs: number,
+    expectedSize: number,
+  ): Promise<boolean> {
+    const recoverDir = `${path}.recover`;
+    const acquiredRecover = await acquireRecoverDir(recoverDir);
+    if (acquiredRecover === null) return false;
+    try {
+      const afterStat = await stat(path).catch((err) => (missing(err) ? null : Promise.reject(err)));
+      if (afterStat === null) {
+        await publishProviderLockFile(path, payload, lockId, defaultLockFs, true);
+        return true;
+      }
+      const afterRaw = await read(path);
+      if (afterRaw === null) {
+        await publishProviderLockFile(path, payload, lockId, defaultLockFs, true);
+        return true;
+      }
+      if (
+        afterRaw !== expectedRaw ||
+        afterStat.mtimeMs !== expectedMtimeMs ||
+        afterStat.size !== expectedSize ||
+        !isStaleLockSnapshot(afterRaw, afterStat.mtimeMs)
+      ) {
+        return false;
+      }
+      await rm(path, { force: true });
+      await publishProviderLockFile(path, payload, lockId, defaultLockFs, true);
+      return true;
+    } finally {
+      await releaseRecoverDir(recoverDir, acquiredRecover);
+    }
+  }
+  async #lock(): Promise<string> {
     const path = `${this.#file}.lock`;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const lockId = randomUUID();
+    const payload = json({ pid: process.pid, id: lockId });
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const lock = await open(path, "wx", 0o600);
-        await lock.writeFile(json({ pid: process.pid })); return lock;
+        await publishProviderLockFile(path, payload, lockId);
+        return lockId;
       } catch (error) {
         if (!object(error) || error.code !== "EEXIST") throw error;
-        let pid: unknown;
-        try { pid = parseObject(await read(path), "供应商锁").pid; } catch { /* Another process may still be writing the lock. */ }
-        if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) break;
-        try { process.kill(pid, 0); break; }
-        catch (probe) {
-          if (!object(probe) || probe.code !== "ESRCH") break;
-          // Compare the owner again before recovering a crashed process's lock.
-          if (parseObject(await read(path), "供应商锁").pid !== pid) break;
-          await rm(path, { force: true });
+        const beforeStat = await stat(path).catch((err) => (missing(err) ? null : Promise.reject(err)));
+        if (beforeStat === null) continue;
+        const raw = await read(path);
+        if (raw === null) continue;
+        if (!isStaleLockSnapshot(raw, beforeStat.mtimeMs)) break;
+        try {
+          const acquired = await this.#reclaimAndPublishLock(
+            path,
+            payload,
+            lockId,
+            raw,
+            beforeStat.mtimeMs,
+            beforeStat.size,
+          );
+          if (acquired) return lockId;
+        } catch (reclaimErr) {
+          if (object(reclaimErr) && reclaimErr.code === "EEXIST") continue;
+          throw reclaimErr;
         }
+        break;
       }
     }
     throw new ProviderError("供应商配置正被另一个 Host 修改，请稍后重试");

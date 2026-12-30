@@ -2754,6 +2754,7 @@ class RelayReducer(
                         .filterValues { !projectionChanged || it.scope != "host" && it.scope != "device" },
                     agentStateRequests = emptySet(),
                     agentStateReads = emptyMap(),
+                    agentProviders = state.agentProviders.settleDomainRead(),
                     agentCatalogRange = state.agentCatalogRange?.takeIf { !projectionChanged && state.agentModelEpoch == message.string("modelEpoch") },
                     agentCatalogRangeRequest = null,
                     catalogQuery = state.catalogQuery.takeUnless { projectionChanged },
@@ -2947,6 +2948,7 @@ class RelayReducer(
                     runtimeCloseNegotiated = false,
                     agentEnablementAvailable = false, agentEnablementRevision = null, agentEnablementRows = emptyList(),
                     agentDial = state.agentDial.disconnected(),
+                    agentProviders = state.agentProviders.settleDomainRead(),
                     agentExtensions = state.agentExtensions.disconnected(),
                     lastConfirmedBotAvailability = state.confirmedBotAvailability(),
                     lastConfirmedRemoteDesktop = state.confirmedRemoteDesktopAvailability(),
@@ -3093,6 +3095,14 @@ class RelayReducer(
                 next = next.copy(sessionConfiguration = configuration.copy(requestId = null, error = reason))
             }
             if (next.agentStateReads[requestId]?.scope == "agent") next = next.failHomeRead(requestId, error)
+            if (next.agentStateReads[requestId]?.scope == "host") {
+                val hostRead = next.agentStateReads.getValue(requestId)
+                next = next.copy(
+                    agentStateRequests = next.agentStateRequests - requestId,
+                    agentStateReads = next.agentStateReads - requestId,
+                )
+                if ("providers" in hostRead.domains) next = next.settleProviderDomainRead()
+            }
             if (requestId == next.agentProviders.requestId)
                 next = next.copy(agentProviders = next.agentProviders.stopOperation(error))
             val list = requestId in next.sessionListRequests

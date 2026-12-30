@@ -102,19 +102,31 @@ internal fun RemoteState.withAgentStateSnapshot(
             read.runtimeId != message.string("runtimeId") || read.agentKind != null && read.agentKind != message.string("agentKind"))) return this
     val failure = message.string("error")
     if (read != null && read.stateFormat != message.string("stateFormat") && !(failure != null && message.string("stateFormat") == null)) return this
+    val unchangedNames = (message["unchanged"] as? JsonArray).orEmpty()
+        .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        .toSet()
+    val batchTouchesHostProviders = scope == "host" && (
+        "providers" in unchangedNames ||
+            (message["domains"] as? JsonArray)?.any { (it as? JsonObject)?.string("domain") == "providers" } == true ||
+            (message["missing"] as? JsonArray)?.any { (it as? JsonObject)?.string("domain") == "providers" } == true
+        )
+    val failSettlesHostProviders = scope == "host" &&
+        (batchTouchesHostProviders || read?.domains?.contains("providers") == true)
+    fun RemoteState.settleFailedHostProviders(): RemoteState =
+        if (failSettlesHostProviders) settleProviderDomainRead() else this
     // 应答到达即销账：无论是成功、失败还是坏消息，都不该继续挂在「已发出」里。
     val cleared = copy(agentStateRequests = agentStateRequests - requestId,
         agentStateReads = if (read?.subscribe == true) agentStateReads else agentStateReads - requestId)
-    if (failure != null) return cleared.storeSnapshot(key, AgentStateSnapshotView(
+    if (failure != null) return cleared.settleFailedHostProviders().storeSnapshot(key, AgentStateSnapshotView(
         key = key, scope = scope, requestId = requestId, error = failure, stateFormat = message.string("stateFormat") ?: read?.stateFormat,
     ))
-    val epoch = message.string("modelEpoch") ?: return cleared.rejectedSnapshot(key, scope, requestId, L10n.tr("模型快照缺少代次"))
+    val epoch = message.string("modelEpoch") ?: return cleared.settleFailedHostProviders().rejectedSnapshot(key, scope, requestId, L10n.tr("模型快照缺少代次"))
     if (agentModelEpoch != null && epoch != agentModelEpoch || epoch in retiredAgentModelEpochs) return cleared
-    val entries = message["domains"] as? JsonArray ?: return cleared.rejectedSnapshot(key, scope, requestId, L10n.tr("模型快照缺少领域清单"))
+    val entries = message["domains"] as? JsonArray ?: return cleared.settleFailedHostProviders().rejectedSnapshot(key, scope, requestId, L10n.tr("模型快照缺少领域清单"))
     val domains = LinkedHashMap<String, AgentStateDomainView>()
     for (element in entries) {
         val row = element as? JsonObject
-            ?: return cleared.rejectedSnapshot(key, scope, requestId, L10n.tr("模型快照里的领域不是对象"))
+            ?: return cleared.settleFailedHostProviders().rejectedSnapshot(key, scope, requestId, L10n.tr("模型快照里的领域不是对象"))
         val domain = row.string("domain")
         val modelEpoch = row.string("modelEpoch")
         val revision = row["revision"]?.jsonPrimitive?.longOrNull
@@ -126,7 +138,7 @@ internal fun RemoteState.withAgentStateSnapshot(
             completeness == null || completeness !in setOf("complete", "partial", "unknown") || checkedAt == null || checkedAt < 0 ||
             domain in domains || read != null && domain !in read.domains
         ) {
-            return cleared.rejectedSnapshot(key, scope, requestId, L10n.tr("模型快照里的领域缺少 envelope 字段"))
+            return cleared.settleFailedHostProviders().rejectedSnapshot(key, scope, requestId, L10n.tr("模型快照里的领域缺少 envelope 字段"))
         }
         domains[domain] = AgentStateDomainView(
             domain = domain, modelEpoch = modelEpoch, revision = revision,
@@ -172,10 +184,22 @@ internal fun RemoteState.withAgentStateSnapshot(
     val projected = if (scope == "agent") ranged.applyAgentDomainProjection(message.string("runtimeId"), message.string("sessionId"), confirmed, json,
         staticIdentity = message.string("stateFormat") in setOf("compact-v1", "compact-v2"), parseInteraction = parseInteraction)
         else if (scope == "host") {
-            val host = if ("backends" in missing && (read == null || "backends" in read.domains)) ranged.copy(openClawBackendAdvice = null) else ranged
-            host.applyHostDomainProjection(confirmed, json)
+            var host = if ("backends" in missing && (read == null || "backends" in read.domains)) {
+                ranged.copy(openClawBackendAdvice = null)
+            } else {
+                ranged
+            }
+            host = host.applyHostDomainProjection(confirmed, json)
+            val providersAddressed = ("providers" in missing || "providers" in unchangedNames) &&
+                (read == null || "providers" in read.domains)
+            if (providersAddressed && "providers" !in confirmed) {
+                host = host.settleProviderDomainRead()
+            }
+            host
         } else ranged
-    projected.agentProjectionFailure?.let { failure -> return cleared.rejectedSnapshot(key, scope, requestId, failure) }
+    projected.agentProjectionFailure?.let { failure ->
+        return cleared.settleFailedHostProviders().rejectedSnapshot(key, scope, requestId, failure)
+    }
     val settled = if (read?.subscribe == true) projected.copy(agentStateReads = projected.agentStateReads +
         (requestId to read.copy(pendingDomains = read.pendingDomains - confirmed.keys - missing.keys))) else projected
     return settled.storeSnapshot(key, AgentStateSnapshotView(

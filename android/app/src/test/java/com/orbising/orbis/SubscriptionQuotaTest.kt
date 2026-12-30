@@ -135,4 +135,73 @@ class SubscriptionQuotaTest {
         assertEquals(changed, changed.withSubscriptionResult(response(request = "pending")))
     }
 
+    @Test fun partialProviderFailureSettlesLoadingAndAllowsHealthyAgyQuotaQueries() {
+        val agyProfile = """[{"id":"antigravity","name":"Antigravity","enabled":true,"mode":"exclusive","subscriptionSupported":true,"official":true}]"""
+        val mixedPayload = """{"providers":[
+            {"agentKind":"codex","availability":"unavailable","profiles":[]},
+            {"agentKind":"agy","availability":"ready","authenticated":true,"profiles":$agyProfile}
+        ]}"""
+        val initial = RemoteState(
+            hostId = "host-a",
+            e2eReady = true,
+            connection = RelayConnection.ONLINE,
+            agentProviders = AgentProvidersState(kind = "codex", hostId = "host-a", loading = true),
+        )
+        // Even before the snapshot arrives, a read-only refresh on codex or on already-projected agy must not block agy.
+        val agyCard = AgentProvider("antigravity", "agy", "Antigravity", true, false, subscriptionSupported = true, official = true)
+        val preloaded = initial.copy(providerCatalogs = mapOf("agy" to listOf(agyCard)))
+        assertTrue(preloaded.canUseProviders("agy"))
+        assertFalse(preloaded.canUseProviders("codex"))
+        val refreshingPreloadedAgy = preloaded.copy(
+            agentProviders = AgentProvidersState(kind = "agy", hostId = "host-a", providers = listOf(agyCard), loading = true),
+        )
+        assertTrue(refreshingPreloadedAgy.canUseProviders("agy"))
+
+        // An active mutation (requestId != null) still globally serializes provider actions across all kinds.
+        val mutating = preloaded.copy(agentProviders = preloaded.agentProviders.copy(requestId = "switch-1"))
+        assertFalse(mutating.canUseProviders("agy"))
+
+        // When codex fails in domains["providers"] while agy succeeds, loading settles to false and agy is usable.
+        val projected = initial.withModelFixture("providers", mixedPayload, scope = "host")
+        assertFalse(projected.agentProviders.loading)
+        assertNotNull(projected.providerCatalogProblems["codex"])
+        assertFalse(projected.canUseProviders("codex"))
+        assertTrue(projected.canUseProviders("agy"))
+
+        // Same-ID provider.changed invalidation advances quotaGenerations["agy"] without disturbing other kinds.
+        val reducer = RelayReducer()
+        val queryingAgy = projected.beginSubscriptionQuery(agyCard, "agy-q1")
+        assertEquals(0L, queryingAgy.agentProviders.quotaGenerations["agy"] ?: 0L)
+        val afterChanged = reducer.reduce(queryingAgy, """{"type":"provider.changed","kind":"agy"}""", channel = "ctl")
+        assertNull(afterChanged.subscriptionQuotas["agy"])
+        assertNull(afterChanged.agentProviders.quotaRequestId)
+        assertEquals(1L, afterChanged.agentProviders.quotaGenerations["agy"])
+    }
+
+    @Test fun unavailableMissingOrFailedHostProvidersReadAlwaysSettlesLoading() {
+        val reducer = RelayReducer()
+        val read = AgentStateRead("host||", "host", setOf("providers"))
+        val base = RemoteState(
+            hostId = "host-a",
+            e2eReady = true,
+            connection = RelayConnection.ONLINE,
+            agentModelEpoch = "epoch-1",
+            agentStateRequests = setOf("r1"),
+            agentStateReads = mapOf("r1" to read),
+            agentProviders = AgentProvidersState(kind = "agy", hostId = "host-a", loading = true),
+        )
+
+        val unavailableSnap = """{"type":"agent.state.snapshot","protocolVersion":$PROTOCOL_VERSION,"requestId":"r1","scope":"host","modelEpoch":"epoch-1","domains":[{"domain":"providers","modelEpoch":"epoch-1","revision":1,"availability":"unavailable","completeness":"unknown","checkedAt":1}],"missing":[]}"""
+        assertFalse(reducer.reduce(base, unavailableSnap, channel = "msg").agentProviders.loading)
+
+        val missingSnap = """{"type":"agent.state.snapshot","protocolVersion":$PROTOCOL_VERSION,"requestId":"r1","scope":"host","modelEpoch":"epoch-1","domains":[],"missing":[{"domain":"providers","reason":"no_state"}]}"""
+        assertFalse(reducer.reduce(base, missingSnap, channel = "msg").agentProviders.loading)
+
+        val errorSnap = """{"type":"agent.state.snapshot","protocolVersion":$PROTOCOL_VERSION,"requestId":"r1","scope":"host","error":"read_failed"}"""
+        assertFalse(reducer.reduce(base, errorSnap, channel = "msg").agentProviders.loading)
+
+        val protoError = """{"type":"protocol.error","requestId":"r1","code":"invalid_request","message":"bad read"}"""
+        assertFalse(reducer.reduce(base, protoError, channel = "ctl").agentProviders.loading)
+    }
+
 }

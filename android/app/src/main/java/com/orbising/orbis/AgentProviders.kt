@@ -28,6 +28,7 @@ data class AgentProvidersState(
     val quota: SubscriptionQuota? = null,
     val quotaError: String? = null,
     val quotaKind: String? = null,
+    val quotaGenerations: Map<String, Long> = emptyMap(),
 )
 
 internal fun RemoteState.providersForKind(kind: String): List<AgentProvider> =
@@ -50,9 +51,24 @@ internal fun RemoteState.providerNameForKind(kind: String): String {
     return if (enabled.isEmpty()) L10n.tr("未启用供应商") else enabled.joinToString(L10n.tr("、")) { it.name }
 }
 
-internal fun RemoteState.canUseProviders(kind: String): Boolean = e2eReady && connection == RelayConnection.ONLINE &&
-    !agentProviders.loading && agentProviders.requestId == null && agentProviders.quotaRequestId == null &&
-    providerCatalogProblems[kind] == null && providersForKind(kind).isNotEmpty()
+internal val AgentProvidersState.hasActiveMutation: Boolean
+    get() = requestId != null || pendingRemovals.isNotEmpty()
+
+internal fun AgentProvidersState.settleDomainRead(): AgentProvidersState =
+    if (!loading || hasActiveMutation) this else copy(loading = false)
+
+internal fun RemoteState.settleProviderDomainRead(): RemoteState {
+    val settled = agentProviders.settleDomainRead()
+    return if (settled === agentProviders) this else copy(agentProviders = settled)
+}
+
+internal fun RemoteState.canUseProviders(kind: String): Boolean =
+    e2eReady &&
+        connection == RelayConnection.ONLINE &&
+        !agentProviders.hasActiveMutation &&
+        agentProviders.quotaRequestId == null &&
+        providerCatalogProblems[kind] == null &&
+        providersForKind(kind).isNotEmpty()
 
 data class ProviderQuotaSnapshot(val providerId: String, val quota: SubscriptionQuota?, val error: String? = null)
 
@@ -137,11 +153,32 @@ internal fun RemoteState.withSubscriptionResult(message: JsonObject): RemoteStat
         agentProviders = current.copy(quotaRequestId = null, quota = quota, quotaError = null))
 }
 
-internal fun RemoteState.clearProviderQuota(kind: String? = null): RemoteState = copy(
-    subscriptionQuotas = if (kind == null) emptyMap() else subscriptionQuotas - kind,
-    agentProviders = if (kind == null || (agentProviders.quotaKind ?: agentProviders.kind) == kind)
-        agentProviders.copy(quotaRequestId = null, quotaProviderId = null, quotaKind = null, quota = null, quotaError = null) else agentProviders,
-)
+internal fun RemoteState.clearProviderQuota(kind: String? = null): RemoteState {
+    val bumpedGenerations = if (kind == null) {
+        val affected = subscriptionQuotas.keys +
+            listOfNotNull(agentProviders.quotaKind, agentProviders.kind) +
+            agentProviders.quotaGenerations.keys
+        affected.associateWith { k -> (agentProviders.quotaGenerations[k] ?: 0L) + 1L }
+    } else {
+        agentProviders.quotaGenerations + (kind to (agentProviders.quotaGenerations[kind] ?: 0L) + 1L)
+    }
+    val resetCurrentQuota = kind == null || (agentProviders.quotaKind ?: agentProviders.kind) == kind
+    return copy(
+        subscriptionQuotas = if (kind == null) emptyMap() else subscriptionQuotas - kind,
+        agentProviders = if (resetCurrentQuota) {
+            agentProviders.copy(
+                quotaRequestId = null,
+                quotaProviderId = null,
+                quotaKind = null,
+                quota = null,
+                quotaError = null,
+                quotaGenerations = bumpedGenerations,
+            )
+        } else {
+            agentProviders.copy(quotaGenerations = bumpedGenerations)
+        },
+    )
+}
 
 internal fun AgentProvidersState.stopOperation(error: String): AgentProvidersState = copy(
     requestId = null, loading = false, pendingRemovals = emptyList(), removalCount = 0,
