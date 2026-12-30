@@ -324,6 +324,16 @@ export class DeviceLink {
     return this.#selector.active;
   }
 
+  get hasReachablePath(): boolean {
+    if (this.#closed) return false;
+    for (const kind of this.#selector.available) {
+      if (!this.#absentPeers.has(kind) && this.#sessions.get(kind)?.state === "ready") {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** APNS-L18: a retained session is not evidence that the phone can receive
    * an event. Probe the actual delivery path without changing reconnect state.
    * Concurrent notification edges share one bounded round trip. */

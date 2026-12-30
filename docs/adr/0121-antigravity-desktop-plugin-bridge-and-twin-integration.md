@@ -123,3 +123,13 @@ Status: accepted
 ## 11. 端到端会话归档与桌面标注同步（`7d8ea6fb`，2026-12-27）
 
 - 跨 `@orbis/protocol`、`packages/host`（`agy-desktop-catalog.ts`、`agy-desktop-runtime.ts`、`host-service.ts`）、Android（`AgentFeatureNegotiation.kt`、`RemoteState.kt`、`SessionDrawer.kt`、`HomeUiSnapshot.kt`）与 iOS（`OrbisStore.swift`、`Presentation.swift`、`SessionViews.swift`、`ChatConfigurationViews.swift`）落地 `agyDesktop` 端到端会话归档与取消归档及桌面标注同步（22 文件，+1944/-109），配套 `agy-desktop.test.ts`、`bot-e2e.test.ts`、`SessionArchiveSelectionInstrumentedTest.kt`、`OrbisUITests.swift` 回归验证。
+
+## 12. 纯本地回合直通、实时可达交还、非变更工具豁免与两级原生权限对齐
+
+针对桌面端无独立 `PermissionRequest` Hook、仅提供全量 `PreToolUse` Hook 引发的纯本地操作阻塞、非变更内置工具误拦截及与原生权限档位脱节问题，按第一性原理收口四项不变量（保持 `AGY_DESKTOP_PLUGIN_SCHEMA_VERSION` 不变）：
+
+1. **回合控制权归属与纯本地直通**：仅当当前回合已实际受远端控制（`remoteTurnActive`：由 `#dispatchTurnViaSidecar` 发起，或由 `PreInvocation` 实际向模型注入远端 `steer` 后原子激活；尚未注入的排队 `pendingSteers` 不提前拦截当前本地步骤，撤回后无残留；前序 `Stop` 丢失后若桌面端发起新一轮 `PreInvocation` `invocationNum === 0` 则仅降级 `remoteTurnActive` 而不伪造 `turn.finished` 或抢发 `followUpQueue`）时才由 Orbis 接管 `PreToolUse`；纯本地发起的桌面回合不因旁观状态订阅而挂起电脑端弹窗，直接返回 `{}` 交由电脑端原生处理。
+2. **实时控制可达性（`hasReachablePath`）与在途挂起即时交还**：`HostService.hasConnectedAgyDesktopDevice` 改为基于 `DeviceLink.hasReachablePath`（而非保留 E2EE 会话的 `link.active`），当 Relay 回报 `device_offline`（`markPeerAbsent("relay")`）、路径断开、能力撤回或设备解绑导致无实时可达设备时，立即调用 `handleRemoteDevicesUnreachable()` 将所有在途挂起的审批与问卷结算回 `{}` 交还电脑端，避免等待 120s 超时。
+3. **非变更/状态类内置工具白名单**：`READ_ONLY_TOOLS` 扩展纳入 `list_plugin_accounts`、`search_marketplace`、`command_status`、`read_terminal`、`exit_plan_mode`、`enter_plan_mode`、`update_focus`、`update_steps`、`task_boundary` 与 `notify_user`；`classifyDesktopTool` 将只读查询 `manage_task`（`list`/`status`）与 `manage_subagents`（`list`）归为 `"read"`，`kill` 等变更动作仍按有效审批档位门控。
+4. **显式继承态（`"native"`，`binding: "agy-desktop-v2"`）与两级异步原生权限对齐**：`agy-tool-approval` 新增默认继承选项 `"native"`（跟随电脑端设置），从根源分离「继承原生默认」与「会话显式覆盖」（`ask | auto-edit | auto-tools`），兼容已发版 `v0.1.37` iOS/Android `session.launch` 完整配置回传与 `SessionConfigurationStore` 工作区持久化；原生档位按「会话级 `annotations/<id>.pbtxt` `permission_preset` → 全局 `config.json` `userSettings`（`AGENT_PERMISSION_PRESET_TURBO` 或无明确非 Turbo 预设且 `CASCADE_COMMANDS_AUTO_EXECUTION_EAGER`）」两级异步缓存解析，配置瞬时读/解析异常保留最近一次已验证快照并记录诊断，不阻塞 Hook 热路径也不误广播降级；原生处于 Turbo 时对自动放行的 `edit`/`execute` 返回 `{}` 原生直通，保留远端 `ask_question` 交互问卷与 `stop` 中断。
+

@@ -84,8 +84,8 @@ import { CodexAppServer } from "./codex-daemon.js";
 import { CodexRuntime } from "./codex-runtime.js";
 import { codexHistoryId } from "./codex-history-catalog.js";
 import { AgyProfileLockedError } from "./agy-client.js";
-import { resolveAgyDesktopPaths } from "./agy-desktop-plugin.js";
-import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
+import { AGY_DESKTOP_PLUGIN_SCHEMA_VERSION, resolveAgyDesktopPaths } from "./agy-desktop-plugin.js";
+import { AGY_DESKTOP_NATIVE_APPROVAL, AgyDesktopRuntime } from "./agy-desktop-runtime.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import type { AcpConnection } from "./acp-client.js";
 import { KimiRuntime } from "./kimi-runtime.js";
@@ -8927,5 +8927,318 @@ describe("ADR-0137 折叠过程摘要与按需展开 (E2EE Relay + HostService)"
       if (m.requestId === "legacy-barrier") break;
     }
     expect(leakedPages).toEqual([]);
+  });
+});
+
+describe("ADR-0121 Antigravity Desktop 权限继承与断连回落 (E2EE Relay + HostService)", () => {
+  let relay: RelayServer | undefined;
+  let host: HostService | undefined;
+  let agyDesktop: AgyDesktopRuntime | undefined;
+  let phone: TestDevice | undefined;
+  let rootDir: string | undefined;
+  let stopSidecar = false;
+  let sidecarTask: Promise<void> | undefined;
+
+  afterEach(async () => {
+    stopSidecar = true;
+    phone?.close();
+    await host?.stop();
+    await agyDesktop?.stop();
+    await sidecarTask?.catch(() => undefined);
+    await relay?.close();
+    await stopRelayBusinessTransports();
+    if (rootDir) await rm(rootDir, { recursive: true, force: true });
+    phone = undefined;
+    host = undefined;
+    agyDesktop = undefined;
+    sidecarTask = undefined;
+    relay = undefined;
+    rootDir = undefined;
+    stopSidecar = false;
+  });
+
+  it("session.configuration.read/launch (agy-desktop-v2) 继承桌面 Turbo 且 Relay device_offline 立即释放挂起 PreToolUse", async () => {
+    rootDir = await mkdtemp(join(tmpdir(), "orbis-agy-host-e2e-"));
+    const stateDir = join(rootDir, "host");
+    const sessionsRoot = join(rootDir, "pi");
+    const workspaceDir = join(rootDir, "workspace");
+    const agyDataDir = join(rootDir, "antigravity");
+    const geminiConfigDir = join(rootDir, "gemini-config");
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(sessionsRoot, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(agyDataDir, { recursive: true });
+    await mkdir(geminiConfigDir, { recursive: true });
+
+    const paths = resolveAgyDesktopPaths({
+      geminiConfigDir,
+      antigravityDataDir: agyDataDir,
+    });
+    const writePreset = async (permissionPreset: string) => {
+      const existing = await readFile(paths.configFile, "utf8")
+        .then(raw => JSON.parse(raw) as Record<string, unknown>)
+        .catch(() => ({}));
+      await writeFile(
+        paths.configFile,
+        JSON.stringify({ ...existing, userSettings: { permissionPreset } }, null, 2) + "\n",
+        "utf8",
+      );
+    };
+    await writePreset("AGENT_PERMISSION_PRESET_TURBO");
+
+    // Pre-seed poisoned v1 saved preference ("ask") to prove agy-desktop-v2 ignores it cleanly.
+    const legacyStore = new SessionConfigurationStore(join(stateDir, "agy-desktop-session-configuration.json"));
+    await legacyStore.save("agyDesktop", workspaceDir, "agy-desktop-v1", 0, {
+      permissions: { "agy-tool-approval": "ask" },
+    });
+
+    relay = await createRelayServer({
+      port: 0,
+      runtimeCredentials: ["runtime-secret"],
+      adminToken: "owner-secret",
+    });
+    let currentHost: HostService | undefined;
+    agyDesktop = new AgyDesktopRuntime({
+      stateDir: join(stateDir, "agy-runtime"),
+      paths,
+      hasRemoteDevice: () => Boolean(currentHost?.hasConnectedAgyDesktopDevice()),
+      transcriptPollMs: 60_000,
+      approvalTimeoutMs: 15_000,
+      detectInstall: async () => ({
+        installed: true,
+        appPath: "/Applications/Antigravity.app",
+        dataDirExists: true,
+      }),
+      isProcessRunning: async () => true,
+      launchApp: async () => {},
+    });
+    await agyDesktop.start();
+
+    host = await HostService.create({
+      relayUrl: relay.url,
+      ...(await relayBusinessHostOptions(relay.url)),
+      credential: "runtime-secret",
+      adminToken: "owner-secret",
+      stateDir,
+      sessionsRoot,
+      agyDesktopRuntime: agyDesktop,
+      openClaw: false,
+      lan: false,
+      reconnect: false,
+    });
+    currentHost = host;
+    await host.start();
+
+    const endpoint = JSON.parse(await readFile(paths.endpointFile, "utf8")) as {
+      url: string;
+      token: string;
+    };
+    const headers = {
+      authorization: `Bearer ${endpoint.token}`,
+      "content-type": "application/json",
+    };
+    const convId = "33333333-4444-4555-8666-777777777777";
+    sidecarTask = (async () => {
+      while (!stopSidecar) {
+        let res: Response;
+        try {
+          res = await fetch(`${endpoint.url}/v1/sidecar/poll`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              bridgeVersion: AGY_DESKTOP_PLUGIN_SCHEMA_VERSION,
+              pid: process.pid,
+              agentapiAvailable: true,
+              waitMs: 150,
+            }),
+          });
+        } catch {
+          break;
+        }
+        if (!res.ok) break;
+        const payload = (await res.json()) as {
+          commands?: Array<{ id: string; action: string }>;
+        };
+        for (const cmd of payload.commands ?? []) {
+          await fetch(`${endpoint.url}/v1/sidecar/result`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              id: cmd.id,
+              ok: true,
+              exitCode: 0,
+              stdout: cmd.action === "new-conversation" ? `${convId}\n` : "sent\n",
+              stderr: "",
+            }),
+          });
+        }
+      }
+    })();
+
+    for (let i = 0; i < 60 && agyDesktop.status().state !== "attached"; i++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    expect(agyDesktop.status().state).toBe("attached");
+
+    const postHook = async (payload: Record<string, unknown>) => {
+      const res = await fetch(`${endpoint.url}/v1/hook`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as Record<string, unknown>;
+    };
+
+    const opened = await host.openPairingWindow();
+    const connected = await TestDevice.connect({
+      relayUrl: await relayBusinessDeviceURL(relay.url),
+      relayHttpBase: relay.url.replace(/^ws/u, "http"),
+      qrText: encodePairingQrText(opened.payload),
+      deviceName: "AgyPolicyPhone",
+    });
+    phone = connected.device;
+    const pskRoot = await phone.pair(connected.payload);
+    await phone.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
+
+    const seen: any[] = [];
+    const until = async (label: string, predicate: (message: any) => boolean): Promise<any> => {
+      const hit = seen.find(predicate);
+      if (hit) return hit;
+      const deadline = Date.now() + 2_500;
+      for (let i = 0; i < 160; i++) {
+        const incoming = await phone!.nextIncoming(Math.max(1, deadline - Date.now())).catch(() => {
+          throw new Error(`Timed out waiting for ${label}; seen=${JSON.stringify(seen.map(m => ({ type: m.type, requestId: m.requestId, phase: m.phase, code: m.code, error: m.error, message: m.message, runtimeId: m.runtimeId, eventType: m.event?.type })))}`);
+        });
+        if (!("payload" in incoming)) continue;
+        const message = JSON.parse(incoming.payload.toString());
+        seen.push(message);
+        if (predicate(message)) return message;
+      }
+      throw new Error(`Exhausted messages waiting for ${label}`);
+    };
+
+    await until("initial device.ready", m => m.type === "device.ready");
+    phone.sendData(
+      JSON.stringify({
+        type: "device.features",
+        protocolVersion: PROTOCOL_VERSION,
+        features: [DEVICE_FEATURE_AGY_DESKTOP],
+      }),
+    );
+    await until(
+      "acked device.ready",
+      m => m.type === "device.ready" && Array.isArray(m.agents) && m.agents.includes("agyDesktop"),
+    );
+    expect(host.hasConnectedAgyDesktopDevice()).toBe(true);
+
+    // 1. session.configuration.read returns agy-desktop-v2 + default "native" (ignoring v1 "ask").
+    phone.sendData(
+      JSON.stringify({
+        type: "session.configuration.read",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "cfg-read-1",
+        agentKind: "agyDesktop",
+        cwd: workspaceDir,
+      }),
+    );
+    const cfgRes = await until("cfg-read-1", m => m.requestId === "cfg-read-1");
+    expect(cfgRes).toMatchObject({
+      type: "session.configuration.result",
+      binding: "agy-desktop-v2",
+      values: { permissions: { "agy-tool-approval": AGY_DESKTOP_NATIVE_APPROVAL } },
+    });
+
+    // 2. Save & launch echoing full values ("native") just like v0.1.37 mobile clients.
+    phone.sendData(
+      JSON.stringify({
+        type: "session.configuration.save",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "cfg-save-1",
+        agentKind: "agyDesktop",
+        cwd: workspaceDir,
+        binding: cfgRes.binding,
+        revision: cfgRes.revision,
+        values: cfgRes.values,
+      }),
+    );
+    await until("cfg-save-1", m => m.requestId === "cfg-save-1");
+
+    phone.sendData(
+      JSON.stringify({
+        type: "session.launch",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "launch-agy-1",
+        launchId: "agy-native-launch-1",
+        agentKind: "agyDesktop",
+        cwd: workspaceDir,
+        binding: cfgRes.binding,
+        revision: cfgRes.revision + 1,
+        values: cfgRes.values,
+        spawnMode: "headless",
+      }),
+    );
+    const readyLaunch = await until("launch-agy-1 ready", m => m.requestId === "launch-agy-1" && m.phase === "ready");
+    const draftRuntimeId = readyLaunch.sessionId as string;
+
+    const storedJson = JSON.parse(
+      await readFile(join(stateDir, "agy-desktop-session-configuration.json"), "utf8"),
+    ) as { preferences: Record<string, { values: { permissions?: Record<string, string> } }> };
+    const v2Key = JSON.stringify(["agyDesktop", workspaceDir, "agy-desktop-v2"]);
+    expect(storedJson.preferences[v2Key]?.values.permissions?.["agy-tool-approval"]).toBe(
+      AGY_DESKTOP_NATIVE_APPROVAL,
+    );
+
+    // 3. Remote user_message creates native conversation; Turbo passes edit_file through without prompting.
+    phone.sendCommand(draftRuntimeId, "cmd-msg-1", {
+      type: "user_message",
+      messageId: "m-1",
+      text: "执行远程修改",
+    });
+    const cmdRes = await until(
+      "cmd-msg-1 result",
+      m => m.runtimeId === draftRuntimeId && m.event?.type === "command.result" && m.event.commandId === "cmd-msg-1",
+    );
+    expect(cmdRes.event.ok).toBe(true);
+    await postHook({
+      hookEventName: "SessionStart",
+      conversationId: convId,
+      workspacePaths: [workspaceDir],
+      lastUserInput: "执行远程修改",
+    });
+    await postHook({
+      hookEventName: "PreInvocation",
+      conversationId: convId,
+      workspacePaths: [workspaceDir],
+      lastUserInput: "执行远程修改",
+    });
+    expect(
+      await postHook({
+        hookEventName: "PreToolUse",
+        conversationId: convId,
+        toolCall: { id: "turbo-edit-1", name: "edit_file", args: { Path: join(workspaceDir, "a.ts") } },
+      }),
+    ).toEqual({});
+    expect(seen.some(m => m.event?.type === "interaction.requested")).toBe(false);
+
+    // 4. Switch Desktop preset to Default ("ask"): remote PreToolUse prompts mobile, then Relay device_offline immediately settles it to {}!
+    await writePreset("AGENT_PERMISSION_PRESET_DEFAULT");
+    const pendingHook = postHook({
+      hookEventName: "PreToolUse",
+      conversationId: convId,
+      toolCall: { id: "offline-cmd-1", name: "run_command", args: { command: "echo hi" } },
+    });
+    await until(
+      "interaction.requested",
+      m => m.runtimeId === draftRuntimeId && m.event?.type === "interaction.requested",
+    );
+
+    const closedAt = Date.now();
+    phone.close();
+    phone = undefined;
+
+    expect(await pendingHook).toEqual({});
+    expect(Date.now() - closedAt).toBeLessThan(3_000);
+    expect(host.hasConnectedAgyDesktopDevice()).toBe(false);
   });
 });
