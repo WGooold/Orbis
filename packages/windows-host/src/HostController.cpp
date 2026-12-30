@@ -24,9 +24,12 @@
 #include "FolderPickerMac.h"
 #endif
 #ifdef Q_OS_WIN
+#include <windows.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #endif
 #include <QFutureWatcher>
+#include <QPointer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkReply>
@@ -41,6 +44,15 @@
 #include <QtConcurrentRun>
 
 static QThreadPool *bridgeDecoderPool() {
+    static auto pool = [] {
+        auto worker = std::make_unique<QThreadPool>();
+        worker->setMaxThreadCount(1);
+        return worker;
+    }();
+    return pool.get();
+}
+
+static QThreadPool *windowsProvisionPool() {
     static auto pool = [] {
         auto worker = std::make_unique<QThreadPool>();
         worker->setMaxThreadCount(1);
@@ -434,6 +446,10 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
             m_kimiDesktopSupported = obj.value("kimiDesktopSupported").toBool();
             m_kimiCodeDefaultSource = obj.value("kimiCodeDefaultSource").toString("web");
             m_bridgeReady = true;
+            if (m_restartIdleHelperOnBridgeReady) {
+                m_restartIdleHelperOnBridgeReady = false;
+                refreshDesktopControl(true, true);
+            }
             const auto agy = obj.value("agySetup").toObject();
             const auto stateDir = obj.value("stateDir").toString();
             // Scope the vault slot to the core's actual state directory, not the
@@ -3818,10 +3834,188 @@ void HostController::applyDesktopControlStatus(const QJsonObject &status) {
     m_desktopControl = status.toVariantMap();
     emit changed();
 }
-void HostController::refreshDesktopControl(bool probe) {
-    if (!m_bridgeReady) return;
-    command("desktopControl.read", {{"probe", probe}}, [this](const QJsonValue &result) {
+void HostController::refreshDesktopControl(bool probe, bool restartIdleHelper) {
+    if (!m_bridgeReady) {
+        if (restartIdleHelper) m_restartIdleHelperOnBridgeReady = true;
+        return;
+    }
+    QJsonObject params{{"probe", probe}};
+    if (restartIdleHelper) params.insert(QStringLiteral("restartIdleHelper"), true);
+    command("desktopControl.read", params, [this](const QJsonValue &result) {
         if (result.isObject()) applyDesktopControlStatus(result.toObject());
+    });
+}
+
+void HostController::recordWindowsProvisionDeclinedForCurrentHelper(const QString &helperPathOverride) {
+    const QString candidate = !helperPathOverride.isEmpty()
+        ? helperPathOverride
+        : QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("orbis-desktop-helper.exe"));
+    const QFileInfo info(candidate);
+    if (!info.exists() || !info.isFile()) return;
+    const QString canonical = info.canonicalFilePath();
+    const QString helperExe = canonical.isEmpty() ? info.absoluteFilePath() : canonical;
+    m_settings.setValue(QStringLiteral("winProvisionDeclinedPath"), QDir::cleanPath(helperExe).toLower());
+    m_settings.sync();
+}
+
+void HostController::notifyWindowsSystemProvisionedExternally(const QString &helperPathOverride) {
+    ensureWindowsSystemProvisionedOnLaunch(helperPathOverride, /*verifyOnly=*/true);
+}
+
+void HostController::ensureWindowsSystemProvisionedOnLaunch(const QString &helperPathOverride, bool verifyOnly) {
+    if (m_qaMode || m_installerOnly || m_shutdown || m_tearingDown || m_exiting || m_winProvisionInFlight) return;
+    if (!verifyOnly && helperPathOverride.isEmpty() && m_winProvisionCheckedInSession) return;
+#ifndef Q_OS_WIN
+    if (!s_windowsProvisionHooks.has_value()) return;
+#endif
+    const QString candidate = !helperPathOverride.isEmpty()
+        ? helperPathOverride
+        : QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("orbis-desktop-helper.exe"));
+    const QFileInfo info(candidate);
+    if (!info.exists() || !info.isFile()) return;
+    const QString canonical = info.canonicalFilePath();
+    const QString helperExe = canonical.isEmpty() ? info.absoluteFilePath() : canonical;
+    const QString normalizedKey = QDir::cleanPath(helperExe).toLower();
+    const QString declinedKey = m_settings.value(QStringLiteral("winProvisionDeclinedPath")).toString();
+    const bool previouslyDeclined = !declinedKey.isEmpty() && declinedKey == normalizedKey;
+
+    WindowsProvisionHooks hooks;
+    if (s_windowsProvisionHooks.has_value()) {
+        hooks = *s_windowsProvisionHooks;
+    } else {
+        hooks.checkProvisioned = [](const QString &exe) {
+            QProcess proc;
+            proc.start(exe, {QStringLiteral("--check-provisioned")});
+            if (!proc.waitForStarted(3000) || !proc.waitForFinished(5000)) {
+                if (proc.state() != QProcess::NotRunning) {
+                    proc.kill();
+                    proc.waitForFinished(500);
+                }
+                return false;
+            }
+            return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+        };
+        hooks.isProcessElevated = []() {
+#ifdef Q_OS_WIN
+            return IsUserAnAdmin() != FALSE;
+#else
+            return false;
+#endif
+        };
+        hooks.runProvision = [](const QString &exe, bool alreadyElevated) -> WindowsProvisionOutcome {
+            if (alreadyElevated) {
+                QProcess proc;
+                proc.start(exe, {QStringLiteral("--provision-system"), QStringLiteral("--quiet")});
+                if (!proc.waitForStarted(5000) || !proc.waitForFinished(45000)) {
+                    if (proc.state() != QProcess::NotRunning) {
+                        proc.kill();
+                        proc.waitForFinished(500);
+                    }
+                    return {WindowsProvisionOutcome::Status::Failed, -2};
+                }
+                const bool ok = proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+                return {ok ? WindowsProvisionOutcome::Status::NewlyProvisioned
+                           : WindowsProvisionOutcome::Status::Failed,
+                        proc.exitCode()};
+            }
+#ifdef Q_OS_WIN
+            const std::wstring fileW = QDir::toNativeSeparators(exe).toStdWString();
+            const std::wstring dirW = QDir::toNativeSeparators(QFileInfo(exe).absolutePath()).toStdWString();
+            static constexpr const wchar_t *kParams = L"--provision-system --quiet";
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = L"runas";
+            sei.lpFile = fileW.c_str();
+            sei.lpParameters = kParams;
+            sei.lpDirectory = dirW.c_str();
+            sei.nShow = SW_HIDE;
+            if (!ShellExecuteExW(&sei)) {
+                const DWORD err = GetLastError();
+                return {err == ERROR_CANCELLED ? WindowsProvisionOutcome::Status::Cancelled
+                                               : WindowsProvisionOutcome::Status::Failed,
+                        static_cast<int>(err)};
+            }
+            if (!sei.hProcess) {
+                return {WindowsProvisionOutcome::Status::Failed, -1};
+            }
+            const DWORD wr = WaitForSingleObject(sei.hProcess, 45000);
+            DWORD code = 1;
+            if (wr == WAIT_OBJECT_0) {
+                GetExitCodeProcess(sei.hProcess, &code);
+            }
+            CloseHandle(sei.hProcess);
+            if (wr == WAIT_OBJECT_0 && code == 0) {
+                return {WindowsProvisionOutcome::Status::NewlyProvisioned, 0};
+            }
+            return {WindowsProvisionOutcome::Status::Failed,
+                    wr == WAIT_TIMEOUT ? -2 : static_cast<int>(code)};
+#else
+            return {WindowsProvisionOutcome::Status::Failed, -1};
+#endif
+        };
+    }
+
+    if (!verifyOnly && helperPathOverride.isEmpty()) m_winProvisionCheckedInSession = true;
+    m_winProvisionInFlight = true;
+    QPointer<HostController> self(this);
+    windowsProvisionPool()->start([self, hooks, helperExe, normalizedKey, previouslyDeclined, verifyOnly]() {
+        WindowsProvisionOutcome outcome;
+        if (hooks.checkProvisioned && hooks.checkProvisioned(helperExe)) {
+            outcome = {
+                verifyOnly ? WindowsProvisionOutcome::Status::NewlyProvisioned
+                           : WindowsProvisionOutcome::Status::AlreadyProvisioned,
+                0,
+            };
+        } else if (verifyOnly) {
+            outcome = {WindowsProvisionOutcome::Status::MissingHelper, 0};
+        } else {
+            const bool elevated = hooks.isProcessElevated && hooks.isProcessElevated();
+            if (!elevated && previouslyDeclined) {
+                outcome = {WindowsProvisionOutcome::Status::SkippedDeclined, 0};
+            } else if (hooks.runProvision) {
+                outcome = hooks.runProvision(helperExe, elevated);
+                if (outcome.status == WindowsProvisionOutcome::Status::NewlyProvisioned &&
+                    hooks.checkProvisioned && !hooks.checkProvisioned(helperExe)) {
+                    outcome = {WindowsProvisionOutcome::Status::Failed, 1};
+                }
+            }
+        }
+        if (!self) return;
+        QMetaObject::invokeMethod(self.data(), [self, outcome, normalizedKey]() {
+            if (!self) return;
+            self->m_winProvisionInFlight = false;
+            if (self->m_shutdown || self->m_tearingDown || self->m_exiting) return;
+            switch (outcome.status) {
+                case WindowsProvisionOutcome::Status::AlreadyProvisioned:
+                    if (self->m_settings.contains(QStringLiteral("winProvisionDeclinedPath"))) {
+                        self->m_settings.remove(QStringLiteral("winProvisionDeclinedPath"));
+                        self->m_settings.sync();
+                    }
+                    break;
+                case WindowsProvisionOutcome::Status::NewlyProvisioned:
+                    if (self->m_settings.contains(QStringLiteral("winProvisionDeclinedPath"))) {
+                        self->m_settings.remove(QStringLiteral("winProvisionDeclinedPath"));
+                        self->m_settings.sync();
+                    }
+                    self->appendLog(QStringLiteral("Windows 原生模式虚拟显示器驱动与系统服务已就绪"));
+                    self->refreshDesktopControl(true, true);
+                    break;
+                case WindowsProvisionOutcome::Status::Cancelled:
+                    self->m_settings.setValue(QStringLiteral("winProvisionDeclinedPath"), normalizedKey);
+                    self->m_settings.sync();
+                    self->appendLog(QStringLiteral("已跳过管理员授权；如需使用原生模式虚拟显示器，请以管理员身份运行一次 Orbis Host"));
+                    break;
+                case WindowsProvisionOutcome::Status::SkippedDeclined:
+                    self->appendLog(QStringLiteral("Windows 原生模式驱动尚未授权安装；如需使用原生模式，请以管理员身份运行一次 Orbis Host"));
+                    break;
+                case WindowsProvisionOutcome::Status::Failed:
+                    self->appendLog(QStringLiteral("Windows 原生模式驱动与系统服务配置未完成（代码 %1），请以管理员身份运行一次 Orbis Host").arg(outcome.exitCode));
+                    break;
+                case WindowsProvisionOutcome::Status::MissingHelper:
+                    break;
+            }
+        }, Qt::QueuedConnection);
     });
 }
 void HostController::setRemoteDesktopEnabled(bool enabled) {

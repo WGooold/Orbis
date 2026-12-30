@@ -1076,6 +1076,7 @@
   "均衡": "Medium",
   "基于官方企微智能机器人长连接，支持通过官方微信插件在个人微信互通。": "Powered by official WeCom Smart Bot long connection, supporting personal WeChat interop via the official WeChat plugin.",
   "基于这张图的效果生成对应的深色模式版本": "Create a dark-mode counterpart based on this image",
+  "填入输入提示": "Insert suggestion",
   "填写其他答案": "Enter another answer",
   "填写回答": "Enter your answer",
   "声音与隐私": "Audio & privacy",
@@ -1506,6 +1507,7 @@
   "当前生效": "Currently active",
   "当前电脑": "Current computer",
   "当前电脑上没有其他运行中的底层会话": "No other underlying sessions running on this computer",
+  "当前电脑系统暂不支持原生模式": "Stage Mode is not supported on this computer",
   "当前目录没有文件": "No files in this folder",
   "当前目录（已排除缓存）": "Current folder (cache excluded)",
   "当前窗口: {0}": "Active Window: {0}",
@@ -2972,6 +2974,7 @@
   "输入到光标": "Type at Cursor",
   "输入图片或文件": "Insert image or file",
   "输入或语音转文字，发到电脑…": "Type or dictate text to send to computer…",
+  "输入提示": "Input predictions",
   "输入文字…": "Type text…",
   "输入文字发送到电脑…": "Type text to send…",
   "输入新名称": "Enter new name",
@@ -3303,8 +3306,6 @@
   "，此会话无头（电脑上无窗口）": ", headless session (no window on the computer)",
   "，进行中": ", in progress",
   "，重置 ": ", resets ",
-  "填入输入提示": "Insert suggestion",
-  "输入提示": "Input predictions",
   "：": ": ",
   "：{0}": ": {0}"
 }

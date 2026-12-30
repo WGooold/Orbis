@@ -10065,8 +10065,13 @@ internal class RemoteDesktopController(
                         udpMediaActive = nextUdpMediaActive,
                         udpPeerIsLan = nextUdpPeerIsLan,
                         rttMs = fallbackRttMs ?: current.rttMs,
-                        connecting = if (!parsed.policy.enabled || parsed.permissions.screenRecording == "denied" || parsed.error != null) false else current.connecting,
+                        connecting = if (!parsed.policy.enabled || parsed.permissions.screenRecording == "denied" || (current.sessionId == null && parsed.error != null)) false else current.connecting,
                         error = parsed.error,
+                        stageNotice = if (isAuthoritativeSessionState && !parsed.error.isNullOrBlank()) {
+                            L10n.tr(parsed.error)
+                        } else {
+                            current.stageNotice
+                        },
                         stageMode = nextStageMode,
                         stageTargetWindowId = nextStageTargetWindowId,
                         stagePrivacyCover = nextStagePrivacyCover,

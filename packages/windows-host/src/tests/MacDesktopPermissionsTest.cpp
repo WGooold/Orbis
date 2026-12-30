@@ -70,6 +70,115 @@ private slots:
         QVERIFY(controller.macScreenRecordingGranted());
         QCOMPARE(changedSpy.count(), 2);
     }
+
+    void provisionsWindowsSystemOnceSkipsAfterDeclineAndRecoversWhenElevated() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString fakeHelperA = temp.path() + "/helperA/orbis-desktop-helper.exe";
+        const QString fakeHelperB = temp.path() + "/helperB/orbis-desktop-helper.exe";
+        QVERIFY(QDir().mkpath(QFileInfo(fakeHelperA).absolutePath()));
+        QVERIFY(QDir().mkpath(QFileInfo(fakeHelperB).absolutePath()));
+        {
+            QFile fA(fakeHelperA);
+            QVERIFY(fA.open(QIODevice::WriteOnly));
+            fA.write("stub");
+            QFile fB(fakeHelperB);
+            QVERIFY(fB.open(QIODevice::WriteOnly));
+            fB.write("stub");
+        }
+
+        auto resetHooks = qScopeGuard([] {
+            HostController::s_windowsProvisionHooks.reset();
+        });
+
+        bool provisioned = false;
+        bool elevated = false;
+        int checkCalls = 0;
+        int runCalls = 0;
+        QList<bool> runElevatedArgs;
+        auto nextStatus = HostController::WindowsProvisionOutcome::Status::Cancelled;
+
+        HostController::s_windowsProvisionHooks = HostController::WindowsProvisionHooks{
+            [&](const QString &) {
+                ++checkCalls;
+                return provisioned;
+            },
+            [&]() { return elevated; },
+            [&](const QString &, bool isElev) -> HostController::WindowsProvisionOutcome {
+                ++runCalls;
+                runElevatedArgs.append(isElev);
+                if (nextStatus == HostController::WindowsProvisionOutcome::Status::NewlyProvisioned) {
+                    provisioned = true;
+                    return {nextStatus, 0};
+                }
+                return {nextStatus, 1223};
+            },
+        };
+
+        HostController controller(temp.path(), temp.path() + "/data", temp.path() + "/host", temp.path() + "/cred", false);
+
+        // 1. User declines UAC on helperA -> records winProvisionDeclinedPath and does not nag again on same path
+        controller.ensureWindowsSystemProvisionedOnLaunch(fakeHelperA);
+        QTRY_VERIFY(!controller.m_winProvisionInFlight);
+        QCOMPARE(runCalls, 1);
+        QCOMPARE(runElevatedArgs.last(), false);
+        QVERIFY(!controller.m_settings.value("winProvisionDeclinedPath").toString().isEmpty());
+
+        controller.ensureWindowsSystemProvisionedOnLaunch(fakeHelperA);
+        QTRY_VERIFY(!controller.m_winProvisionInFlight);
+        QCOMPARE(runCalls, 1); // Skipped without nagging UAC again
+
+        // 2. Moving Portable folder to helperB prompts once for the new path
+        nextStatus = HostController::WindowsProvisionOutcome::Status::Cancelled;
+        controller.ensureWindowsSystemProvisionedOnLaunch(fakeHelperB);
+        QTRY_VERIFY(!controller.m_winProvisionInFlight);
+        QCOMPARE(runCalls, 2);
+
+        // 3. Running OrbisHost as Administrator (`isProcessElevated == true`) overrides prior decline,
+        //    provisions without UAC, clears `winProvisionDeclinedPath`, and schedules idle helper recycle!
+        elevated = true;
+        nextStatus = HostController::WindowsProvisionOutcome::Status::NewlyProvisioned;
+        controller.ensureWindowsSystemProvisionedOnLaunch(fakeHelperB);
+        QTRY_VERIFY(!controller.m_winProvisionInFlight);
+        QCOMPARE(runCalls, 3);
+        QCOMPARE(runElevatedArgs.last(), true);
+        QVERIFY(!controller.m_settings.contains("winProvisionDeclinedPath"));
+        QVERIFY(controller.m_restartIdleHelperOnBridgeReady);
+
+        // 4. Subsequent launch sees `checkProvisioned == true` and performs zero provisioning calls.
+        controller.ensureWindowsSystemProvisionedOnLaunch(fakeHelperB);
+        QTRY_VERIFY(!controller.m_winProvisionInFlight);
+        QCOMPARE(runCalls, 3);
+        QVERIFY(checkCalls >= 4);
+
+        // 5. Setup `--skip-provision-prompt` handoff (`recordWindowsProvisionDeclinedForCurrentHelper`)
+        //    prevents a duplicate UAC prompt on launch, and `notifyWindowsSystemProvisionedExternally`
+        //    only clears `winProvisionDeclinedPath` when THIS instance's own helper path is provisioned.
+        provisioned = false;
+        elevated = false;
+        controller.m_restartIdleHelperOnBridgeReady = false;
+        controller.recordWindowsProvisionDeclinedForCurrentHelper(fakeHelperA);
+        QVERIFY(!controller.m_settings.value("winProvisionDeclinedPath").toString().isEmpty());
+
+        controller.ensureWindowsSystemProvisionedOnLaunch(fakeHelperA);
+        QTRY_VERIFY(!controller.m_winProvisionInFlight);
+        QCOMPARE(runCalls, 3); // Zero duplicate UAC prompt after Setup already prompted & declined
+
+        // Another Portable B directory provisioned as admin (`provisioned == false` for helperA):
+        controller.notifyWindowsSystemProvisionedExternally(fakeHelperA);
+        QTRY_VERIFY(!controller.m_winProvisionInFlight);
+        QCOMPARE(runCalls, 3);
+        QVERIFY(!controller.m_settings.value("winProvisionDeclinedPath").toString().isEmpty());
+        QVERIFY(!controller.m_restartIdleHelperOnBridgeReady);
+
+        // Same install helperA provisioned externally as admin (`provisioned == true` for helperA):
+        provisioned = true;
+        controller.notifyWindowsSystemProvisionedExternally(fakeHelperA);
+        QTRY_VERIFY(!controller.m_winProvisionInFlight);
+        QCOMPARE(runCalls, 3);
+        QVERIFY(!controller.m_settings.contains("winProvisionDeclinedPath"));
+        QVERIFY(controller.m_restartIdleHelperOnBridgeReady);
+    }
 };
 
 QTEST_MAIN(MacDesktopPermissionsTest)

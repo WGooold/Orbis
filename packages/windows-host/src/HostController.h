@@ -474,7 +474,10 @@ public:
     Q_INVOKABLE void regenerateGeminiMcpPairingCode();
     Q_INVOKABLE void revokeGeminiMcpGrants();
     Q_INVOKABLE void revokeGeminiMcpClient(const QString &clientId);
-    Q_INVOKABLE void refreshDesktopControl(bool probe = false);
+    Q_INVOKABLE void refreshDesktopControl(bool probe = false, bool restartIdleHelper = false);
+    void recordWindowsProvisionDeclinedForCurrentHelper(const QString &helperPathOverride = {});
+    void ensureWindowsSystemProvisionedOnLaunch(const QString &helperPathOverride = {}, bool verifyOnly = false);
+    void notifyWindowsSystemProvisionedExternally(const QString &helperPathOverride = {});
     Q_INVOKABLE void setRemoteDesktopEnabled(bool enabled);
     Q_INVOKABLE void setRemoteDesktopAllowInput(bool allowInput);
     Q_INVOKABLE void setDesktopNotificationsEnabled(bool enabled);
@@ -577,6 +580,7 @@ private:
     friend class GitHubStarTest;
     friend class HostUpdatePromptTest;
     friend class TrayResourceMenuTest;
+    friend class MacDesktopPermissionsTest;
 public:
     enum class GitHubStarAction { Check, Star };
     struct GitHubStarCommandResult { bool launched = false; bool normalExit = false; int exitCode = -1; QString output; };
@@ -828,6 +832,21 @@ private:
     bool m_githubStarPromptCompleted = false;
     bool m_githubStarPromptDismissed = false;
     bool m_githubStarStarredInSession = false;
+    struct WindowsProvisionOutcome {
+        enum class Status { AlreadyProvisioned, NewlyProvisioned, SkippedDeclined, Cancelled, Failed, MissingHelper };
+        Status status = Status::MissingHelper;
+        int exitCode = 0;
+    };
+    struct WindowsProvisionHooks {
+        std::function<bool(const QString &)> checkProvisioned;
+        std::function<bool()> isProcessElevated;
+        std::function<WindowsProvisionOutcome(const QString &, bool)> runProvision;
+    };
+    /** Test seam: replaces Win32 helper check/UAC elevation in unit tests; set before calling ensureWindowsSystemProvisionedOnLaunch. */
+    static inline std::optional<WindowsProvisionHooks> s_windowsProvisionHooks;
+    bool m_winProvisionInFlight = false;
+    bool m_winProvisionCheckedInSession = false;
+    bool m_restartIdleHelperOnBridgeReady = false;
     QVariantMap m_resourceSnapshot;
     QString m_resourceError;
     bool m_resourcesReadPending = false;

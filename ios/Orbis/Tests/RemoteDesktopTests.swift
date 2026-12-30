@@ -2951,4 +2951,42 @@ struct RemoteDesktopTests {
         #expect(classifyRemoteDesktopUdpIpv4("198.18.0.1") == nil)
         #expect(classifyRemoteDesktopUdpIpv4("100.64.12.34") == 3)
     }
+
+    @Test @MainActor
+    func activeSessionStageDriverFailureFallsBackToDesktopAndSurfacesToastsWithoutStoppingStream() throws {
+        let desktop = RemoteDesktopController()
+        var sentPayloads: [[String: Any]] = []
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sentPayloads.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+        let startReqId = try #require(sentPayloads.last?["requestId"] as? String)
+
+        let driverErr = "虚拟显示器驱动启用受阻，请以管理员身份运行 Orbis Host"
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "requestId": startReqId,
+            "platform": "win32",
+            "activeSessionId": sid,
+            "error": driverErr,
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [
+                ["id": "DISPLAY1", "name": "Primary", "width": 1920, "height": 1080, "scaleFactor": 1.0, "isPrimary": true],
+            ],
+            "supportedCodecs": ["h264"],
+            "stage": ["mode": "desktop", "backend": "desktop"],
+        ])
+
+        #expect(desktop.activeSessionId == sid)
+        #expect(desktop.stageState?.mode == .desktop)
+        #expect(desktop.statusError == L10n.tr(driverErr))
+        #expect(desktop.stageNotice == L10n.tr(driverErr))
+        #expect(desktop.clipboardFeedback == L10n.tr(driverErr))
+    }
 }

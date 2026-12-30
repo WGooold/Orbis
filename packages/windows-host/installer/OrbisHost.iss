@@ -40,13 +40,24 @@ Name: "{group}\Orbis Host"; Filename: "{app}\OrbisHost.exe"
 Name: "{userdesktop}\Orbis Host"; Filename: "{app}\OrbisHost.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\OrbisHost.exe"; Description: "Launch Orbis Host"; Flags: nowait postinstall runasoriginaluser skipifsilent
-Filename: "{app}\OrbisHost.exe"; Flags: nowait runasoriginaluser; Check: RelaunchAfterUpdate
+Filename: "{app}\OrbisHost.exe"; Parameters: "{code:PostInstallHostLaunchParams}"; Description: "Launch Orbis Host"; Flags: nowait postinstall runasoriginaluser skipifsilent; Check: not RelaunchAfterUpdate
 
 [Code]
+var
+  InspectionExtracted: Boolean;
+  ProvisionDeclinedDuringSetup: Boolean;
+
 function RelaunchAfterUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:ORBISRELAUNCH|0}') = '1';
+end;
+
+function PostInstallHostLaunchParams(Param: String): String;
+begin
+  if ProvisionDeclinedDuringSetup then
+    Result := '--skip-provision-prompt'
+  else
+    Result := '';
 end;
 
 function SupportsInstallerCleanup(const InstalledHost: String): Boolean;
@@ -59,8 +70,71 @@ begin
     Result := CompareText(Trim(String(SupportedHash)), GetSHA256OfFile(InstalledHost)) = 0;
 end;
 
+function NativeAttributes(Path: String): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+function OpenForReplacement(Path: String; Access, Share, Security, Disposition, Flags, Template: LongWord): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
+function CloseNativeHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+const
+  DeleteAccess = $10000;
+  WriteAccess = $40000000;
+  ShareAll = 7;
+  OpenExisting = 3;
+  ReadOnlyAttribute = 1;
+
+function CanReplaceInstalledFile(const Path: String): Boolean;
 var
-  InspectionExtracted: Boolean;
+  Handle: THandle;
+  Access: LongWord;
+begin
+  if not FileExists(Path) then begin
+    Result := True;
+    Exit;
+  end;
+  Access := DeleteAccess;
+  if (NativeAttributes(Path) and ReadOnlyAttribute) = 0 then Access := Access or WriteAccess;
+  Handle := OpenForReplacement(Path, Access, ShareAll, 0, OpenExisting, 0, 0);
+  if Handle = THandle(-1) then begin
+    Result := False;
+    Exit;
+  end;
+  CloseNativeHandle(Handle);
+  Result := True;
+end;
+
+function IsDesktopServiceRegisteredForApp(const InstalledHelper: String): Boolean;
+var
+  ServiceImagePath, LowerImage, LowerQuoted, LowerUnquoted: String;
+begin
+  Result := False;
+  if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\OrbisDesktopService', 'ImagePath', ServiceImagePath) then
+    Exit;
+  LowerImage := AnsiLowerCase(Trim(ServiceImagePath));
+  LowerQuoted := '"' + AnsiLowerCase(InstalledHelper) + '"';
+  LowerUnquoted := AnsiLowerCase(InstalledHelper);
+  Result := (Pos(LowerQuoted, LowerImage) = 1) or
+            (Pos(LowerUnquoted + ' ', LowerImage) = 1) or
+            (LowerImage = LowerUnquoted);
+end;
+
+procedure StopInstalledDesktopServiceForApp(const InstalledHelper: String);
+var
+  StopExitCode, Attempt: Integer;
+begin
+  if not FileExists(InstalledHelper) or not IsDesktopServiceRegisteredForApp(InstalledHelper) then
+    Exit;
+  if CanReplaceInstalledFile(InstalledHelper) then
+    Exit;
+  StopExitCode := 0;
+  Exec(InstalledHelper, '--stop-service', '', SW_HIDE, ewWaitUntilTerminated, StopExitCode);
+  for Attempt := 1 to 95 do begin
+    if CanReplaceInstalledFile(InstalledHelper) then
+      Exit;
+    Sleep(100);
+  end;
+end;
 
 function RunInstallationInspector(const Mode: String; const WaitPid: Integer; var Details: String): Integer;
 var
@@ -102,15 +176,11 @@ begin
   InstalledHelper := ExpandConstant('{app}\orbis-desktop-helper.exe');
   if not FileExists(InstalledHost) and not DirExists(ExpandConstant('{app}\runtime')) then Exit;
 
-  if (IsAdminInstallMode or IsAdmin) and FileExists(InstalledHelper) then begin
-    ExitCode := 0;
-    Exec(InstalledHelper, '--stop-service', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
-  end;
-
   WaitPid := StrToIntDef(ExpandConstant('{param:ORBISWAITPID|0}'), 0);
   { ADR-0075 HOST-UPDATE-03: a verified idle install can be repaired without executing old code. }
   Inspection := RunInstallationInspector('Inspect', WaitPid, Details);
   if Inspection = 0 then begin
+    StopInstalledDesktopServiceForApp(InstalledHelper);
     Log('Orbis installation is idle; continuing without old Host cleanup.');
     Exit;
   end;
@@ -147,33 +217,19 @@ begin
       Inspection := RunInstallationInspector('Inspect', 0, Details);
     end;
   end;
-  if Inspection = 10 then
+  if Inspection = 0 then
+    StopInstalledDesktopServiceForApp(InstalledHelper)
+  else if Inspection = 10 then
     Result := '仍有后台运行，未覆盖文件。请关闭以下进程后重试：' + #13#10 + Details
-  else if Inspection <> 0 then
+  else
     Result := '无法确认剩余后台是否已退出，未覆盖文件。' + #13#10 + Details;
 end;
-
-function NativeAttributes(Path: String): LongWord;
-  external 'GetFileAttributesW@kernel32.dll stdcall';
-function OpenForReplacement(Path: String; Access, Share, Security, Disposition, Flags, Template: LongWord): THandle;
-  external 'CreateFileW@kernel32.dll stdcall';
-function CloseNativeHandle(Handle: THandle): Boolean;
-  external 'CloseHandle@kernel32.dll stdcall';
-
-const
-  DeleteAccess = $10000;
-  WriteAccess = $40000000;
-  ShareAll = 7;
-  OpenExisting = 3;
-  ReadOnlyAttribute = 1;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Files: TArrayOfString;
   I: Integer;
   Path: String;
-  Handle: THandle;
-  Access: LongWord;
 begin
   Result := PrepareOldHost;
   if (Result <> '') or not DirExists(ExpandConstant('{app}')) then Exit;
@@ -185,16 +241,11 @@ begin
   if not LoadStringsFromFile(ExpandConstant('{tmp}\host-native.txt'), Files) or (GetArrayLength(Files) = 0) then Exit;
   for I := 0 to GetArrayLength(Files) - 1 do begin
     Path := AddBackslash(ExpandConstant('{app}')) + Files[I];
-    if not FileExists(Path) then Continue;
-    Access := DeleteAccess;
-    if (NativeAttributes(Path) and ReadOnlyAttribute) = 0 then Access := Access or WriteAccess;
-    Handle := OpenForReplacement(Path, Access, ShareAll, 0, OpenExisting, 0, 0);
-    if Handle = THandle(-1) then begin
+    if not CanReplaceInstalledFile(Path) then begin
       Result := '无法替换文件：' + Files[I] + '。未覆盖安装，请关闭占用程序或检查权限后重试。';
       Log(Result);
       Exit;
     end;
-    CloseNativeHandle(Handle);
   end;
   Result := '';
 end;
@@ -237,22 +288,31 @@ begin
     '"' + RuntimeRoot + '\packages\host\dist\claude-integration-install.js" "' + RuntimeRoot + '\packages\claude-mod" --settings "' + ExpandConstant('{localappdata}\Orbis\Orbis Host\settings.ini') + '"',
     ExitCode) or (ExitCode <> 0) then
     Log('Could not register Orbis with Claude Code. The desktop app will retry when opened.');
-  { ADR-0120: When running elevated, register OrbisDesktopService (LocalSystem + TokenUIAccess=1 session worker for unrestricted UIPI/UAC/lock-screen remote control) and UDP P2P inbound + edge-traversal allowance. }
-  if IsAdminInstallMode or IsAdmin then begin
-    if FileExists(HelperExe) then begin
+  // Provision OrbisDesktopService (LocalSystem + TokenUIAccess=1), Stage virtual display driver (SudoVDA),
+  // and UDP P2P firewall allowance before launching OrbisHost.exe so Setup is the sole UAC owner.
+  ProvisionDeclinedDuringSetup := False;
+  if FileExists(HelperExe) then begin
+    if IsAdminInstallMode or IsAdmin then begin
       ExitCode := -1;
-      if not Exec(HelperExe, '--install-service', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
-        Log(Format('Could not register OrbisDesktopService (exit=%d).', [ExitCode]));
+      if not Exec(HelperExe, '--provision-system --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+        Log(Format('Could not provision Orbis Windows system components (exit=%d).', [ExitCode]));
+    end else begin
       ExitCode := -1;
-      if not Exec(HelperExe, '--install-stage-driver --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
-        Log(Format('Could not pre-register Orbis Stage virtual display driver (exit=%d).', [ExitCode]));
+      if not Exec(HelperExe, '--check-provisioned', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
+        ExitCode := -1;
+        if not ShellExec('runas', HelperExe, '--provision-system --quiet', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
+          Log(Format('Elevated Orbis Windows system provisioning was skipped or failed (exit=%d).', [ExitCode]));
+          ExitCode := -1;
+          if not Exec(HelperExe, '--check-provisioned', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+            ProvisionDeclinedDuringSetup := True;
+        end;
+      end;
     end;
-    Exec(ExpandConstant('{sys}\netsh.exe'),
-      'advfirewall firewall delete rule name="Orbis Host UDP P2P" program="' + RuntimeRoot + '\node\node.exe"',
-      '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
-    Exec(ExpandConstant('{sys}\netsh.exe'),
-      'advfirewall firewall add rule name="Orbis Host UDP P2P" dir=in action=allow protocol=UDP program="' + RuntimeRoot + '\node\node.exe" edge=yes profile=any',
-      '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
+  end;
+  if RelaunchAfterUpdate then begin
+    ExitCode := -1;
+    if not ExecAsOriginalUser(ExpandConstant('{app}\OrbisHost.exe'), PostInstallHostLaunchParams(''), '', SW_SHOWNORMAL, ewNoWait, ExitCode) then
+      Exec(ExpandConstant('{app}\OrbisHost.exe'), PostInstallHostLaunchParams(''), '', SW_SHOWNORMAL, ewNoWait, ExitCode);
   end;
 end;
 

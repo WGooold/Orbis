@@ -9402,12 +9402,18 @@ final class RemoteDesktopController: ObservableObject {
         }
         let isWinHost = snapshot.platform == "win32"
         if let err = snapshot.error, !err.isEmpty {
+            let resolvedErr: String
             if err == "screen_recording_permission_denied" || err == "screen_recording_denied" {
-                statusError = L10n.tr(isWinHost ? "电脑处于锁屏或桌面未激活" : "电脑端缺少屏幕录制权限")
+                resolvedErr = L10n.tr(isWinHost ? "电脑处于锁屏或桌面未激活" : "电脑端缺少屏幕录制权限")
             } else if err == "remote_desktop_disabled" {
-                statusError = L10n.tr("电脑端未开启远程桌面")
+                resolvedErr = L10n.tr("电脑端未开启远程桌面")
             } else {
-                statusError = L10n.tr(err)
+                resolvedErr = L10n.tr(err)
+            }
+            statusError = resolvedErr
+            if activeSessionId != nil && snapshot.activeSessionId == activeSessionId {
+                showStageNotice(resolvedErr)
+                showClipboardNotice(resolvedErr)
             }
         } else if !snapshot.policy.enabled {
             statusError = L10n.tr("电脑端未开启远程桌面")

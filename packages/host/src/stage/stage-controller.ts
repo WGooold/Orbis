@@ -40,6 +40,7 @@ export interface StageControllerCallbacks {
     sessionId: string,
     exitedVirtualDisplayId: string | undefined,
   ) => void;
+  promoteHelperForStage?: () => Promise<boolean>;
 }
 
 export interface StageControllerOptions {
@@ -68,6 +69,7 @@ export interface StageConfigureOutcome {
   state: RemoteDesktopStageState;
   displayId?: string | undefined;
   superseded?: boolean | undefined;
+  helperPromoted?: boolean | undefined;
   error?: string | undefined;
 }
 
@@ -410,6 +412,7 @@ export class StageController {
     this.#inFlightStageTarget = targetOwner;
 
     return this.#enqueueLifecycle(async (): Promise<StageConfigureOutcome> => {
+      let helperPromoted = false;
       try {
         if (this.#crashRecoveryPromise) {
           await this.#crashRecoveryPromise;
@@ -476,6 +479,9 @@ export class StageController {
         }
 
         if (!this.isStageSupported()) {
+          this.#log?.(
+            `StageController configureStage rejected (device=${input.deviceId}, session=${input.sessionId}): stage_not_supported`,
+          );
           return {
             state: desktopStageState(),
             error: "stage_not_supported",
@@ -497,23 +503,70 @@ export class StageController {
           }
         }
 
-        const result = await this.#helper.stageConfigure!({
-          stageMode: "stage",
+        const stageConfigureParams = {
+          stageMode: "stage" as const,
           ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
           ...(effectiveTargetWindowId !== undefined ? { targetWindowId: effectiveTargetWindowId } : {}),
           privacyCover: this.#privacyCoverRequested,
           ...(input.targetFps !== undefined ? { targetFps: input.targetFps } : {}),
-        });
+        };
+        let result = await this.#helper.stageConfigure!(stageConfigureParams);
+
+        const parseRestartHelperUnderlyingError = (rawErr: string | undefined): string | undefined => {
+          if (rawErr === "service_ready_restart_helper") return "idd_adapter_enable_access_denied";
+          const prefix = "service_ready_restart_helper:";
+          if (typeof rawErr === "string" && rawErr.startsWith(prefix)) {
+            return rawErr.slice(prefix.length) || "idd_adapter_enable_access_denied";
+          }
+          return undefined;
+        };
+
+        const restartUnderlyingErr = !result.ok
+          ? parseRestartHelperUnderlyingError(result.error)
+          : undefined;
+        if (restartUnderlyingErr !== undefined && this.#callbacks.promoteHelperForStage) {
+          const promoted = await this.#callbacks.promoteHelperForStage();
+          if (promoted) {
+            helperPromoted = true;
+          }
+          if (gen !== this.#stageGeneration) {
+            return {
+              state: this.getStageStateForSession(input.deviceId, input.sessionId),
+              superseded: true,
+              ...(helperPromoted ? { helperPromoted: true } : {}),
+            };
+          }
+          if (promoted) {
+            result = await this.#helper.stageConfigure!(stageConfigureParams);
+          }
+          if (!result.ok) {
+            const retryUnderlying = parseRestartHelperUnderlyingError(result.error);
+            if (retryUnderlying !== undefined) {
+              result = { ...result, error: retryUnderlying };
+            }
+          }
+        } else if (restartUnderlyingErr !== undefined) {
+          result = { ...result, error: restartUnderlyingErr };
+        }
 
         const helperCommittedStage =
           result.ok && result.mode !== "desktop" && result.backend !== "desktop";
         if (!helperCommittedStage) {
+          const failureReason = result.error ?? "helper_rejected_stage";
+          this.#log?.(
+            `StageController configureStage failed (device=${input.deviceId}, session=${input.sessionId}, mode=${result.mode}, backend=${result.backend}): ${failureReason}`,
+          );
           await this.#recoverAndResetToDesktop();
           if (gen !== this.#stageGeneration) {
-            return { state: this.getStageStateForSession(input.deviceId, input.sessionId), superseded: true };
+            return {
+              state: this.getStageStateForSession(input.deviceId, input.sessionId),
+              superseded: true,
+              ...(helperPromoted ? { helperPromoted: true } : {}),
+            };
           }
           return {
             state: desktopStageState(),
+            ...(helperPromoted ? { helperPromoted: true } : {}),
             ...(result.error !== undefined ? { error: result.error } : {}),
           };
         }
@@ -563,21 +616,31 @@ export class StageController {
         }
 
         if (gen !== this.#stageGeneration) {
-          return { state: this.getStageStateForSession(input.deviceId, input.sessionId), superseded: true };
+          return {
+            state: this.getStageStateForSession(input.deviceId, input.sessionId),
+            superseded: true,
+            ...(helperPromoted ? { helperPromoted: true } : {}),
+          };
         }
         return {
           state: this.getStageStateForSession(input.deviceId, input.sessionId),
           displayId: this.#virtualDisplayId,
+          ...(helperPromoted ? { helperPromoted: true } : {}),
         };
       } catch (err) {
         await this.#recoverAndResetToDesktop();
         if (gen !== this.#stageGeneration) {
-          return { state: this.getStageStateForSession(input.deviceId, input.sessionId), superseded: true };
+          return {
+            state: this.getStageStateForSession(input.deviceId, input.sessionId),
+            superseded: true,
+            ...(helperPromoted ? { helperPromoted: true } : {}),
+          };
         }
         const message = (err instanceof Error ? err.message : String(err)).slice(0, 512);
         this.#log?.(`Stage configure failed, falling back to desktop: ${message}`);
         return {
           state: desktopStageState(),
+          ...(helperPromoted ? { helperPromoted: true } : {}),
           error: message,
         };
       } finally {

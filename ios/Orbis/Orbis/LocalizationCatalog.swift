@@ -1630,6 +1630,7 @@ enum LocalizationCatalog {
         "当前电脑 ({0})": "Current computer ({0})",
         "当前电脑 MCP": "Current computer MCP",
         "当前电脑上没有其他运行中的底层会话": "No other underlying sessions running on this computer",
+        "当前电脑系统暂不支持原生模式": "Stage Mode is not supported on this computer",
         "当前目录没有文件": "No files in this folder",
         "当前目录（已排除缓存）": "Current folder (cache excluded)",
         "当前目标连接到远程主机，无法从本机同步技能目录": "This target connects to a remote host and cannot sync local Skill directories.",

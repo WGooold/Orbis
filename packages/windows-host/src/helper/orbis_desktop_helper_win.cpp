@@ -8887,6 +8887,8 @@ std::optional<orbis_stage_win::StageViewport> parseStageViewportParam(const Json
 
 // ── Command Dispatcher ──
 
+bool isDesktopServiceMatchingCurrentBinary();
+
 class HelperServer {
 public:
     explicit HelperServer(PacketWriter& writer) : writer_(writer), stream_(writer) {
@@ -9298,7 +9300,28 @@ private:
         req.privacyCover = params.find("privacyCover") ? params.find("privacyCover")->asBool(false) : false;
         req.targetFps = params.find("targetFps") ? params.find("targetFps")->asInt(120) : 120;
 
-        const auto out = orbis_stage_win::StageCoordinatorWin::instance().configure(req);
+        auto out = orbis_stage_win::StageCoordinatorWin::instance().configure(req);
+        const auto isStagePrivilegeOrDriverInstallFailure = [](const std::string& err) {
+            return err == "idd_adapter_enable_access_denied" ||
+                   err == "idd_adapter_not_installed" ||
+                   err == "cert_open_local_machine_store_failed" ||
+                   err == "cert_add_to_store_failed" ||
+                   err == "setupdi_create_list_failed" ||
+                   err == "setupdi_register_device_failed" ||
+                   err.rfind("update_driver_for_pnp_failed_", 0) == 0 ||
+                   err.rfind("idd_adapter_enable_failed_", 0) == 0;
+        };
+        if (!out.ok && req.stageMode == "stage" &&
+            isStagePrivilegeOrDriverInstallFailure(out.error) &&
+            getSelfPrivilege().integrityRid < SECURITY_MANDATORY_HIGH_RID) {
+            wchar_t directGuard[16]{};
+            const bool forcedDirect =
+                GetEnvironmentVariableW(L"ORBIS_DESKTOP_HELPER_DIRECT", directGuard, 16) > 0 &&
+                directGuard[0] != L'0';
+            if (!forcedDirect && isDesktopServiceMatchingCurrentBinary()) {
+                out.error = "service_ready_restart_helper:" + out.error;
+            }
+        }
         JsonValue::Object res;
         res["ok"] = out.ok;
         res["mode"] = out.mode;
@@ -10142,12 +10165,93 @@ bool grantServiceStartAccessToAuthenticatedUsers(SC_HANDLE hService, DWORD* outE
     return err == ERROR_SUCCESS;
 }
 
+enum class RunningServiceImageState {
+    NotRunning,
+    Matches,
+    Mismatch,
+    Unknown,
+};
+
 struct DesktopServiceProbeInfo {
     bool installed = false;
     DWORD currentState = 0;
+    DWORD processId = 0;
     bool binaryMatches = false;
+    RunningServiceImageState runningImageState = RunningServiceImageState::NotRunning;
     std::wstring binaryPath;
 };
+
+bool queryRunningProcessImagePathWide(DWORD pid, std::wstring& outWin32Path) {
+    outWin32Path.clear();
+    if (pid == 0) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hProc) {
+        wchar_t runningPath[32768]{};
+        DWORD runningLen = static_cast<DWORD>(std::size(runningPath));
+        const BOOL ok = QueryFullProcessImageNameW(hProc, 0, runningPath, &runningLen);
+        CloseHandle(hProc);
+        if (ok && runningLen > 0) {
+            outWin32Path.assign(runningPath, runningLen);
+            return true;
+        }
+    }
+    // Medium-IL callers cannot OpenProcess a LocalSystem Session 0 service PID directly;
+    // SystemProcessIdInformation (88, Vista+) queries the kernel image NT path without a process handle
+    // and maps NT device prefix (\Device\HarddiskVolumeX\...) to Win32 drive path for exact comparison.
+    struct UnicodeStringNative {
+        USHORT Length;
+        USHORT MaximumLength;
+        PWSTR Buffer;
+    };
+    struct SystemProcessIdInfoNative {
+        PVOID ProcessId;
+        UnicodeStringNative ImageName;
+    };
+    using NtQuerySystemInformationFn = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    auto ntQuery = ntdll
+        ? reinterpret_cast<NtQuerySystemInformationFn>(
+              reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQuerySystemInformation")))
+        : nullptr;
+    if (!ntQuery) return false;
+    std::vector<wchar_t> ntBuf(2048, L'\0');
+    SystemProcessIdInfoNative spi{};
+    spi.ProcessId = reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(pid));
+    spi.ImageName.Length = 0;
+    spi.ImageName.MaximumLength = static_cast<USHORT>((ntBuf.size() - 1) * sizeof(wchar_t));
+    spi.ImageName.Buffer = ntBuf.data();
+    ULONG retLen = 0;
+    if (ntQuery(88 /* SystemProcessIdInformation */, &spi, sizeof(spi), &retLen) != 0 ||
+        spi.ImageName.Length == 0) {
+        return false;
+    }
+    const std::wstring ntPath(spi.ImageName.Buffer, spi.ImageName.Length / sizeof(wchar_t));
+    wchar_t drives[512]{};
+    const DWORD drivesLen = GetLogicalDriveStringsW(static_cast<DWORD>(std::size(drives) - 1), drives);
+    for (const wchar_t* d = drives; drivesLen > 0 && *d != L'\0'; d += std::wcslen(d) + 1) {
+        const std::wstring driveLetter(d, 2); // e.g. L"D:"
+        wchar_t devTarget[1024]{};
+        if (QueryDosDeviceW(driveLetter.c_str(), devTarget, static_cast<DWORD>(std::size(devTarget))) > 0) {
+            const std::wstring devPrefix(devTarget);
+            if (!devPrefix.empty() &&
+                ntPath.size() > devPrefix.size() &&
+                _wcsnicmp(ntPath.c_str(), devPrefix.c_str(), devPrefix.size()) == 0 &&
+                ntPath[devPrefix.size()] == L'\\') {
+                outWin32Path = driveLetter + ntPath.substr(devPrefix.size());
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+DesktopServiceProbeInfo queryDesktopServiceInfo();
+
+bool isDesktopServiceMatchingCurrentBinary() {
+    const auto svc = queryDesktopServiceInfo();
+    return svc.installed && svc.binaryMatches &&
+           svc.runningImageState != RunningServiceImageState::Mismatch;
+}
 
 DesktopServiceProbeInfo queryDesktopServiceInfo() {
     DesktopServiceProbeInfo info{};
@@ -10162,9 +10266,34 @@ DesktopServiceProbeInfo queryDesktopServiceInfo() {
     }
     info.installed = true;
 
-    SERVICE_STATUS ss{};
-    if (QueryServiceStatus(svc, &ss)) {
-        info.currentState = ss.dwCurrentState;
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD statusBytes = 0;
+    if (QueryServiceStatusEx(
+            svc,
+            SC_STATUS_PROCESS_INFO,
+            reinterpret_cast<LPBYTE>(&ssp),
+            sizeof(ssp),
+            &statusBytes)) {
+        info.currentState = ssp.dwCurrentState;
+        info.processId = ssp.dwProcessId;
+    } else {
+        SERVICE_STATUS ss{};
+        if (QueryServiceStatus(svc, &ss)) {
+            info.currentState = ss.dwCurrentState;
+        }
+    }
+
+    if (info.currentState == 0 || info.currentState == SERVICE_STOPPED) {
+        info.runningImageState = RunningServiceImageState::NotRunning;
+    } else {
+        std::wstring runningPath;
+        if (queryRunningProcessImagePathWide(info.processId, runningPath)) {
+            info.runningImageState = equalsPathCaseInsensitive(runningPath, selfExe)
+                ? RunningServiceImageState::Matches
+                : RunningServiceImageState::Mismatch;
+        } else {
+            info.runningImageState = RunningServiceImageState::Unknown;
+        }
     }
 
     DWORD bytesNeeded = 0;
@@ -10174,7 +10303,9 @@ DesktopServiceProbeInfo queryDesktopServiceInfo() {
         auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(cfgBuf.data());
         if (QueryServiceConfigW(svc, cfg, bytesNeeded, &bytesNeeded) && cfg->lpBinaryPathName) {
             info.binaryPath = extractExecutableFromServiceCommand(cfg->lpBinaryPathName);
-            info.binaryMatches = equalsPathCaseInsensitive(info.binaryPath, selfExe);
+            info.binaryMatches =
+                equalsPathCaseInsensitive(info.binaryPath, selfExe) &&
+                cfg->dwStartType == SERVICE_DEMAND_START;
         }
     }
 
@@ -10277,14 +10408,218 @@ int installOrUpdateDesktopService(bool quiet = false) {
     return 0;
 }
 
+void runHiddenSystemCommandBounded(const std::wstring& exePath, const std::wstring& args, DWORD timeoutMs = 10000) {
+    if (exePath.empty()) return;
+    std::wstring cmdLine = L"\"" + exePath + L"\" " + args;
+    std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
+    mutableCmd.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(
+            exePath.c_str(),
+            mutableCmd.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi)) {
+        return;
+    }
+    CloseHandle(pi.hThread);
+    if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hProcess);
+}
+
+void ensureUdpP2pFirewallRuleBestEffort() {
+    const std::wstring exePath = currentExecutablePathWide();
+    const size_t sep = exePath.find_last_of(L"\\/");
+    if (sep == std::wstring::npos) return;
+    const std::wstring nodeExe = exePath.substr(0, sep) + L"\\runtime\\node\\node.exe";
+    const DWORD attrs = GetFileAttributesW(nodeExe.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return;
+    }
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT sysLen = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (sysLen == 0 || sysLen >= MAX_PATH) return;
+    const std::wstring netshExe = std::wstring(sysDir, sysLen) + L"\\netsh.exe";
+
+    runHiddenSystemCommandBounded(
+        netshExe,
+        L"advfirewall firewall delete rule name=\"Orbis Host UDP P2P\" program=\"" + nodeExe + L"\"");
+    runHiddenSystemCommandBounded(
+        netshExe,
+        L"advfirewall firewall add rule name=\"Orbis Host UDP P2P\" dir=in action=allow program=\"" +
+            nodeExe + L"\" protocol=UDP edge=yes profile=any");
+}
+
+bool isWindowsSystemProvisioned() {
+    const auto svc = queryDesktopServiceInfo();
+    return svc.installed && svc.binaryMatches &&
+           svc.runningImageState != RunningServiceImageState::Mismatch &&
+           orbis_stage_win::isStageIddAdapterInstalled();
+}
+
+int provisionWindowsSystem(bool quiet = false) {
+    const auto& self = getSelfPrivilege();
+    if (self.integrityRid < SECURITY_MANDATORY_HIGH_RID) {
+        if (!quiet) {
+            std::fprintf(stderr, "provision-system requires Administrator privileges\n");
+        }
+        return static_cast<int>(ERROR_ACCESS_DENIED);
+    }
+    const auto svc = queryDesktopServiceInfo();
+    const bool serviceUpToDate =
+        svc.installed &&
+        svc.binaryMatches &&
+        (svc.runningImageState == RunningServiceImageState::NotRunning ||
+         svc.runningImageState == RunningServiceImageState::Matches);
+    if (!serviceUpToDate) {
+        const int svcRc = installOrUpdateDesktopService(quiet);
+        if (svcRc != 0) {
+            return svcRc;
+        }
+    }
+    if (!orbis_stage_win::isStageIddAdapterInstalled()) {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const int drvRc = orbis_stage_win::installStageIddDriverCli(quiet);
+        if (SUCCEEDED(hr)) {
+            CoUninitialize();
+        }
+        if (drvRc != 0) {
+            return drvRc;
+        }
+    }
+    ensureUdpP2pFirewallRuleBestEffort();
+    return 0;
+}
+
+enum class IdleStopPipeOutcome {
+    Stopping,
+    WorkersActive,
+    Unauthorized,
+    UnrecognizedResponse,
+    Unreachable,
+};
+
+IdleStopPipeOutcome requestIdleServiceStopViaPipe() {
+    HANDLE hCtrl = CreateFileW(
+        kOrbisServiceControlPipe,
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+    if (hCtrl == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_PIPE_BUSY && WaitNamedPipeW(kOrbisServiceControlPipe, 200)) {
+            hCtrl = CreateFileW(
+                kOrbisServiceControlPipe,
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                nullptr,
+                OPEN_EXISTING,
+                0,
+                nullptr);
+        }
+    }
+    if (hCtrl == INVALID_HANDLE_VALUE) return IdleStopPipeOutcome::Unreachable;
+
+    DWORD pipeMode = PIPE_READMODE_MESSAGE;
+    SetNamedPipeHandleState(hCtrl, &pipeMode, nullptr, nullptr);
+
+    static constexpr const char kStopIdleReq[] = "stop_if_idle";
+    DWORD written = 0;
+    const BOOL writeOk = WriteFile(hCtrl, kStopIdleReq, sizeof(kStopIdleReq) - 1, &written, nullptr);
+    char respBuf[256]{};
+    DWORD nRead = 0;
+    const BOOL readOk = writeOk && ReadFile(hCtrl, respBuf, sizeof(respBuf) - 1, &nRead, nullptr);
+    CloseHandle(hCtrl);
+    if (!readOk || nRead == 0) return IdleStopPipeOutcome::Unreachable;
+
+    const std::string_view resp(respBuf, nRead);
+    if (resp.find("\"stopping\":true") != std::string_view::npos) {
+        return IdleStopPipeOutcome::Stopping;
+    }
+    if (resp.find("\"workers_active\"") != std::string_view::npos) {
+        return IdleStopPipeOutcome::WorkersActive;
+    }
+    if (resp.find("\"unauthorized_pipe_client\"") != std::string_view::npos) {
+        return IdleStopPipeOutcome::Unauthorized;
+    }
+    return IdleStopPipeOutcome::UnrecognizedResponse;
+}
+
 int stopDesktopService(bool quiet = false) {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return 0;
     SC_HANDLE svc = OpenServiceW(scm, kOrbisServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
     if (!svc) {
         const DWORD err = GetLastError();
+        if (err == ERROR_SERVICE_DOES_NOT_EXIST) {
+            CloseServiceHandle(scm);
+            return 0;
+        }
+        if (err == ERROR_ACCESS_DENIED) {
+            const auto probe = queryDesktopServiceInfo();
+            SC_HANDLE querySvc = OpenServiceW(scm, kOrbisServiceName, SERVICE_QUERY_STATUS);
+            if (!querySvc) {
+                CloseServiceHandle(scm);
+                return static_cast<int>(err);
+            }
+            SERVICE_STATUS ss{};
+            if (QueryServiceStatus(querySvc, &ss) && ss.dwCurrentState == SERVICE_STOPPED) {
+                CloseServiceHandle(querySvc);
+                CloseServiceHandle(scm);
+                return 0;
+            }
+            if (!probe.binaryMatches) {
+                CloseServiceHandle(querySvc);
+                CloseServiceHandle(scm);
+                return static_cast<int>(ERROR_ACCESS_DENIED);
+            }
+            // Only send stop_if_idle when the live service process is verified to be running our current on-disk binary;
+            // pre-0.1.38 services treated all control-pipe requests as session-worker spawn requests.
+            if (probe.runningImageState == RunningServiceImageState::Matches) {
+                const auto outcome = requestIdleServiceStopViaPipe();
+                if (outcome == IdleStopPipeOutcome::WorkersActive ||
+                    outcome == IdleStopPipeOutcome::Unauthorized) {
+                    CloseServiceHandle(querySvc);
+                    CloseServiceHandle(scm);
+                    if (!quiet) {
+                        std::fprintf(stderr, "OrbisDesktopService refused non-admin stop (active workers or unauthorized)\n");
+                    }
+                    return 1;
+                }
+            }
+            const ULONGLONG deadline = GetTickCount64() + 9500;
+            bool stopped = false;
+            while (GetTickCount64() < deadline) {
+                if (!QueryServiceStatus(querySvc, &ss)) break;
+                if (ss.dwCurrentState == SERVICE_STOPPED) {
+                    stopped = true;
+                    break;
+                }
+                Sleep(100);
+            }
+            CloseServiceHandle(querySvc);
+            CloseServiceHandle(scm);
+            if (!stopped && !quiet) {
+                std::fprintf(stderr, "Timed out waiting for idle OrbisDesktopService to stop\n");
+            }
+            return stopped ? 0 : 1;
+        }
         CloseServiceHandle(scm);
-        return (err == ERROR_SERVICE_DOES_NOT_EXIST) ? 0 : static_cast<int>(err);
+        return static_cast<int>(err);
     }
     const bool stopped = waitServiceStoppedBounded(svc, 12000);
     if (!stopped && !quiet) {
@@ -10360,10 +10695,13 @@ int printPrivilegeStatusJson() {
     out["isLocalSystem"] = isSystem;
     out["sessionId"] = static_cast<int>(sessionId);
     out["userSid"] = wideToUtf8(sid);
+    const bool stageDriverInstalled = orbis_stage_win::isStageIddAdapterInstalled();
     out["serviceInstalled"] = svc.installed;
     out["serviceState"] = serviceStateToString(svc.currentState);
     out["serviceBinaryMatches"] = svc.binaryMatches;
     out["serviceBinaryPath"] = wideToUtf8(svc.binaryPath);
+    out["stageDriverInstalled"] = stageDriverInstalled;
+    out["systemProvisioned"] = (svc.installed && svc.binaryMatches && stageDriverInstalled);
     if (self.integrityRid >= SECURITY_MANDATORY_SYSTEM_RID) {
         out["effectiveMode"] = "direct_system";
     } else if (svc.installed && svc.binaryMatches) {
@@ -10761,6 +11099,14 @@ private:
                 std::wstring clientSid;
                 if (!verifyControlPipeClient(hPipe, clientPid, clientSession, clientSid)) {
                     respJson = "{\"ok\":false,\"error\":\"unauthorized_pipe_client\"}";
+                } else if (bytesRead >= 12 && std::strncmp(reqBuf, "stop_if_idle", 12) == 0) {
+                    reapExitedWorkers();
+                    if (activeWorkers.empty()) {
+                        SetEvent(stopEvent_);
+                        respJson = "{\"ok\":true,\"stopping\":true}";
+                    } else {
+                        respJson = "{\"ok\":false,\"error\":\"workers_active\"}";
+                    }
                 } else {
                     const std::wstring nonce = generateRandomHexNonce();
                     const std::wstring readyName = L"Global\\OrbisDesktopReady_" + nonce;
@@ -11479,6 +11825,16 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--sample-processes") == 0) {
             return printSampleProcessesJson();
+        }
+        if (std::strcmp(argv[i], "--check-provisioned") == 0) {
+            return isWindowsSystemProvisioned() ? 0 : 1;
+        }
+        if (std::strcmp(argv[i], "--provision-system") == 0) {
+            bool quiet = false;
+            for (int j = 1; j < argc; ++j) {
+                if (std::strcmp(argv[j], "--quiet") == 0) quiet = true;
+            }
+            return provisionWindowsSystem(quiet);
         }
         if (std::strcmp(argv[i], "--install-service") == 0) {
             return installOrUpdateDesktopService(false);

@@ -4444,4 +4444,297 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       await manager.close();
     }
   });
+
+  it("logs and surfaces Windows Stage driver provisioning errors cleanly while auto-promoting stale Medium-IL helpers once OrbisDesktopService is registered", async () => {
+    const helper = new MockDesktopHelperDriver();
+    helper.micCapabilities = ["stage_core", "win_idd_super_stage", "virtual_mic"];
+    helper.virtualMicDeviceName = "Orbis Virtual Mic";
+
+    let stageBehavior: "cert_denied" | "runtime_timeout" | "promote_to_service" = "cert_denied";
+    let stageConfigureCalls = 0;
+    let promoteGate: Promise<void> | undefined;
+    (
+      helper as unknown as {
+        stageConfigure: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      }
+    ).stageConfigure = async (params) => {
+      stageConfigureCalls += 1;
+      if (promoteGate) {
+        await promoteGate;
+      }
+      if (params.stageMode === "desktop") {
+        return { ok: true, mode: "desktop", backend: "desktop" };
+      }
+      if (stageBehavior === "cert_denied") {
+        return {
+          ok: false,
+          mode: "desktop",
+          backend: "desktop",
+          error: "cert_open_local_machine_store_failed",
+        };
+      }
+      if (stageBehavior === "runtime_timeout") {
+        return {
+          ok: false,
+          mode: "desktop",
+          backend: "desktop",
+          error: "idd_device_interface_open_timeout",
+        };
+      }
+      // First attempt runs on stale Medium-IL helper (`stopCalls === 0`); after manager recycles helper,
+      // second attempt runs via OrbisDesktopService as LocalSystem and brings DISPLAY39 online!
+      if (helper.stopCalls === 0) {
+        return {
+          ok: false,
+          mode: "desktop",
+          backend: "desktop",
+          error: "service_ready_restart_helper:idd_adapter_enable_access_denied",
+        };
+      }
+      return {
+        ok: true,
+        mode: "stage",
+        backend: "win_idd_virtual_display",
+        displayId: "DISPLAY39",
+        refreshRate: 120,
+        dpiScalePercent: 250,
+        nativeTouch: true,
+      };
+    };
+
+    const logs: string[] = [];
+    const sent: RelayToDeviceMessage[] = [];
+    const publishedSeqs: number[] = [];
+    let clientSupportsP2pV2 = false;
+    const manager = new RemoteDesktopManager({
+      platform: "win32",
+      helper,
+      udpOptions: false,
+      log: (line) => logs.push(line),
+      sendMessage: (_deviceId, msg) => sent.push(msg),
+      publishBinary: (_deviceId, artifactPayload) => {
+        const chunk = decodeArtifactChunkFrame(artifactPayload);
+        publishedSeqs.push(decodeRemoteDesktopMediaFrame(chunk.data).seq);
+        return true;
+      },
+      canSendBulk: () => true,
+      hasDeviceFeature: (_deviceId, feature) =>
+        feature === "host.desktop.stage.v1" || (clientSupportsP2pV2 && feature === "host.p2p.v2"),
+    });
+
+    try {
+      // 1. Legacy v0.1.37 client (`clientSupportsP2pV2 === false`):
+      //    Must NEVER receive top-level `state.error` on non-fatal Stage fallback (neither on start nor after
+      //    Host has sent frames, since v0.1.37 Android may not have rendered frame 1 on Surface yet).
+      await manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-legacy-start-fallback",
+        sessionId: "orbis-desktop:stage-err-legacy",
+        quality: "auto",
+        controlEnabled: true,
+        stageMode: "stage",
+      });
+      const legacyStartState = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.requestId === "req-legacy-start-fallback",
+      )!;
+      expect(legacyStartState.stage?.mode).toBe("desktop");
+      expect(legacyStartState.error).toBeUndefined();
+      expect(logs.some((l) => l.includes("cert_open_local_machine_store_failed"))).toBe(true);
+
+      helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 1,
+        timestampMs: 10,
+        data: Uint8Array.from([0, 0, 0, 1, 0x65]),
+      });
+      expect(publishedSeqs).toEqual([1]);
+
+      sent.length = 0;
+      await manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-legacy-cfg-fail",
+        sessionId: "orbis-desktop:stage-err-legacy",
+        stageMode: "stage",
+      });
+      const legacyCfgState = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.requestId === "req-legacy-cfg-fail",
+      )!;
+      expect(legacyCfgState.stage?.mode).toBe("desktop");
+      expect(legacyCfgState.error).toBeUndefined();
+
+      await manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.stop",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-legacy-stop",
+        sessionId: "orbis-desktop:stage-err-legacy",
+      });
+      publishedSeqs.length = 0;
+
+      // 2. Modern >= v0.1.38 client (`clientSupportsP2pV2 === true`), plus concurrent `readStatus(false, true)`
+      //    while `host.desktop.start` is inside `configureStage`: idle helper check must NOT kill in-flight start!
+      clientSupportsP2pV2 = true;
+      sent.length = 0;
+      let releaseGate!: () => void;
+      promoteGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      const startPromise = manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-start-fallback",
+        sessionId: "orbis-desktop:stage-err-1",
+        quality: "auto",
+        controlEnabled: true,
+        micEnabled: true,
+        stageMode: "stage",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      const stopsDuringStart = helper.stopCalls;
+      helper.isRunning = true;
+      await manager.readStatus(false, true);
+      expect(helper.stopCalls).toBe(stopsDuringStart);
+      promoteGate = undefined;
+      releaseGate();
+      await startPromise;
+
+      const startState = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.requestId === "req-start-fallback",
+      )!;
+      expect(startState.stage?.mode).toBe("desktop");
+      expect(startState.error).toBe("虚拟显示器驱动启用受阻，请以管理员身份运行 Orbis Host");
+      expect(helper.micConfigurations.at(-1)?.enabled).toBe(true);
+
+      // 2b. Runtime display timeout maps to screen init error rather than false admin-permission advice.
+      stageBehavior = "runtime_timeout";
+      sent.length = 0;
+      await manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-cfg-stage-timeout",
+        sessionId: "orbis-desktop:stage-err-1",
+        stageMode: "stage",
+      });
+      const timeoutCfgState = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.requestId === "req-cfg-stage-timeout",
+      )!;
+      expect(timeoutCfgState.stage?.mode).toBe("desktop");
+      expect(timeoutCfgState.error).toBe("远程画面初始化失败，请稍后重试");
+
+      helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 1,
+        timestampMs: 12,
+        data: Uint8Array.from([0, 0, 0, 1, 0x65]),
+      });
+      expect(publishedSeqs).toEqual([1]);
+
+      // 3. Now user provisions OrbisDesktopService (`service_ready_restart_helper:...` reported by stale Medium-IL helper):
+      //    3a. If `startStream` on DISPLAY39 fails right after promotion, manager MUST roll Stage back to physical desktop
+      //        and restart physical stream instead of reporting a phantom `stage.mode === "stage"` success!
+      stageBehavior = "promote_to_service";
+      const origStartStream = helper.startStream.bind(helper);
+      let failNextStageStream = true;
+      helper.startStream = async (params) => {
+        if (failNextStageStream && params.displayId === "DISPLAY39") {
+          failNextStageStream = false;
+          throw new Error("display_capture_init_failed");
+        }
+        return origStartStream(params);
+      };
+      sent.length = 0;
+      await manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-cfg-stage-promote-stream-fail",
+        sessionId: "orbis-desktop:stage-err-1",
+        stageMode: "stage",
+      });
+      const rolledBackState = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.requestId === "req-cfg-stage-promote-stream-fail",
+      )!;
+      expect(rolledBackState.stage?.mode).toBe("desktop");
+      expect(rolledBackState.error).toBe("远程画面初始化失败，请稍后重试");
+      expect(helper.startedStreams.at(-1)?.displayId).toBe("display-1");
+      // Pre-enabled mic MUST be restored even without passing `micEnabled: true` on the configure request!
+      expect(helper.micConfigurations.at(-1)?.enabled).toBe(true);
+
+      // 3b. Now reset `stopCalls = 0` to exercise clean promotion -> DISPLAY39 stream start + monotonic frame seq!
+      helper.stopCalls = 0;
+      helper.micConfigurations.length = 0;
+      sent.length = 0;
+      await manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-cfg-stage-promote",
+        sessionId: "orbis-desktop:stage-err-1",
+        stageMode: "stage",
+      });
+      expect(helper.stopCalls).toBe(1);
+      expect(helper.startedStreams.at(-1)?.displayId).toBe("DISPLAY39");
+      const promotedState = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.requestId === "req-cfg-stage-promote",
+      )!;
+      expect(promotedState.stage?.mode).toBe("stage");
+      expect(promotedState.error).toBeUndefined();
+      expect(helper.micConfigurations.at(-1)?.enabled).toBe(true);
+
+      // Fresh helper restarts raw seq at 1 -> emitted seq must continue monotonically at 2!
+      helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 1,
+        timestampMs: 25,
+        data: Uint8Array.from([0, 0, 0, 1, 0x65]),
+      });
+      expect(publishedSeqs).toEqual([1, 2]);
+
+      await manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.stop",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-stop-1",
+        sessionId: "orbis-desktop:stage-err-1",
+      });
+
+      // 4. Headless Windows (no physical displays) with unprovisioned Stage driver reports the driver error (not no_displays),
+      //    and `readStatus(true, true)` recycles an idle helper cleanly.
+      stageBehavior = "cert_denied";
+      helper.displays = [];
+      helper.desktopBlocker = "no_displays";
+      sent.length = 0;
+      await manager.handleDeviceMessage("dev-win", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-headless-driver-err",
+        sessionId: "orbis-desktop:headless-err",
+        quality: "auto",
+        controlEnabled: true,
+        stageMode: "stage",
+      });
+      const headlessEnded = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.ended" }> =>
+          m.type === "host.desktop.ended" && m.sessionId === "orbis-desktop:headless-err",
+      )!;
+      expect(headlessEnded.error).toBe("虚拟显示器驱动启用受阻，请以管理员身份运行 Orbis Host");
+
+      const stopsBeforeRead = helper.stopCalls;
+      helper.displays = structuredClone(SAMPLE_DISPLAYS);
+      helper.desktopBlocker = undefined;
+      helper.isRunning = true;
+      await manager.readStatus(true, true);
+      expect(helper.stopCalls).toBe(stopsBeforeRead + 1);
+      expect(stageConfigureCalls).toBeGreaterThanOrEqual(4);
+    } finally {
+      await manager.close();
+    }
+  });
 });

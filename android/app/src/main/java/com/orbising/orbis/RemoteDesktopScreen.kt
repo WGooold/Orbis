@@ -2059,6 +2059,15 @@ internal fun RemoteDesktopScreen(
         controller?.clearClipboardNotice()
     }
 
+    LaunchedEffect(ui.stageNotice, isStageActive) {
+        if (isStageActive) return@LaunchedEffect
+        val notice = ui.stageNotice ?: return@LaunchedEffect
+        inlineBanner = notice
+        transientModeToast = notice
+        onFeedback?.invoke(notice)
+        controller?.clearStageNotice()
+    }
+
     LaunchedEffect(ui.lastAutoSyncedClipboardSeq) {
         val text = ui.lastAutoSyncedClipboardText
         if (ui.lastAutoSyncedClipboardSeq > 0L && !text.isNullOrEmpty() && ui.clipboardSyncEnabled) {
@@ -4686,7 +4695,7 @@ internal fun resolveRemoteDesktopBlocker(
             canRetry = true,
         )
     }
-    if (!ui.streaming && !ui.connecting && (ui.endedReason != null || ui.error != null)) {
+    if (!ui.streaming && !ui.connecting && (ui.endedReason != null || (ui.sessionId == null && ui.error != null))) {
         val rawErr = ui.error?.trim()?.takeIf { it.isNotEmpty() }
         val translatedErr = rawErr?.let { L10n.tr(it) }
         val promoteErrorToTitle = rawErr in setOf(

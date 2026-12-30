@@ -2576,4 +2576,76 @@ class StageCoreTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun activeSessionStageConfigureErrorSurfacesNoticeWithoutTriggeringFatalEmptyBlocker() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val sent = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-stage-err",
+            sendControl = { msg ->
+                sent.add(msg)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+            clockMs = { 10_000L },
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.setStageMode(RemoteDesktopStageMode.Desktop)
+            controller.onScreenStarted()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < deadline &&
+                synchronized(sent) { sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } }
+            ) {
+                Thread.sleep(20L)
+            }
+            val startMsg = synchronized(sent) { sent.last { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } }
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("requestId", startMsg["requestId"]!!.jsonPrimitive.content)
+                    put("platform", "win32")
+                    put("activeSessionId", sid)
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put("stage", buildJsonObject { put("mode", "desktop"); put("backend", "desktop") })
+                },
+            )
+
+            controller.setStageMode(RemoteDesktopStageMode.Stage)
+            val stageCfg = synchronized(sent) { sent.last { it["type"]?.jsonPrimitive?.content == "host.desktop.configure" } }
+            val driverErr = "虚拟显示器驱动启用受阻，请以管理员身份运行 Orbis Host"
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("requestId", stageCfg["requestId"]!!.jsonPrimitive.content)
+                    put("platform", "win32")
+                    put("activeSessionId", sid)
+                    put("error", driverErr)
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put("stage", buildJsonObject { put("mode", "desktop"); put("backend", "desktop") })
+                },
+            )
+
+            val ui = controller.uiState.value
+            assertEquals(sid, ui.sessionId)
+            assertEquals(RemoteDesktopStageMode.Desktop, ui.stageMode)
+            assertEquals(L10n.tr(driverErr), ui.stageNotice)
+            // Active session (`sessionId != null`) MUST NOT mount fatal RemoteDesktopEmptyCard blocker even before first video frame!
+            assertNull(resolveRemoteDesktopBlocker(connected = true, supported = true, negotiating = false, ui = ui))
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
 }

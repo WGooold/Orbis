@@ -1585,8 +1585,8 @@ export class DesktopRuntime {
     return await this.#geminiMcp.revokeClient(clientId);
   }
 
-  async readDesktopControl(probe = false): Promise<RemoteDesktopControlStatus> {
-    return await this.#remoteDesktop.readStatus(!this.#qa && probe);
+  async readDesktopControl(probe = false, restartIdleHelper = false): Promise<RemoteDesktopControlStatus> {
+    return await this.#remoteDesktop.readStatus(!this.#qa && probe, !this.#qa && restartIdleHelper);
   }
 
   async setDesktopControlPolicy(input: Record<string, unknown>): Promise<RemoteDesktopControlStatus> {

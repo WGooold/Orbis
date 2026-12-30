@@ -1678,6 +1678,7 @@ internal object LocalizationCatalog {
         "当前电脑 ({0})" to "Current computer ({0})",
         "当前电脑 MCP" to "Current computer MCP",
         "当前电脑上没有其他运行中的底层会话" to "No other underlying sessions running on this computer",
+        "当前电脑系统暂不支持原生模式" to "Stage Mode is not supported on this computer",
         "当前目录没有文件" to "No files in this folder",
         "当前目录（已排除缓存）" to "Current folder (cache excluded)",
         "当前目标连接到远程主机，无法从本机同步技能目录" to "This target connects to a remote host and cannot sync local Skill directories.",
@@ -1698,9 +1699,9 @@ internal object LocalizationCatalog {
         "待你拍板  {0}" to "Decision needed  {0}",
         "待你过目" to "Ready for review",
         "待发送" to "Ready to send",
-        "待发送 · {0}" to "Ready to send · {0}",
     )
     private fun part11(): Map<String, String> = mapOf(
+        "待发送 · {0}" to "Ready to send · {0}",
         "待发送内容已满，请先删除一些" to "Too many items waiting. Delete some first.",
         "待发送的消息过多，请稍后重试" to "Too many pending messages. Try again shortly.",
         "待发送的消息过多，请稍后重试。" to "Too many pending messages. Try again shortly.",
@@ -1850,9 +1851,9 @@ internal object LocalizationCatalog {
         "拖拽" to "Drag",
         "拖拽锁定中 · 滑动拖拽 / 轻点释放" to "Drag locked · Slide to drag / tap to release",
         "拨盘转动 {0} 格" to "Dial turned {0} detents",
-        "择优定标门" to "Winner selection gate",
     )
     private fun part12(): Map<String, String> = mapOf(
+        "择优定标门" to "Winner selection gate",
         "指定成员" to "Selected members",
         "指定成员 / 群聊" to "Selected members / chats",
         "按住 继续说话" to "Hold to Add More",
@@ -2002,9 +2003,9 @@ internal object LocalizationCatalog {
         "文件超过文本差异大小上限" to "File exceeds the text diff size limit",
         "文件超过文本比较上限，仅显示变更信息。" to "File exceeds the text comparison limit. Only change information is available.",
         "文件较大（{0}），为保持对话流畅，请通过分片通道加载" to "Large file ({0}); load over chunked transfer to keep chat responsive",
-        "文件较大，当前仅展示首尾片段" to "Large file; showing start and end excerpts",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "文件较大，当前仅展示首尾片段" to "Large file; showing start and end excerpts",
         "文件输入失败" to "File input failed",
         "文件过大，无法预览" to "File too large to preview",
         "文件过大，请先下载到手机再分享" to "File is too large. Download it to your phone before sharing.",
@@ -2154,9 +2155,9 @@ internal object LocalizationCatalog {
         "有内容因超长被截断。" to "Some content was truncated because it was too long.",
         "有内容因超长被截断（原始 {0} 字节）" to "Some content was truncated (originally {0} bytes)",
         "有历史" to "Has history",
-        "有待处理的交互。" to "An interaction is awaiting a response.",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "有待处理的交互。" to "An interaction is awaiting a response.",
         "有新版本" to "New version available",
         "有缺口" to "Has gaps",
         "有（{0}…）" to "Available ({0}…)",
@@ -2306,9 +2307,9 @@ internal object LocalizationCatalog {
         "松手直接发送" to "Release to Send Now",
         "松手确认" to "Release to review",
         "松手落字" to "Release to insert",
-        "松手转文字" to "Release for Text",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "松手转文字" to "Release for Text",
         "松手输入" to "Release to type",
         "松手退出" to "Release to leave",
         "松手退回半屏 · 窗口与程序坞" to "Release for Windows & Dock",
@@ -2458,9 +2459,9 @@ internal object LocalizationCatalog {
         "正在聆听 · 系统识别，不会自动发送" to "Listening · system recognition; nothing sends automatically",
         "正在聆听 · 结束后可编辑，不会自动发送" to "Listening · edit the text before sending; nothing sends automatically",
         "正在聆听…" to "Listening…",
-        "正在聆听，请直接说话…" to "Listening, speak now…",
     )
     private fun part16(): Map<String, String> = mapOf(
+        "正在聆听，请直接说话…" to "Listening, speak now…",
         "正在聆听，边说边出字…" to "Listening, streaming live…",
         "正在请求文件" to "Requesting file",
         "正在读取" to "Loading",
@@ -2610,9 +2611,9 @@ internal object LocalizationCatalog {
         "清单不完整" to "Incomplete list",
         "清单不完整，显示已知任务" to "Incomplete list. Showing known tasks.",
         "清单未读到" to "List not loaded",
-        "清单被截断" to "List truncated",
     )
     private fun part17(): Map<String, String> = mapOf(
+        "清单被截断" to "List truncated",
         "清单里没有这个领域" to "This domain is absent from the list",
         "清晰" to "Sharp",
         "清理 {0} 个孤儿进程？" to "Clean up {0} orphan processes?",
@@ -2762,9 +2763,9 @@ internal object LocalizationCatalog {
         "电脑端缺少屏幕录制权限" to "Screen Recording permission is required on your computer",
         "电脑端缺少辅助功能操控权限" to "Accessibility permission is required on your computer",
         "电脑端自身占用" to "Computer Service Usage",
-        "电脑端记录格式无法识别，请重新读取" to "Unrecognized computer record format. Reload.",
     )
     private fun part18(): Map<String, String> = mapOf(
+        "电脑端记录格式无法识别，请重新读取" to "Unrecognized computer record format. Reload.",
         "电脑端请前往 orbising.com 下载并激活 Orbis Host（完全免费），获取配对二维码后用 APP 扫描。" to "On your computer, download and activate Orbis Host for free at orbising.com, then display its pairing QR code for the app to scan.",
         "电脑端读取繁忙，请稍后重试" to "Computer is busy reading. Try again shortly.",
         "电脑端读取繁忙，请稍后重试。" to "Computer is busy reading. Try again shortly.",
@@ -2914,9 +2915,9 @@ internal object LocalizationCatalog {
         "管辖项目目录" to "Project folders",
         "米洛" to "Milo",
         "类型变化" to "Type changed",
-        "粘贴" to "Paste",
     )
     private fun part19(): Map<String, String> = mapOf(
+        "粘贴" to "Paste",
         "粘贴手机剪贴板" to "Paste phone clipboard",
         "粘贴电脑端二维码的 JSON 内容" to "Paste the QR code's JSON from the computer",
         "粘贴配对二维码内容" to "Paste pairing QR code data",
@@ -3066,9 +3067,9 @@ internal object LocalizationCatalog {
         "让 {0} 做什么？" to "What should {0} do?",
         "记录" to "Record",
         "记录不完整" to "Incomplete capture",
-        "记录不是对象" to "Record is not an object",
     )
     private fun part20(): Map<String, String> = mapOf(
+        "记录不是对象" to "Record is not an object",
         "记录缺少字段" to "Record is missing fields",
         "记录范围" to "Capture scope",
         "记录范围未确认" to "Record range unconfirmed",
@@ -3218,9 +3219,9 @@ internal object LocalizationCatalog {
         "身份与范围" to "Identity & scope",
         "转快发" to "Edit",
         "轮次差异已超过电脑端保留期限" to "The computer's retention period for this turn's diff has expired",
-        "轮询间隔（分钟）" to "Polling interval (minutes)",
     )
     private fun part21(): Map<String, String> = mapOf(
+        "轮询间隔（分钟）" to "Polling interval (minutes)",
         "轻点分享" to "Tap to share",
         "轻点切换选择" to "Tap to toggle selection",
         "轻点刷新查询" to "Tap to refresh",
@@ -3370,9 +3371,9 @@ internal object LocalizationCatalog {
         "退出分屏" to "Exit split view",
         "退出多选" to "Exit selection",
         "退出并结束后台" to "Quit app & background",
-        "退出应用" to "Quit app",
     )
     private fun part22(): Map<String, String> = mapOf(
+        "退出应用" to "Quit app",
         "退出手机视图？" to "Leave this view?",
         "退出消息操作" to "Exit message actions",
         "退出码 {0}" to "Exit code {0}",
@@ -3522,9 +3523,9 @@ internal object LocalizationCatalog {
         "隔离工作树" to "Isolated worktree",
         "集合领域不是对象" to "Collection domain is not an object",
         "集成" to "Integrator",
-        "零 Token 预览中：点选任意节点可直接切换执行模型或加挂只读审查，确认无误后点击开始执行" to "0-token preview: tap any node to switch model or attach a read-only reviewer, then start execution",
     )
     private fun part23(): Map<String, String> = mapOf(
+        "零 Token 预览中：点选任意节点可直接切换执行模型或加挂只读审查，确认无误后点击开始执行" to "0-token preview: tap any node to switch model or attach a read-only reviewer, then start execution",
         "雾蓝" to "Mist blue",
         "需升级宿主机以使用工作渠道" to "Update your Host to use work channels.",
         "需在电脑系统设置中授予辅助功能权限" to "Grant Accessibility permission in System Settings on your computer",

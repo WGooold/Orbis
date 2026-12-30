@@ -20,6 +20,11 @@
 #include <QLocalSocket>
 #include <QLockFile>
 #include <QPointer>
+#include <QProcess>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <shlobj.h>
+#endif
 #include <QMenu>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -88,6 +93,7 @@ int main(int argc, char *argv[]) {
     parser.addOption({"data-dir", "Isolated desktop settings directory", "path"});
     parser.addOption({"host-state-dir", "Isolated Host identity directory", "path"});
     parser.addOption({"tray", "Start in the system tray"});
+    parser.addOption({"skip-provision-prompt", "Skip interactive UAC provisioning prompt after Setup already prompted"});
     parser.addOption({"prepare-update", "Confirm stopping managed backgrounds before an installer proceeds"});
     parser.addOption({"prepare-update-confirmed", "Stop managed backgrounds after confirmation in the installer"});
     parser.addOption({"smoke-test", "Render the window and exit after checking the Host bridge"});
@@ -154,7 +160,28 @@ int main(int argc, char *argv[]) {
             while (!result.contains('\n') && other.waitForReadyRead(180000)) result += other.readAll();
             return result.trimmed() == "ready" ? 0 : 20;
         }
-        if (other.waitForConnected(2000)) { other.write("activate\n"); other.waitForBytesWritten(1000); }
+        QByteArray wakeCommand = "activate\n";
+#if defined(Q_OS_WIN) && !defined(ORBIS_QA_BUILD)
+        if (!parser.isSet("smoke-test") && IsUserAnAdmin() != FALSE) {
+            const QString helperExe = QDir(app.applicationDirPath()).filePath(QStringLiteral("orbis-desktop-helper.exe"));
+            if (QFile::exists(helperExe)) {
+                QProcess check;
+                check.start(helperExe, {QStringLiteral("--check-provisioned")});
+                const bool alreadyProvisioned =
+                    check.waitForStarted(3000) && check.waitForFinished(5000) &&
+                    check.exitStatus() == QProcess::NormalExit && check.exitCode() == 0;
+                if (!alreadyProvisioned) {
+                    QProcess prov;
+                    prov.start(helperExe, {QStringLiteral("--provision-system"), QStringLiteral("--quiet")});
+                    if (prov.waitForStarted(5000) && prov.waitForFinished(45000) &&
+                        prov.exitStatus() == QProcess::NormalExit && prov.exitCode() == 0) {
+                        wakeCommand = "provisioned-activate\n";
+                    }
+                }
+            }
+        }
+#endif
+        if (other.waitForConnected(2000)) { other.write(wakeCommand); other.waitForBytesWritten(1000); }
         return 0;
     }
     QLocalServer instance; instance.setSocketOptions(QLocalServer::UserAccessOption);
@@ -176,6 +203,11 @@ int main(int argc, char *argv[]) {
         return app.exec();
     }
     if (parser.isSet("prepare-update")) controller.deferStartup();
+#if defined(Q_OS_WIN) && !defined(ORBIS_QA_BUILD)
+    if (parser.isSet("skip-provision-prompt")) {
+        controller.recordWindowsProvisionDeclinedForCurrentHelper();
+    }
+#endif
     const bool trayAvailable = QSystemTrayIcon::isSystemTrayAvailable();
     const bool unloadWhenHidden = trayAvailable && !parser.isSet("smoke-test");
     auto motionEnabled = [] { return systemMotionEnabled() && !qEnvironmentVariableIsSet("ORBIS_REDUCE_MOTION"); };
@@ -249,6 +281,11 @@ int main(int argc, char *argv[]) {
         engine = std::move(nextEngine);
         window = createdWindow;
         motionPreferences.start(1000);
+#if defined(Q_OS_WIN) && !defined(ORBIS_QA_BUILD)
+        if (!parser.isSet("smoke-test") && !parser.isSet("prepare-update") && !parser.isSet("prepare-update-confirmed")) {
+            controller.ensureWindowsSystemProvisionedOnLaunch();
+        }
+#endif
         if (unloadWhenHidden) {
             QObject::connect(createdWindow, &QWindow::visibleChanged, &app, [&, createdWindow](bool visible) {
                 if (window != createdWindow) return;
@@ -339,7 +376,15 @@ int main(int argc, char *argv[]) {
                 } else if (!confirmed && command == "hide" && unloadWhenHidden) {
                     if (window) window->close();
                     socket->disconnectFromServer();
-                } else { if (!confirmed) show(); socket->disconnectFromServer(); }
+                } else {
+                    if (!confirmed) {
+                        if (command == "provisioned-activate") {
+                            controller.notifyWindowsSystemProvisionedExternally();
+                        }
+                        show();
+                    }
+                    socket->disconnectFromServer();
+                }
             };
             QObject::connect(socket, &QLocalSocket::readyRead, &app, receive);
             if (socket->canReadLine()) receive();
