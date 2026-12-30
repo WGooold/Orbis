@@ -6329,6 +6329,7 @@ internal data class RemoteDesktopUiState(
     val stageTapFocusSettlement: StageTapFocusSettlementUi? = null,
     val stageNotice: String? = null,
     val stageLauncherRequestedOpen: Boolean = false,
+    val cachedActiveStageIconBase64: String? = null,
 ) {
     val isStageSupported: Boolean
         get() = stageNegotiated && (hostState == null || hostState.platform == "darwin" || hostState.platform == "win32")
@@ -6394,20 +6395,33 @@ internal data class RemoteDesktopUiState(
 
     val activeStageIconBase64: String?
         get() {
-            stageSwitchingTarget?.iconPngBase64?.let { return it }
+            val switching = stageSwitchingTarget
+            if (switching != null) {
+                switching.iconPngBase64?.takeIf { it.isNotBlank() }?.let { return it }
+                val targetWid = switching.windowId?.takeIf { it.isNotBlank() }
+                if (targetWid != null) {
+                    stageLauncher.windows.firstOrNull { it.windowId == targetWid }
+                        ?.iconPngBase64?.takeIf { it.isNotBlank() }?.let { return it }
+                }
+                val targetApp = switching.appId?.takeIf { it.isNotBlank() }
+                    ?: switching.bundleId?.takeIf { it.isNotBlank() }
+                if (targetApp != null) {
+                    stageLauncher.apps.firstOrNull { it.appId == targetApp || it.bundleId == targetApp }
+                        ?.iconPngBase64?.takeIf { it.isNotBlank() }?.let { return it }
+                }
+                return cachedActiveStageIconBase64?.takeIf { it.isNotBlank() }
+            }
             val wid = activeStageWindowId
             if (wid != null) {
-                stageLauncher.windows.firstOrNull { it.windowId == wid }?.iconPngBase64?.let { return it }
+                stageLauncher.windows.firstOrNull { it.windowId == wid }
+                    ?.iconPngBase64?.takeIf { it.isNotBlank() }?.let { return it }
             }
             val bundle = activeStageBundleId
             if (bundle != null) {
-                stageLauncher.apps.firstOrNull { it.bundleId == bundle || it.appId == bundle }?.iconPngBase64?.let { return it }
+                stageLauncher.apps.firstOrNull { it.bundleId == bundle || it.appId == bundle }
+                    ?.iconPngBase64?.takeIf { it.isNotBlank() }?.let { return it }
             }
-            val name = activeStageAppName
-            if (name != null) {
-                stageLauncher.apps.firstOrNull { it.appName.equals(name, ignoreCase = true) }?.iconPngBase64?.let { return it }
-            }
-            return null
+            return cachedActiveStageIconBase64?.takeIf { it.isNotBlank() }
         }
     val activeDisplay: RemoteDesktopDisplayUi?
         get() {
@@ -6725,6 +6739,8 @@ internal class RemoteDesktopController(
     private val micBackend: RemoteDesktopMicBackend = RemoteDesktopMicCapturer(),
     private val onDesktopNotification: ((HostDesktopNotificationEvent) -> Unit)? = null,
     private val isTransportVerified: () -> Boolean = { true },
+    iconCacheRootDir: File? = null,
+    iconCacheRootDirProvider: (() -> File?)? = null,
 ) {
     private class ActiveDesktopFileUpload(
         val requestId: String,
@@ -6843,8 +6859,6 @@ internal class RemoteDesktopController(
     @Volatile private var stageSwitchConfirmedForFrame = false
     @Volatile private var userPickedPointerMode = false
     @Volatile private var userPickedStageMode = false
-    private val stageIconBase64Cache = java.util.concurrent.ConcurrentHashMap<String, String>()
-    private val stageKnownIconAppIds = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
 
     private fun stageFrameMatchesExpectedGeometry(
         videoW: Int,
@@ -6880,7 +6894,10 @@ internal class RemoteDesktopController(
         stageSwitchConfirmedForFrame = false
         mutableUi.update { current ->
             if (current.stageSwitchingTarget != null || current.stageSwitchingOverlayVisible) {
-                current.copy(stageSwitchingTarget = null, stageSwitchingOverlayVisible = false)
+                current.copy(
+                    stageSwitchingTarget = null,
+                    stageSwitchingOverlayVisible = false,
+                ).withRefreshedActiveStageIcon()
             } else {
                 current
             }
@@ -7210,7 +7227,7 @@ internal class RemoteDesktopController(
         }
         val reqId = connectionRequestId()
         trackedRequestIds.add(reqId)
-        val knownIds = synchronized(stageKnownIconAppIds) { stageKnownIconAppIds.toList() }
+        val knownIds = stageHostIconStore.knownAppIds()
         mutableUi.update { it.copy(stageLauncher = it.stageLauncher.copy(loading = true, error = null)) }
         val sent = sendControlOffMainThread(
             buildHostDesktopStageLauncherListPayload(
@@ -7353,7 +7370,7 @@ internal class RemoteDesktopController(
             action == StageWindowActionKind.NewWindow
         if (triggersSwitchOverlay) {
             flushPendingStageViewportIfNeeded()
-            val lookupIcon = lookupCachedStageIcon(appId, bundleId, appName)
+            val lookupIcon = stageHostIconStore.lookup(appId, bundleId)
             latestStageWindowActionReqId = reqId
             stageSwitchConfirmedForFrame = false
             stageSwitchingTimeoutJob?.cancel()
@@ -7377,7 +7394,7 @@ internal class RemoteDesktopController(
                         iconPngBase64 = lookupIcon,
                         startedAtMs = clockMs(),
                     ),
-                )
+                ).withRefreshedActiveStageIcon()
             }
             stageSwitchingOverlayDelayJob = scope.launch {
                 delay(220L)
@@ -7479,28 +7496,6 @@ internal class RemoteDesktopController(
         mutableUi.update { if (!it.stageLauncherRequestedOpen) it else it.copy(stageLauncherRequestedOpen = false) }
     }
 
-    private fun lookupCachedStageIcon(appId: String?, bundleId: String?, appName: String?): String? {
-        appId?.let { stageIconBase64Cache[it] }?.let { return it }
-        bundleId?.let { stageIconBase64Cache[it] }?.let { return it }
-        appName?.takeIf { it.isNotBlank() }?.let { stageIconBase64Cache["name:${it.lowercase()}"] }?.let { return it }
-        return null
-    }
-
-    private fun cacheStageIcon(appId: String?, bundleId: String?, appName: String?, base64: String?) {
-        if (base64.isNullOrBlank()) return
-        appId?.takeIf { it.isNotBlank() }?.let {
-            stageIconBase64Cache[it] = base64
-            stageKnownIconAppIds.add(it)
-        }
-        bundleId?.takeIf { it.isNotBlank() }?.let {
-            stageIconBase64Cache[it] = base64
-            stageKnownIconAppIds.add(it)
-        }
-        appName?.takeIf { it.isNotBlank() }?.let {
-            stageIconBase64Cache["name:${it.lowercase()}"] = base64
-        }
-    }
-
     fun updateClientDisplayRefreshHz(rawHz: Float) {
         if (!rawHz.isFinite() || rawHz <= 0f) return
         val clamped = kotlin.math.round(rawHz).toInt().coerceIn(60, 120)
@@ -7539,6 +7534,41 @@ internal class RemoteDesktopController(
     private val ioScope = CoroutineScope(
         scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]) + ioDispatcher,
     )
+    private val stageHostIconStore: StageHostIconDiskStore = StageHostIconDiskStore.forAppProvider(
+        rootProvider = iconCacheRootDirProvider,
+        explicitRootDir = iconCacheRootDir,
+        hostId = hostId,
+        onWarmLoaded = {
+            mutableUi.update { it.withRefreshedActiveStageIcon() }
+        },
+    )
+
+    private fun RemoteDesktopUiState.withRefreshedActiveStageIcon(): RemoteDesktopUiState {
+        val switching = stageSwitchingTarget
+        val explicitAppId = if (switching != null) {
+            switching.appId?.takeIf { it.isNotBlank() } ?: switching.bundleId?.takeIf { it.isNotBlank() }
+        } else {
+            activeStageBundleId
+        }
+        val bundleId = if (switching != null) {
+            switching.bundleId?.takeIf { it.isNotBlank() } ?: explicitAppId
+        } else {
+            activeStageBundleId
+        }
+        val resolved = if (explicitAppId != null || bundleId != null) {
+            stageHostIconStore.lookup(explicitAppId, bundleId)
+        } else {
+            null
+        }
+        return if (resolved == cachedActiveStageIconBase64) this else copy(cachedActiveStageIconBase64 = resolved)
+    }
+
+    fun purgeHostIconCache() {
+        stageHostIconStore.purge()
+        mutableUi.update {
+            if (it.cachedActiveStageIconBase64 == null) it else it.copy(cachedActiveStageIconBase64 = null)
+        }
+    }
     private val controlTxClosed = AtomicBoolean(false)
     private val coalescedControlPayloads = java.util.concurrent.ConcurrentHashMap<String, JsonObject>()
     private val coalescedDrainScheduled = AtomicBoolean(false)
@@ -8403,6 +8433,7 @@ internal class RemoteDesktopController(
                     stageTargetWindowId = if (preservePreferences) current.stageTargetWindowId else null,
                     stagePrivacyCover = if (preservePreferences) desiredStagePrivacyCover else false,
                     stageLauncher = if (preservePreferences) current.stageLauncher.copy(loading = false) else StageLauncherStateUi(),
+                    cachedActiveStageIconBase64 = if (preservePreferences) current.cachedActiveStageIconBase64 else null,
                 )
             }
         }
@@ -10044,7 +10075,7 @@ internal class RemoteDesktopController(
                         } else {
                             current.stageMenu
                         },
-                    )
+                    ).withRefreshedActiveStageIcon()
                 }
                 if (stopLocalMicFromHost) {
                     micBackend.stop()
@@ -10305,20 +10336,10 @@ internal class RemoteDesktopController(
                 val parsed = parseHostDesktopStageLauncherState(message) ?: return true
                 trackedRequestIds.remove(parsed.requestId)
                 if (parsed.sessionId != mutableUi.value.sessionId) return true
-                for (app in parsed.apps) {
-                    cacheStageIcon(app.appId, app.bundleId, app.appName, app.iconPngBase64)
-                }
-                for (win in parsed.windows) {
-                    cacheStageIcon(win.bundleId, win.bundleId, win.appName, win.iconPngBase64)
-                }
-                val mergedApps = parsed.apps.map { app ->
-                    if (!app.iconPngBase64.isNullOrBlank()) app
-                    else app.copy(iconPngBase64 = lookupCachedStageIcon(app.appId, app.bundleId, app.appName))
-                }
-                val mergedWindows = parsed.windows.map { win ->
-                    if (!win.iconPngBase64.isNullOrBlank()) win
-                    else win.copy(iconPngBase64 = lookupCachedStageIcon(win.bundleId, win.bundleId, win.appName))
-                }
+                val (mergedApps, mergedWindows) = stageHostIconStore.ingestAndHydrate(
+                    apps = parsed.apps,
+                    windows = parsed.windows,
+                )
                 mutableUi.update { current ->
                     current.copy(
                         stageLauncher = StageLauncherStateUi(
@@ -10328,7 +10349,7 @@ internal class RemoteDesktopController(
                             error = parsed.error,
                             updatedAtMs = clockMs(),
                         ),
-                    )
+                    ).withRefreshedActiveStageIcon()
                 }
                 return true
             }
@@ -10559,7 +10580,7 @@ internal class RemoteDesktopController(
                                 },
                                 stageLauncherRequestedOpen = if (isActiveClosed) true else current.stageLauncherRequestedOpen,
                                 stageLauncher = current.stageLauncher.copy(windows = remainingWindows),
-                            )
+                            ).withRefreshedActiveStageIcon()
                         }
                         if (clearSwitching) {
                             clearStageSwitchingJobsAndState()
@@ -10621,7 +10642,7 @@ internal class RemoteDesktopController(
                                 } else {
                                     current.stageMenu
                                 },
-                            )
+                            ).withRefreshedActiveStageIcon()
                         }
                         if (matchedSwitch) {
                             markStageSwitchConfirmed()

@@ -1629,7 +1629,7 @@ struct StageWorkspaceView: View {
                             appId: desktop.currentStageAppId,
                             bundleId: desktop.currentStageBundleId,
                             appName: desktop.currentStageAppName,
-                            iconPngBase64: desktop.stageSwitchingTarget?.iconPngBase64 ?? desktop.activeStageWindow?.iconPngBase64,
+                            iconPngBase64: desktop.currentStageIconPngBase64,
                             size: 22,
                             cornerRadius: 6
                         )
@@ -2631,8 +2631,7 @@ private struct StageMoreSheet: View {
                                 appId: desktop.currentStageAppId,
                                 bundleId: desktop.currentStageBundleId,
                                 appName: desktop.currentStageAppName,
-                                iconPngBase64: desktop.stageSwitchingTarget?.iconPngBase64
-                                    ?? desktop.activeStageWindow?.iconPngBase64,
+                                iconPngBase64: desktop.currentStageIconPngBase64,
                                 size: 36,
                                 cornerRadius: 10
                             )
@@ -3955,7 +3954,7 @@ private struct StageAppMenuSheet: View {
                     appId: desktop.currentStageAppId,
                     bundleId: desktop.currentStageBundleId,
                     appName: desktop.currentStageAppName,
-                    iconPngBase64: desktop.activeStageWindow?.iconPngBase64,
+                    iconPngBase64: desktop.currentStageIconPngBase64,
                     size: 26,
                     cornerRadius: 7
                 )
@@ -5486,8 +5485,7 @@ private struct StageTabletopControlDeckView<
                             appId: desktop.currentStageAppId,
                             bundleId: desktop.currentStageBundleId,
                             appName: desktop.currentStageAppName,
-                            iconPngBase64: desktop.stageSwitchingTarget?.iconPngBase64
-                                ?? desktop.activeStageWindow?.iconPngBase64,
+                            iconPngBase64: desktop.currentStageIconPngBase64,
                             size: 20,
                             cornerRadius: 5.5
                         )

@@ -6977,6 +6977,50 @@ final class RemoteDesktopController: ObservableObject {
         return nil
     }
 
+    var currentStageIconPngBase64: String? {
+        if let target = stageSwitchingTarget {
+            if let b64 = target.iconPngBase64, !b64.isEmpty {
+                return b64
+            }
+            if let targetWid = target.windowId,
+               !targetWid.isEmpty,
+               let win = stageLauncherWindows.first(where: { $0.windowId == targetWid }),
+               let b64 = win.iconPngBase64,
+               !b64.isEmpty {
+                return b64
+            }
+            let targetAppId = target.appId ?? target.bundleId
+            if let bid = targetAppId,
+               !bid.isEmpty,
+               let matched = stageLauncherApps.first(where: { $0.appId == bid || $0.bundleId == bid }),
+               let b64 = matched.iconPngBase64,
+               !b64.isEmpty {
+                return b64
+            }
+            return hostIconStore.lookup(appId: targetAppId, bundleId: target.bundleId)
+        }
+
+        let activeBid = stageState?.activeBundleId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeWid = stageState?.activeWindowId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let exactWin: StageLauncherWindow? = {
+            guard let wid = activeWid, !wid.isEmpty else { return nil }
+            return stageLauncherWindows.first(where: { $0.windowId == wid })
+        }()
+        if let b64 = exactWin?.iconPngBase64, !b64.isEmpty {
+            return b64
+        }
+
+        let exactWinBid = exactWin?.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBundleId = (activeBid?.isEmpty == false) ? activeBid : ((exactWinBid?.isEmpty == false) ? exactWinBid : nil)
+        if let bid = resolvedBundleId,
+           let matched = stageLauncherApps.first(where: { $0.appId == bid || $0.bundleId == bid }),
+           let b64 = matched.iconPngBase64,
+           !b64.isEmpty {
+            return b64
+        }
+        return hostIconStore.lookup(appId: resolvedBundleId, bundleId: resolvedBundleId)
+    }
+
     private var latestStageLauncherRequestId: String?
     private var lastStageLauncherRequestAt: TimeInterval = 0
     private var lastStageLauncherRequestKey: String?
@@ -7197,8 +7241,10 @@ final class RemoteDesktopController: ObservableObject {
     private var moveFlushTask: Task<Void, Never>?
     private var lastMoveSentNs: UInt64 = 0
     private var lastLocalMoveNs: UInt64 = 0
+    private let hostIconStore: StageHostIconDiskStore
 
-    init() {
+    init(iconCacheRootDirectory: URL? = nil) {
+        self.hostIconStore = StageHostIconDiskStore(rootDirectory: iconCacheRootDirectory)
         #if canImport(UIKit)
         writeSystemClipboard = { text in
             UIPasteboard.general.string = text
@@ -7207,6 +7253,11 @@ final class RemoteDesktopController: ObservableObject {
             UIPasteboard.general.string
         }
         #endif
+        self.hostIconStore.setOnWarmLoaded { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.objectWillChange.send()
+            }
+        }
 
         decoder.onDecodedFrame = { [weak self] decoded in
             DispatchQueue.main.async {
@@ -9954,6 +10005,25 @@ final class RemoteDesktopController: ObservableObject {
         }
     }
 
+    func setActiveHostId(_ hostId: String?) {
+        if hostIconStore.setHostId(hostId) {
+            stageLauncherWindows = []
+            stageLauncherApps = []
+            stageLauncherLoading = false
+            latestStageLauncherRequestId = nil
+            lastStageLauncherRequestAt = 0
+            lastStageLauncherRequestKey = nil
+        }
+    }
+
+    func purgeHostIconCache(hostId: String?) {
+        hostIconStore.purgeHost(hostId)
+    }
+
+    func flushStageIconCacheForTesting() {
+        hostIconStore.flushForTesting()
+    }
+
     func setStageLauncherOpen(_ open: Bool) {
         if stageLauncherOpen == open { return }
         stageLauncherOpen = open
@@ -9987,12 +10057,7 @@ final class RemoteDesktopController: ObservableObject {
         lastStageLauncherRequestAt = now
         lastStageLauncherRequestKey = reqKey
         stageLauncherLoading = true
-        let knownIcons: [String]
-        #if canImport(UIKit)
-        knownIcons = StageIconCache.shared.knownAppIds()
-        #else
-        knownIcons = []
-        #endif
+        let knownIcons = hostIconStore.knownAppIds()
         let payload = buildHostDesktopStageLauncherListMessage(
             requestId: reqId,
             sessionId: sessionId,
@@ -10001,11 +10066,9 @@ final class RemoteDesktopController: ObservableObject {
             knownIconAppIds: knownIcons.isEmpty ? nil : knownIcons
         )
         let ok = send?(payload) ?? false
-        if !ok {
-            if latestStageLauncherRequestId == reqId {
-                latestStageLauncherRequestId = nil
-                stageLauncherLoading = false
-            }
+        if !ok, latestStageLauncherRequestId == reqId {
+            latestStageLauncherRequestId = nil
+            stageLauncherLoading = false
         }
         return ok
     }
@@ -10179,6 +10242,7 @@ final class RemoteDesktopController: ObservableObject {
             windowId: window.windowId,
             pid: window.pid,
             iconPngBase64: window.iconPngBase64
+                ?? hostIconStore.lookup(appId: window.bundleId, bundleId: window.bundleId)
         )
         beginStageSwitching(target)
         let reqId = "host-desktop:stage:action:" + UUID().uuidString
@@ -10211,6 +10275,7 @@ final class RemoteDesktopController: ObservableObject {
             windowId: nil,
             pid: app.pid,
             iconPngBase64: app.iconPngBase64
+                ?? hostIconStore.lookup(appId: app.appId, bundleId: app.bundleId)
         )
         beginStageSwitching(target)
         let reqId = "host-desktop:stage:action:" + UUID().uuidString
@@ -10242,7 +10307,7 @@ final class RemoteDesktopController: ObservableObject {
                 appName: appName,
                 windowId: nil,
                 pid: pid,
-                iconPngBase64: nil
+                iconPngBase64: hostIconStore.lookup(appId: appId ?? bundleId, bundleId: bundleId)
             ))
         }
         let reqId = "host-desktop:stage:action:" + UUID().uuidString
@@ -10535,11 +10600,12 @@ final class RemoteDesktopController: ObservableObject {
             latestStageLauncherRequestId = nil
         }
         stageLauncherLoading = false
+        let hydrated = hostIconStore.ingestAndHydrate(apps: snapshot.apps, windows: snapshot.windows)
         #if canImport(UIKit)
-        StageIconCache.shared.ingest(apps: snapshot.apps, windows: snapshot.windows)
+        StageIconCache.shared.ingest(apps: hydrated.apps, windows: hydrated.windows)
         #endif
-        stageLauncherWindows = snapshot.windows
-        stageLauncherApps = snapshot.apps
+        stageLauncherWindows = hydrated.windows
+        stageLauncherApps = hydrated.apps
         if let err = snapshot.error, !err.isEmpty {
             showStageNotice(err)
         }

@@ -1315,3 +1315,397 @@ internal fun resolveStageLauncherDetent(
     }
 }
 
+/**
+ * Per-`hostId` persistent 512-entry LRU Stage Launcher icon cache (ADR-0153).
+ * Isolates `knownIconAppIds` and PNG payloads strictly per paired computer, performs lock-free
+ * background warm-loads with zero UI-thread filesystem access, and orders all atomic snapshots
+ * and unpair deletions through a single FIFO disk executor with a pure-memory generation fence.
+ */
+internal class StageHostIconDiskStore private constructor(
+    private val rootDirProvider: (() -> java.io.File?)?,
+    private val namespaceKey: String,
+    hostId: String,
+    private val onWarmLoaded: (() -> Unit)?,
+) {
+    constructor(
+        rootDir: java.io.File?,
+        hostId: String,
+        onWarmLoaded: (() -> Unit)? = null,
+    ) : this(
+        rootDirProvider = if (rootDir == null) null else ({ rootDir }),
+        namespaceKey = rootDir?.path ?: "",
+        hostId = hostId,
+        onWarmLoaded = onWarmLoaded,
+    )
+
+    companion object {
+        const val MAX_ENTRIES = 512
+        const val MAX_ICON_BASE64_BYTES = 262_144
+        private const val APP_CACHE_NAMESPACE = "orbis_app_stage_icons"
+
+        private val diskExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "orbis-stage-icon-disk").apply { isDaemon = true }
+        }
+        private val fileGenerations =
+            java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+
+        private fun currentGeneration(fileKey: String): Long =
+            fileGenerations[fileKey]?.get() ?: 0L
+
+        private fun bumpGeneration(fileKey: String): Long =
+            fileGenerations
+                .computeIfAbsent(fileKey) { java.util.concurrent.atomic.AtomicLong(0L) }
+                .incrementAndGet()
+
+        fun defaultRootDir(context: Context): java.io.File =
+            java.io.File(context.applicationContext.cacheDir, "orbis_stage_icons")
+
+        fun appRootDirProvider(context: Context): () -> java.io.File {
+            val appCtx = context.applicationContext
+            return { java.io.File(appCtx.cacheDir, "orbis_stage_icons") }
+        }
+
+        fun forAppProvider(
+            rootProvider: (() -> java.io.File?)?,
+            explicitRootDir: java.io.File?,
+            hostId: String,
+            onWarmLoaded: (() -> Unit)? = null,
+        ): StageHostIconDiskStore = when {
+            explicitRootDir != null -> StageHostIconDiskStore(
+                rootDir = explicitRootDir,
+                hostId = hostId,
+                onWarmLoaded = onWarmLoaded,
+            )
+            rootProvider != null -> StageHostIconDiskStore(
+                rootDirProvider = rootProvider,
+                namespaceKey = APP_CACHE_NAMESPACE,
+                hostId = hostId,
+                onWarmLoaded = onWarmLoaded,
+            )
+            else -> StageHostIconDiskStore(
+                rootDir = null,
+                hostId = hostId,
+                onWarmLoaded = onWarmLoaded,
+            )
+        }
+
+        fun hostFileName(hostId: String): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(hostId.trim().toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(37)
+            for (i in 0 until 16) {
+                sb.append(String.format(Locale.ROOT, "%02x", digest[i].toInt() and 0xff))
+            }
+            sb.append(".json")
+            return sb.toString()
+        }
+
+        private fun normalizeLookupKey(raw: String): String =
+            raw.trim().replace('\\', '/').lowercase(Locale.ROOT)
+
+        fun purgeAppHost(context: Context, hostId: String) {
+            val cleanHost = hostId.trim()
+            if (cleanHost.isEmpty()) return
+            val appCtx = context.applicationContext
+            val fileName = hostFileName(cleanHost)
+            bumpGeneration("$APP_CACHE_NAMESPACE#$fileName")
+            diskExecutor.execute {
+                runCatching { java.io.File(defaultRootDir(appCtx), fileName).delete() }
+            }
+        }
+
+        fun purgeHost(rootDir: java.io.File?, hostId: String) {
+            val cleanHost = hostId.trim()
+            if (rootDir == null || cleanHost.isEmpty()) return
+            val fileName = hostFileName(cleanHost)
+            bumpGeneration("${rootDir.path}#$fileName")
+            diskExecutor.execute {
+                runCatching { java.io.File(rootDir, fileName).delete() }
+            }
+        }
+
+        fun flushDiskIoForTesting() {
+            diskExecutor.submit {}.get()
+        }
+    }
+
+    private val cleanHostId = hostId.trim()
+    private val fileName: String? = if (rootDirProvider != null && cleanHostId.isNotEmpty()) hostFileName(cleanHostId) else null
+    private val fileKey: String? = if (fileName != null) "$namespaceKey#$fileName" else null
+
+    private val lock = Any()
+    private var purged = false
+    private var loaded: Boolean
+    private var dirtyBeforeLoad = false
+    private val lruIcons = object : LinkedHashMap<String, String>(64, 0.75f, true) {}
+    private val iconsByNormalizedKey = HashMap<String, String>()
+
+    init {
+        val fKey = fileKey
+        val fName = fileName
+        val provider = rootDirProvider
+        if (fKey == null || fName == null || provider == null) {
+            loaded = true
+        } else {
+            loaded = false
+            val expectedGen = currentGeneration(fKey)
+            diskExecutor.execute {
+                performWarmLoad(provider, fName, fKey, expectedGen)
+            }
+        }
+    }
+
+    private fun rebuildNormalizedIndexLocked() {
+        iconsByNormalizedKey.clear()
+        for ((k, v) in lruIcons) {
+            iconsByNormalizedKey[normalizeLookupKey(k)] = v
+        }
+    }
+
+    private fun trimOverflowLocked(): Boolean {
+        if (lruIcons.size <= MAX_ENTRIES) return false
+        val iter = lruIcons.entries.iterator()
+        while (lruIcons.size > MAX_ENTRIES && iter.hasNext()) {
+            iter.next()
+            iter.remove()
+        }
+        rebuildNormalizedIndexLocked()
+        return true
+    }
+
+    private fun lookupLocked(appId: String?, bundleId: String?): String? {
+        for (cand in listOf(appId, bundleId)) {
+            val k = cand?.trim()?.takeIf(String::isNotEmpty) ?: continue
+            lruIcons[k]?.let { return it }
+            iconsByNormalizedKey[normalizeLookupKey(k)]?.let { return it }
+        }
+        return null
+    }
+
+    private fun performWarmLoad(
+        provider: () -> java.io.File?,
+        fName: String,
+        fKey: String,
+        expectedGen: Long,
+    ) {
+        val root = runCatching { provider() }.getOrNull()
+        val destFile = if (root != null) java.io.File(root, fName) else null
+        val loadedEntries = ArrayList<Pair<String, String>>()
+
+        if (destFile != null && currentGeneration(fKey) == expectedGen && destFile.isFile) {
+            runCatching {
+                val raw = destFile.readText(Charsets.UTF_8)
+                val rootObj = Json.parseToJsonElement(raw) as? JsonObject ?: return@runCatching
+                val arr = rootObj["entries"] as? JsonArray ?: return@runCatching
+                for (el in arr) {
+                    val obj = el as? JsonObject ?: continue
+                    val k = (obj["key"] as? JsonPrimitive)?.contentOrNull?.trim()?.take(256) ?: continue
+                    val b64 = (obj["base64"] as? JsonPrimitive)?.contentOrNull?.trim() ?: continue
+                    if (k.isEmpty() || b64.isEmpty() || b64.length > MAX_ICON_BASE64_BYTES) continue
+                    loadedEntries.add(k to b64)
+                }
+            }
+        }
+
+        var mergedSnapshot: List<Pair<String, String>>? = null
+        var didHydrateFromDisk = false
+
+        synchronized(lock) {
+            if (purged || loaded) return
+            val genValid = currentGeneration(fKey) == expectedGen
+            if (genValid && loadedEntries.isNotEmpty()) {
+                val liveSnapshot = lruIcons.entries.map { it.key to it.value }
+                val liveKeySet = liveSnapshot.mapTo(HashSet(liveSnapshot.size * 2 + 1)) { it.first }
+                lruIcons.clear()
+                iconsByNormalizedKey.clear()
+                for ((k, b64) in loadedEntries) {
+                    if (k !in liveKeySet) {
+                        lruIcons[k] = b64
+                        iconsByNormalizedKey[normalizeLookupKey(k)] = b64
+                        didHydrateFromDisk = true
+                    }
+                }
+                for ((k, b64) in liveSnapshot) {
+                    lruIcons[k] = b64
+                    iconsByNormalizedKey[normalizeLookupKey(k)] = b64
+                }
+                if (trimOverflowLocked()) {
+                    dirtyBeforeLoad = true
+                }
+            }
+            loaded = true
+            if (dirtyBeforeLoad && genValid && destFile != null) {
+                mergedSnapshot = lruIcons.entries.map { it.key to it.value }
+            }
+            dirtyBeforeLoad = false
+        }
+
+        if (mergedSnapshot != null && destFile != null) {
+            persistSnapshotOnDiskThread(
+                destFile = destFile,
+                fileKey = fKey,
+                expectedGen = expectedGen,
+                entries = mergedSnapshot,
+            )
+        }
+        if (didHydrateFromDisk) {
+            onWarmLoaded?.invoke()
+        }
+    }
+
+    /** Non-blocking `O(1)` in-memory lookup; never performs disk I/O. */
+    fun lookup(appId: String?, bundleId: String?): String? = synchronized(lock) {
+        if (purged) null else lookupLocked(appId, bundleId)
+    }
+
+    /** Non-blocking `O(1)` read of currently cached icon keys in memory; never performs disk I/O. */
+    fun knownAppIds(): List<String> = synchronized(lock) {
+        if (purged) emptyList() else lruIcons.keys.toList().takeLast(MAX_ENTRIES)
+    }
+
+    fun purge() {
+        val fKey = fileKey
+        val fName = fileName
+        val provider = rootDirProvider
+        synchronized(lock) {
+            purged = true
+            loaded = true
+            dirtyBeforeLoad = false
+            lruIcons.clear()
+            iconsByNormalizedKey.clear()
+            if (fKey != null) {
+                bumpGeneration(fKey)
+            }
+        }
+        if (provider != null && fName != null) {
+            diskExecutor.execute {
+                runCatching {
+                    val root = provider() ?: return@runCatching
+                    java.io.File(root, fName).delete()
+                }
+            }
+        }
+    }
+
+    fun ingestAndHydrate(
+        apps: List<StageLauncherAppUi>,
+        windows: List<StageLauncherWindowUi>,
+    ): Pair<List<StageLauncherAppUi>, List<StageLauncherWindowUi>> {
+        var snapshotTask: (() -> Unit)? = null
+        val hydratedApps: List<StageLauncherAppUi>
+        val hydratedWindows: List<StageLauncherWindowUi>
+
+        synchronized(lock) {
+            if (purged) {
+                return apps to windows
+            }
+            var dirty = false
+
+            fun touchExisting(rawKey: String?) {
+                val k = rawKey?.trim()?.takeIf(String::isNotEmpty) ?: return
+                lruIcons[k]
+            }
+
+            fun putIcon(rawKey: String?, rawBase64: String?) {
+                val b64 = rawBase64?.trim()?.takeIf { it.isNotEmpty() && it.length <= MAX_ICON_BASE64_BYTES } ?: return
+                val k = rawKey?.trim()?.takeIf(String::isNotEmpty)?.take(256) ?: return
+                val prev = lruIcons.put(k, b64)
+                if (prev != b64) {
+                    dirty = true
+                }
+                iconsByNormalizedKey[normalizeLookupKey(k)] = b64
+            }
+
+            for (app in apps) {
+                if (!app.iconPngBase64.isNullOrBlank()) {
+                    putIcon(app.appId, app.iconPngBase64)
+                    if (!app.bundleId.isNullOrBlank() && app.bundleId != app.appId) {
+                        putIcon(app.bundleId, app.iconPngBase64)
+                    }
+                } else {
+                    touchExisting(app.appId)
+                    if (app.bundleId != app.appId) touchExisting(app.bundleId)
+                }
+            }
+
+            for (win in windows) {
+                if (!win.iconPngBase64.isNullOrBlank()) {
+                    putIcon(win.bundleId, win.iconPngBase64)
+                } else {
+                    touchExisting(win.bundleId)
+                }
+            }
+
+            if (trimOverflowLocked()) {
+                dirty = true
+            }
+
+            hydratedApps = apps.map { app ->
+                if (!app.iconPngBase64.isNullOrBlank()) app
+                else app.copy(iconPngBase64 = lookupLocked(app.appId, app.bundleId))
+            }
+            hydratedWindows = windows.map { win ->
+                if (!win.iconPngBase64.isNullOrBlank()) win
+                else win.copy(iconPngBase64 = lookupLocked(win.bundleId, win.bundleId))
+            }
+
+            val fKey = fileKey
+            val fName = fileName
+            val provider = rootDirProvider
+            if (dirty && fKey != null && fName != null && provider != null) {
+                if (loaded) {
+                    val expectedGen = currentGeneration(fKey)
+                    val entries = lruIcons.entries.map { it.key to it.value }
+                    snapshotTask = {
+                        val root = runCatching { provider() }.getOrNull()
+                        if (root != null) {
+                            persistSnapshotOnDiskThread(
+                                destFile = java.io.File(root, fName),
+                                fileKey = fKey,
+                                expectedGen = expectedGen,
+                                entries = entries,
+                            )
+                        }
+                    }
+                } else {
+                    dirtyBeforeLoad = true
+                }
+            }
+        }
+
+        if (snapshotTask != null) {
+            diskExecutor.execute(snapshotTask)
+        }
+
+        return hydratedApps to hydratedWindows
+    }
+
+    private fun persistSnapshotOnDiskThread(
+        destFile: java.io.File,
+        fileKey: String,
+        expectedGen: Long,
+        entries: List<Pair<String, String>>,
+    ) {
+        if (purged || currentGeneration(fileKey) != expectedGen) return
+        runCatching {
+            val parent = destFile.parentFile ?: return
+            if (!parent.exists()) parent.mkdirs()
+            val jsonText = buildJsonObject {
+                put("version", 1)
+                put("entries", buildJsonArray {
+                    for ((k, b64) in entries) {
+                        add(buildJsonObject {
+                            put("key", k)
+                            put("base64", b64)
+                        })
+                    }
+                })
+            }.toString()
+            val tmp = java.io.File(parent, "${destFile.name}.${java.util.UUID.randomUUID()}.tmp")
+            tmp.writeText(jsonText, Charsets.UTF_8)
+            if (purged || currentGeneration(fileKey) != expectedGen || !tmp.renameTo(destFile)) {
+                tmp.delete()
+            }
+        }
+    }
+}

@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CryptoKit
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -254,6 +255,25 @@ struct StageLauncherWindow: Identifiable, Equatable, Sendable {
         if let bundleId, !bundleId.isEmpty { return bundleId }
         return "\(appName)#\(pid)"
     }
+
+    func withIconPngBase64(_ nextIcon: String?) -> StageLauncherWindow {
+        StageLauncherWindow(
+            windowId: windowId,
+            pid: pid,
+            appName: appName,
+            bundleId: bundleId,
+            title: title,
+            displayId: displayId,
+            bounds: bounds,
+            isFocused: isFocused,
+            isMinimized: isMinimized,
+            isHidden: isHidden,
+            pinyinFull: pinyinFull,
+            pinyinInitials: pinyinInitials,
+            iconPngBase64: nextIcon,
+            thumbnailJpegBase64: thumbnailJpegBase64
+        )
+    }
 }
 
 struct StageLauncherApp: Identifiable, Equatable, Sendable {
@@ -268,6 +288,21 @@ struct StageLauncherApp: Identifiable, Equatable, Sendable {
     let pinyinFull: String?
     let pinyinInitials: String?
     let iconPngBase64: String?
+
+    func withIconPngBase64(_ nextIcon: String?) -> StageLauncherApp {
+        StageLauncherApp(
+            appId: appId,
+            appName: appName,
+            bundleId: bundleId,
+            pid: pid,
+            isRunning: isRunning,
+            windowCount: windowCount,
+            dockIndex: dockIndex,
+            pinyinFull: pinyinFull,
+            pinyinInitials: pinyinInitials,
+            iconPngBase64: nextIcon
+        )
+    }
 }
 
 enum StageWindowActionKind: String, Equatable, Sendable {
@@ -1915,32 +1950,485 @@ func resolveStageLauncherDetent(
     return .full
 }
 
-// MARK: - Decoded Icon & Thumbnail Cache (UIKit)
+// MARK: - Per-Host Persistent Stage App Icon Disk Store (ADR-0153)
+
+final class StageHostIconDiskStore: @unchecked Sendable {
+    static let maxEntries = 512
+    static let maxIconBase64Bytes = 262_144
+
+    private struct PersistedEntry: Codable {
+        let key: String
+        let base64: String
+    }
+
+    private struct PersistedPayload: Codable {
+        let version: Int
+        let entries: [PersistedEntry]
+    }
+
+    private static let diskQueue = DispatchQueue(label: "com.orbising.orbis.stage-host-icon-disk", qos: .utility)
+    private static let generationLock = NSLock()
+    private static var fileGenerations: [String: UInt64] = [:]
+
+    private static func currentGeneration(for fileKey: String) -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return fileGenerations[fileKey] ?? 0
+    }
+
+    @discardableResult
+    private static func bumpGeneration(for fileKey: String) -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        let next = (fileGenerations[fileKey] ?? 0) &+ 1
+        fileGenerations[fileKey] = next
+        return next
+    }
+
+    private let rootDirectoryProvider: @Sendable () -> URL
+    private let namespaceKey: String
+    private let lock = NSLock()
+
+    private var activeHostId: String?
+    private var hostEpoch: UInt64 = 0
+    private var loadedForEpoch: Bool = true
+    private var dirtyBeforeLoad: Bool = false
+    private var onWarmLoaded: (@Sendable () -> Void)?
+    private var orderedKeys: [String] = []
+    private var iconsByKey: [String: String] = [:]
+    private var iconsByNormalizedKey: [String: String] = [:]
+
+    init(rootDirectory: URL? = nil) {
+        if let rootDirectory {
+            self.rootDirectoryProvider = { rootDirectory }
+            self.namespaceKey = rootDirectory.path
+        } else {
+            self.rootDirectoryProvider = { Self.defaultRootDirectory() }
+            self.namespaceKey = "orbis_default_stage_icons"
+        }
+    }
+
+    func setOnWarmLoaded(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        onWarmLoaded = handler
+        lock.unlock()
+    }
+
+    static func defaultRootDirectory() -> URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("orbis_stage_icons", isDirectory: true)
+    }
+
+    private static func normalizeLookupKey(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+            .lowercased()
+    }
+
+    private static func hostFileName(for hostId: String) -> String {
+        let digest = SHA256.hash(data: Data(hostId.utf8))
+        let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        return "\(hex).json"
+    }
+
+    private func fileGenerationKey(for hostId: String) -> String {
+        "\(namespaceKey)#\(Self.hostFileName(for: hostId))"
+    }
+
+    private func buildSnapshotPayloadLocked() -> PersistedPayload {
+        let entries = orderedKeys.compactMap { key -> PersistedEntry? in
+            guard let b64 = iconsByKey[key] else { return nil }
+            return PersistedEntry(key: key, base64: b64)
+        }
+        return PersistedPayload(version: 1, entries: entries)
+    }
+
+    private func rebuildNormalizedIndexLocked() {
+        iconsByNormalizedKey.removeAll(keepingCapacity: true)
+        for key in orderedKeys {
+            if let b64 = iconsByKey[key] {
+                iconsByNormalizedKey[Self.normalizeLookupKey(key)] = b64
+            }
+        }
+    }
+
+    @discardableResult
+    private func trimOverflowLocked() -> Bool {
+        guard orderedKeys.count > Self.maxEntries else { return false }
+        let overflow = orderedKeys.count - Self.maxEntries
+        let evicted = orderedKeys.prefix(overflow)
+        orderedKeys.removeFirst(overflow)
+        for key in evicted {
+            iconsByKey.removeValue(forKey: key)
+        }
+        rebuildNormalizedIndexLocked()
+        return true
+    }
+
+    private func lookupLocked(appId: String?, bundleId: String?) -> String? {
+        for candidate in [appId, bundleId] {
+            guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                continue
+            }
+            if let exact = iconsByKey[trimmed] {
+                return exact
+            }
+            if let norm = iconsByNormalizedKey[Self.normalizeLookupKey(trimmed)] {
+                return norm
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    func setHostId(_ rawHostId: String?) -> Bool {
+        let normalized: String? = {
+            guard let trimmed = rawHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }()
+
+        var warmLoadParams: (hostId: String, epoch: UInt64, fileKey: String, expectedGen: UInt64)?
+        lock.lock()
+        if activeHostId == normalized {
+            lock.unlock()
+            return false
+        }
+        activeHostId = normalized
+        hostEpoch &+= 1
+        let targetEpoch = hostEpoch
+        dirtyBeforeLoad = false
+        orderedKeys.removeAll(keepingCapacity: false)
+        iconsByKey.removeAll(keepingCapacity: false)
+        iconsByNormalizedKey.removeAll(keepingCapacity: false)
+        if let targetHost = normalized {
+            loadedForEpoch = false
+            let fileKey = fileGenerationKey(for: targetHost)
+            let expectedGen = Self.currentGeneration(for: fileKey)
+            warmLoadParams = (targetHost, targetEpoch, fileKey, expectedGen)
+        } else {
+            loadedForEpoch = true
+        }
+        lock.unlock()
+
+        if let params = warmLoadParams {
+            Self.diskQueue.async { [weak self] in
+                self?.performWarmLoad(
+                    hostId: params.hostId,
+                    epoch: params.epoch,
+                    fileKey: params.fileKey,
+                    expectedGen: params.expectedGen
+                )
+            }
+        }
+        return true
+    }
+
+    private func performWarmLoad(
+        hostId: String,
+        epoch: UInt64,
+        fileKey: String,
+        expectedGen: UInt64
+    ) {
+        let root = rootDirectoryProvider()
+        let url = root.appendingPathComponent(Self.hostFileName(for: hostId), isDirectory: false)
+        var loadedEntries: [(key: String, base64: String)] = []
+        if Self.currentGeneration(for: fileKey) == expectedGen,
+           let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(PersistedPayload.self, from: data) {
+            for entry in decoded.entries {
+                let key = String(entry.key.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256))
+                let b64 = entry.base64.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty, !b64.isEmpty, b64.utf8.count <= Self.maxIconBase64Bytes else { continue }
+                loadedEntries.append((key: key, base64: b64))
+            }
+        }
+
+        var mergedSnapshot: (payload: PersistedPayload, expectedGen: UInt64)?
+        var didHydrateFromDisk = false
+
+        lock.lock()
+        guard activeHostId == hostId, hostEpoch == epoch, !loadedForEpoch else {
+            lock.unlock()
+            return
+        }
+        let genValid = Self.currentGeneration(for: fileKey) == expectedGen
+        if genValid, !loadedEntries.isEmpty {
+            let liveKeys = orderedKeys
+            var liveIcons = iconsByKey
+            let cap = min(Self.maxEntries, loadedEntries.count + liveKeys.count)
+            orderedKeys.removeAll(keepingCapacity: true)
+            orderedKeys.reserveCapacity(cap)
+            iconsByKey.removeAll(keepingCapacity: true)
+            iconsByKey.reserveCapacity(cap)
+            iconsByNormalizedKey.removeAll(keepingCapacity: true)
+            iconsByNormalizedKey.reserveCapacity(cap)
+
+            for item in loadedEntries where liveIcons[item.key] == nil {
+                if iconsByKey[item.key] == nil {
+                    orderedKeys.append(item.key)
+                } else if let idx = orderedKeys.firstIndex(of: item.key) {
+                    orderedKeys.remove(at: idx)
+                    orderedKeys.append(item.key)
+                }
+                iconsByKey[item.key] = item.base64
+                iconsByNormalizedKey[Self.normalizeLookupKey(item.key)] = item.base64
+                didHydrateFromDisk = true
+            }
+            for key in liveKeys {
+                if let b64 = liveIcons.removeValue(forKey: key) {
+                    orderedKeys.append(key)
+                    iconsByKey[key] = b64
+                    iconsByNormalizedKey[Self.normalizeLookupKey(key)] = b64
+                }
+            }
+            if trimOverflowLocked() {
+                dirtyBeforeLoad = true
+            }
+        }
+        loadedForEpoch = true
+        if dirtyBeforeLoad, genValid {
+            mergedSnapshot = (
+                payload: buildSnapshotPayloadLocked(),
+                expectedGen: expectedGen
+            )
+        }
+        dirtyBeforeLoad = false
+        let warmCallback = didHydrateFromDisk ? onWarmLoaded : nil
+        lock.unlock()
+
+        if let snap = mergedSnapshot {
+            Self.writeSnapshotOnDiskQueue(root: root, url: url, fileKey: fileKey, expectedGen: snap.expectedGen, payload: snap.payload)
+        }
+        warmCallback?()
+    }
+
+    private static func writeSnapshotOnDiskQueue(
+        root: URL,
+        url: URL,
+        fileKey: String,
+        expectedGen: UInt64,
+        payload: PersistedPayload
+    ) {
+        guard currentGeneration(for: fileKey) == expectedGen else { return }
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let encoded = try JSONEncoder().encode(payload)
+            guard currentGeneration(for: fileKey) == expectedGen else { return }
+            try encoded.write(to: url, options: .atomic)
+        } catch {
+            // Best-effort cache write; in-memory state remains intact.
+        }
+    }
+
+    /// Non-blocking `O(1)` in-memory lookup; never performs disk I/O.
+    func lookup(appId: String?, bundleId: String?) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lookupLocked(appId: appId, bundleId: bundleId)
+    }
+
+    /// Non-blocking `O(1)` read of currently cached icon keys in memory; never performs disk I/O.
+    func knownAppIds() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        if orderedKeys.count <= Self.maxEntries {
+            return orderedKeys
+        }
+        return Array(orderedKeys.suffix(Self.maxEntries))
+    }
+
+    func ingestAndHydrate(
+        apps: [StageLauncherApp],
+        windows: [StageLauncherWindow]
+    ) -> (apps: [StageLauncherApp], windows: [StageLauncherWindow]) {
+        var snapshotToPersist: (hostId: String, fileKey: String, expectedGen: UInt64, payload: PersistedPayload)?
+        let hydratedApps: [StageLauncherApp]
+        let hydratedWindows: [StageLauncherWindow]
+
+        lock.lock()
+        var dirty = false
+
+        func touchExisting(_ rawKey: String?) {
+            guard let trimmed = rawKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  iconsByKey[trimmed] != nil else {
+                return
+            }
+            if let idx = orderedKeys.firstIndex(of: trimmed), idx != orderedKeys.count - 1 {
+                orderedKeys.remove(at: idx)
+                orderedKeys.append(trimmed)
+            }
+        }
+
+        func putIcon(key rawKey: String?, base64: String) {
+            let trimmedB64 = base64.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedB64.isEmpty, trimmedB64.utf8.count <= Self.maxIconBase64Bytes else { return }
+            guard let raw = rawKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return
+            }
+            let boundedKey = String(raw.prefix(256))
+            if iconsByKey[boundedKey] != trimmedB64 {
+                iconsByKey[boundedKey] = trimmedB64
+                dirty = true
+            }
+            iconsByNormalizedKey[Self.normalizeLookupKey(boundedKey)] = trimmedB64
+            if let idx = orderedKeys.firstIndex(of: boundedKey) {
+                if idx != orderedKeys.count - 1 {
+                    orderedKeys.remove(at: idx)
+                    orderedKeys.append(boundedKey)
+                }
+            } else {
+                orderedKeys.append(boundedKey)
+                dirty = true
+            }
+        }
+
+        for app in apps {
+            if let b64 = app.iconPngBase64, !b64.isEmpty {
+                putIcon(key: app.appId, base64: b64)
+                if let bid = app.bundleId, !bid.isEmpty, bid != app.appId {
+                    putIcon(key: bid, base64: b64)
+                }
+            } else {
+                touchExisting(app.appId)
+                if let bid = app.bundleId, bid != app.appId {
+                    touchExisting(bid)
+                }
+            }
+        }
+
+        for win in windows {
+            if let b64 = win.iconPngBase64, !b64.isEmpty {
+                putIcon(key: win.bundleId, base64: b64)
+            } else {
+                touchExisting(win.bundleId)
+            }
+        }
+
+        if trimOverflowLocked() {
+            dirty = true
+        }
+
+        hydratedApps = apps.map { app in
+            if let b64 = app.iconPngBase64, !b64.isEmpty {
+                return app
+            }
+            guard let cached = lookupLocked(appId: app.appId, bundleId: app.bundleId) else {
+                return app
+            }
+            return app.withIconPngBase64(cached)
+        }
+
+        hydratedWindows = windows.map { win in
+            if let b64 = win.iconPngBase64, !b64.isEmpty {
+                return win
+            }
+            guard let cached = lookupLocked(appId: win.bundleId, bundleId: win.bundleId) else {
+                return win
+            }
+            return win.withIconPngBase64(cached)
+        }
+
+        if dirty, let hostId = activeHostId {
+            if loadedForEpoch {
+                let fileKey = fileGenerationKey(for: hostId)
+                let expectedGen = Self.currentGeneration(for: fileKey)
+                snapshotToPersist = (
+                    hostId: hostId,
+                    fileKey: fileKey,
+                    expectedGen: expectedGen,
+                    payload: buildSnapshotPayloadLocked()
+                )
+            } else {
+                dirtyBeforeLoad = true
+            }
+        }
+        lock.unlock()
+
+        if let snap = snapshotToPersist {
+            let provider = rootDirectoryProvider
+            let fileName = Self.hostFileName(for: snap.hostId)
+            Self.diskQueue.async {
+                let root = provider()
+                let url = root.appendingPathComponent(fileName, isDirectory: false)
+                Self.writeSnapshotOnDiskQueue(
+                    root: root,
+                    url: url,
+                    fileKey: snap.fileKey,
+                    expectedGen: snap.expectedGen,
+                    payload: snap.payload
+                )
+            }
+        }
+
+        return (apps: hydratedApps, windows: hydratedWindows)
+    }
+
+    func purgeHost(_ rawHostId: String?) {
+        guard let trimmed = rawHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return
+        }
+        let fileKey = fileGenerationKey(for: trimmed)
+
+        lock.lock()
+        Self.bumpGeneration(for: fileKey)
+        if activeHostId == trimmed {
+            orderedKeys.removeAll(keepingCapacity: false)
+            iconsByKey.removeAll(keepingCapacity: false)
+            iconsByNormalizedKey.removeAll(keepingCapacity: false)
+            dirtyBeforeLoad = false
+            loadedForEpoch = true
+        }
+        lock.unlock()
+
+        let provider = rootDirectoryProvider
+        let fileName = Self.hostFileName(for: trimmed)
+        Self.diskQueue.async {
+            let url = provider().appendingPathComponent(fileName, isDirectory: false)
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func flushForTesting() {
+        Self.diskQueue.sync {}
+    }
+}
+
+// MARK: - Content-Addressed Decoded Icon & Thumbnail Cache (UIKit)
 
 #if canImport(UIKit)
 @MainActor
 final class StageIconCache {
     static let shared = StageIconCache()
 
-    private let appIconCache = NSCache<NSString, UIImage>()
+    private let decodedIconCache = NSCache<NSString, UIImage>()
     private let thumbnailCache = NSCache<NSString, UIImage>()
-    private var appIconHashByKey: [String: UInt64] = [:]
-    private var trackedAppIds: Set<String> = []
 
     private init() {
-        appIconCache.countLimit = 256
+        decodedIconCache.countLimit = 256
         thumbnailCache.countLimit = 64
+    }
+
+    private static func contentKey(for base64: String) -> NSString {
+        "\(base64.utf8.count)#\(stageStableStringHash(base64))" as NSString
     }
 
     func ingest(apps: [StageLauncherApp], windows: [StageLauncherWindow]) {
         for app in apps {
             if let b64 = app.iconPngBase64, !b64.isEmpty {
-                storeIcon(appId: app.appId, bundleId: app.bundleId, base64: b64)
+                _ = iconImage(base64: b64)
             }
         }
         for win in windows {
             if let b64 = win.iconPngBase64, !b64.isEmpty {
-                storeIcon(appId: win.bundleId ?? win.canonicalAppKey, bundleId: win.bundleId, base64: b64)
+                _ = iconImage(base64: b64)
             }
             if let thumb = win.thumbnailJpegBase64, !thumb.isEmpty {
                 _ = thumbnailImage(windowId: win.windowId, base64: thumb)
@@ -1948,48 +2436,17 @@ final class StageIconCache {
         }
     }
 
-    @discardableResult
-    func storeIcon(appId: String, bundleId: String? = nil, base64: String) -> UIImage? {
-        guard !appId.isEmpty, !base64.isEmpty else { return nil }
-        let hash = stageStableStringHash(base64)
-        let primaryKey = appId as NSString
-        if appIconHashByKey[appId] == hash, let existing = appIconCache.object(forKey: primaryKey) {
-            if let bundleId, !bundleId.isEmpty, bundleId != appId {
-                appIconCache.setObject(existing, forKey: bundleId as NSString)
-                appIconHashByKey[bundleId] = hash
-            }
-            trackedAppIds.insert(appId)
-            return existing
+    func iconImage(base64: String?) -> UIImage? {
+        guard let base64, !base64.isEmpty else { return nil }
+        let key = Self.contentKey(for: base64)
+        if let cached = decodedIconCache.object(forKey: key) {
+            return cached
         }
         guard let data = Data(base64Encoded: base64), let image = UIImage(data: data) else {
-            return appIconCache.object(forKey: primaryKey)
+            return nil
         }
-        appIconCache.setObject(image, forKey: primaryKey)
-        appIconHashByKey[appId] = hash
-        trackedAppIds.insert(appId)
-        if let bundleId, !bundleId.isEmpty, bundleId != appId {
-            appIconCache.setObject(image, forKey: bundleId as NSString)
-            appIconHashByKey[bundleId] = hash
-            trackedAppIds.insert(bundleId)
-        }
+        decodedIconCache.setObject(image, forKey: key)
         return image
-    }
-
-    func iconImage(appId: String?, bundleId: String? = nil, base64: String? = nil) -> UIImage? {
-        let lookupKeys = [appId, bundleId].compactMap { key -> String? in
-            guard let key, !key.isEmpty else { return nil }
-            return key
-        }
-        if let base64, !base64.isEmpty {
-            let primary = lookupKeys.first ?? "hash:\(stageStableStringHash(base64))"
-            return storeIcon(appId: primary, bundleId: bundleId, base64: base64)
-        }
-        for key in lookupKeys {
-            if let cached = appIconCache.object(forKey: key as NSString) {
-                return cached
-            }
-        }
-        return nil
     }
 
     func thumbnailImage(windowId: String, base64: String?) -> UIImage? {
@@ -2003,23 +2460,6 @@ final class StageIconCache {
         }
         thumbnailCache.setObject(image, forKey: cacheKey)
         return image
-    }
-
-    func knownAppIds() -> [String] {
-        var alive: [String] = []
-        var evicted: [String] = []
-        for id in trackedAppIds {
-            if appIconCache.object(forKey: id as NSString) != nil {
-                alive.append(id)
-            } else {
-                evicted.append(id)
-            }
-        }
-        for id in evicted {
-            trackedAppIds.remove(id)
-            appIconHashByKey.removeValue(forKey: id)
-        }
-        return alive.sorted()
     }
 }
 #endif

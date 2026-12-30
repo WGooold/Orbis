@@ -2284,5 +2284,296 @@ class StageCoreTest {
             scope.cancel()
         }
     }
-}
 
+    @Test
+    fun perHostPersistentStageIconDiskCacheIsolatesHostsSurvivesColdRestartAndPurgesOnUnpair() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("orbis-android-stage-icons-").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val fakePngA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        val fakePngB = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+        val chromeExe = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+        val vscodeExe = "C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe"
+        val chromeExeJsonEscaped = "C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe"
+
+        fun bootController(
+            hostId: String,
+            sentOut: MutableList<JsonObject>,
+            activeBundleIdJson: String = chromeExeJsonEscaped,
+        ): RemoteDesktopController {
+            val ctrl = RemoteDesktopController(
+                scope = scope,
+                hostId = hostId,
+                sendControl = { payload ->
+                    sentOut.add(payload)
+                    true
+                },
+                isReady = { true },
+                isTransportVerified = { true },
+                ioDispatcher = Dispatchers.Unconfined,
+                callbackDispatcher = Dispatchers.Unconfined,
+                clockMs = { 10_000L },
+                iconCacheRootDir = tempRoot,
+            )
+            StageHostIconDiskStore.flushDiskIoForTesting()
+            ctrl.setStageFeatureNegotiated(true)
+            ctrl.onScreenStarted()
+            ctrl.onConnectionReady()
+            val sid = ctrl.uiState.value.sessionId
+            assertNotNull(sid)
+            val startDeadline = System.nanoTime() + 1_500_000_000L
+            while (sentOut.none { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.start" } && System.nanoTime() < startDeadline) {
+                Thread.sleep(10L)
+            }
+            ctrl.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.state",
+                      "platform": "win32",
+                      "activeSessionId": "$sid",
+                      "policy": { "enabled": true, "allowInput": true },
+                      "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                      "displays": [
+                        { "id": "DISPLAY1", "name": "Primary", "width": 1920, "height": 1080, "scaleFactor": 1.0, "isPrimary": true }
+                      ],
+                      "supportedCodecs": ["h264"],
+                      "stage": {
+                        "mode": "stage",
+                        "backend": "win_idd_virtual_display",
+                        "activeWindowId": "hwnd-1",
+                        "activeAppName": "Google Chrome",
+                        "activeBundleId": "$activeBundleIdJson"
+                      }
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            return ctrl
+        }
+
+        try {
+            // 1. Cold start on `host-win-A`: sends no knownIconAppIds, receives PNG icons, persists to disk
+            val sent1 = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+            val ctrl1 = bootController("host-win-A", sent1)
+            val sid1 = ctrl1.uiState.value.sessionId!!
+            sent1.clear()
+            ctrl1.setStageLauncherOpen(true)
+            val deadline1 = System.nanoTime() + 1_500_000_000L
+            while (sent1.none { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.stage.launcher.list" } && System.nanoTime() < deadline1) {
+                Thread.sleep(10L)
+            }
+            val req1 = sent1.firstOrNull { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.stage.launcher.list" }
+            assertNotNull(req1)
+            assertNull(req1!!["knownIconAppIds"])
+
+            ctrl1.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.stage.launcher.state")
+                    put("requestId", req1["requestId"]?.jsonPrimitive?.contentOrNull ?: "r1")
+                    put("sessionId", sid1)
+                    put("windows", buildJsonArray {})
+                    put("apps", buildJsonArray {
+                        add(buildJsonObject {
+                            put("appId", chromeExe)
+                            put("appName", "Google Chrome")
+                            put("bundleId", chromeExe)
+                            put("isRunning", true)
+                            put("windowCount", 1)
+                            put("iconPngBase64", fakePngA)
+                        })
+                        add(buildJsonObject {
+                            put("appId", vscodeExe)
+                            put("appName", "Visual Studio Code")
+                            put("bundleId", vscodeExe)
+                            put("isRunning", false)
+                            put("windowCount", 0)
+                            put("iconPngBase64", fakePngB)
+                        })
+                    })
+                },
+            )
+            StageHostIconDiskStore.flushDiskIoForTesting()
+            ctrl1.close()
+
+            // 2. Brand-new `RemoteDesktopController` after app restart for `host-win-A`:
+            // - `activeStageIconBase64` hydrates bottom-bar icon directly from per-host store
+            // - First `launcher.list` sends persisted `knownIconAppIds` and hydrates Win32 slash/case variants
+            // - Same-name distinct app never inherits `fakePngA`, and switching to uncached/new app never leaks old window icon
+            val sent2 = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+            val ctrl2 = bootController("host-win-A", sent2)
+            assertEquals(fakePngA, ctrl2.uiState.value.activeStageIconBase64)
+            val sid2 = ctrl2.uiState.value.sessionId!!
+            sent2.clear()
+            ctrl2.setStageLauncherOpen(true)
+            val deadline2 = System.nanoTime() + 1_500_000_000L
+            while (sent2.none { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.stage.launcher.list" } && System.nanoTime() < deadline2) {
+                Thread.sleep(10L)
+            }
+            val req2 = sent2.firstOrNull { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.stage.launcher.list" }
+            assertNotNull(req2)
+            val knownArr2 = (req2!!["knownIconAppIds"] as? kotlinx.serialization.json.JsonArray)
+                ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                .orEmpty()
+            assertTrue(chromeExe in knownArr2)
+            assertTrue(vscodeExe in knownArr2)
+
+            ctrl2.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.stage.launcher.state")
+                    put("requestId", req2["requestId"]?.jsonPrimitive?.contentOrNull ?: "r2")
+                    put("sessionId", sid2)
+                    put("windows", buildJsonArray {
+                        add(buildJsonObject {
+                            put("windowId", "hwnd-1")
+                            put("pid", 4200)
+                            put("appName", "Google Chrome")
+                            put("bundleId", "c:/program files/google/chrome/application/chrome.exe")
+                            put("title", "Orbis")
+                            put("bounds", buildJsonObject {
+                                put("x", 0)
+                                put("y", 0)
+                                put("width", 1200)
+                                put("height", 800)
+                            })
+                            put("isFocused", true)
+                            put("isMinimized", false)
+                        })
+                    })
+                    put("apps", buildJsonArray {
+                        add(buildJsonObject {
+                            put("appId", chromeExe)
+                            put("appName", "Google Chrome")
+                            put("bundleId", chromeExe)
+                            put("isRunning", true)
+                            put("windowCount", 1)
+                        })
+                        add(buildJsonObject {
+                            put("appId", "D:\\CustomWrapper\\chrome-wrapper.exe")
+                            put("appName", "Google Chrome")
+                            put("bundleId", "D:\\CustomWrapper\\chrome-wrapper.exe")
+                            put("isRunning", false)
+                            put("windowCount", 0)
+                        })
+                    })
+                },
+            )
+            assertEquals(fakePngA, ctrl2.uiState.value.stageLauncher.apps.first { it.appId == chromeExe }.iconPngBase64)
+            assertNull(ctrl2.uiState.value.stageLauncher.apps.first { it.appId == "D:\\CustomWrapper\\chrome-wrapper.exe" }.iconPngBase64)
+            assertEquals(fakePngA, ctrl2.uiState.value.stageLauncher.windows.single().iconPngBase64)
+
+            val preAct = sent2.size
+            ctrl2.performStageWindowAction(
+                action = StageWindowActionKind.OpenApp,
+                appId = "D:\\Uncached\\NewTool.exe",
+                bundleId = "D:\\Uncached\\NewTool.exe",
+                appName = "NewTool",
+            )
+            assertNull(ctrl2.uiState.value.activeStageIconBase64)
+            val waitAct = System.nanoTime() + 1_500_000_000L
+            while (sent2.size <= preAct && System.nanoTime() < waitAct) {
+                Thread.sleep(5L)
+            }
+            val actReqId = sent2.last()["requestId"]?.jsonPrimitive?.contentOrNull ?: "act-1"
+            ctrl2.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.stage.window.action.result")
+                    put("requestId", actReqId)
+                    put("sessionId", sid2)
+                    put("action", "open_app")
+                    put("ok", false)
+                    put("error", "stage_action_cancelled")
+                },
+            )
+            ctrl2.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.stage.event")
+                    put("sessionId", sid2)
+                    put("eventKind", "focus_changed")
+                    put("windowId", "hwnd-vscode-9")
+                    put("pid", 9100)
+                    put("appName", "Visual Studio Code")
+                    put("bundleId", vscodeExe)
+                },
+            )
+            assertEquals(fakePngB, ctrl2.uiState.value.activeStageIconBase64)
+            ctrl2.close()
+
+            // 3. Separate `host-mac-B` with identical `activeBundleId` strictly isolates both `knownIconAppIds` and `activeStageIconBase64`
+            val sentB = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+            val ctrlB = bootController("host-mac-B", sentB, activeBundleIdJson = chromeExeJsonEscaped)
+            assertNull(ctrlB.uiState.value.activeStageIconBase64)
+            val sidB = ctrlB.uiState.value.sessionId!!
+            sentB.clear()
+            ctrlB.setStageLauncherOpen(true)
+            val deadlineB = System.nanoTime() + 1_500_000_000L
+            while (sentB.none { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.stage.launcher.list" } && System.nanoTime() < deadlineB) {
+                Thread.sleep(10L)
+            }
+            val reqB = sentB.firstOrNull { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.stage.launcher.list" }
+            assertNotNull(reqB)
+            assertNull(reqB!!["knownIconAppIds"])
+            ctrlB.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.stage.launcher.state")
+                    put("requestId", reqB["requestId"]?.jsonPrimitive?.contentOrNull ?: "rb")
+                    put("sessionId", sidB)
+                    put("windows", buildJsonArray {})
+                    put("apps", buildJsonArray {
+                        add(buildJsonObject {
+                            put("appId", "com.apple.Terminal")
+                            put("appName", "Terminal")
+                            put("bundleId", "com.apple.Terminal")
+                            put("isRunning", true)
+                            put("windowCount", 1)
+                            put("iconPngBase64", fakePngB)
+                        })
+                    })
+                },
+            )
+            StageHostIconDiskStore.flushDiskIoForTesting()
+            ctrlB.close()
+
+            // 4. 512 LRU cap & concurrent write vs `purgeHost` generation fence
+            val lruStore = StageHostIconDiskStore(rootDir = tempRoot, hostId = "host-lru")
+            StageHostIconDiskStore.flushDiskIoForTesting()
+            val bulkApps = (0 until 520).map { idx ->
+                StageLauncherAppUi(
+                    appId = "app.$idx",
+                    appName = "App $idx",
+                    bundleId = "app.$idx",
+                    pid = null,
+                    isRunning = false,
+                    windowCount = 0,
+                    dockIndex = null,
+                    pinyinFull = null,
+                    pinyinInitials = null,
+                    iconPngBase64 = fakePngA,
+                )
+            }
+            lruStore.ingestAndHydrate(bulkApps, emptyList())
+            StageHostIconDiskStore.flushDiskIoForTesting()
+            val reloadedLru = StageHostIconDiskStore(rootDir = tempRoot, hostId = "host-lru")
+            StageHostIconDiskStore.flushDiskIoForTesting()
+            val boundedIds = reloadedLru.knownAppIds()
+            assertEquals(512, boundedIds.size)
+            assertFalse("app.0" in boundedIds)
+            assertTrue("app.519" in boundedIds)
+
+            val raceStore = StageHostIconDiskStore(rootDir = tempRoot, hostId = "host-win-A")
+            raceStore.ingestAndHydrate(bulkApps, emptyList())
+            StageHostIconDiskStore.purgeHost(tempRoot, "host-win-A")
+            StageHostIconDiskStore.flushDiskIoForTesting()
+            val verifyPurgedA = StageHostIconDiskStore(rootDir = tempRoot, hostId = "host-win-A")
+            StageHostIconDiskStore.flushDiskIoForTesting()
+            assertTrue(verifyPurgedA.knownAppIds().isEmpty())
+
+            val verifyKeptB = StageHostIconDiskStore(rootDir = tempRoot, hostId = "host-mac-B")
+            StageHostIconDiskStore.flushDiskIoForTesting()
+            assertEquals(listOf("com.apple.Terminal"), verifyKeptB.knownAppIds())
+        } finally {
+            scope.cancel()
+            tempRoot.deleteRecursively()
+        }
+    }
+}

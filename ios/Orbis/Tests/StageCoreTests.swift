@@ -2033,5 +2033,242 @@ struct StageCoreTests {
         #expect(postFeatureCfgs.first?["sessionId"] as? String == sid3)
         desktop.stopSession(sendStop: false)
     }
-}
 
+    @Test("ADR-0153 per-host persistent Stage icon disk cache isolates hosts, survives cold restart, normalizes Win32 paths, bounds 512 LRU, and fences unpair purge")
+    @MainActor
+    func perHostPersistentStageIconDiskCache() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbis-stage-icon-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fakePngA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let fakePngB = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        let chromeExe = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+        let vscodeExe = "C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe"
+
+        func bootStageSession(
+            _ desktop: RemoteDesktopController,
+            hostId: String,
+            activeBundleId: String? = chromeExe,
+            sentOut: @escaping ([String: Any]) -> Void
+        ) throws -> String {
+            desktop.setActiveHostId(hostId)
+            desktop.flushStageIconCacheForTesting()
+            desktop.isReady = { true }
+            desktop.isTransportVerified = { true }
+            desktop.send = { msg in
+                sentOut(msg)
+                return true
+            }
+            desktop.setSupportsDesktopStage(true)
+            desktop.setScreenMounted(true)
+            #expect(desktop.startSession())
+            let sid = try #require(desktop.activeSessionId)
+            var stageDict: [String: Any] = [
+                "mode": "stage",
+                "backend": "win_idd_virtual_display",
+                "activeWindowId": "hwnd-1",
+                "activeAppName": "Google Chrome",
+            ]
+            if let activeBundleId {
+                stageDict["activeBundleId"] = activeBundleId
+            }
+            desktop.consumeState([
+                "type": "host.desktop.state",
+                "protocolVersion": orbisProtocolVersion,
+                "platform": "win32",
+                "activeSessionId": sid,
+                "policy": ["enabled": true, "allowInput": true, "mcpMode": "observe"],
+                "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+                "displays": [["id": "DISPLAY1", "name": "Primary", "width": 1920, "height": 1080, "scaleFactor": 1.0, "isPrimary": true]],
+                "supportedCodecs": ["h264"],
+                "stage": stageDict,
+            ])
+            return sid
+        }
+
+        // 1. Cold start on `host-win-A`: sends no knownIconAppIds, receives PNG icons, persists to disk
+        var sent1: [[String: Any]] = []
+        let desktop1 = RemoteDesktopController(iconCacheRootDirectory: tempRoot)
+        let sid1 = try bootStageSession(desktop1, hostId: "host-win-A") { sent1.append($0) }
+        sent1.removeAll()
+        desktop1.setStageLauncherOpen(true)
+        let listReq1 = try #require(sent1.first { ($0["type"] as? String) == "host.desktop.stage.launcher.list" })
+        #expect(listReq1["knownIconAppIds"] == nil)
+
+        desktop1.consumeStageLauncherState([
+            "type": "host.desktop.stage.launcher.state",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": listReq1["requestId"] as? String ?? "r1",
+            "sessionId": sid1,
+            "windows": [],
+            "apps": [
+                [
+                    "appId": chromeExe,
+                    "appName": "Google Chrome",
+                    "bundleId": chromeExe,
+                    "isRunning": true,
+                    "windowCount": 1,
+                    "iconPngBase64": fakePngA,
+                ],
+                [
+                    "appId": vscodeExe,
+                    "appName": "Visual Studio Code",
+                    "bundleId": vscodeExe,
+                    "isRunning": false,
+                    "windowCount": 0,
+                    "iconPngBase64": fakePngB,
+                ],
+            ],
+        ])
+        desktop1.flushStageIconCacheForTesting()
+        desktop1.stopSession(sendStop: false)
+
+        // 2. Brand-new `RemoteDesktopController` after app restart for `host-win-A`:
+        // - Bottom-bar `currentStageIconPngBase64` hydrates immediately from per-host store
+        // - First `launcher.list` sends persisted `knownIconAppIds` and hydrates Win32 slash/case variants
+        // - Distinct app sharing display name never inherits icon; switching to new window never leaks old focused window's icon
+        var sent2: [[String: Any]] = []
+        let desktop2 = RemoteDesktopController(iconCacheRootDirectory: tempRoot)
+        let sid2 = try bootStageSession(desktop2, hostId: "host-win-A") { sent2.append($0) }
+        #expect(desktop2.currentStageIconPngBase64 == fakePngA)
+        sent2.removeAll()
+        desktop2.setStageLauncherOpen(true)
+        let listReq2 = try #require(sent2.first { ($0["type"] as? String) == "host.desktop.stage.launcher.list" })
+        let knownIds2 = (listReq2["knownIconAppIds"] as? [String]) ?? []
+        #expect(knownIds2.contains(chromeExe))
+        #expect(knownIds2.contains(vscodeExe))
+
+        desktop2.consumeStageLauncherState([
+            "type": "host.desktop.stage.launcher.state",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": listReq2["requestId"] as? String ?? "r2",
+            "sessionId": sid2,
+            "windows": [
+                [
+                    "windowId": "hwnd-1",
+                    "pid": 4200,
+                    "appName": "Google Chrome",
+                    "bundleId": "c:/program files/google/chrome/application/chrome.exe",
+                    "title": "Orbis",
+                    "bounds": ["x": 0, "y": 0, "width": 1200, "height": 800],
+                    "isFocused": true,
+                    "isMinimized": false,
+                ],
+            ],
+            "apps": [
+                [
+                    "appId": chromeExe,
+                    "appName": "Google Chrome",
+                    "bundleId": chromeExe,
+                    "isRunning": true,
+                    "windowCount": 1,
+                ],
+                [
+                    "appId": "D:\\CustomWrapper\\chrome-wrapper.exe",
+                    "appName": "Google Chrome",
+                    "bundleId": "D:\\CustomWrapper\\chrome-wrapper.exe",
+                    "isRunning": false,
+                    "windowCount": 0,
+                ],
+            ],
+        ])
+        #expect(desktop2.stageLauncherApps.first { $0.appId == chromeExe }?.iconPngBase64 == fakePngA)
+        #expect(desktop2.stageLauncherApps.first { $0.appId == "D:\\CustomWrapper\\chrome-wrapper.exe" }?.iconPngBase64 == nil)
+        #expect(desktop2.stageLauncherWindows.first?.iconPngBase64 == fakePngA)
+
+        desktop2.setStageLauncherOpen(false)
+        desktop2.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid2,
+            "eventKind": "focus_changed",
+            "windowId": "hwnd-vscode-9",
+            "pid": 9100,
+            "appName": "Visual Studio Code",
+            "bundleId": vscodeExe,
+        ])
+        #expect(desktop2.currentStageIconPngBase64 == fakePngB)
+
+        // Closing the active window while launcher is closed must clear active icon rather than falling back to stale `isFocused` snapshot
+        desktop2.consumeStageEvent([
+            "type": "host.desktop.stage.event",
+            "sessionId": sid2,
+            "eventKind": "window_closed",
+            "windowId": "hwnd-vscode-9",
+        ])
+        #expect(desktop2.currentStageIconPngBase64 == nil)
+
+        // 3. Switching to `host-mac-B` with same `activeBundleId` strictly isolates both `knownIconAppIds` and `currentStageIconPngBase64`
+        desktop2.stopSession(sendStop: false)
+        var sentB: [[String: Any]] = []
+        let sidB = try bootStageSession(desktop2, hostId: "host-mac-B", activeBundleId: chromeExe) { sentB.append($0) }
+        #expect(desktop2.currentStageIconPngBase64 == nil)
+        sentB.removeAll()
+        desktop2.setStageLauncherOpen(true)
+        let listReqB = try #require(sentB.first { ($0["type"] as? String) == "host.desktop.stage.launcher.list" })
+        #expect(listReqB["knownIconAppIds"] == nil)
+        desktop2.consumeStageLauncherState([
+            "type": "host.desktop.stage.launcher.state",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": listReqB["requestId"] as? String ?? "rb",
+            "sessionId": sidB,
+            "windows": [],
+            "apps": [
+                [
+                    "appId": "com.apple.Terminal",
+                    "appName": "Terminal",
+                    "bundleId": "com.apple.Terminal",
+                    "isRunning": true,
+                    "windowCount": 1,
+                    "iconPngBase64": fakePngB,
+                ],
+            ],
+        ])
+        desktop2.flushStageIconCacheForTesting()
+        desktop2.stopSession(sendStop: false)
+
+        // 4. 512 LRU cap & concurrent write vs `purgeHost` generation fence
+        let store = StageHostIconDiskStore(rootDirectory: tempRoot)
+        store.setHostId("host-lru")
+        store.flushForTesting()
+        var bulkApps: [StageLauncherApp] = []
+        for idx in 0..<520 {
+            bulkApps.append(StageLauncherApp(
+                appId: "app.\(idx)",
+                appName: "App \(idx)",
+                bundleId: "app.\(idx)",
+                pid: nil,
+                isRunning: false,
+                windowCount: 0,
+                dockIndex: nil,
+                pinyinFull: nil,
+                pinyinInitials: nil,
+                iconPngBase64: fakePngA
+            ))
+        }
+        _ = store.ingestAndHydrate(apps: bulkApps, windows: [])
+        store.flushForTesting()
+        let reloadedStore = StageHostIconDiskStore(rootDirectory: tempRoot)
+        reloadedStore.setHostId("host-lru")
+        reloadedStore.flushForTesting()
+        let boundedIds = reloadedStore.knownAppIds()
+        #expect(boundedIds.count == 512)
+        #expect(!boundedIds.contains("app.0"))
+        #expect(boundedIds.contains("app.519"))
+
+        let raceStore = StageHostIconDiskStore(rootDirectory: tempRoot)
+        raceStore.setHostId("host-win-A")
+        _ = raceStore.ingestAndHydrate(apps: bulkApps, windows: [])
+        desktop2.purgeHostIconCache(hostId: "host-win-A")
+        raceStore.flushForTesting()
+        let verifyPurgedA = StageHostIconDiskStore(rootDirectory: tempRoot)
+        verifyPurgedA.setHostId("host-win-A")
+        verifyPurgedA.flushForTesting()
+        #expect(verifyPurgedA.knownAppIds().isEmpty)
+
+        let verifyKeptB = StageHostIconDiskStore(rootDirectory: tempRoot)
+        verifyKeptB.setHostId("host-mac-B")
+        verifyKeptB.flushForTesting()
+        #expect(verifyKeptB.knownAppIds() == ["com.apple.Terminal"])
+    }
+}

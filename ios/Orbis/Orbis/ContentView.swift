@@ -314,7 +314,7 @@ private struct NavigationRoot: View, Equatable {
                                         appId: desktop.currentStageAppId,
                                         bundleId: desktop.currentStageBundleId,
                                         appName: desktop.currentStageAppName,
-                                        iconPngBase64: desktop.stageSwitchingTarget?.iconPngBase64 ?? desktop.activeStageWindow?.iconPngBase64,
+                                        iconPngBase64: desktop.currentStageIconPngBase64,
                                         size: 18,
                                         cornerRadius: 5
                                     )

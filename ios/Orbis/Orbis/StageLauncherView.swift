@@ -20,7 +20,7 @@ struct StageAppIconBadge: View {
     var body: some View {
         let p = stagePorcelainPalette(scheme)
         let shape = RoundedRectangle(cornerRadius: resolvedCornerRadius, style: .continuous)
-        if let uiImage = StageIconCache.shared.iconImage(appId: appId, bundleId: bundleId, base64: iconPngBase64) {
+        if let uiImage = StageIconCache.shared.iconImage(base64: iconPngBase64) {
             Image(uiImage: uiImage)
                 .resizable()
                 .interpolation(.high)

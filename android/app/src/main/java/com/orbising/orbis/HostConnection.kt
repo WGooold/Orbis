@@ -247,6 +247,7 @@ internal class HostConnection(
                 event = event,
             )
         },
+        iconCacheRootDirProvider = StageHostIconDiskStore.appRootDirProvider(application),
     ).also { controller ->
         relay.onForegroundPathVerified = { controller.onTransportVerified() }
     }

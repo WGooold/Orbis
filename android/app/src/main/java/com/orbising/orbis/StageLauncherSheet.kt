@@ -294,53 +294,50 @@ internal class StageLauncherSheetController(
 }
 
 /**
- * In-memory LRU bitmap caches for Stage Core app icons and window thumbnails.
+ * Content-addressed in-memory LRU bitmap caches for Stage Core app icons and window thumbnails.
+ * Both icons and thumbnails are keyed strictly by `(base64.length, fnv1a64(base64))` rather than
+ * bare `appId` or `windowId` so switching across paired computers can never cross-contaminate bitmaps.
  */
 internal object StageIconCache {
-    private data class CachedEntry(
-        val hash: Int,
-        val bitmap: ImageBitmap,
-    )
+    private val iconCache = object : LruCache<String, ImageBitmap>(192) {}
+    private val thumbCache = object : LruCache<String, ImageBitmap>(36) {}
 
-    private val iconCache = object : LruCache<String, CachedEntry>(192) {}
-    private val thumbCache = object : LruCache<String, CachedEntry>(36) {}
-
-    fun getCachedIcon(appKey: String?): ImageBitmap? {
-        val key = appKey?.takeIf { it.isNotBlank() } ?: return null
-        return iconCache.get(key)?.bitmap
+    private fun contentHash64(text: String): ULong {
+        var h = 14695981039346656037uL
+        for (i in text.indices) {
+            h = (h xor text[i].code.toULong()) * 1099511628211uL
+        }
+        return h
     }
 
-    fun getOrDecodeIcon(appKey: String?, base64: String?): ImageBitmap? {
-        val key = appKey?.takeIf { it.isNotBlank() }
-        if (base64.isNullOrBlank()) {
-            return if (key != null) iconCache.get(key)?.bitmap else null
-        }
-        val hash = base64.hashCode()
-        if (key != null) {
-            val existing = iconCache.get(key)
-            if (existing != null && existing.hash == hash) {
-                return existing.bitmap
-            }
-        }
-        val decoded = decodeImageBitmap(base64) ?: return key?.let { iconCache.get(it)?.bitmap }
-        if (key != null) {
-            iconCache.put(key, CachedEntry(hash = hash, bitmap = decoded))
-        }
+    private fun contentKey(base64: String): String =
+        "${base64.length}#${contentHash64(base64).toString(16)}"
+
+    fun getCachedIcon(base64: String?): ImageBitmap? {
+        val raw = base64?.takeIf { it.isNotBlank() } ?: return null
+        return iconCache.get(contentKey(raw))
+    }
+
+    fun getOrDecodeIcon(base64: String?): ImageBitmap? {
+        val raw = base64?.takeIf { it.isNotBlank() } ?: return null
+        val key = contentKey(raw)
+        iconCache.get(key)?.let { return it }
+        val decoded = decodeImageBitmap(raw) ?: return null
+        iconCache.put(key, decoded)
         return decoded
     }
 
-    fun getCachedThumbnail(windowId: String): ImageBitmap? =
-        thumbCache.get(windowId)?.bitmap
+    fun getCachedThumbnail(base64: String?): ImageBitmap? {
+        val raw = base64?.takeIf { it.isNotBlank() } ?: return null
+        return thumbCache.get(contentKey(raw))
+    }
 
-    fun getOrDecodeThumbnail(windowId: String, base64: String?): ImageBitmap? {
-        if (base64.isNullOrBlank()) return thumbCache.get(windowId)?.bitmap
-        val hash = base64.hashCode()
-        val existing = thumbCache.get(windowId)
-        if (existing != null && existing.hash == hash) {
-            return existing.bitmap
-        }
-        val decoded = decodeImageBitmap(base64) ?: return existing?.bitmap
-        thumbCache.put(windowId, CachedEntry(hash = hash, bitmap = decoded))
+    fun getOrDecodeThumbnail(base64: String?): ImageBitmap? {
+        val raw = base64?.takeIf { it.isNotBlank() } ?: return null
+        val key = contentKey(raw)
+        thumbCache.get(key)?.let { return it }
+        val decoded = decodeImageBitmap(raw) ?: return null
+        thumbCache.put(key, decoded)
         return decoded
     }
 
@@ -360,16 +357,15 @@ internal fun StageAppIcon(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalOrbisPalette.current
-    var bitmap by remember(appKey, iconPngBase64) {
-        mutableStateOf(StageIconCache.getCachedIcon(appKey))
+    var bitmap by remember(iconPngBase64) {
+        mutableStateOf(StageIconCache.getCachedIcon(iconPngBase64))
     }
-    LaunchedEffect(appKey, iconPngBase64) {
-        if (bitmap == null || !iconPngBase64.isNullOrBlank()) {
-            val resolved = withContext(Dispatchers.Default) {
-                StageIconCache.getOrDecodeIcon(appKey, iconPngBase64)
-            }
-            if (resolved != null) {
-                bitmap = resolved
+    LaunchedEffect(iconPngBase64) {
+        if (iconPngBase64.isNullOrBlank()) {
+            bitmap = null
+        } else if (bitmap == null) {
+            bitmap = withContext(Dispatchers.Default) {
+                StageIconCache.getOrDecodeIcon(iconPngBase64)
             }
         }
     }
@@ -421,13 +417,14 @@ private fun StageWindowThumbnailCard(
     onClose: () -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
-    var thumb by remember(window.windowId) {
-        mutableStateOf(StageIconCache.getCachedThumbnail(window.windowId))
+    val thumbBase64 = window.thumbnailJpegBase64?.takeIf { it.isNotBlank() }
+    var thumb by remember(thumbBase64) {
+        mutableStateOf(StageIconCache.getCachedThumbnail(thumbBase64))
     }
-    LaunchedEffect(window.windowId, window.thumbnailJpegBase64) {
-        if (thumb == null || !window.thumbnailJpegBase64.isNullOrBlank()) {
+    LaunchedEffect(thumbBase64) {
+        if (thumb == null && thumbBase64 != null) {
             val decoded = withContext(Dispatchers.Default) {
-                StageIconCache.getOrDecodeThumbnail(window.windowId, window.thumbnailJpegBase64)
+                StageIconCache.getOrDecodeThumbnail(thumbBase64)
             }
             if (decoded != null) {
                 thumb = decoded

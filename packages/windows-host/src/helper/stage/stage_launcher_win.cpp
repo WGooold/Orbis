@@ -905,9 +905,11 @@ StageLauncherListResult queryStageLauncherWin(
     StageLauncherListResult out{};
     const std::string lowerQ = stageToLowerAscii(query);
 
-    std::set<std::string> knownIcons;
+    std::set<std::string> exactKnownIcons;
     for (const auto& id : knownIconAppIds) {
-        knownIcons.insert(stageToLowerAscii(id));
+        if (!id.empty()) {
+            exactKnownIcons.insert(id);
+        }
     }
 
     HWND fgHwnd = GetForegroundWindow();
@@ -1136,7 +1138,8 @@ StageLauncherListResult queryStageLauncherWin(
         w.pinyinFull = pyFull;
         w.pinyinInitials = pyInit;
 
-        if (knownIcons.find(lowerKey) == knownIcons.end() && !exePath.empty()) {
+        if (!exePath.empty() &&
+            exactKnownIcons.find(w.bundleId) == exactKnownIcons.end()) {
             w.iconPngBase64 = extractCachedIconPngBase64(agg.exeWide);
         }
         if (includeThumbnails && !w.isMinimized && thumbCaptured < 16) {
@@ -1296,8 +1299,7 @@ StageLauncherListResult queryStageLauncherWin(
             }
         }
 
-        if (knownIcons.find(stageToLowerAscii(appId)) == knownIcons.end() &&
-            knownIcons.find(lowerKey) == knownIcons.end()) {
+        if (exactKnownIcons.find(appId) == exactKnownIcons.end()) {
             app.iconPngBase64 = extractCachedIconPngBase64(iconSource);
         }
 
@@ -1325,8 +1327,7 @@ StageLauncherListResult queryStageLauncherWin(
         app.dockIndex = -1;
         app.pinyinFull = pyFull;
         app.pinyinInitials = pyInit;
-        if (knownIcons.find(stageToLowerAscii(rVal.appId)) == knownIcons.end() &&
-            knownIcons.find(lowerKey) == knownIcons.end() &&
+        if (exactKnownIcons.find(rVal.appId) == exactKnownIcons.end() &&
             !rVal.exeWide.empty()) {
             app.iconPngBase64 = extractCachedIconPngBase64(rVal.exeWide);
         }
@@ -1358,8 +1359,7 @@ StageLauncherListResult queryStageLauncherWin(
         app.dockIndex = -1;
         app.pinyinFull = pyFull;
         app.pinyinInitials = pyInit;
-        if (knownIcons.find(stageToLowerAscii(bgVal.appId)) == knownIcons.end() &&
-            knownIcons.find(lowerKey) == knownIcons.end() &&
+        if (exactKnownIcons.find(bgVal.appId) == exactKnownIcons.end() &&
             !bgVal.exeWide.empty()) {
             app.iconPngBase64 = extractCachedIconPngBase64(bgVal.exeWide);
         }

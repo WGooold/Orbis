@@ -262,12 +262,18 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         val id = hostId ?: return
         val connection = synchronized(lock) { connections.remove(id) }
         observationJobs.remove(id)?.cancel()
-        connection?.shutdown()
+        if (connection != null) {
+            connection.remoteDesktop.purgeHostIconCache()
+            connection.shutdown()
+        } else {
+            StageHostIconDiskStore.purgeAppHost(getApplication(), id)
+        }
         val pairing = pairingOrder.value.firstOrNull { it.hostId == id }
         pairings.remove(id)
         hostStates.update { it - id }
         pairingOrder.value = pairings.hosts()
         stores.lastSession.clear(id)
+        StageDockStore.reset(getApplication(), id)
         pairing?.let { removed ->
             val credential = removed.credential()
             viewModelScope.launch(Dispatchers.IO) {

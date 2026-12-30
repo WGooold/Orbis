@@ -1919,6 +1919,7 @@ final class HostConnection: ObservableObject {
         #endif
         pairings = isolated ? initialPairing.map { [$0] } ?? [] : secure.pairings()
         selectedHostId = pairings.first?.hostId
+        remoteDesktop.setActiveHostId(selectedHostId)
         lastConfirmedRemoteDesktop = loadPersistedRemoteDesktop(for: selectedHostId)
         do { identity = try secure.deviceIdentity() }
         catch { recordConnectionEvent(String(describing: error)); connectionFeedback(.pairing) }
@@ -2231,6 +2232,11 @@ final class HostConnection: ObservableObject {
         lastConfirmedBotAvailability = nil
         lastConfirmedRemoteDesktop = nil
         preferences?.removeObject(forKey: persistedRemoteDesktopKey(hostId))
+        remoteDesktop.purgeHostIconCache(hostId: hostId)
+        remoteDesktop.setActiveHostId(nil)
+        if let preferences {
+            _ = StageDockStore.reset(hostId: hostId, defaults: preferences)
+        }
         importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
         connectionGeneration = UUID(); runtimeCloseNegotiated = false; runtimeViewCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
@@ -2307,6 +2313,7 @@ final class HostConnection: ObservableObject {
         historyWorker.setGeneration(historyGeneration, host: pairing)
         let generation = connectionGeneration
         selectedHostId = pairing.hostId
+        remoteDesktop.setActiveHostId(pairing.hostId)
         if pendingSendHostId != pairing.hostId { pendingSends.removeAll(); pendingSendHostId = pairing.hostId; sessionRevisions = [:] }
         else { pendingSends.connectionLost() }
         restoreWaitingCopies()
