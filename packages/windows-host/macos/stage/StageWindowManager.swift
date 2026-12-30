@@ -68,6 +68,76 @@ struct StageCaptureTarget: Equatable {
     }
 }
 
+func stagePhysicalDisplayBoundsList() -> [CGRect] {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(32, &ids, &count) == .success else { return [] }
+    let mainId = CGMainDisplayID()
+    var primary: [CGRect] = []
+    var secondary: [CGRect] = []
+    for did in ids.prefix(Int(count)) where CGDisplayVendorNumber(did) != StageDisplay.vendor {
+        let bounds = CGDisplayBounds(did)
+        guard stageValidFrame(bounds) else { continue }
+        if did == mainId {
+            primary.append(bounds)
+        } else {
+            secondary.append(bounds)
+        }
+    }
+    return primary + secondary
+}
+
+/// Resolves the physical-monitor cursor target when rescuing the system pointer off the headless
+/// `StageDisplay` (either on `exitStage` or on live physical Mac mouse movement):
+/// - Returns `livePoint` unchanged when already inside an active physical display;
+/// - Clamps smoothly to the nearest physical bezel (`<= 96pt` overshoot, preserving perpendicular axis)
+///   so brushing a physical monitor's edge never loses the cursor into the virtual display;
+/// - Restores `savedPhysicalPoint` when the cursor was parked deep inside `StageDisplay` by remote Stage input;
+/// - Falls back to the primary physical display center when `savedPhysicalPoint` is absent or stale.
+func stageResolvePhysicalCursorRestorePoint(
+    livePoint: CGPoint,
+    savedPhysicalPoint: CGPoint?,
+    physicalDisplays: [CGRect]
+) -> CGPoint? {
+    guard !physicalDisplays.isEmpty else { return nil }
+
+    func clampInside(_ pt: CGPoint, _ rect: CGRect) -> CGPoint {
+        let insetX = min(2.0, max(0.5, rect.width * 0.25))
+        let insetY = min(2.0, max(0.5, rect.height * 0.25))
+        let safe = rect.insetBy(dx: insetX, dy: insetY)
+        return CGPoint(
+            x: max(safe.minX, min(safe.maxX, pt.x)),
+            y: max(safe.minY, min(safe.maxY, pt.y))
+        )
+    }
+
+    if physicalDisplays.contains(where: { $0.contains(livePoint) }) {
+        return livePoint
+    }
+
+    var bestBezelCandidate: CGPoint? = nil
+    var bestBezelDist = CGFloat.greatestFiniteMagnitude
+    for rect in physicalDisplays {
+        let clamped = clampInside(livePoint, rect)
+        let dist = hypot(livePoint.x - clamped.x, livePoint.y - clamped.y)
+        if dist < bestBezelDist {
+            bestBezelDist = dist
+            bestBezelCandidate = clamped
+        }
+    }
+    if bestBezelDist <= 96.0, let bezelPt = bestBezelCandidate {
+        return bezelPt
+    }
+
+    if let saved = savedPhysicalPoint,
+       let matchingRect = physicalDisplays.first(where: { $0.insetBy(dx: -4.0, dy: -4.0).contains(saved) }) {
+        return clampInside(saved, matchingRect)
+    }
+
+    let primary = physicalDisplays[0]
+    return clampInside(CGPoint(x: primary.midX, y: primary.midY), primary)
+}
+
 final class StageRuntime: @unchecked Sendable {
     static let shared = StageRuntime()
     let lock = NSLock()
@@ -82,11 +152,15 @@ final class StageRuntime: @unchecked Sendable {
     var openAppGeneration: UInt64 = 0
     var activeOpenAppGen: UInt64 = 0
     var lastRemoteInteractionAtMs: UInt64 = 0
+    var lastRemotePointerAtMs: UInt64 = 0
     var lastSyntheticWarpAtMs: UInt64 = 0
+    var lastStageVirtualWarpAtMs: UInt64 = 0
+    var lastPhysicalCursorPoint: CGPoint? = nil
     var modalParentStack: [StageModalParentEntry] = []
     var onRemoteInteraction: (() -> Void)? = nil
     var onRemotePointerHover: (() -> Void)? = nil
     var physicalInputIdleProvider: (() -> UInt64)? = nil
+    private var mainThreadPhysicalCursorMonitor: Any? = nil
 
     func setPhysicalInputIdleProvider(_ provider: (() -> UInt64)?) {
         lock.lock()
@@ -98,6 +172,129 @@ final class StageRuntime: @unchecked Sendable {
         lock.lock()
         lastSyntheticWarpAtMs = monotonicMillis()
         lock.unlock()
+    }
+
+    func recordStageVirtualCursorWarp() {
+        let now = monotonicMillis()
+        lock.lock()
+        lastSyntheticWarpAtMs = now
+        lastStageVirtualWarpAtMs = now
+        lock.unlock()
+    }
+
+    func recordPhysicalCursorIfOnPhysicalDisplay() {
+        guard let loc = CGEvent(source: nil)?.location else { return }
+        let phys = stagePhysicalDisplayBoundsList()
+        guard phys.contains(where: { $0.contains(loc) }) else { return }
+        lock.lock()
+        lastPhysicalCursorPoint = loc
+        lock.unlock()
+    }
+
+    private func isStageVirtualDisplayActive() -> Bool {
+        lock.lock()
+        let active = (mode == "stage" && display != nil)
+        lock.unlock()
+        return active
+    }
+
+    private func hasRecentRemoteStagePointerActivity(withinMs: UInt64 = 450, warpGraceMs: UInt64 = 220) -> Bool {
+        let now = monotonicMillis()
+        lock.lock()
+        let lastAct = max(lastRemoteInteractionAtMs, lastRemotePointerAtMs)
+        let lastVirtualWarp = lastStageVirtualWarpAtMs
+        lock.unlock()
+        if lastVirtualWarp > 0 && (now < lastVirtualWarp || now - lastVirtualWarp <= warpGraceMs) {
+            return true
+        }
+        if lastAct > 0 && (now < lastAct || now - lastAct <= withinMs) {
+            return true
+        }
+        return false
+    }
+
+    func restoreCursorToPhysicalDisplayIfNeeded() {
+        guard let loc = CGEvent(source: nil)?.location else { return }
+        let phys = stagePhysicalDisplayBoundsList()
+        guard !phys.isEmpty, !phys.contains(where: { $0.contains(loc) }) else { return }
+        lock.lock()
+        let saved = lastPhysicalCursorPoint
+        lock.unlock()
+        guard let target = stageResolvePhysicalCursorRestorePoint(
+            livePoint: loc,
+            savedPhysicalPoint: saved,
+            physicalDisplays: phys
+        ) else {
+            return
+        }
+        recordSyntheticCursorWarp()
+        CGWarpMouseCursorPosition(target)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        lock.lock()
+        lastPhysicalCursorPoint = target
+        lock.unlock()
+        let anyButtonDown =
+            CGEventSource.buttonState(.hidSystemState, button: .left) ||
+            CGEventSource.buttonState(.hidSystemState, button: .right) ||
+            CGEventSource.buttonState(.hidSystemState, button: .center)
+        if !anyButtonDown,
+           let src = CGEventSource(stateID: .hidSystemState),
+           let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left) {
+            mv.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+            mv.flags = CGEventSource.flagsState(.hidSystemState).intersection(kOrbisManagedModifierMask)
+            mv.post(tap: .cghidEventTap)
+        }
+    }
+
+    func reconcilePhysicalCursorMonitorAsync() {
+        DispatchQueue.main.async { [weak self] in
+            self?.reconcilePhysicalCursorMonitorOnMain()
+        }
+    }
+
+    private func reconcilePhysicalCursorMonitorOnMain() {
+        let wantMonitor = isStageVirtualDisplayActive()
+        if !wantMonitor {
+            if let mon = mainThreadPhysicalCursorMonitor {
+                NSEvent.removeMonitor(mon)
+                mainThreadPhysicalCursorMonitor = nil
+            }
+            return
+        }
+        guard mainThreadPhysicalCursorMonitor == nil else { return }
+        let mask: NSEvent.EventTypeMask = [
+            .mouseMoved,
+            .leftMouseDragged,
+            .rightMouseDragged,
+            .otherMouseDragged,
+            .leftMouseDown,
+            .rightMouseDown,
+            .otherMouseDown,
+        ]
+        mainThreadPhysicalCursorMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.handleGlobalPhysicalMouseOnMain(event)
+        }
+    }
+
+    private func handleGlobalPhysicalMouseOnMain(_ event: NSEvent) {
+        if let cg = event.cgEvent,
+           cg.getIntegerValueField(.eventSourceUserData) == kOrbisEventUserData {
+            return
+        }
+        guard isStageVirtualDisplayActive(),
+              let loc = CGEvent(source: nil)?.location else {
+            return
+        }
+        let phys = stagePhysicalDisplayBoundsList()
+        guard !phys.isEmpty else { return }
+        if phys.contains(where: { $0.contains(loc) }) {
+            lock.lock()
+            lastPhysicalCursorPoint = loc
+            lock.unlock()
+            return
+        }
+        guard !hasRecentRemoteStagePointerActivity() else { return }
+        restoreCursorToPhysicalDisplayIfNeeded()
     }
 
     func physicalInputIdleMs() -> UInt64 {
@@ -168,12 +365,14 @@ final class StageRuntime: @unchecked Sendable {
             x: max(safeRect.minX, min(safeRect.maxX, rawPt.x)),
             y: max(safeRect.minY, min(safeRect.maxY, rawPt.y))
         )
-        recordSyntheticCursorWarp()
+        recordPhysicalCursorIfOnPhysicalDisplay()
+        recordStageVirtualCursorWarp()
         CGWarpMouseCursorPosition(pt)
         CGAssociateMouseAndMouseCursorPosition(1)
         if let src = CGEventSource(stateID: .hidSystemState),
            let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
             mv.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+            mv.flags = []
             mv.post(tap: .cghidEventTap)
         }
         StageCursor.shared.recordGlobalPoint(pt, in: targetArea)
@@ -208,9 +407,16 @@ final class StageRuntime: @unchecked Sendable {
         lock.unlock()
     }
 
+    func recordRemotePointerActivity() {
+        lock.lock()
+        lastRemotePointerAtMs = monotonicMillis()
+        lock.unlock()
+    }
+
     func notifyRemotePointerHover() {
         var hook: (() -> Void)? = nil
         lock.lock()
+        lastRemotePointerAtMs = monotonicMillis()
         if mode == "stage" {
             hook = onRemotePointerHover
         }
@@ -1145,6 +1351,8 @@ private func stagePostSyntheticEscapeKey() {
     // Tag with `kOrbisEventUserData` so `StagePrivacyCover` ignores synthetic Esc presses.
     down.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
     up.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+    down.flags = []
+    up.flags = []
     down.post(tap: .cghidEventTap)
     up.post(tap: .cghidEventTap)
 }
@@ -2183,11 +2391,13 @@ final class StageWindowManager: @unchecked Sendable {
             ])
         }
 
+        runtime.recordPhysicalCursorIfOnPhysicalDisplay()
         runtime.lock.lock()
         runtime.display = vdisplay
         runtime.mode = "stage"
         runtime.backend = "cg_virtual_display"
         runtime.lock.unlock()
+        runtime.reconcilePhysicalCursorMonitorAsync()
 
         let hadActiveStageBefore = (previousTarget?.mode == "stage" && existingDisplay?.isReady == true)
         var stageCommitted = false
@@ -2485,12 +2695,14 @@ final class StageWindowManager: @unchecked Sendable {
         runtime.mode = "desktop"
         runtime.backend = "desktop"
         runtime.lastRemoteInteractionAtMs = 0
+        runtime.lastRemotePointerAtMs = 0
         runtime.modalParentStack.removeAll()
         runtime.onRemoteInteraction = nil
         runtime.onRemotePointerHover = nil
         let oldDisplay = runtime.display
         runtime.display = nil
         runtime.lock.unlock()
+        runtime.reconcilePhysicalCursorMonitorAsync()
 
         // Restore any windows still parked on the virtual display before tearing it down so WindowServer
         // never stamps virtual-display corner coordinates (`(4432, 2512)`) onto user windows.
@@ -2514,6 +2726,7 @@ final class StageWindowManager: @unchecked Sendable {
                 }
             }
         }
+        runtime.restoreCursorToPhysicalDisplayIfNeeded()
         _ = stream.applyStageCapture(nil)
         _ = oldDisplay // Released after stream stops referencing virtual display.
     }
@@ -3547,8 +3760,10 @@ final class StageWindowManager: @unchecked Sendable {
         up.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
         down.flags = .maskCommand
         up.flags = .maskCommand
+        orbisPostModifierFlagsTransition(source: src, from: [], to: .maskCommand, targetPid: pid)
         down.postToPid(pid)
         up.postToPid(pid)
+        orbisPostModifierFlagsTransition(source: src, from: .maskCommand, to: [], targetPid: pid)
     }
 
     private func tryInvokeAxWindowReopenMenuItem(pid: pid_t, candidateNames: [String]) -> Bool {
@@ -4650,6 +4865,43 @@ func runSelfTestStage() -> Int32 {
           stageIsPlausibleCaretRect(bogusOffMonitorCaret, within: envRect) == false else {
         fputs("capability-probed AX session & caret plausibility self-test failed\n", stderr)
         return 26
+    }
+
+    // 17. Modifier keycode mapping & Stage physical cursor bezel-clamp / deep-warp restoration:
+    let mainScreen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    let savedOnMain = CGPoint(x: 895.0, y: 409.0)
+    let alreadyPhysical = stageResolvePhysicalCursorRestorePoint(
+        livePoint: CGPoint(x: 640, y: 360),
+        savedPhysicalPoint: savedOnMain,
+        physicalDisplays: [mainScreen]
+    )
+    let rightEdgeOvershoot = stageResolvePhysicalCursorRestorePoint(
+        livePoint: CGPoint(x: 1926, y: 530),
+        savedPhysicalPoint: savedOnMain,
+        physicalDisplays: [mainScreen]
+    )
+    let deepStageParked = stageResolvePhysicalCursorRestorePoint(
+        livePoint: CGPoint(x: 3324, y: 125),
+        savedPhysicalPoint: savedOnMain,
+        physicalDisplays: [mainScreen]
+    )
+    let fallbackNoSaved = stageResolvePhysicalCursorRestorePoint(
+        livePoint: CGPoint(x: 3324, y: 1820),
+        savedPhysicalPoint: nil,
+        physicalDisplays: [mainScreen]
+    )
+    guard orbisModifierFlag(forKeyCode: 55) == .maskCommand,
+          orbisModifierFlag(forKeyCode: 54) == .maskCommand,
+          orbisModifierFlag(forKeyCode: 56) == .maskShift,
+          orbisModifierFlag(forKeyCode: 58) == .maskAlternate,
+          orbisModifierFlag(forKeyCode: 59) == .maskControl,
+          orbisModifierFlag(forKeyCode: 9) == nil,
+          alreadyPhysical == CGPoint(x: 640, y: 360),
+          rightEdgeOvershoot == CGPoint(x: 1918, y: 530),
+          deepStageParked == savedOnMain,
+          fallbackNoSaved == CGPoint(x: 960, y: 540) else {
+        fputs("modifier mapping & physical cursor restoration self-test failed\n", stderr)
+        return 27
     }
 
     print(#"{"ok":true,"platform":"darwin","test":"stage-core","portrait":[720,1600],"wide1000":[1000,2222],"landscape":[1600,720]}"#)

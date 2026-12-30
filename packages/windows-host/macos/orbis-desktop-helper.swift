@@ -33,6 +33,65 @@ private let kMaxScreenshotBytes = 2_500_000
 let kOrbisEventUserData: Int64 = 0x4F52_4253 // "ORBS"
 private let kHeldInputLeaseMs: UInt64 = 15_000
 
+let kOrbisManagedModifierMask: CGEventFlags = [
+    .maskShift,
+    .maskControl,
+    .maskAlternate,
+    .maskCommand,
+]
+
+func orbisModifierFlag(forKeyCode code: CGKeyCode) -> CGEventFlags? {
+    switch code {
+    case 56, 60: return .maskShift
+    case 59, 62: return .maskControl
+    case 58, 61: return .maskAlternate
+    case 55, 54: return .maskCommand
+    default: return nil
+    }
+}
+
+/// Emits `.flagsChanged` transitions for any modifier bits differing between `previous` and `target`
+/// so macOS `WindowServer` (`.hidSystemState` / `.combinedSessionState`) and target apps never retain
+/// latched synthetic modifiers (such as `.maskCommand` after `⌘+V` clipboard paste).
+func orbisPostModifierFlagsTransition(
+    source: CGEventSource?,
+    from previous: CGEventFlags,
+    to target: CGEventFlags,
+    targetPid: pid_t? = nil
+) {
+    let prevClean = previous.intersection(kOrbisManagedModifierMask)
+    let nextClean = target.intersection(kOrbisManagedModifierMask)
+    let delta = prevClean.symmetricDifference(nextClean)
+    guard !delta.isEmpty else { return }
+
+    let ordered: [(CGEventFlags, CGKeyCode)] = [
+        (.maskCommand, 55),
+        (.maskShift, 56),
+        (.maskAlternate, 58),
+        (.maskControl, 59),
+    ]
+    var running = prevClean
+    for (flag, keyCode) in ordered where delta.contains(flag) {
+        if nextClean.contains(flag) {
+            running.insert(flag)
+        } else {
+            running.remove(flag)
+        }
+        let isDown = nextClean.contains(flag)
+        guard let fc = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: isDown) else {
+            continue
+        }
+        fc.type = .flagsChanged
+        fc.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+        fc.flags = running
+        if let pid = targetPid, pid > 0 {
+            fc.postToPid(pid)
+        } else {
+            fc.post(tap: .cghidEventTap)
+        }
+    }
+}
+
 struct HelperError: Error {
     let code: String
 }
@@ -3075,11 +3134,38 @@ private final class InputInjector: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private var heldButtons: Set<String> = []
     private var heldKeys: Set<CGKeyCode> = []
+    private var heldButtonModifiers: [String: CGEventFlags] = [:]
+    private var heldKeyModifiers: [CGKeyCode: CGEventFlags] = [:]
     private var lastPointerLocation: CGPoint? = nil
     private var lastInjectedAtMs: UInt64 = 0
     private var lastBackgroundPid: pid_t = 0
     private var leaseGeneration: UInt64 = 0
     private let leaseQueue = DispatchQueue(label: "com.orbis.desktop.helper.lease", qos: .utility)
+
+    /// Single authoritative projection of all currently held synthetic modifier flags
+    /// across held modifier keys, held mouse buttons, and held chorded keys.
+    private func activeModifierFlagsLocked() -> CGEventFlags {
+        var out: CGEventFlags = []
+        for code in heldKeys {
+            if let flag = orbisModifierFlag(forKeyCode: code) {
+                out.insert(flag)
+            }
+        }
+        for (_, flags) in heldButtonModifiers {
+            out.formUnion(flags)
+        }
+        for (_, flags) in heldKeyModifiers {
+            out.formUnion(flags)
+        }
+        return out
+    }
+
+    private func hasHeldInputLocked() -> Bool {
+        !heldButtons.isEmpty ||
+            !heldKeys.isEmpty ||
+            !heldButtonModifiers.isEmpty ||
+            !heldKeyModifiers.isEmpty
+    }
 
     func physicalInputIdleMs() -> Int {
         lock.lock()
@@ -3110,13 +3196,13 @@ private final class InputInjector: @unchecked Sendable {
 
     private func recordInjectionAndArmLeaseLocked() {
         lastInjectedAtMs = monotonicMillis()
-        guard !heldButtons.isEmpty || !heldKeys.isEmpty else { return }
+        guard hasHeldInputLocked() else { return }
         leaseGeneration &+= 1
         let gen = leaseGeneration
         leaseQueue.asyncAfter(deadline: .now() + .milliseconds(Int(kHeldInputLeaseMs))) { [weak self] in
             guard let self = self else { return }
             self.lock.lock()
-            let shouldRelease = (self.leaseGeneration == gen) && (!self.heldButtons.isEmpty || !self.heldKeys.isEmpty)
+            let shouldRelease = (self.leaseGeneration == gen) && self.hasHeldInputLocked()
             self.lock.unlock()
             if shouldRelease {
                 self.releaseHeldButtons()
@@ -3378,9 +3464,7 @@ private final class InputInjector: @unchecked Sendable {
             return
         }
         event.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
-        if !flags.isEmpty {
-            event.flags = flags
-        }
+        event.flags = flags
         if clickState > 0 {
             event.setIntegerValueField(.mouseEventClickState, value: clickState)
         }
@@ -3403,8 +3487,9 @@ private final class InputInjector: @unchecked Sendable {
     private func applyMouse(_ ev: [String: Any], displays: [DisplayInfo], source: CGEventSource?) -> Result<Bool, HelperError> {
         guard let action = ev["action"] as? String else { return .success(false) }
         let btnName = (ev["button"] as? String) ?? "left"
+        let btnKey = btnName.lowercased()
         let (btn, downType, upType, dragType) = buttonTypes(btnName)
-        let flags = modifierFlags(from: ev["modifiers"])
+        let explicitFlags = modifierFlags(from: ev["modifiers"])
         let isBackground = (ev["background"] as? Bool) ?? false
         let stageTarget: StageCaptureTarget? = {
             guard !isBackground,
@@ -3440,23 +3525,6 @@ private final class InputInjector: @unchecked Sendable {
                 return .failure(HelperError(code: "window_not_found"))
             }
             lastBackgroundPid = validPid
-        } else if let stageTarget {
-            // Stage virtual display foreground trust boundary:
-            // never reject clicks on popups/dropdowns/sheets via occlusion or panelIDs;
-            // on discrete pointer click/down/drag start (never scroll, which WindowServer delivers natively to the window under `pt`),
-            // warp/move pointer onto `pt` inside the Stage virtual display FIRST so apps that inspect
-            // `NSEvent.mouseLocation` inside `applicationDidBecomeActive:` (e.g. Gemini.app) stay on Stage,
-            // then fast-activate target app if not frontmost.
-            let isDiscretePointerStart = (action == "down" || action == "click" || action == "double_click" || action == "drag")
-            if isDiscretePointerStart {
-                StageRuntime.shared.recordSyntheticCursorWarp()
-                CGWarpMouseCursorPosition(pt)
-                CGAssociateMouseAndMouseCursorPosition(1)
-                lastPointerLocation = pt
-                postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
-                usleep(4_000)
-                StageInput.shared.ensureTargetActiveFastIfNeeded(target: stageTarget)
-            }
         } else if checkOcclusion && (action == "click" || action == "double_click" || action == "down" || action == "drag") {
             let expectedPid: pid_t? = explicitPid > 0
                 ? pid_t(explicitPid)
@@ -3467,12 +3535,64 @@ private final class InputInjector: @unchecked Sendable {
             }
         }
 
-        switch action {
-        case "move":
-            if isBackground {
-                // Background mode never moves the physical pointer; remember target PID only.
+        if isBackground && action == "move" {
+            // Background mode never moves the physical pointer; remember target PID only.
+            return .success(true)
+        }
+        if isBackground, action == "click", let pid = bgPid {
+            let preferAx = (ev["preferAx"] as? Bool) ?? true
+            if preferAx && btnKey == "left" && explicitFlags.isEmpty && tryBackgroundAxClickAtPoint(pid: pid, point: pt) {
                 return .success(true)
             }
+        }
+
+        let priorFlags = isBackground ? CGEventFlags() : activeModifierFlagsLocked()
+        var releasedBtnMods: CGEventFlags = []
+        if !isBackground {
+            if action == "down" {
+                heldButtons.insert(btnKey)
+                if !explicitFlags.isEmpty {
+                    heldButtonModifiers[btnKey] = explicitFlags
+                } else {
+                    heldButtonModifiers.removeValue(forKey: btnKey)
+                }
+            } else if action == "up" {
+                releasedBtnMods = heldButtonModifiers.removeValue(forKey: btnKey) ?? []
+                heldButtons.remove(btnKey)
+            }
+        }
+        let nextBaseFlags = isBackground ? CGEventFlags() : activeModifierFlagsLocked()
+        let flags = (action == "up" && !isBackground)
+            ? priorFlags.union(releasedBtnMods).union(explicitFlags)
+            : nextBaseFlags.union(explicitFlags)
+        orbisPostModifierFlagsTransition(source: source, from: priorFlags, to: flags, targetPid: bgPid)
+        defer {
+            orbisPostModifierFlagsTransition(source: source, from: flags, to: nextBaseFlags, targetPid: bgPid)
+        }
+
+        if let stageTarget {
+            StageRuntime.shared.recordRemotePointerActivity()
+            // Stage virtual display foreground trust boundary:
+            // never reject clicks on popups/dropdowns/sheets via occlusion or panelIDs;
+            // on discrete pointer click/down/drag start (never scroll, which WindowServer delivers natively to the window under `pt`),
+            // warp/move pointer onto `pt` inside the Stage virtual display FIRST so apps that inspect
+            // `NSEvent.mouseLocation` inside `applicationDidBecomeActive:` (e.g. Gemini.app) stay on Stage,
+            // then fast-activate target app if not frontmost.
+            let isDiscretePointerStart = (action == "down" || action == "click" || action == "double_click" || action == "drag")
+            if isDiscretePointerStart {
+                StageRuntime.shared.recordPhysicalCursorIfOnPhysicalDisplay()
+                StageRuntime.shared.recordStageVirtualCursorWarp()
+                CGWarpMouseCursorPosition(pt)
+                CGAssociateMouseAndMouseCursorPosition(1)
+                lastPointerLocation = pt
+                postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
+                usleep(4_000)
+                StageInput.shared.ensureTargetActiveFastIfNeeded(target: stageTarget)
+            }
+        }
+
+        switch action {
+        case "move":
             let moveType: CGEventType
             let moveBtn: CGMouseButton
             let moveClickState: Int64
@@ -3496,23 +3616,13 @@ private final class InputInjector: @unchecked Sendable {
             postMouseEvent(source: source, type: moveType, point: pt, button: moveBtn, clickState: moveClickState, flags: flags)
             return .success(true)
         case "down":
-            if !isBackground {
-                heldButtons.insert(btnName.lowercased())
-            }
             postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
             return .success(true)
         case "up":
-            if !isBackground {
-                heldButtons.remove(btnName.lowercased())
-            }
             postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
             return .success(true)
         case "click":
             if isBackground, let pid = bgPid {
-                let preferAx = (ev["preferAx"] as? Bool) ?? true
-                if preferAx && btnName.lowercased() == "left" && flags.isEmpty && tryBackgroundAxClickAtPoint(pid: pid, point: pt) {
-                    return .success(true)
-                }
                 postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: pid)
                 postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: pid)
                 return .success(true)
@@ -3554,7 +3664,6 @@ private final class InputInjector: @unchecked Sendable {
 
             if !isBackground {
                 postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
-                heldButtons.insert(btnName.lowercased())
             }
             postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
             usleep(12_000)
@@ -3571,9 +3680,6 @@ private final class InputInjector: @unchecked Sendable {
                 }
             }
             usleep(10_000)
-            if !isBackground {
-                heldButtons.remove(btnName.lowercased())
-            }
             postMouseEvent(source: source, type: upType, point: endPt, button: btn, clickState: 1, flags: flags, targetPid: bgPid)
             return .success(true)
         case "scroll":
@@ -3597,19 +3703,17 @@ private final class InputInjector: @unchecked Sendable {
               !key.isEmpty else {
             return false
         }
-        var flags = modifierFlags(from: ev["modifiers"])
+        let explicitFlags = modifierFlags(from: ev["modifiers"])
+        let priorFlags = (targetPid == nil) ? activeModifierFlagsLocked() : CGEventFlags()
+
         if let mapped = mapMacVirtualKey(key) {
-            if mapped.needsShift {
-                flags.insert(.maskShift)
-            }
-            let postKey = { (down: Bool) in
+            let selfMod = orbisModifierFlag(forKeyCode: mapped.code)
+            let postKey = { (down: Bool, keyFlags: CGEventFlags) in
                 guard let kev = CGEvent(keyboardEventSource: source, virtualKey: mapped.code, keyDown: down) else {
                     return
                 }
                 kev.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
-                if !flags.isEmpty {
-                    kev.flags = flags
-                }
+                kev.flags = keyFlags
                 if let pid = targetPid, pid > 0 {
                     kev.postToPid(pid)
                 } else {
@@ -3620,24 +3724,94 @@ private final class InputInjector: @unchecked Sendable {
             case "down":
                 if targetPid == nil {
                     heldKeys.insert(mapped.code)
+                    var keyMods = explicitFlags
+                    if mapped.needsShift {
+                        keyMods.insert(.maskShift)
+                    }
+                    if let selfMod {
+                        keyMods.subtract(selfMod)
+                    }
+                    if !keyMods.isEmpty {
+                        heldKeyModifiers[mapped.code] = keyMods
+                    } else {
+                        heldKeyModifiers.removeValue(forKey: mapped.code)
+                    }
+                    let nextFlags = activeModifierFlagsLocked()
+                    orbisPostModifierFlagsTransition(source: source, from: priorFlags, to: nextFlags)
+                    if selfMod == nil {
+                        postKey(true, nextFlags)
+                    }
+                } else {
+                    var downFlags = explicitFlags
+                    if let selfMod {
+                        downFlags.formUnion(selfMod)
+                    }
+                    if mapped.needsShift {
+                        downFlags.insert(.maskShift)
+                    }
+                    orbisPostModifierFlagsTransition(source: source, from: explicitFlags, to: downFlags, targetPid: targetPid)
+                    if selfMod == nil {
+                        postKey(true, downFlags)
+                    }
                 }
-                postKey(true)
                 return true
             case "up":
                 if targetPid == nil {
+                    let releasedKeyMods = heldKeyModifiers.removeValue(forKey: mapped.code) ?? []
                     heldKeys.remove(mapped.code)
+                    let nextFlags = activeModifierFlagsLocked()
+                    if selfMod == nil {
+                        var upFlags = priorFlags.union(releasedKeyMods).union(explicitFlags)
+                        if mapped.needsShift {
+                            upFlags.insert(.maskShift)
+                        }
+                        orbisPostModifierFlagsTransition(source: source, from: priorFlags, to: upFlags)
+                        postKey(false, upFlags)
+                        orbisPostModifierFlagsTransition(source: source, from: upFlags, to: nextFlags)
+                    } else {
+                        let transientPeak = priorFlags.union(explicitFlags)
+                        orbisPostModifierFlagsTransition(source: source, from: priorFlags, to: transientPeak)
+                        orbisPostModifierFlagsTransition(source: source, from: transientPeak, to: nextFlags)
+                    }
+                } else {
+                    var upFlags = explicitFlags
+                    if mapped.needsShift {
+                        upFlags.insert(.maskShift)
+                    }
+                    if let selfMod {
+                        orbisPostModifierFlagsTransition(
+                            source: source,
+                            from: upFlags.union(selfMod),
+                            to: upFlags,
+                            targetPid: targetPid
+                        )
+                    } else {
+                        orbisPostModifierFlagsTransition(source: source, from: [], to: upFlags, targetPid: targetPid)
+                        postKey(false, upFlags)
+                        orbisPostModifierFlagsTransition(source: source, from: upFlags, to: [], targetPid: targetPid)
+                    }
                 }
-                postKey(false)
                 return true
             case "press":
-                postKey(true)
-                postKey(false)
+                var peakFlags = priorFlags.union(explicitFlags)
+                if let selfMod {
+                    peakFlags.formUnion(selfMod)
+                }
+                if mapped.needsShift {
+                    peakFlags.insert(.maskShift)
+                }
+                orbisPostModifierFlagsTransition(source: source, from: priorFlags, to: peakFlags, targetPid: targetPid)
+                if selfMod == nil {
+                    postKey(true, peakFlags)
+                    postKey(false, peakFlags)
+                }
+                orbisPostModifierFlagsTransition(source: source, from: peakFlags, to: priorFlags, targetPid: targetPid)
                 return true
             default:
                 return false
             }
         }
-        if flags.isEmpty && action == "press" {
+        if explicitFlags.isEmpty && action == "press" {
             applyUnicodeText(key, source: source, targetPid: targetPid)
             return true
         }
@@ -3647,6 +3821,7 @@ private final class InputInjector: @unchecked Sendable {
     private func applyUnicodeText(_ text: String, source: CGEventSource?, targetPid: pid_t? = nil) {
         let utf16 = Array(text.utf16)
         guard !utf16.isEmpty else { return }
+        let textFlags: CGEventFlags = (targetPid == nil) ? activeModifierFlagsLocked() : []
         var idx = 0
         while idx < utf16.count {
             var end = min(idx + 20, utf16.count)
@@ -3661,6 +3836,8 @@ private final class InputInjector: @unchecked Sendable {
                let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
                 down.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
                 up.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+                down.flags = textFlags
+                up.flags = textFlags
                 down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
                 up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
                 if let pid = targetPid, pid > 0 {
@@ -3680,7 +3857,10 @@ private final class InputInjector: @unchecked Sendable {
         defer { lock.unlock() }
         let source = CGEventSource(stateID: .hidSystemState)
         StageInput.shared.endActiveScroll(source: source)
-        guard !heldButtons.isEmpty || !heldKeys.isEmpty else { return }
+        guard hasHeldInputLocked() else { return }
+        let prevModifierFlags = activeModifierFlagsLocked()
+        heldButtonModifiers.removeAll()
+        heldKeyModifiers.removeAll()
         let pt = CGEvent(source: nil)?.location ?? .zero
         let buttons = heldButtons
         heldButtons.removeAll()
@@ -3690,13 +3870,14 @@ private final class InputInjector: @unchecked Sendable {
         }
         let keys = heldKeys
         heldKeys.removeAll()
-        for code in keys {
+        for code in keys where orbisModifierFlag(forKeyCode: code) == nil {
             if let kev = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
                 kev.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
                 kev.flags = []
                 kev.post(tap: .cghidEventTap)
             }
         }
+        orbisPostModifierFlagsTransition(source: source, from: prevModifierFlags, to: [])
         lastInjectedAtMs = monotonicMillis()
     }
 }
@@ -5068,6 +5249,12 @@ private final class HelperServer: @unchecked Sendable {
             stream.stop()
             writer.sendOk(id: id, result: ["stopped": true])
         case "stage.configure":
+            let requestedStageMode = ((params["stageMode"] as? String) ?? "desktop").lowercased()
+            if requestedStageMode != "stage" {
+                inputQueue.async { [weak self] in
+                    self?.inputInjector.releaseHeldButtons()
+                }
+            }
             switch StageWindowManager.shared.handleConfigure(
                 params: params,
                 stream: stream,
@@ -5697,6 +5884,7 @@ private final class HelperServer: @unchecked Sendable {
 
             var didPaste = false
             if wantPaste && pasteMode != "clipboard_only" {
+                StageRuntime.shared.markRemoteInteraction()
                 Thread.sleep(forTimeInterval: 0.025)
                 let pasteRes: Result<Int, HelperError> = inputQueue.sync {
                     self.coalescedMoveLock.lock()

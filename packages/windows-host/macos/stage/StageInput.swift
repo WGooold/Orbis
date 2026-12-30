@@ -289,7 +289,7 @@ final class StageInput: @unchecked Sendable {
 
     // MARK: - Smooth Scroll with `scrollPhase` (`began` / `changed` / `ended` / `momentum` / `cancelled`)
 
-    func endActiveScroll(source: CGEventSource?) {
+    func endActiveScroll(source: CGEventSource?, flags: CGEventFlags = []) {
         guard touchScrolling || momentumScrolling else { return }
         if let scrollEv = CGEvent(
             scrollWheelEvent2Source: source,
@@ -300,6 +300,7 @@ final class StageInput: @unchecked Sendable {
             wheel3: 0
         ) {
             scrollEv.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+            scrollEv.flags = flags
             scrollEv.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
             scrollEv.setIntegerValueField(.scrollWheelEventScrollPhase, value: touchScrolling ? 4 : 0)
             scrollEv.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumScrolling ? 3 : 0)
@@ -341,7 +342,7 @@ final class StageInput: @unchecked Sendable {
                 mouseButton: .left
             ) {
                 moveEv.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
-                if !flags.isEmpty { moveEv.flags = flags }
+                moveEv.flags = flags
                 moveEv.post(tap: .cghidEventTap)
             }
         }
@@ -380,14 +381,14 @@ final class StageInput: @unchecked Sendable {
 
         if let phase {
             if (touchScrolling || momentumScrolling) && (scrollPid != targetPid || phase == "began") {
-                endActiveScroll(source: source)
+                endActiveScroll(source: source, flags: flags)
             }
             scrollPid = targetPid
             let touchVal: Int64
             let momentumVal: Int64
             switch phase {
             case "momentum":
-                if touchScrolling { endActiveScroll(source: source) }
+                if touchScrolling { endActiveScroll(source: source, flags: flags) }
                 touchVal = 0
                 momentumVal = momentumScrolling ? 2 : 1
                 momentumScrolling = true
@@ -399,7 +400,7 @@ final class StageInput: @unchecked Sendable {
                 scrollResidualX = 0.0
                 scrollResidualY = 0.0
             default: // "began" | "changed"
-                if momentumScrolling { endActiveScroll(source: source) }
+                if momentumScrolling { endActiveScroll(source: source, flags: flags) }
                 touchVal = touchScrolling ? 2 : 1
                 momentumVal = 0
                 touchScrolling = true
@@ -407,7 +408,7 @@ final class StageInput: @unchecked Sendable {
             scrollEv.setIntegerValueField(.scrollWheelEventScrollPhase, value: touchVal)
             scrollEv.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumVal)
         } else if touchScrolling || momentumScrolling {
-            endActiveScroll(source: source)
+            endActiveScroll(source: source, flags: flags)
         }
 
         if isStageActive {
@@ -417,9 +418,7 @@ final class StageInput: @unchecked Sendable {
             scrollPoint = nil
         }
 
-        if !flags.isEmpty {
-            scrollEv.flags = flags
-        }
+        scrollEv.flags = flags
         if let pid = targetPid, pid > 0 {
             scrollEv.postToPid(pid)
         } else {
@@ -498,6 +497,8 @@ final class StageInput: @unchecked Sendable {
         }
         down.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
         up.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+        down.flags = []
+        up.flags = []
         if let pid = targetPid, pid > 0 {
             down.postToPid(pid)
             up.postToPid(pid)
@@ -518,6 +519,7 @@ final class StageInput: @unchecked Sendable {
                     return false
                 }
                 ev.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+                ev.flags = []
                 if !units.isEmpty {
                     units.withUnsafeBufferPointer { buf in
                         ev.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)

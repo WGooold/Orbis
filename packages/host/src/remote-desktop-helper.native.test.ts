@@ -172,4 +172,45 @@ describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", (
       await client.stop();
     }
   });
+
+  it("unlatches macOS WindowServer modifier flags immediately after chorded key press", async () => {
+    const client = new RemoteDesktopHelperClient({
+      executablePath: helperBin,
+      idleTimeoutMs: 500,
+      rpcTimeoutMs: 10_000,
+    });
+    try {
+      const probed = await client.probe();
+      if (probed.permissions.accessibility !== "granted") {
+        return;
+      }
+      await client.sendInput({
+        events: [
+          {
+            kind: "key",
+            action: "press",
+            key: "F20",
+            modifiers: ["meta", "shift"],
+          },
+        ],
+      });
+      const { stdout } = await execFileAsync(
+        "swift",
+        [
+          "-e",
+          [
+            "import CoreGraphics",
+            "let h = CGEventSource.flagsState(.hidSystemState)",
+            "let c = CGEventSource.flagsState(.combinedSessionState)",
+            "let mouseEv = CGEvent(mouseEventSource: CGEventSource(stateID: .hidSystemState), mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!",
+            'print("\\(h.contains(.maskCommand)),\\(h.contains(.maskShift)),\\(c.contains(.maskCommand)),\\(c.contains(.maskShift)),\\(mouseEv.flags.contains(.maskCommand)),\\(mouseEv.flags.contains(.maskShift))")',
+          ].join("\n"),
+        ],
+        { timeout: 20_000 },
+      );
+      expect(stdout.trim()).toBe("false,false,false,false,false,false");
+    } finally {
+      await client.stop();
+    }
+  });
 });
