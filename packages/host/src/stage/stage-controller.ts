@@ -216,6 +216,25 @@ function msixSpecMatchesWindowsExePath(
   );
 }
 
+function isConcreteMacAppIdentity(normLowerSpec: string | undefined): normLowerSpec is string {
+  if (!normLowerSpec) return false;
+  if (
+    normLowerSpec.startsWith("\\") &&
+    !normLowerSpec.startsWith("\\\\") &&
+    normLowerSpec.endsWith(".app")
+  ) {
+    return true;
+  }
+  if (
+    normLowerSpec.includes("\\") ||
+    normLowerSpec.includes(":") ||
+    /\.(?:exe|lnk|url|bat|cmd|com|msi|appref-ms)$/.test(normLowerSpec)
+  ) {
+    return false;
+  }
+  return /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)+$/.test(normLowerSpec);
+}
+
 function isShortcutOrProtocolWindowsTarget(normLowerSpec: string | undefined): boolean {
   if (!normLowerSpec) return false;
   return (
@@ -296,6 +315,14 @@ function matchesAppIdentity(
       return true;
     }
     return false;
+  }
+  const queryMacId = isConcreteMacAppIdentity(queryBundle)
+    ? queryBundle
+    : isConcreteMacAppIdentity(queryAppId)
+      ? queryAppId
+      : undefined;
+  if (queryMacId && isConcreteMacAppIdentity(candBundle)) {
+    return candBundle === queryMacId;
   }
   const rawQueryAppId = normalizeLower(query.appId);
   if (candApp && (candApp === queryApp || candApp === rawQueryAppId)) {
