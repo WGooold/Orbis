@@ -332,14 +332,32 @@ export class VideoStudioPluginInstance implements StagePluginInstance {
     }
   }
 
-  async deactivate(_reason: StagePluginDeactivateReason): Promise<void> {
+  async interruptControl(): Promise<void> {
     if (this.#shuttleSpeed !== 0) {
       this.#shuttleSpeed = 0;
-      await this.#sendKey("k", 1).catch(() => {});
+      const pid = this.#target?.pid;
+      await this.#env.helper
+        .sendInput({
+          events: [
+            {
+              kind: "key",
+              action: "press",
+              key: "k",
+              ...(pid !== undefined ? { targetPid: pid, background: true } : {}),
+            },
+          ],
+        })
+        .catch(() => {});
     }
+  }
+
+  async deactivate(reason: StagePluginDeactivateReason): Promise<void> {
+    await this.interruptControl();
     if (this.#cleanViewerOwned) {
       this.#cleanViewerOwned = false;
-      await this.#sendCombo(this.#profile.fullscreenViewerCombo).catch(() => {});
+      if (reason !== "focus_changed") {
+        await this.#sendCombo(this.#profile.fullscreenViewerCombo).catch(() => {});
+      }
     }
   }
 

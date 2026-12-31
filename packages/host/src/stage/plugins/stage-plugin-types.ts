@@ -120,6 +120,7 @@ export interface StagePluginHostCallbacks {
     notice?: string,
     noticeEn?: string,
   ) => void;
+  onUnexpectedExit?: (() => void) | undefined;
   log?: ((line: string) => void) | undefined;
 }
 
@@ -156,6 +157,7 @@ export interface StagePluginInstance {
     callbacks: StagePluginHostCallbacks,
   ): Promise<StagePluginActivateResult | null>;
   invoke(input: StagePluginInvokeInput): Promise<StagePluginInvokeResult | void>;
+  interruptControl?(): Promise<void>;
   deactivate(reason: StagePluginDeactivateReason): Promise<void>;
 }
 

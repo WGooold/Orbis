@@ -2980,7 +2980,7 @@ struct StageCoreTests {
             "stage": ["mode": "stage", "backend": "cg_virtual_display", "activeWindowId": "w-1"],
         ])
 
-        desktop.consumeStagePluginSurface([
+        let rawSurfaceDict: [String: Any] = [
             "type": "host.desktop.stage.plugin.surface",
             "sessionId": sid,
             "revision": 1,
@@ -2998,6 +2998,7 @@ struct StageCoreTests {
                             ["kind": "imu", "id": "director_imu", "label": "体感运镜", "tone": "accent"],
                             ["kind": "dial", "id": "transport_dial", "label": "飞梭", "shuttle": true, "unit": "f"],
                             ["kind": "slider", "id": "dof_fstop", "label": "景深", "min": 0.8, "max": 16.0, "step": 0.2, "unit": "f/", "precision": 1],
+                            ["kind": "slider", "id": "geo_morph", "label": "几何生长", "min": 0, "max": 100, "step": 1, "unit": "%", "precision": 0],
                             ["kind": "segmented", "id": "work_mode", "options": [["id": "OBJECT", "label": "导演"], ["id": "SCULPT", "label": "雕刻"]]],
                             ["kind": "scrub", "id": "timeline_scrub", "label": "搓帧"],
                             ["kind": "button", "id": "rec_cam_toggle", "label": "录帧", "behavior": "toggle"],
@@ -3009,17 +3010,34 @@ struct StageCoreTests {
             "state": [
                 "studio_status": ["text": "就绪", "tone": "live"],
                 "dof_fstop": 2.4,
+                "geo_morph": 0,
+                "transport_dial": 1,
+                "rec_cam_toggle": true,
                 "work_mode": "OBJECT",
             ],
-        ])
+        ]
+        // Round-trip through real JSONSerialization (where JSON 0 and 1 become NSNumber that can bridge to Bool)
+        let wireData = try JSONSerialization.data(withJSONObject: rawSurfaceDict)
+        let wireDecoded = try #require(try JSONSerialization.jsonObject(with: wireData) as? [String: Any])
+        desktop.consumeStagePluginSurface(wireDecoded)
         let surf = try #require(desktop.stagePluginSurface)
         #expect(surf.pluginId == "blender-studio")
-        #expect(surf.sections.first?.controls.count == 6)
+        #expect(surf.sections.first?.controls.count == 7)
         if case .slider(let dofCtrl) = surf.sections[0].controls[2] {
             #expect(dofCtrl.formattedValue(1.4) == "f/1.4")
         } else {
-            Issue.record("Expected slider at index 2")
+            Issue.record("Expected dof_fstop slider at index 2")
         }
+        if case .slider(let geoCtrl) = surf.sections[0].controls[3] {
+            #expect(geoCtrl.min == 0.0)
+            #expect(geoCtrl.step == 1.0)
+            #expect(geoCtrl.formattedValue(0) == "0%")
+        } else {
+            Issue.record("Expected geo_morph slider with min=0, step=1 to survive JSONSerialization")
+        }
+        #expect(desktop.stagePluginState["geo_morph"] == .number(0))
+        #expect(desktop.stagePluginState["transport_dial"] == .number(1))
+        #expect(desktop.stagePluginState["rec_cam_toggle"] == .bool(true))
 
         // Local slider drag sets optimistic value & guards against stale server patch within 220ms
         sent.removeAll()

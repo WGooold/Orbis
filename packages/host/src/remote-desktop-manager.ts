@@ -1571,6 +1571,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
       ...(options.log !== undefined ? { log: options.log } : {}),
       callbacks: {
         deviceSupportsStagePlugins: (deviceId) => this.#deviceSupportsStagePlugins(deviceId),
+        deviceCanControlStagePlugins: (deviceId) => {
+          const session = this.#sessions.get(deviceId);
+          return Boolean(this.#policy.allowInput && session?.controlEnabled);
+        },
+        getActiveStagePid: () => this.#stageController.getActiveFocusTarget()?.pid,
         sendPluginSurface: (deviceId, message) => {
           if (!this.#deviceSupportsStagePlugins(deviceId)) return;
           this.#sendToDevice(deviceId, {
@@ -1748,12 +1753,22 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (!session || !this.#stageController.isStageActiveFor(deviceId, session.sessionId)) {
       return;
     }
+    this.#stagePluginManager.prepareForActiveStage();
     const focus = this.#stageController.getActiveFocusTarget();
     if (focus) {
       void this.#stagePluginManager.syncFocus(focus, "focus_changed").then(() => {
         this.#stagePluginManager.flushSurfaceToOwner(deviceId, session.sessionId);
       });
     }
+  }
+
+  #syncActiveStagePluginForDevice(deviceId: string): void {
+    const session = this.#sessions.get(deviceId);
+    if (!session || !this.#stageController.isStageActiveFor(deviceId, session.sessionId)) {
+      return;
+    }
+    const focus = this.#stageController.getActiveFocusTarget();
+    void this.#stagePluginManager.syncFocus(focus, "focus_changed");
   }
 
   handleDeviceStagePluginsWithdrawn(deviceId: string): void {
@@ -2137,6 +2152,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
           session.controlEnabled = false;
           session.micEnabled = false;
           session.cameraEnabled = false;
+          this.#syncActiveStagePluginForDevice(session.deviceId);
           this.#sendStateToDevice(session.deviceId, session);
         } else if (next.forwardNotifications !== prevForwardNotifications) {
           this.#sendStateToDevice(session.deviceId, session);
@@ -2156,6 +2172,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       for (const session of this.#sessions.values()) {
         if (session.clientRequestedControl && !session.controlEnabled) {
           session.controlEnabled = true;
+          this.#syncActiveStagePluginForDevice(session.deviceId);
         }
         this.#sendStateToDevice(session.deviceId, session);
       }
@@ -2269,6 +2286,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     const session = this.#sessions.get(deviceId);
     if (!session) return;
     this.#releaseHeldButtonsForSession(session);
+    void this.#stagePluginManager.handleControlInterrupted(deviceId);
   }
 
   /**
@@ -3540,6 +3558,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       requiresHelperUpdate = true;
     }
     if (request.controlEnabled !== undefined) {
+      const prevControl = session.controlEnabled;
       session.clientRequestedControl = Boolean(request.controlEnabled);
       const nextControl = Boolean(session.clientRequestedControl && this.#policy.allowInput);
       if (session.controlEnabled && !nextControl) {
@@ -3548,6 +3567,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
         session.cameraEnabled = false;
       }
       session.controlEnabled = nextControl;
+      if (prevControl !== nextControl) {
+        this.#syncActiveStagePluginForDevice(deviceId);
+      }
     }
     let audioChanged = false;
     if (request.audioEnabled !== undefined && request.audioEnabled !== session.audioEnabled) {

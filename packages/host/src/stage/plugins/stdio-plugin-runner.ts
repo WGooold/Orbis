@@ -99,11 +99,23 @@ export class StdioStagePluginInstance implements StagePluginInstance {
     });
     this.#proc = proc;
 
+    const handleChildTerminated = (err: Error) => {
+      this.#failAllPending(err);
+      if (!this.#closed) {
+        this.#closed = true;
+        this.#rl?.close();
+        this.#rl = undefined;
+        this.#proc = undefined;
+        void this.#releaseAllHeldKeys();
+        this.#callbacks?.onUnexpectedExit?.();
+      }
+    };
+
     proc.on("error", (err) => {
-      this.#failAllPending(err instanceof Error ? err : new Error(String(err)));
+      handleChildTerminated(err instanceof Error ? err : new Error(String(err)));
     });
     proc.on("close", () => {
-      this.#failAllPending(new Error("stdio_plugin_exited"));
+      handleChildTerminated(new Error("stdio_plugin_exited"));
     });
     proc.stderr.on("data", () => {
       // Drain stderr so child never blocks on pipe buffer.
@@ -162,6 +174,10 @@ export class StdioStagePluginInstance implements StagePluginInstance {
       out.noticeEn = raw.noticeEn.slice(0, 256);
     }
     return out;
+  }
+
+  async interruptControl(): Promise<void> {
+    await this.#releaseAllHeldKeys();
   }
 
   async deactivate(reason: StagePluginDeactivateReason): Promise<void> {

@@ -28,12 +28,26 @@ import {
 } from "./orbis-stage-bridge-script.js";
 
 const BRIDGE_CALL_TIMEOUT_MS = 8_000;
+const BRIDGE_RENDER_TIMEOUT_MS = 60_000;
 const BRIDGE_DEACTIVATE_TIMEOUT_MS = 1_200;
+const GRACEFUL_QUIT_WATCH_POLL_MS = 250;
+const GRACEFUL_QUIT_WATCH_MAX_MS = 12_000;
 const BRIDGE_DISCOVERY_POLL_MS = 150;
 const BRIDGE_DISCOVERY_ATTEMPTS = 14;
 const VERSION_DIR_RE = /^(\d+)\.(\d+)$/;
 const MANAGED_HEADER_PREFIX = "# orbis-managed-blender-stage-bridge:";
 const StateRecordSchema = z.record(z.string().min(1).max(64), StagePluginValueSchema);
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
 
 interface BlenderBridgeEndpointInfo {
   pid: number;
@@ -340,12 +354,18 @@ export class BlenderStudioPluginInstance implements StagePluginInstance {
       return this.#invokeFallbackControl(input.controlId, input.event);
     }
 
-    const raw = await this.#callBridge("invoke", {
-      controlId: input.controlId,
-      event: input.event,
-      ...(input.value !== undefined ? { value: input.value } : {}),
-      ...(input.imu !== undefined ? { imu: input.imu } : {}),
-    });
+    const timeoutMs =
+      input.controlId === "render_hq" ? BRIDGE_RENDER_TIMEOUT_MS : BRIDGE_CALL_TIMEOUT_MS;
+    const raw = await this.#callBridge(
+      "invoke",
+      {
+        controlId: input.controlId,
+        event: input.event,
+        ...(input.value !== undefined ? { value: input.value } : {}),
+        ...(input.imu !== undefined ? { imu: input.imu } : {}),
+      },
+      timeoutMs,
+    );
 
     if (typeof raw.renderedImagePath === "string" && raw.renderedImagePath.length > 0) {
       await this.#env.helper
@@ -374,9 +394,28 @@ export class BlenderStudioPluginInstance implements StagePluginInstance {
     return out;
   }
 
+  async interruptControl(): Promise<void> {
+    if (this.#deactivated || !this.#bridged || !this.#socket || this.#socket.destroyed) {
+      return;
+    }
+    await this.#callBridge(
+      "invoke",
+      { controlId: "director_imu", event: "up" },
+      1_200,
+    ).catch(() => {});
+  }
+
   async deactivate(reason: StagePluginDeactivateReason): Promise<void> {
     if (this.#deactivated) return;
     this.#deactivated = true;
+    // Note: when Blender exits gracefully after `Cmd+Q`/`Ctrl+Q`, its window closes right before
+    // the process terminates, triggering `deactivate("focus_changed")`. Keep the unref'd exit
+    // watcher alive across `focus_changed` so `open_app` completes the relaunch; cancel on
+    // `session_ended` / `shutdown`.
+    if (reason !== "focus_changed" && this.#relaunchWatchTimer) {
+      clearInterval(this.#relaunchWatchTimer);
+      this.#relaunchWatchTimer = undefined;
+    }
     if (this.#bridged && this.#socket && !this.#socket.destroyed) {
       try {
         await this.#callBridge("deactivate", { reason }, BRIDGE_DEACTIVATE_TIMEOUT_MS);
@@ -388,6 +427,8 @@ export class BlenderStudioPluginInstance implements StagePluginInstance {
     this.#closeSocket();
   }
 
+  #relaunchWatchTimer: NodeJS.Timeout | undefined;
+
   async #invokeFallbackControl(
     controlId: string,
     event: StagePluginActionEvent,
@@ -396,28 +437,59 @@ export class BlenderStudioPluginInstance implements StagePluginInstance {
     const pid = this.#target?.pid;
 
     if (controlId === "relaunch_blender_bridge") {
-      if (this.#env.helper.stageWindowAction && this.#target) {
-        await this.#env.helper
-          .stageWindowAction({
-            action: "quit_app",
-            ...(pid !== undefined ? { pid } : {}),
-            ...(this.#target.bundleId !== undefined ? { bundleId: this.#target.bundleId } : {}),
-            ...(this.#target.appName !== undefined ? { appName: this.#target.appName } : {}),
-          })
-          .catch(() => {});
-        await new Promise((r) => setTimeout(r, 450));
-        if (this.#deactivated) return;
-        await this.#env.helper
-          .stageWindowAction({
-            action: "open_app",
-            ...(this.#target.bundleId !== undefined ? { bundleId: this.#target.bundleId } : {}),
-            ...(this.#target.appName !== undefined ? { appName: this.#target.appName } : {}),
-          })
-          .catch(() => {});
+      // Data-safety invariant: NEVER call force-killing `quit_app` (SIGKILL / TerminateProcess).
+      // Send standard graceful quit shortcut (Cmd+Q / Ctrl+Q) so Blender shows its native Save prompt
+      // if `.blend` has unsaved changes, and only reopen once `pid` actually exits cleanly.
+      const primaryMod = (this.#env.platform ?? process.platform) === "darwin" ? "meta" : "ctrl";
+      const targetSnapshot = this.#target;
+      await this.#env.helper
+        .sendInput({
+          events: [
+            {
+              kind: "key",
+              action: "press",
+              key: "q",
+              modifiers: [primaryMod],
+              ...(pid !== undefined ? { targetPid: pid } : {}),
+            },
+          ],
+        })
+        .catch(() => {});
+
+      if (this.#relaunchWatchTimer) {
+        clearInterval(this.#relaunchWatchTimer);
+        this.#relaunchWatchTimer = undefined;
+      }
+      if (pid !== undefined && pid > 0 && this.#env.helper.stageWindowAction && targetSnapshot) {
+        const startedAt = Date.now();
+        const timer = setInterval(() => {
+          if (isProcessAlive(pid)) {
+            if (Date.now() - startedAt >= GRACEFUL_QUIT_WATCH_MAX_MS) {
+              clearInterval(timer);
+              if (this.#relaunchWatchTimer === timer) {
+                this.#relaunchWatchTimer = undefined;
+              }
+            }
+            return;
+          }
+          clearInterval(timer);
+          if (this.#relaunchWatchTimer === timer) {
+            this.#relaunchWatchTimer = undefined;
+          }
+          void this.#env.helper
+            .stageWindowAction?.({
+              action: "open_app",
+              ...(targetSnapshot.bundleId !== undefined ? { bundleId: targetSnapshot.bundleId } : {}),
+              ...(targetSnapshot.appName !== undefined ? { appName: targetSnapshot.appName } : {}),
+            })
+            .catch(() => {});
+        }, GRACEFUL_QUIT_WATCH_POLL_MS);
+        timer.unref?.();
+        this.#relaunchWatchTimer = timer;
       }
       return {
-        notice: "正在重新启动 Blender 并挂载 3D 体感导演桥…",
-        noticeEn: "Relaunching Blender with live 3D Director bridge…",
+        notice: "已请求优雅退出 Blender（如有未保存修改请在画面中保存，退出后自动重连导演台）",
+        noticeEn: "Requested graceful Blender quit (save unsaved changes if prompted; will auto-relaunch)",
       };
     }
 

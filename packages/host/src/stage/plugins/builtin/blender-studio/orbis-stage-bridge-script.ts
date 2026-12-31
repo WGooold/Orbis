@@ -14,7 +14,7 @@
  *   4. Bidirectional Mode-Morphing Studio (`OBJECT`) <-> Touch Sculpt (`SCULPT`) Console
  */
 
-export const ORBIS_BLENDER_BRIDGE_MANAGED_MARKER = "# orbis-managed-blender-stage-bridge: v2";
+export const ORBIS_BLENDER_BRIDGE_MANAGED_MARKER = "# orbis-managed-blender-stage-bridge: v3";
 
 export const ORBIS_BLENDER_STAGE_BRIDGE_PY = `${ORBIS_BLENDER_BRIDGE_MANAGED_MARKER}
 # Auto-managed by Orbis Host for Native Mode (Stage) Blender Studio & Director Console.
@@ -146,6 +146,7 @@ class OrbisBlenderStageBridge:
         self._last_surface_sig: str = ""
         self._last_handler_emit_ts = 0.0
         self._handlers_installed = False
+        self._load_post_cb = None
         self._server_sock: socket.socket | None = None
 
     def start(self) -> None:
@@ -407,7 +408,7 @@ class OrbisBlenderStageBridge:
                 except Exception:
                     pass
         else:
-            if is_full:
+            if is_full and self._owned_fullscreen_screen_name is not None:
                 try:
                     with bpy.context.temp_override(
                         window=win, screen=scr, area=area, region=reg
@@ -434,24 +435,58 @@ class OrbisBlenderStageBridge:
     # ── Event-Driven Blender State Watchers (Active Session Only) ──
 
     def _install_handlers(self) -> None:
-        if self._handlers_installed or bpy is None:
+        if bpy is None:
             return
         self._handlers_installed = True
         if self._on_scene_change not in bpy.app.handlers.frame_change_post:
             bpy.app.handlers.frame_change_post.append(self._on_scene_change)
         if self._on_depsgraph_change not in bpy.app.handlers.depsgraph_update_post:
             bpy.app.handlers.depsgraph_update_post.append(self._on_depsgraph_change)
+        if self._load_post_cb is None:
+            bridge_ref = self
+
+            @bpy.app.handlers.persistent
+            def _orbis_load_post(*_args) -> None:
+                bridge_ref._on_blend_file_loaded()
+
+            self._load_post_cb = _orbis_load_post
+        if self._load_post_cb not in bpy.app.handlers.load_post:
+            bpy.app.handlers.load_post.append(self._load_post_cb)
 
     def _uninstall_handlers(self) -> None:
         if not self._handlers_installed or bpy is None:
             return
         self._handlers_installed = False
-        for lst, fn in (
+        pairs = [
             (bpy.app.handlers.frame_change_post, self._on_scene_change),
             (bpy.app.handlers.depsgraph_update_post, self._on_depsgraph_change),
-        ):
+        ]
+        if self._load_post_cb is not None:
+            pairs.append((bpy.app.handlers.load_post, self._load_post_cb))
+        for lst, fn in pairs:
             while fn in lst:
                 lst.remove(fn)
+
+    def _on_blend_file_loaded(self) -> None:
+        if not self._handlers_installed or bpy is None:
+            return
+        self._owned_fullscreen_screen_name = None
+        self._saved_region_flags.clear()
+        self._user_origin_scene_name = None
+        self._headless_active_scene_name = None
+        self._base_light_energies.clear()
+        self._dyn_mod_bindings.clear()
+        self._imu_active = False
+        self._imu_anchor = None
+        self._record_cam_keyframes = False
+        self._last_surface_sig = ""
+        self._last_pushed_state.clear()
+        if self._on_scene_change not in bpy.app.handlers.frame_change_post:
+            bpy.app.handlers.frame_change_post.append(self._on_scene_change)
+        if self._on_depsgraph_change not in bpy.app.handlers.depsgraph_update_post:
+            bpy.app.handlers.depsgraph_update_post.append(self._on_depsgraph_change)
+        self._last_handler_emit_ts = 0.0
+        self._maybe_push_live_diff(min_interval=0.0)
 
     def _on_scene_change(self, *_args) -> None:
         self._maybe_push_live_diff(min_interval=0.08)
@@ -704,8 +739,10 @@ class OrbisBlenderStageBridge:
         mode = self._current_work_mode(scene)
         cams = "|".join(c.name for c in self._list_scene_cameras(scene))
         in_showcase = "1" if bool(scene.get(self.SHOWCASE_TAG_KEY)) else "0"
-        dyn_ctrls, _ = self._discover_dynamic_modifiers(scene)
-        mod_sig = "|".join(f"{c['id']}:{c['label']}" for c in dyn_ctrls)
+        dyn_ctrls, dyn_bindings = self._discover_dynamic_modifiers(scene)
+        mod_sig = "|".join(
+            f"{c['id']}:{c['label']}:{dyn_bindings.get(c['id'])}" for c in dyn_ctrls
+        )
         return f"{scene.name}#{in_showcase}#{mode}#{cams}#{mod_sig}"
 
     def _camera_short_label(self, cam_obj, idx: int) -> tuple[str, str]:
@@ -1221,9 +1258,27 @@ class OrbisBlenderStageBridge:
                 notice_zh, notice_en = "已切回原工程场景", "Restored original project scene"
             else:
                 self._switch_object_mode(scene, "OBJECT")
-                self.build_or_reset_showcase()
-                surface_changed = True
-                notice_zh, notice_en = "已载入虹彩钛金 3D 体感展台", "Loaded Kinetic Iridescent Studio"
+                existing_owned = next(
+                    (
+                        sc
+                        for sc in bpy.data.scenes
+                        if bool(sc.get(self.SHOWCASE_TAG_KEY))
+                        and sc.objects.get("Orbis_Crystal_Core") is not None
+                    ),
+                    None,
+                )
+                if not in_showcase and existing_owned is not None:
+                    self._user_origin_scene_name = scene.name
+                    if win is not None:
+                        win.scene = existing_owned
+                    else:
+                        self._headless_active_scene_name = existing_owned.name
+                    surface_changed = True
+                    notice_zh, notice_en = "已进入虹彩钛金 3D 体感展台", "Entered Kinetic Iridescent Studio"
+                else:
+                    self.build_or_reset_showcase()
+                    surface_changed = True
+                    notice_zh, notice_en = "已载入虹彩钛金 3D 体感展台", "Loaded Kinetic Iridescent Studio"
 
         elif control_id == "work_mode" and isinstance(value, str) and value in ("OBJECT", "SCULPT"):
             if self._switch_object_mode(scene, value):
@@ -1783,18 +1838,25 @@ class OrbisBlenderStageBridge:
         win, scr, area, reg, space = _find_primary_view3d()
         cur_scene = self._active_scene()
 
-        if cur_scene.get(self.SHOWCASE_TAG_KEY):
+        if bool(cur_scene.get(self.SHOWCASE_TAG_KEY)):
             target_scene = cur_scene
         elif self._is_untouched_factory_scene(cur_scene):
             target_scene = cur_scene
         else:
             if self._user_origin_scene_name is None:
                 self._user_origin_scene_name = cur_scene.name
-            existing = bpy.data.scenes.get(self.SHOWCASE_SCENE_NAME)
-            if existing is not None:
-                target_scene = existing
+            existing_owned = next(
+                (sc for sc in bpy.data.scenes if bool(sc.get(self.SHOWCASE_TAG_KEY))),
+                None,
+            )
+            if existing_owned is not None:
+                target_scene = existing_owned
             else:
-                target_scene = bpy.data.scenes.new(self.SHOWCASE_SCENE_NAME)
+                desired_name = self.SHOWCASE_SCENE_NAME
+                if desired_name in bpy.data.scenes:
+                    desired_name = "Orbis Studio Showcase"
+                target_scene = bpy.data.scenes.new(desired_name)
+                target_scene[self.SHOWCASE_TAG_KEY] = True
             if win is not None:
                 win.scene = target_scene
             else:

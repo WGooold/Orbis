@@ -3203,30 +3203,30 @@ struct StagePluginStatePatchEnvelope: Equatable, Sendable {
     }
 }
 
-private func parseStagePluginNumber(_ any: Any?) -> Double? {
-    if any is Bool { return nil }
-    if let d = any as? Double, d.isFinite { return d }
-    if let i = any as? Int { return Double(i) }
+private func parseStagePluginBool(_ any: Any?) -> Bool? {
     if let n = any as? NSNumber {
-        let objCType = String(cString: n.objCType)
-        if objCType == "B" || objCType == "c" { return nil }
+        return CFGetTypeID(n) == CFBooleanGetTypeID() ? n.boolValue : nil
+    }
+    return any as? Bool
+}
+
+private func parseStagePluginNumber(_ any: Any?) -> Double? {
+    if let n = any as? NSNumber {
+        guard CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
         let d = n.doubleValue
         return d.isFinite ? d : nil
     }
+    if let d = any as? Double, d.isFinite { return d }
+    if let i = any as? Int { return Double(i) }
     return nil
 }
 
 func parseStagePluginValue(_ any: Any) -> StagePluginValue? {
-    if let b = any as? Bool {
+    if let b = parseStagePluginBool(any) {
         return .bool(b)
     }
-    if let n = any as? NSNumber {
-        let objCType = String(cString: n.objCType)
-        if objCType == "B" || objCType == "c" {
-            return .bool(n.boolValue)
-        }
-        let d = n.doubleValue
-        return d.isFinite ? .number(d) : nil
+    if let d = parseStagePluginNumber(any) {
+        return .number(d)
     }
     if let s = any as? String {
         return .string(s)
@@ -3278,7 +3278,7 @@ private func parseStagePluginControl(_ raw: [String: Any]) -> StagePluginControl
                 icon: raw["icon"] as? String,
                 behavior: behavior,
                 tone: tone,
-                wide: raw["wide"] as? Bool ?? false
+                wide: parseStagePluginBool(raw["wide"]) ?? false
             )
         )
     case "segmented":
@@ -3312,7 +3312,7 @@ private func parseStagePluginControl(_ raw: [String: Any]) -> StagePluginControl
               stepV > 0, maxV >= minV else {
             return nil
         }
-        let prec = (raw["precision"] as? Int).map { min(2, max(0, $0)) } ?? 0
+        let prec = parseStagePluginNumber(raw["precision"]).map { min(2, max(0, Int($0.rounded()))) } ?? 0
         return .slider(
             StagePluginSliderControl(
                 id: id,
@@ -3346,7 +3346,7 @@ private func parseStagePluginControl(_ raw: [String: Any]) -> StagePluginControl
                 labelEn: raw["labelEn"] as? String,
                 icon: raw["icon"] as? String,
                 unit: raw["unit"] as? String,
-                shuttle: raw["shuttle"] as? Bool ?? false,
+                shuttle: parseStagePluginBool(raw["shuttle"]) ?? false,
                 stepLabel: raw["stepLabel"] as? String,
                 stepLabelEn: raw["stepLabelEn"] as? String
             )
@@ -3361,7 +3361,7 @@ private func parseStagePluginControl(_ raw: [String: Any]) -> StagePluginControl
                 labelEn: raw["labelEn"] as? String,
                 icon: raw["icon"] as? String,
                 tone: tone,
-                wide: raw["wide"] as? Bool ?? true,
+                wide: parseStagePluginBool(raw["wide"]) ?? true,
                 hint: raw["hint"] as? String,
                 hintEn: raw["hintEn"] as? String
             )

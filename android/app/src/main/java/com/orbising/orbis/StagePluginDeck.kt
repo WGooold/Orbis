@@ -15,6 +15,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -740,34 +741,42 @@ private fun StagePluginPorcelainSlider(
                     .fillMaxSize()
                     .pointerInput(enabled, control.min, control.max, control.step) {
                         if (!enabled) return@pointerInput
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            var lastStepIdx: Int? = null
-
-                            fun emitAtX(xPx: Float) {
-                                val w = size.width.coerceAtLeast(1).toDouble()
-                                val frac = (xPx.toDouble() / w).coerceIn(0.0, 1.0)
-                                val snapped = snapToStep(control.min + frac * span)
-                                val stepIdx = kotlin.math.round((snapped - control.min) / control.step).toInt()
-                                if (lastStepIdx != stepIdx) {
-                                    if (lastStepIdx != null && stepIdx % 4 == 0) {
-                                        performStageHapticTick(view, strong = false)
-                                    }
-                                    lastStepIdx = stepIdx
-                                }
-                                currentOnValueChanged(snapped)
-                            }
-
-                            emitAtX(down.position.x)
-                            do {
-                                val ev = awaitPointerEvent()
-                                val primary = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
-                                if (primary != null && primary.pressed) {
-                                    primary.consume()
-                                    emitAtX(primary.position.x)
-                                }
-                            } while (ev.changes.any { it.pressed })
+                        detectTapGestures { pos ->
+                            val w = size.width.coerceAtLeast(1).toDouble()
+                            val frac = (pos.x.toDouble() / w).coerceIn(0.0, 1.0)
+                            val snapped = snapToStep(control.min + frac * span)
+                            performStageHapticTick(view, strong = false)
+                            currentOnValueChanged(snapped)
                         }
+                    }
+                    .pointerInput(enabled, control.min, control.max, control.step) {
+                        if (!enabled) return@pointerInput
+                        var lastStepIdx: Int? = null
+                        fun emitAtX(xPx: Float) {
+                            val w = size.width.coerceAtLeast(1).toDouble()
+                            val frac = (xPx.toDouble() / w).coerceIn(0.0, 1.0)
+                            val snapped = snapToStep(control.min + frac * span)
+                            val stepIdx = kotlin.math.round((snapped - control.min) / control.step).toInt()
+                            if (lastStepIdx != stepIdx) {
+                                if (lastStepIdx != null && stepIdx % 4 == 0) {
+                                    performStageHapticTick(view, strong = false)
+                                }
+                                lastStepIdx = stepIdx
+                            }
+                            currentOnValueChanged(snapped)
+                        }
+                        detectHorizontalDragGestures(
+                            onDragStart = { startOffset ->
+                                lastStepIdx = null
+                                emitAtX(startOffset.x)
+                            },
+                            onHorizontalDrag = { change, _ ->
+                                change.consume()
+                                emitAtX(change.position.x)
+                            },
+                            onDragEnd = { lastStepIdx = null },
+                            onDragCancel = { lastStepIdx = null },
+                        )
                     },
             ) {
                 Box(
@@ -1717,37 +1726,12 @@ internal fun StagePluginMiniPod(
 
                 for (ctrl in surface.pinnedControls.take(3)) {
                     if (ctrl is StagePluginControlUi.Button) {
-                        val active = pluginState[ctrl.id]?.boolOrNull == true
-                        CompositionLocalProvider(LocalOrbisSurface provides null) {
-                            NeumorphSurface(
-                                modifier = Modifier.size(30.dp),
-                                shape = CircleShape,
-                                style = if (active) NeumorphStyle.Pressed else NeumorphStyle.Raised,
-                                shadowScale = 0.42f,
-                                enabled = controlEnabled,
-                                selectionSelected = if (ctrl.behavior == StagePluginButtonBehavior.Toggle) active else null,
-                                onClick = {
-                                    performStageHapticTick(view, strong = false)
-                                    controller?.sendStagePluginAction(
-                                        controlId = ctrl.id,
-                                        event = StagePluginActionEvent.Tap,
-                                    )
-                                },
-                            ) {
-                                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                                    Icon(
-                                        imageVector = stagePluginIconVector(ctrl.icon),
-                                        contentDescription = ctrl.displayLabel,
-                                        tint = when {
-                                            !controlEnabled -> palette.faint
-                                            active || ctrl.tone == StagePluginTone.Accent -> palette.accent
-                                            else -> palette.ink
-                                        },
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                }
-                            }
-                        }
+                        StagePluginMiniPodPinnedButton(
+                            ctrl = ctrl,
+                            isActive = pluginState[ctrl.id]?.boolOrNull == true,
+                            controlEnabled = controlEnabled,
+                            controller = controller,
+                        )
                     }
                 }
 
@@ -1768,6 +1752,113 @@ internal fun StagePluginMiniPod(
                         imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
                         contentDescription = null,
                         tint = palette.muted,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StagePluginMiniPodPinnedButton(
+    ctrl: StagePluginControlUi.Button,
+    isActive: Boolean,
+    controlEnabled: Boolean,
+    controller: RemoteDesktopController?,
+) {
+    val palette = LocalOrbisPalette.current
+    val view = LocalView.current
+    val currentController by rememberUpdatedState(controller)
+    var holding by remember { mutableStateOf(false) }
+    val active = isActive || holding
+
+    if (ctrl.behavior == StagePluginButtonBehavior.Hold) {
+        DisposableEffect(ctrl.id) {
+            onDispose {
+                if (holding) {
+                    holding = false
+                    currentController?.sendStagePluginAction(
+                        controlId = ctrl.id,
+                        event = StagePluginActionEvent.Up,
+                    )
+                }
+            }
+        }
+        CompositionLocalProvider(LocalOrbisSurface provides null) {
+            NeumorphSurface(
+                modifier = Modifier
+                    .size(30.dp)
+                    .alpha(if (controlEnabled) 1f else 0.55f)
+                    .pointerInput(controlEnabled, ctrl.id) {
+                        if (!controlEnabled) return@pointerInput
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            holding = true
+                            performStageHapticTick(view, strong = false)
+                            currentController?.sendStagePluginAction(
+                                controlId = ctrl.id,
+                                event = StagePluginActionEvent.Down,
+                            )
+                            try {
+                                do {
+                                    val ev = awaitPointerEvent()
+                                } while (ev.changes.any { it.pressed })
+                            } finally {
+                                if (holding) {
+                                    holding = false
+                                    currentController?.sendStagePluginAction(
+                                        controlId = ctrl.id,
+                                        event = StagePluginActionEvent.Up,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                shape = CircleShape,
+                style = if (active) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                shadowScale = 0.42f,
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                    Icon(
+                        imageVector = stagePluginIconVector(ctrl.icon),
+                        contentDescription = ctrl.displayLabel,
+                        tint = when {
+                            !controlEnabled -> palette.faint
+                            active || ctrl.tone == StagePluginTone.Accent -> palette.accent
+                            else -> palette.ink
+                        },
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        }
+    } else {
+        CompositionLocalProvider(LocalOrbisSurface provides null) {
+            NeumorphSurface(
+                modifier = Modifier.size(30.dp),
+                shape = CircleShape,
+                style = if (active) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                shadowScale = 0.42f,
+                enabled = controlEnabled,
+                selectionSelected = if (ctrl.behavior == StagePluginButtonBehavior.Toggle) active else null,
+                onClick = {
+                    performStageHapticTick(view, strong = false)
+                    currentController?.sendStagePluginAction(
+                        controlId = ctrl.id,
+                        event = StagePluginActionEvent.Tap,
+                    )
+                },
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                    Icon(
+                        imageVector = stagePluginIconVector(ctrl.icon),
+                        contentDescription = ctrl.displayLabel,
+                        tint = when {
+                            !controlEnabled -> palette.faint
+                            active || ctrl.tone == StagePluginTone.Accent -> palette.accent
+                            else -> palette.ink
+                        },
                         modifier = Modifier.size(14.dp),
                     )
                 }

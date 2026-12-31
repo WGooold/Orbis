@@ -111,6 +111,8 @@ export interface StagePluginManagerCallbacks {
   sendPluginSurface: (deviceId: string, message: HostDesktopStagePluginSurfaceMessage) => void;
   sendPluginState: (deviceId: string, message: HostDesktopStagePluginStateMessage) => void;
   deviceSupportsStagePlugins: (deviceId: string) => boolean;
+  deviceCanControlStagePlugins?: ((deviceId: string) => boolean) | undefined;
+  getActiveStagePid?: (() => number | undefined) | undefined;
 }
 
 export interface StagePluginManagerOptions extends StagePluginEnvironment {
@@ -206,6 +208,7 @@ export class StagePluginManager {
   #transitionChain: Promise<void> = Promise.resolve();
 
   #activeOwner: { deviceId: string; sessionId: string } | undefined;
+  #activeTargetPid: number | undefined;
   #activeInstanceKey: string | undefined;
   #activeInstance: StagePluginInstance | undefined;
   #currentSurface: StagePluginSurface | null = null;
@@ -301,7 +304,8 @@ export class StagePluginManager {
       this.#activeOwner.deviceId !== deviceId ||
       this.#activeOwner.sessionId !== request.sessionId ||
       !this.#activeInstance ||
-      this.#activeInstance.pluginId !== request.pluginId
+      this.#activeInstance.pluginId !== request.pluginId ||
+      !this.#canDeviceControl(deviceId)
     ) {
       return;
     }
@@ -337,13 +341,56 @@ export class StagePluginManager {
     await this.syncFocus(null, reason);
   }
 
+  /**
+   * Releases held plugin keys, shuttle playback, and IMU holds when device control drops
+   * temporarily during the 60s Stage lease without destroying the active plugin surface.
+   */
+  async handleControlInterrupted(deviceId: string): Promise<void> {
+    if (!this.#activeOwner || this.#activeOwner.deviceId !== deviceId) {
+      return;
+    }
+    this.#clearAllContinuousTimers();
+    await this.#activeInstance?.interruptControl?.().catch(() => {});
+  }
+
   // ── Internal Lifecycle & Coalescing ──
+
+  #canDeviceControl(deviceId: string): boolean {
+    return this.#callbacks.deviceCanControlStagePlugins
+      ? this.#callbacks.deviceCanControlStagePlugins(deviceId)
+      : true;
+  }
+
+  #currentLiveStagePid(): number | undefined {
+    return this.#callbacks.getActiveStagePid
+      ? this.#callbacks.getActiveStagePid()
+      : this.#activeTargetPid;
+  }
+
+  #clearAllContinuousTimers(): void {
+    for (const timer of this.#changeTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.#changeTimers.clear();
+    this.#queuedChanges.clear();
+    this.#inFlightKeys.clear();
+    this.#lastChangeSentAt.clear();
+  }
 
   async #runSyncFocus(
     target: StagePluginFocusTarget | null,
     reason: StagePluginDeactivateReason,
   ): Promise<void> {
-    if (!target || !target.windowId || !this.#callbacks.deviceSupportsStagePlugins(target.deviceId)) {
+    this.#activeTargetPid = target?.windowId ? target.pid : undefined;
+    if (target && this.#callbacks.deviceSupportsStagePlugins(target.deviceId)) {
+      this.prepareForActiveStage();
+    }
+    if (
+      !target ||
+      !target.windowId ||
+      !this.#callbacks.deviceSupportsStagePlugins(target.deviceId) ||
+      !this.#canDeviceControl(target.deviceId)
+    ) {
       const prevOwner = this.#activeOwner;
       const hadSurface = this.#currentSurface !== null;
       await this.#teardownActiveInstance(reason);
@@ -362,7 +409,6 @@ export class StagePluginManager {
       return;
     }
 
-    this.prepareForActiveStage();
     const descriptor = this.#findMatchingDescriptor(target);
     if (!descriptor) {
       const hadSurface = this.#currentSurface !== null;
@@ -391,11 +437,16 @@ export class StagePluginManager {
       return;
     }
 
+    const hadSurface = this.#currentSurface !== null;
     await this.#teardownActiveInstance("focus_changed");
     this.#activeOwner = { deviceId: target.deviceId, sessionId: target.sessionId };
 
-    const instance = this.#instantiatePlugin(descriptor);
+    const scopedEnv = this.#createScopedPluginEnv(target.deviceId, target.pid);
+    const instance = this.#instantiatePlugin(descriptor, scopedEnv);
     if (!instance) {
+      if (hadSurface) {
+        this.#emitSurface(target.deviceId, target.sessionId, null, {});
+      }
       return;
     }
 
@@ -425,11 +476,26 @@ export class StagePluginManager {
             noticeEn,
           );
         },
+        onUnexpectedExit: () => {
+          if (this.#activeInstance !== instance) return;
+          const owner = this.#activeOwner;
+          const shouldWithdraw = this.#currentSurface !== null;
+          this.#clearAllContinuousTimers();
+          this.#activeInstance = undefined;
+          this.#activeInstanceKey = undefined;
+          this.#setCurrentSurface(null, {});
+          if (owner && shouldWithdraw) {
+            this.#emitSurface(owner.deviceId, owner.sessionId, null, {});
+          }
+        },
         log: this.#env.log,
       });
 
       if (!activated) {
         await instance.deactivate("shutdown").catch(() => {});
+        if (hadSurface) {
+          this.#emitSurface(target.deviceId, target.sessionId, null, {});
+        }
         return;
       }
 
@@ -447,6 +513,9 @@ export class StagePluginManager {
         `StagePluginManager activate failed (${descriptor.id}): ${err instanceof Error ? err.message : String(err)}`,
       );
       await instance.deactivate("shutdown").catch(() => {});
+      if (hadSurface) {
+        this.#emitSurface(target.deviceId, target.sessionId, null, {});
+      }
     }
   }
 
@@ -597,13 +666,7 @@ export class StagePluginManager {
   }
 
   async #teardownActiveInstance(reason: StagePluginDeactivateReason): Promise<void> {
-    for (const timer of this.#changeTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.#changeTimers.clear();
-    this.#queuedChanges.clear();
-    this.#inFlightKeys.clear();
-    this.#lastChangeSentAt.clear();
+    this.#clearAllContinuousTimers();
 
     const prev = this.#activeInstance;
     this.#activeInstance = undefined;
@@ -771,9 +834,139 @@ export class StagePluginManager {
     return results;
   }
 
-  #instantiatePlugin(descriptor: StagePluginDescriptor): StagePluginInstance | undefined {
+  #createScopedPluginEnv(
+    ownerDeviceId: string,
+    pluginTargetPid: number | undefined,
+  ): StagePluginEnvironment {
+    const rawHelper = this.#env.helper;
+    const isTargetForeground = (): boolean => {
+      if (pluginTargetPid === undefined) return true;
+      const livePid = this.#currentLiveStagePid();
+      return livePid === pluginTargetPid;
+    };
+
+    const filterPluginInputEvents = (
+      events: Parameters<typeof rawHelper.sendInput>[0]["events"],
+    ): Parameters<typeof rawHelper.sendInput>[0]["events"] => {
+      const canControl = this.#canDeviceControl(ownerDeviceId);
+      const foreground = isTargetForeground();
+      const filtered: Parameters<typeof rawHelper.sendInput>[0]["events"] = [];
+      for (const ev of events) {
+        if (ev.kind === "key") {
+          const isKeyUp = ev.action === "up";
+          if (!canControl) {
+            if (isKeyUp) filtered.push(ev);
+            continue;
+          }
+          if (!foreground) {
+            if (isKeyUp) {
+              filtered.push(ev);
+            } else if (
+              ev.action === "press" &&
+              (ev as { background?: boolean }).background === true &&
+              pluginTargetPid !== undefined &&
+              pluginTargetPid > 0
+            ) {
+              filtered.push({
+                ...ev,
+                targetPid: pluginTargetPid,
+                background: true,
+              } as typeof ev);
+            }
+            continue;
+          }
+          filtered.push(
+            pluginTargetPid !== undefined ? ({ ...ev, targetPid: pluginTargetPid } as typeof ev) : ev,
+          );
+          continue;
+        }
+        if (canControl && foreground) {
+          filtered.push(ev);
+        }
+      }
+      return filtered;
+    };
+
+    const scopedHelper = new Proxy(rawHelper, {
+      get: (target, prop, receiver) => {
+        if (prop === "sendInput") {
+          return async (params: Parameters<typeof rawHelper.sendInput>[0]) => {
+            const events = filterPluginInputEvents(params.events);
+            if (events.length === 0) return;
+            await target.sendInput({ ...params, events });
+          };
+        }
+        if (prop === "sendInputFast") {
+          return (params: Parameters<typeof rawHelper.sendInput>[0]) => {
+            const events = filterPluginInputEvents(params.events);
+            if (events.length === 0) return false;
+            return target.sendInputFast
+              ? target.sendInputFast({ ...params, events })
+              : false;
+          };
+        }
+        if (prop === "stageTextCommit") {
+          const orig = target.stageTextCommit;
+          if (!orig) return undefined;
+          return async (params: NonNullable<Parameters<NonNullable<typeof orig>>[0]>) => {
+            if (!this.#canDeviceControl(ownerDeviceId) || !isTargetForeground()) {
+              return { ok: false, error: "plugin_target_inactive_or_readonly" };
+            }
+            return orig.call(target, params);
+          };
+        }
+        if (prop === "stageMenuInvoke") {
+          const orig = target.stageMenuInvoke;
+          if (!orig) return undefined;
+          return async (params: NonNullable<Parameters<NonNullable<typeof orig>>[0]>) => {
+            if (!this.#canDeviceControl(ownerDeviceId)) {
+              return { ok: false, error: "plugin_readonly" };
+            }
+            const effectivePid = params.pid ?? pluginTargetPid;
+            if (effectivePid === undefined && !isTargetForeground()) {
+              return { ok: false, error: "plugin_target_inactive" };
+            }
+            return orig.call(target, {
+              ...params,
+              ...(effectivePid !== undefined ? { pid: effectivePid } : {}),
+            });
+          };
+        }
+        if (prop === "stageWindowAction") {
+          const orig = target.stageWindowAction;
+          if (!orig) return undefined;
+          return async (params: NonNullable<Parameters<NonNullable<typeof orig>>[0]>) => {
+            if (!this.#canDeviceControl(ownerDeviceId)) {
+              return { ok: false, action: params.action, error: "plugin_readonly" };
+            }
+            return orig.call(target, params);
+          };
+        }
+        if (prop === "clipboard") {
+          return async (params: Parameters<typeof rawHelper.clipboard>[0]) => {
+            if (params.action !== "read" && !this.#canDeviceControl(ownerDeviceId)) {
+              return { ok: false, error: "plugin_readonly" };
+            }
+            return target.clipboard(params);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+
+    return {
+      ...this.#env,
+      helper: scopedHelper,
+    };
+  }
+
+  #instantiatePlugin(
+    descriptor: StagePluginDescriptor,
+    scopedEnv: StagePluginEnvironment,
+  ): StagePluginInstance | undefined {
     if (descriptor.runtime.kind === "builtin") {
-      return descriptor.runtime.definition.createInstance(this.#env);
+      return descriptor.runtime.definition.createInstance(scopedEnv);
     }
     if (descriptor.runtime.kind === "declarative") {
       return new DeclarativeStagePluginInstance(
@@ -781,7 +974,7 @@ export class StagePluginManager {
         descriptor.runtime.surface,
         descriptor.runtime.initialState,
         descriptor.runtime.bindings,
-        this.#env,
+        scopedEnv,
       );
     }
     if (descriptor.runtime.kind === "stdio" && descriptor.trusted) {
@@ -790,7 +983,7 @@ export class StagePluginManager {
         descriptor.runtime.command,
         descriptor.runtime.args,
         descriptor.runtime.cwd,
-        this.#env,
+        scopedEnv,
       );
     }
     return undefined;

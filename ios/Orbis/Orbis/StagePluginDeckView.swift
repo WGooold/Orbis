@@ -454,11 +454,30 @@ private struct StagePluginPorcelainSlider: View {
     let onValueChanged: (Double) -> Void
 
     @State private var lastHapticStepIndex: Int? = nil
+    @State private var dragAxisHorizontal: Bool? = nil
 
     private func snapToStep(_ raw: Double) -> Double {
         let clamped = min(control.max, max(control.min, raw))
         let steps = ((clamped - control.min) / control.step).rounded()
         return min(control.max, max(control.min, control.min + steps * control.step))
+    }
+
+    private func emitAtX(_ locX: CGFloat, width: CGFloat, span: Double, isTap: Bool) {
+        let frac = Double(min(1, max(0, locX / width)))
+        let snapped = snapToStep(control.min + frac * span)
+        if isTap {
+            OrbisHaptics.selectionChanged()
+            onValueChanged(snapped)
+            return
+        }
+        let stepIdx = Int(((snapped - control.min) / control.step).rounded())
+        if lastHapticStepIndex != stepIdx {
+            if lastHapticStepIndex != nil && stepIdx % 4 == 0 {
+                OrbisHaptics.selectionChanged()
+            }
+            lastHapticStepIndex = stepIdx
+        }
+        onValueChanged(snapped)
     }
 
     var body: some View {
@@ -496,24 +515,23 @@ private struct StagePluginPorcelainSlider: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(trackShape)
-            .gesture(
-                DragGesture(minimumDistance: 0)
+            .onTapGesture { loc in
+                guard enabled else { return }
+                emitAtX(loc.x, width: w, span: span, isTap: true)
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 8)
                     .onChanged { drag in
                         guard enabled else { return }
-                        let frac = Double(min(1, max(0, drag.location.x / w)))
-                        let raw = control.min + frac * span
-                        let snapped = snapToStep(raw)
-                        let stepIdx = Int(((snapped - control.min) / control.step).rounded())
-                        if lastHapticStepIndex != stepIdx {
-                            if lastHapticStepIndex != nil && stepIdx % 4 == 0 {
-                                OrbisHaptics.selectionChanged()
-                            }
-                            lastHapticStepIndex = stepIdx
+                        if dragAxisHorizontal == nil {
+                            dragAxisHorizontal = abs(drag.translation.width) >= abs(drag.translation.height)
                         }
-                        onValueChanged(snapped)
+                        guard dragAxisHorizontal == true else { return }
+                        emitAtX(drag.location.x, width: w, span: span, isTap: false)
                     }
                     .onEnded { _ in
                         lastHapticStepIndex = nil
+                        dragAxisHorizontal = nil
                     }
             )
         }
@@ -629,6 +647,20 @@ private struct StagePluginPorcelainRotaryDial: View {
     @State private var remAngleRad: Double = 0
     @State private var shuttleStep: Int = 0
     @State private var shuttleDragX: CGFloat = 0
+    @GestureState private var shuttleGesturePressing = false
+
+    private func finishShuttleIfNeeded() {
+        if shuttleStep != 0 {
+            shuttleStep = 0
+            OrbisHaptics.commit()
+            onShuttleSpeed(0)
+        }
+        if shuttleDragX != 0 {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
+                shuttleDragX = 0
+            }
+        }
+    }
 
     private var readoutText: String {
         if shuttleStep != 0 {
@@ -768,6 +800,9 @@ private struct StagePluginPorcelainRotaryDial: View {
                         .contentShape(trackShape)
                         .gesture(
                             DragGesture(minimumDistance: 2)
+                                .updating($shuttleGesturePressing) { _, state, _ in
+                                    state = true
+                                }
                                 .onChanged { drag in
                                     guard enabled else { return }
                                     let clamped = max(-maxTravel, min(maxTravel, drag.translation.width))
@@ -781,16 +816,14 @@ private struct StagePluginPorcelainRotaryDial: View {
                                     }
                                 }
                                 .onEnded { _ in
-                                    if shuttleStep != 0 {
-                                        shuttleStep = 0
-                                        OrbisHaptics.commit()
-                                        onShuttleSpeed(0)
-                                    }
-                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
-                                        shuttleDragX = 0
-                                    }
+                                    finishShuttleIfNeeded()
                                 }
                         )
+                        .onChange(of: shuttleGesturePressing) { _, active in
+                            if !active {
+                                finishShuttleIfNeeded()
+                            }
+                        }
                     }
                     .frame(height: 32)
                 }
@@ -800,6 +833,12 @@ private struct StagePluginPorcelainRotaryDial: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
         .stagePorcelainSurface(cardShape, palette: p, inset: false, intensity: 0.46)
+        .onDisappear {
+            finishShuttleIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            finishShuttleIfNeeded()
+        }
         .opacity(enabled ? 1.0 : 0.55)
         .accessibilityIdentifier("stage-plugin-dial-\(control.id)")
     }
@@ -817,6 +856,14 @@ private struct StagePluginPorcelainImuPad: View {
     let onUp: () -> Void
 
     @StateObject private var tracker = StageImuMotionTracker()
+    @GestureState private var imuGesturePressing = false
+
+    private func finishImuHoldIfNeeded() {
+        guard tracker.engaged else { return }
+        tracker.stopHold()
+        OrbisHaptics.selectionChanged()
+        onUp()
+    }
 
     var body: some View {
         let p = palette
@@ -883,6 +930,9 @@ private struct StagePluginPorcelainImuPad: View {
         .contentShape(shape)
         .gesture(
             DragGesture(minimumDistance: 0)
+                .updating($imuGesturePressing) { _, state, _ in
+                    state = true
+                }
                 .onChanged { drag in
                     guard enabled else { return }
                     if !tracker.engaged {
@@ -896,17 +946,19 @@ private struct StagePluginPorcelainImuPad: View {
                     }
                 }
                 .onEnded { _ in
-                    guard tracker.engaged else { return }
-                    tracker.stopHold()
-                    OrbisHaptics.selectionChanged()
-                    onUp()
+                    finishImuHoldIfNeeded()
                 }
         )
-        .onDisappear {
-            if tracker.engaged {
-                tracker.stopHold()
-                onUp()
+        .onChange(of: imuGesturePressing) { _, active in
+            if !active {
+                finishImuHoldIfNeeded()
             }
+        }
+        .onDisappear {
+            finishImuHoldIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            finishImuHoldIfNeeded()
         }
         .opacity(enabled ? 1.0 : 0.55)
         .accessibilityIdentifier("stage-plugin-imu-\(control.id)")
@@ -921,6 +973,13 @@ private struct StagePluginPorcelainButtonTile: View {
     let onEvent: (StagePluginActionEvent) -> Void
 
     @State private var holding = false
+    @GestureState private var holdGesturePressing = false
+
+    private func finishHoldIfNeeded() {
+        guard holding else { return }
+        holding = false
+        onEvent(.up)
+    }
 
     private var tintColor: Color {
         switch control.tone {
@@ -953,6 +1012,9 @@ private struct StagePluginPorcelainButtonTile: View {
             .contentShape(shape)
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($holdGesturePressing) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { _ in
                         guard enabled, !holding else { return }
                         holding = true
@@ -960,16 +1022,19 @@ private struct StagePluginPorcelainButtonTile: View {
                         onEvent(.down)
                     }
                     .onEnded { _ in
-                        guard holding else { return }
-                        holding = false
-                        onEvent(.up)
+                        finishHoldIfNeeded()
                     }
             )
-            .onDisappear {
-                if holding {
-                    holding = false
-                    onEvent(.up)
+            .onChange(of: holdGesturePressing) { _, active in
+                if !active {
+                    finishHoldIfNeeded()
                 }
+            }
+            .onDisappear {
+                finishHoldIfNeeded()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                finishHoldIfNeeded()
             }
             .opacity(enabled ? 1.0 : 0.55)
             .accessibilityIdentifier("stage-plugin-btn-\(control.id)")
@@ -1084,25 +1149,15 @@ struct StagePluginMiniPod: View {
 
                 ForEach(surface.pinnedControls.prefix(3)) { ctrl in
                     if case .button(let btn) = ctrl {
-                        let active = desktop.stagePluginState[btn.id]?.boolValue ?? false
-                        Button {
-                            OrbisHaptics.selectionChanged()
-                            desktop.sendStagePluginAction(controlId: btn.id, event: .tap)
-                        } label: {
-                            Image(systemName: btn.icon ?? "circle.grid.2x2")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(active || btn.tone == .accent ? p.accent : p.text)
-                                .frame(width: 30, height: 30)
-                        }
-                        .buttonStyle(
-                            StagePorcelainButtonStyle(
-                                shape: Circle(),
-                                palette: p,
-                                selected: active,
-                                intensity: 0.45
-                            )
+                        StagePluginMiniPodPinnedButton(
+                            palette: p,
+                            btn: btn,
+                            isActive: desktop.stagePluginState[btn.id]?.boolValue ?? false,
+                            enabled: desktop.controlEnabled,
+                            onEvent: { ev in
+                                desktop.sendStagePluginAction(controlId: btn.id, event: ev)
+                            }
                         )
-                        .disabled(!desktop.controlEnabled)
                     }
                 }
 
@@ -1130,6 +1185,82 @@ struct StagePluginMiniPod: View {
                 .onEnded { _ in onDragEnded() }
         )
         .accessibilityIdentifier("stage-plugin-mini-pod")
+    }
+}
+
+private struct StagePluginMiniPodPinnedButton: View {
+    let palette: OrbisPalette
+    let btn: StagePluginButtonControl
+    let isActive: Bool
+    let enabled: Bool
+    let onEvent: (StagePluginActionEvent) -> Void
+
+    @State private var holding = false
+    @GestureState private var holdGesturePressing = false
+
+    private func finishHoldIfNeeded() {
+        guard holding else { return }
+        holding = false
+        onEvent(.up)
+    }
+
+    var body: some View {
+        let p = palette
+        let active = isActive || holding
+        if btn.behavior == .hold {
+            Image(systemName: btn.icon ?? "circle.grid.2x2")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(active || btn.tone == .accent ? p.accent : p.text)
+                .frame(width: 30, height: 30)
+                .stagePorcelainSurface(Circle(), palette: p, inset: active, intensity: 0.45)
+                .contentShape(Circle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .updating($holdGesturePressing) { _, state, _ in
+                            state = true
+                        }
+                        .onChanged { _ in
+                            guard enabled, !holding else { return }
+                            holding = true
+                            OrbisHaptics.selectionChanged()
+                            onEvent(.down)
+                        }
+                        .onEnded { _ in
+                            finishHoldIfNeeded()
+                        }
+                )
+                .onChange(of: holdGesturePressing) { _, pressing in
+                    if !pressing {
+                        finishHoldIfNeeded()
+                    }
+                }
+                .onDisappear {
+                    finishHoldIfNeeded()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                    finishHoldIfNeeded()
+                }
+                .opacity(enabled ? 1.0 : 0.55)
+        } else {
+            Button {
+                OrbisHaptics.selectionChanged()
+                onEvent(.tap)
+            } label: {
+                Image(systemName: btn.icon ?? "circle.grid.2x2")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(active || btn.tone == .accent ? p.accent : p.text)
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(
+                StagePorcelainButtonStyle(
+                    shape: Circle(),
+                    palette: p,
+                    selected: active,
+                    intensity: 0.45
+                )
+            )
+            .disabled(!enabled)
+        }
     }
 }
 #endif

@@ -22,8 +22,15 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopHelperDriver } from "../../remote-desktop-helper-client.js";
 import { ensureBlenderStartupHookInstalled } from "./builtin/blender-studio/blender-studio-plugin.js";
-import { ORBIS_BLENDER_STAGE_BRIDGE_PY } from "./builtin/blender-studio/orbis-stage-bridge-script.js";
-import { StagePluginManager, stagePluginMatchesFocus } from "./stage-plugin-manager.js";
+import {
+  ORBIS_BLENDER_BRIDGE_MANAGED_MARKER,
+  ORBIS_BLENDER_STAGE_BRIDGE_PY,
+} from "./builtin/blender-studio/orbis-stage-bridge-script.js";
+import {
+  DEFAULT_BUILTIN_STAGE_PLUGINS,
+  StagePluginManager,
+  stagePluginMatchesFocus,
+} from "./stage-plugin-manager.js";
 
 const LOCAL_BLENDER_BIN = "/Volumes/WD1TB/Applications/Blender.app/Contents/MacOS/Blender";
 
@@ -36,9 +43,16 @@ function createFakeHelper(): {
       key?: string;
       modifiers?: string[];
       targetPid?: number;
+      background?: boolean;
     }>;
   }>;
   clipboards: unknown[];
+  windowActions: Array<{
+    action: string;
+    bundleId?: string;
+    appName?: string;
+    pid?: number;
+  }>;
 } {
   const inputs: Array<{
     events: Array<{
@@ -47,9 +61,16 @@ function createFakeHelper(): {
       key?: string;
       modifiers?: string[];
       targetPid?: number;
+      background?: boolean;
     }>;
   }> = [];
   const clipboards: unknown[] = [];
+  const windowActions: Array<{
+    action: string;
+    bundleId?: string;
+    appName?: string;
+    pid?: number;
+  }> = [];
   const helper: DesktopHelperDriver = {
     isRunning: true,
     probe: async () => ({
@@ -81,10 +102,14 @@ function createFakeHelper(): {
     },
     stageTextCommit: async ({ text }) => ({ ok: true, insertedUtf16: text.length }),
     stageMenuInvoke: async () => ({ ok: true }),
+    stageWindowAction: async (params) => {
+      windowActions.push(params);
+      return { ok: true, action: params.action };
+    },
     setCallbacks: () => {},
     stop: async () => {},
   };
-  return { helper, inputs, clipboards };
+  return { helper, inputs, clipboards, windowActions };
 }
 
 describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)", () => {
@@ -195,7 +220,7 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
     });
     const upgradedPath = join(userBase, "5.3", "scripts", "startup", "orbis_stage_bridge.py");
     expect(installed).toContain(upgradedPath);
-    expect(readFileSync(upgradedPath, "utf8")).toContain("# orbis-managed-blender-stage-bridge: v2");
+    expect(readFileSync(upgradedPath, "utf8")).toContain(ORBIS_BLENDER_BRIDGE_MANAGED_MARKER);
     expect(readFileSync(unmanagedFile, "utf8")).toContain("keep me");
   });
 
@@ -454,7 +479,7 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
     expect(surfaces.at(-1)?.surface).toBeNull();
     expect(inputs.at(-1)?.events).toEqual([
       { kind: "key", action: "up", key: "Space", targetPid: 302 },
-      { kind: "key", action: "press", key: "k", targetPid: 302 },
+      { kind: "key", action: "press", key: "k", targetPid: 302, background: true },
     ]);
 
     await mgr.syncFocus({
@@ -559,6 +584,191 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
     expect(patches.at(-1)?.patch.workspace_page).toBe("COLOR");
   });
 
+  it("enforces empty-Stage predeploy, View-Only gating, 60s control-interrupt release, stdio crash recovery, and non-destructive Blender relaunch", async () => {
+    const stateDir = makeTempDir();
+    const { helper, inputs, windowActions } = createFakeHelper();
+    const surfaces: HostDesktopStagePluginSurfaceMessage[] = [];
+    const patches: HostDesktopStagePluginStateMessage[] = [];
+    let controlAllowed = false;
+    let liveStagePid: number | undefined = undefined;
+    let predeployCalls = 0;
+
+    const pluginDir = join(stateDir, "stage-plugins", "crashy-stdio");
+    mkdirSync(pluginDir, { recursive: true });
+    const scriptPath = join(pluginDir, "worker.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        "import readline from 'node:readline';",
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "let nextHostId = 100;",
+        "rl.on('line', (line) => {",
+        "  const msg = JSON.parse(line);",
+        "  if (msg.method === 'activate') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {",
+        "      surface: { pluginId: 'crashy-stdio', title: 'Stdio Deck', shortTitle: 'Stdio', sections: [{ id: 's', controls: [{ kind: 'button', id: 'crash_hold', label: 'Hold & Crash' }] }] },",
+        "      state: {}",
+        "    }}) + '\\n');",
+        "  } else if (msg.method === 'invoke') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: nextHostId++, method: 'host.send_keys', params: { key: 'Alt', action: 'down' } }) + '\\n');",
+        "    setTimeout(() => process.exit(1), 25);",
+        "  } else if (msg.method === 'deactivate') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\\n');",
+        "  }",
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(pluginDir, "plugin.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "crashy-stdio",
+        match: { bundleIds: ["com.example.crashy"] },
+        runtime: { kind: "stdio", command: process.execPath, args: [scriptPath] },
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(stateDir, "stage-plugins-trust.json"),
+      JSON.stringify({ trustedStdioPluginIds: ["crashy-stdio"], disabledPluginIds: [] }),
+      "utf8",
+    );
+
+    const mgr = new StagePluginManager({
+      helper,
+      stateDir,
+      platform: "darwin",
+      builtinPlugins: [
+        {
+          ...DEFAULT_BUILTIN_STAGE_PLUGINS[0]!,
+          prepareForActiveStage: () => {
+            predeployCalls += 1;
+          },
+        },
+        DEFAULT_BUILTIN_STAGE_PLUGINS[1]!,
+      ],
+      callbacks: {
+        deviceSupportsStagePlugins: () => true,
+        deviceCanControlStagePlugins: () => controlAllowed,
+        getActiveStagePid: () => liveStagePid,
+        sendPluginSurface: (_did, msg) => surfaces.push(msg),
+        sendPluginState: (_did, msg) => patches.push(msg),
+      },
+    });
+
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: null,
+    });
+    expect(predeployCalls).toBe(1);
+
+    liveStagePid = 710;
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-jy",
+      pid: 710,
+      bundleId: "com.lemon.lvpro",
+      appName: "剪映专业版",
+    });
+    expect(mgr.currentSurface).toBeNull();
+
+    controlAllowed = true;
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-jy",
+      pid: 710,
+      bundleId: "com.lemon.lvpro",
+      appName: "剪映专业版",
+    });
+    expect(mgr.currentSurface?.pluginId).toBe("video-studio");
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "sh-1",
+      sessionId: "sess1",
+      pluginId: "video-studio",
+      controlId: "transport_dial",
+      event: "shuttle",
+      value: 2,
+    });
+    inputs.length = 0;
+    await mgr.handleControlInterrupted("dev1");
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "k", targetPid: 710, background: true },
+    ]);
+    expect(mgr.currentSurface?.pluginId).toBe("video-studio");
+
+    liveStagePid = 999991;
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-bl-unbridged",
+      pid: 999991,
+      bundleId: "org.blenderfoundation.blender",
+      appName: "Blender",
+    });
+    inputs.length = 0;
+    windowActions.length = 0;
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "rel-1",
+      sessionId: "sess1",
+      pluginId: "blender-studio",
+      controlId: "relaunch_blender_bridge",
+      event: "tap",
+    });
+    expect(windowActions.some((a) => a.action === "quit_app")).toBe(false);
+    expect(inputs.at(-1)?.events[0]).toMatchObject({
+      kind: "key",
+      action: "press",
+      key: "q",
+      modifiers: ["meta"],
+      targetPid: 999991,
+    });
+    await vi.waitFor(() => {
+      expect(windowActions.some((a) => a.action === "open_app")).toBe(true);
+    });
+    expect(windowActions.some((a) => a.action === "quit_app")).toBe(false);
+
+    liveStagePid = 820;
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-crashy",
+      pid: 820,
+      bundleId: "com.example.crashy",
+    });
+    expect(mgr.currentSurface?.pluginId).toBe("crashy-stdio");
+    inputs.length = 0;
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "cr-1",
+      sessionId: "sess1",
+      pluginId: "crashy-stdio",
+      controlId: "crash_hold",
+      event: "tap",
+    }).catch(() => {});
+
+    await vi.waitFor(() => {
+      expect(mgr.currentSurface).toBeNull();
+      expect(inputs.some((i) => i.events.some((e) => e.action === "up" && e.key === "Alt"))).toBe(true);
+    });
+    expect(surfaces.at(-1)?.surface).toBeNull();
+
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-crashy",
+      pid: 820,
+      bundleId: "com.example.crashy",
+    });
+    expect(mgr.currentSurface?.pluginId).toBe("crashy-stdio");
+    await mgr.deactivateAll("shutdown");
+  });
+
   it.skipIf(!existsSync(LOCAL_BLENDER_BIN))(
     "connects end-to-end to live Blender 5.3, verifies dynamic user modifier sliders, Showcase geometry growth, 60Hz IMU gyro virtual camera + keyframe recording, f-stop bokeh, and Touch Sculpt mode morphing",
     async () => {
@@ -571,7 +781,9 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
         keepAliveScript,
         [
           "import bpy, bmesh, os, time",
-          // Simulate an already-modified user project with a Bevel modifier so dynamic modifier auto-sliders trigger!
+          "user_named_sc = bpy.data.scenes.new('Orbis Studio')",
+          "protected_obj = bpy.data.objects.new('UserProtectedEmpty', None)",
+          "user_named_sc.collection.objects.link(protected_obj)",
           "mesh = bpy.data.meshes.new('UserSculptMesh')",
           "bm = bmesh.new()",
           "bmesh.ops.create_cube(bm, size=1.5)",
@@ -579,17 +791,36 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
           "bm.free()",
           "obj = bpy.data.objects.new('UserSculpt', mesh)",
           "bpy.context.scene.collection.objects.link(obj)",
-          "bev = obj.modifiers.new('EdgeBevel', 'BEVEL')",
+          "bev = obj.modifiers.new('Bevel', 'BEVEL')",
           "bev.width = 0.04",
+          "mesh2 = mesh.copy()",
+          "obj2 = bpy.data.objects.new('UserSculptB', mesh2)",
+          "bpy.context.scene.collection.objects.link(obj2)",
+          "bev2 = obj2.modifiers.new('Bevel', 'BEVEL')",
+          "bev2.width = 0.09",
           "bpy.context.view_layer.objects.active = obj",
+          "switch_b_flag = " + JSON.stringify(join(stateDir, "select_b.flag")),
+          "switched_b = False",
+          "verify_out = " + JSON.stringify(join(stateDir, "verify_project.json")),
           `exec(compile(open(${JSON.stringify(bridgeScriptPath)}).read(), ${JSON.stringify(bridgeScriptPath)}, 'exec'))`,
-          "deadline = time.monotonic() + 22.0",
+          "deadline = time.monotonic() + 24.0",
           "while time.monotonic() < deadline and not os.path.exists(" +
             JSON.stringify(join(stateDir, "stop.flag")) +
             "):",
+          "    if not switched_b and os.path.exists(switch_b_flag):",
+          "        switched_b = True",
+          "        bpy.context.view_layer.objects.active = obj2",
+          "        if _ORBIS_BRIDGE_SINGLETON is not None:",
+          "            _ORBIS_BRIDGE_SINGLETON._maybe_push_live_diff(min_interval=0.0)",
           "    if _ORBIS_BRIDGE_SINGLETON is not None:",
           "        _ORBIS_BRIDGE_SINGLETON._drain_on_main_thread()",
           "    time.sleep(0.015)",
+          "import json as _j",
+          "open(verify_out, 'w').write(_j.dumps({",
+          "  'bevA': round(obj.modifiers['Bevel'].width, 3),",
+          "  'bevB': round(obj2.modifiers['Bevel'].width, 3),",
+          "  'protectedSurvived': 'UserProtectedEmpty' in bpy.data.scenes['Orbis Studio'].objects,",
+          "}))",
         ].join("\n"),
         "utf8",
       );
@@ -655,6 +886,23 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
         });
         await vi.waitFor(() => {
           expect(mgr.currentState.dyn_mod_0).toBe(0.12);
+        });
+
+        writeFileSync(join(stateDir, "select_b.flag"), "1", "utf8");
+        await vi.waitFor(() => {
+          expect(mgr.currentState.dyn_mod_0).toBe(0.09);
+        });
+        await mgr.handleAction("iphone-1", {
+          type: "host.desktop.stage.plugin.action",
+          requestId: "act-dyn-mod-b",
+          sessionId: "orbis-desktop:live-blender",
+          pluginId: "blender-studio",
+          controlId: "dyn_mod_0",
+          event: "change",
+          value: 0.18,
+        });
+        await vi.waitFor(() => {
+          expect(mgr.currentState.dyn_mod_0).toBe(0.18);
         });
 
         // Verify loopback socket strictly drops raw HTTP POST CSRF attempts immediately
@@ -815,6 +1063,17 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
             resolve();
           });
         });
+        const verifyPath = join(stateDir, "verify_project.json");
+        if (existsSync(verifyPath)) {
+          const verified = JSON.parse(readFileSync(verifyPath, "utf8")) as {
+            bevA: number;
+            bevB: number;
+            protectedSurvived: boolean;
+          };
+          expect(verified.bevA).toBe(0.12);
+          expect(verified.bevB).toBe(0.18);
+          expect(verified.protectedSurvived).toBe(true);
+        }
       }
     },
     30_000,

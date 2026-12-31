@@ -29,6 +29,7 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
   >();
   readonly #toggleStates = new Map<string, boolean>();
   #target: StagePluginFocusTarget | undefined;
+  #callbacks: StagePluginHostCallbacks | undefined;
 
   constructor(
     pluginId: string,
@@ -46,9 +47,10 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
 
   async activate(
     target: StagePluginFocusTarget,
-    _callbacks: StagePluginHostCallbacks,
+    callbacks: StagePluginHostCallbacks,
   ): Promise<StagePluginActivateResult> {
     this.#target = target;
+    this.#callbacks = callbacks;
     this.#toggleStates.clear();
     for (const [k, v] of Object.entries(this.#initialState)) {
       if (typeof v === "boolean") {
@@ -249,17 +251,32 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
     }
   }
 
+  async interruptControl(): Promise<void> {
+    const patch = await this.#releaseHeldAndShuttle();
+    if (Object.keys(patch).length > 0) {
+      this.#callbacks?.onStatePatched(patch);
+    }
+  }
+
   async deactivate(_reason: StagePluginDeactivateReason): Promise<void> {
+    await this.#releaseHeldAndShuttle();
+    this.#callbacks = undefined;
+  }
+
+  async #releaseHeldAndShuttle(): Promise<Record<string, StagePluginValue>> {
     const pid = this.#target?.pid;
+    const patch: Record<string, StagePluginValue> = {};
     const events: Array<{
       kind: "key";
       action: "up" | "press";
       key: string;
       modifiers?: ResolvedInputModifier[];
       targetPid?: number;
+      background?: boolean;
     }> = [];
 
-    for (const held of this.#heldControls.values()) {
+    for (const [ctrlId, held] of this.#heldControls.entries()) {
+      patch[ctrlId] = false;
       events.push({
         kind: "key",
         action: "up",
@@ -270,13 +287,14 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
     }
     this.#heldControls.clear();
 
-    for (const activeShuttle of this.#shuttleSpeedByControl.values()) {
+    for (const [ctrlId, activeShuttle] of this.#shuttleSpeedByControl.entries()) {
       if (activeShuttle.speed !== 0) {
+        patch[ctrlId] = "0x";
         events.push({
           kind: "key",
           action: "press",
           key: activeShuttle.stopKey,
-          ...(pid !== undefined ? { targetPid: pid } : {}),
+          ...(pid !== undefined ? { targetPid: pid, background: true } : {}),
         });
       }
     }
@@ -285,5 +303,6 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
     if (events.length > 0) {
       await this.#env.helper.sendInput({ events }).catch(() => {});
     }
+    return patch;
   }
 }
