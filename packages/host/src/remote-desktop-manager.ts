@@ -1571,11 +1571,30 @@ export class RemoteDesktopManager implements DesktopMcpController {
       ...(options.log !== undefined ? { log: options.log } : {}),
       callbacks: {
         deviceSupportsStagePlugins: (deviceId) => this.#deviceSupportsStagePlugins(deviceId),
-        deviceCanControlStagePlugins: (deviceId) => {
+        deviceCanControlStagePlugins: (deviceId, sessionId) => {
+          if (sessionId !== undefined && this.#startingSessions.has(`${deviceId}|${sessionId}`)) {
+            return false;
+          }
           const session = this.#sessions.get(deviceId);
-          return Boolean(this.#policy.allowInput && session?.controlEnabled);
+          if (!session) return false;
+          if (sessionId !== undefined && session.sessionId !== sessionId) return false;
+          return Boolean(this.#policy.allowInput && session.controlEnabled);
         },
         getActiveStagePid: () => this.#stageController.getActiveFocusTarget()?.pid,
+        reopenStageApp: async (deviceId, sessionId, app) => {
+          const session = this.#sessions.get(deviceId);
+          if (!session || session.sessionId !== sessionId) return;
+          if (!this.#policy.allowInput || !session.controlEnabled) return;
+          if (!this.#stageController.isStageActiveFor(deviceId, sessionId)) return;
+          await this.#stageController.handleWindowAction(deviceId, {
+            type: "host.desktop.stage.window.action",
+            requestId: `plugin-relaunch-${this.#now()}`,
+            sessionId,
+            action: "open_app",
+            ...(app.bundleId !== undefined ? { bundleId: app.bundleId } : {}),
+            ...(app.appName !== undefined ? { appName: app.appName } : {}),
+          });
+        },
         sendPluginSurface: (deviceId, message) => {
           if (!this.#deviceSupportsStagePlugins(deviceId)) return;
           this.#sendToDevice(deviceId, {
@@ -3285,6 +3304,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
       void this.#reconfigureHelperForActiveSessions(false);
     }
     this.#sendStateToDevice(deviceId, session, request.requestId, stageStartFallbackStateError, true);
+    if (committedStageActive) {
+      this.#syncActiveStagePluginForDevice(deviceId);
+    }
     const earlyFrame = !reusedExistingStream ? this.#takePendingInitialFrame() : undefined;
     if (earlyFrame && earlyFrame.decoded.keyframe && this.#now() - earlyFrame.atMs <= 1_000) {
       this.#deliverFrameToSession(session, earlyFrame.raw, earlyFrame.decoded, this.#now());

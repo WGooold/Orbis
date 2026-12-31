@@ -52,6 +52,7 @@ export type DeclarativePluginBinding =
       key: string;
       modifiers?: readonly DeclarativeModifier[] | undefined;
       toggleState?: boolean | undefined;
+      restoreOnExit?: boolean | undefined;
     }
   | {
       kind: "key_hold";
@@ -83,13 +84,13 @@ export type DeclarativePluginBinding =
       reverseKey?: string | undefined;
       stopKey?: string | undefined;
       forwardKey?: string | undefined;
+      decrementKey?: string | undefined;
+      incrementKey?: string | undefined;
+      jogModifiers?: readonly DeclarativeModifier[] | undefined;
+      maxBurst?: number | undefined;
     };
 
 export type StagePluginRuntimeSpec =
-  | {
-      kind: "builtin";
-      definition: StagePluginDefinition;
-    }
   | {
       kind: "declarative";
       surface: StagePluginSurface;
@@ -101,6 +102,8 @@ export type StagePluginRuntimeSpec =
       command: string;
       args?: readonly string[] | undefined;
       cwd?: string | undefined;
+      activateTimeoutMs?: number | undefined;
+      invokeTimeoutMs?: number | undefined;
     };
 
 export interface StagePluginDescriptor {
@@ -108,6 +111,7 @@ export interface StagePluginDescriptor {
   match: StagePluginMatchRule;
   runtime: StagePluginRuntimeSpec;
   trusted: boolean;
+  manifestPath?: string | undefined;
 }
 
 export interface StagePluginHostCallbacks {
@@ -166,11 +170,5 @@ export interface StagePluginEnvironment {
   stateDir?: string | undefined;
   platform?: NodeJS.Platform | undefined;
   log?: ((line: string) => void) | undefined;
-}
-
-export interface StagePluginDefinition {
-  readonly id: string;
-  readonly match: StagePluginMatchRule;
-  prepareForActiveStage?(env: StagePluginEnvironment): void;
-  createInstance(env: StagePluginEnvironment): StagePluginInstance;
+  requestGracefulAppRelaunch?: (() => Promise<boolean>) | undefined;
 }

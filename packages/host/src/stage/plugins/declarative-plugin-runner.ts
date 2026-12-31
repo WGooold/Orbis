@@ -28,6 +28,10 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
     { speed: number; stopKey: string }
   >();
   readonly #toggleStates = new Map<string, boolean>();
+  readonly #restorableToggles = new Map<
+    string,
+    { key: string; modifiers?: readonly ResolvedInputModifier[] }
+  >();
   #target: StagePluginFocusTarget | undefined;
   #callbacks: StagePluginHostCallbacks | undefined;
 
@@ -52,6 +56,7 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
     this.#target = target;
     this.#callbacks = callbacks;
     this.#toggleStates.clear();
+    this.#restorableToggles.clear();
     for (const [k, v] of Object.entries(this.#initialState)) {
       if (typeof v === "boolean") {
         this.#toggleStates.set(k, v);
@@ -85,6 +90,16 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
       if (binding.toggleState) {
         const next = !(this.#toggleStates.get(controlId) ?? false);
         this.#toggleStates.set(controlId, next);
+        if (binding.restoreOnExit) {
+          if (next) {
+            this.#restorableToggles.set(controlId, {
+              key: binding.key,
+              ...(mods ? { modifiers: mods } : {}),
+            });
+          } else {
+            this.#restorableToggles.delete(controlId);
+          }
+        }
         return { statePatch: { [controlId]: next } };
       }
       return;
@@ -207,47 +222,88 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
       return;
     }
 
-    if (binding.kind === "shuttle_jkl" && event === "shuttle" && typeof value === "number") {
-      const targetSpeed = Math.max(-3, Math.min(3, Math.trunc(value)));
-      const reverseKey = binding.reverseKey ?? "j";
-      const stopKey = binding.stopKey ?? "k";
-      const forwardKey = binding.forwardKey ?? "l";
-      const prevSpeed = this.#shuttleSpeedByControl.get(controlId)?.speed ?? 0;
-      if (targetSpeed === prevSpeed) return;
-
-      const keysToPress: string[] = [];
-      if (targetSpeed === 0) {
-        this.#shuttleSpeedByControl.delete(controlId);
-        keysToPress.push(stopKey);
-      } else {
-        this.#shuttleSpeedByControl.set(controlId, { speed: targetSpeed, stopKey });
-        const sameSign =
-          (prevSpeed > 0 && targetSpeed > 0) || (prevSpeed < 0 && targetSpeed < 0);
-        const stepKey = targetSpeed > 0 ? forwardKey : reverseKey;
-        if (sameSign && Math.abs(targetSpeed) > Math.abs(prevSpeed)) {
-          const deltaPresses = Math.abs(targetSpeed) - Math.abs(prevSpeed);
-          for (let i = 0; i < deltaPresses; i++) keysToPress.push(stepKey);
-        } else {
-          if (prevSpeed !== 0) keysToPress.push(stopKey);
-          for (let i = 0; i < Math.abs(targetSpeed); i++) keysToPress.push(stepKey);
+    if (binding.kind === "shuttle_jkl") {
+      if (event === "change" && typeof value === "number") {
+        const maxBurst = Math.max(1, Math.min(16, binding.maxBurst ?? 12));
+        const steps = Math.max(-maxBurst, Math.min(maxBurst, Math.trunc(value)));
+        if (steps === 0) return;
+        const stopKey = binding.stopKey ?? "k";
+        const decKey = binding.decrementKey ?? "ArrowLeft";
+        const incKey = binding.incrementKey ?? "ArrowRight";
+        const stepKey = steps > 0 ? incKey : decKey;
+        const mods = resolveDeclarativeModifiers(binding.jogModifiers, this.#env.platform);
+        const events: Array<{
+          kind: "key";
+          action: "press";
+          key: string;
+          modifiers?: ResolvedInputModifier[];
+          targetPid?: number;
+        }> = [];
+        if ((this.#shuttleSpeedByControl.get(controlId)?.speed ?? 0) !== 0) {
+          this.#shuttleSpeedByControl.delete(controlId);
+          events.push({
+            kind: "key",
+            action: "press",
+            key: stopKey,
+            ...(pid !== undefined ? { targetPid: pid } : {}),
+          });
         }
+        for (let i = 0; i < Math.abs(steps); i++) {
+          events.push({
+            kind: "key",
+            action: "press",
+            key: stepKey,
+            ...(mods ? { modifiers: mods } : {}),
+            ...(pid !== undefined ? { targetPid: pid } : {}),
+          });
+        }
+        await this.#env.helper.sendInput({ events });
+        const stepLabel = steps > 0 ? `+${steps}f` : `${steps}f`;
+        return { statePatch: { [controlId]: stepLabel } };
       }
 
-      await this.#env.helper.sendInput({
-        events: keysToPress.map((key) => ({
-          kind: "key" as const,
-          action: "press" as const,
-          key,
-          ...(pid !== undefined ? { targetPid: pid } : {}),
-        })),
-      });
-      const badge =
-        targetSpeed === 0
-          ? "0x"
-          : targetSpeed > 0
-            ? `+${targetSpeed}x`
-            : `${targetSpeed}x`;
-      return { statePatch: { [controlId]: badge } };
+      if (event === "shuttle" && typeof value === "number") {
+        const targetSpeed = Math.max(-3, Math.min(3, Math.trunc(value)));
+        const reverseKey = binding.reverseKey ?? "j";
+        const stopKey = binding.stopKey ?? "k";
+        const forwardKey = binding.forwardKey ?? "l";
+        const prevSpeed = this.#shuttleSpeedByControl.get(controlId)?.speed ?? 0;
+        if (targetSpeed === prevSpeed) return;
+
+        const keysToPress: string[] = [];
+        if (targetSpeed === 0) {
+          this.#shuttleSpeedByControl.delete(controlId);
+          keysToPress.push(stopKey);
+        } else {
+          this.#shuttleSpeedByControl.set(controlId, { speed: targetSpeed, stopKey });
+          const sameSign =
+            (prevSpeed > 0 && targetSpeed > 0) || (prevSpeed < 0 && targetSpeed < 0);
+          const stepKey = targetSpeed > 0 ? forwardKey : reverseKey;
+          if (sameSign && Math.abs(targetSpeed) > Math.abs(prevSpeed)) {
+            const deltaPresses = Math.abs(targetSpeed) - Math.abs(prevSpeed);
+            for (let i = 0; i < deltaPresses; i++) keysToPress.push(stepKey);
+          } else {
+            if (prevSpeed !== 0) keysToPress.push(stopKey);
+            for (let i = 0; i < Math.abs(targetSpeed); i++) keysToPress.push(stepKey);
+          }
+        }
+
+        await this.#env.helper.sendInput({
+          events: keysToPress.map((key) => ({
+            kind: "key" as const,
+            action: "press" as const,
+            key,
+            ...(pid !== undefined ? { targetPid: pid } : {}),
+          })),
+        });
+        const badge =
+          targetSpeed === 0
+            ? "0x"
+            : targetSpeed > 0
+              ? `+${targetSpeed}x`
+              : `${targetSpeed}x`;
+        return { statePatch: { [controlId]: badge } };
+      }
     }
   }
 
@@ -258,8 +314,22 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
     }
   }
 
-  async deactivate(_reason: StagePluginDeactivateReason): Promise<void> {
+  async deactivate(reason: StagePluginDeactivateReason): Promise<void> {
     await this.#releaseHeldAndShuttle();
+    if (reason !== "focus_changed" && this.#restorableToggles.size > 0) {
+      const pid = this.#target?.pid;
+      const restoreEvents = [...this.#restorableToggles.values()].map((t) => ({
+        kind: "key" as const,
+        action: "press" as const,
+        key: t.key,
+        ...(t.modifiers ? { modifiers: [...t.modifiers] } : {}),
+        ...(pid !== undefined ? { targetPid: pid } : {}),
+      }));
+      this.#restorableToggles.clear();
+      await this.#env.helper.sendInput({ events: restoreEvents }).catch(() => {});
+    } else {
+      this.#restorableToggles.clear();
+    }
     this.#callbacks = undefined;
   }
 

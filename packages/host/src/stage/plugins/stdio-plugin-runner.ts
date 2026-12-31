@@ -20,7 +20,10 @@ import {
   type StagePluginInvokeResult,
 } from "./stage-plugin-types.js";
 
-const STDIO_RPC_TIMEOUT_MS = 2_500;
+const DEFAULT_ACTIVATE_TIMEOUT_MS = 5_000;
+const DEFAULT_CONTINUOUS_INVOKE_TIMEOUT_MS = 4_000;
+const DEFAULT_DISCRETE_INVOKE_TIMEOUT_MS = 65_000;
+const STDIO_INTERRUPT_TIMEOUT_MS = 1_200;
 const STDIO_DEACTIVATE_TIMEOUT_MS = 1_500;
 const StateRecordSchema = z.record(z.string().min(1).max(64), StagePluginValueSchema);
 
@@ -49,6 +52,8 @@ export class StdioStagePluginInstance implements StagePluginInstance {
   readonly #args: readonly string[];
   readonly #cwd: string | undefined;
   readonly #env: StagePluginEnvironment | undefined;
+  readonly #activateTimeoutMs: number;
+  readonly #invokeTimeoutMs: number | undefined;
 
   #target: StagePluginFocusTarget | undefined;
   #proc: ChildProcessWithoutNullStreams | undefined;
@@ -75,12 +80,15 @@ export class StdioStagePluginInstance implements StagePluginInstance {
     args: readonly string[] | undefined,
     cwd: string | undefined,
     env?: StagePluginEnvironment,
+    timeouts?: { activateTimeoutMs?: number | undefined; invokeTimeoutMs?: number | undefined },
   ) {
     this.pluginId = pluginId;
-    this.#command = command;
+    this.#command = command === "$node" ? process.execPath : command;
     this.#args = args ?? [];
     this.#cwd = cwd;
     this.#env = env;
+    this.#activateTimeoutMs = timeouts?.activateTimeoutMs ?? DEFAULT_ACTIVATE_TIMEOUT_MS;
+    this.#invokeTimeoutMs = timeouts?.invokeTimeoutMs;
   }
 
   async activate(
@@ -92,8 +100,14 @@ export class StdioStagePluginInstance implements StagePluginInstance {
     this.#closed = false;
     this.#heldDownKeys.clear();
 
+    const platform = this.#env?.platform ?? process.platform;
     const proc = spawn(this.#command, [...this.#args], {
       ...(this.#cwd ? { cwd: this.#cwd } : {}),
+      env: {
+        ...process.env,
+        ORBIS_STAGE_PLATFORM: platform,
+        ...(this.#env?.stateDir ? { ORBIS_STAGE_STATE_DIR: this.#env.stateDir } : {}),
+      },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -127,16 +141,20 @@ export class StdioStagePluginInstance implements StagePluginInstance {
       this.#handleStdoutLine(line);
     });
 
-    const raw = await this.#call("activate", {
-      sessionId: target.sessionId,
-      windowId: target.windowId,
-      pid: target.pid,
-      appName: target.appName,
-      bundleId: target.bundleId,
-      windowTitle: target.windowTitle,
-      activeDocumentPath: target.activeDocumentPath,
-      platform: this.#env?.platform ?? process.platform,
-    });
+    const raw = await this.#call(
+      "activate",
+      {
+        sessionId: target.sessionId,
+        windowId: target.windowId,
+        pid: target.pid,
+        appName: target.appName,
+        bundleId: target.bundleId,
+        windowTitle: target.windowTitle,
+        activeDocumentPath: target.activeDocumentPath,
+        platform,
+      },
+      this.#activateTimeoutMs,
+    );
     const surfaceParsed = StagePluginSurfaceSchema.safeParse(raw.surface);
     if (!surfaceParsed.success) {
       await this.deactivate("shutdown");
@@ -151,12 +169,21 @@ export class StdioStagePluginInstance implements StagePluginInstance {
 
   async invoke(input: StagePluginInvokeInput): Promise<StagePluginInvokeResult | void> {
     if (this.#closed || !this.#proc) return;
-    const raw = await this.#call("invoke", {
-      controlId: input.controlId,
-      event: input.event,
-      ...(input.value !== undefined ? { value: input.value } : {}),
-      ...(input.imu !== undefined ? { imu: input.imu } : {}),
-    });
+    const isContinuous =
+      input.event === "change" || input.event === "shuttle" || input.event === "imu";
+    const timeoutMs =
+      this.#invokeTimeoutMs ??
+      (isContinuous ? DEFAULT_CONTINUOUS_INVOKE_TIMEOUT_MS : DEFAULT_DISCRETE_INVOKE_TIMEOUT_MS);
+    const raw = await this.#call(
+      "invoke",
+      {
+        controlId: input.controlId,
+        event: input.event,
+        ...(input.value !== undefined ? { value: input.value } : {}),
+        ...(input.imu !== undefined ? { imu: input.imu } : {}),
+      },
+      timeoutMs,
+    );
     const out: StagePluginInvokeResult = {};
     if (raw.surface !== undefined) {
       const sp = StagePluginSurfaceSchema.safeParse(raw.surface);
@@ -178,6 +205,9 @@ export class StdioStagePluginInstance implements StagePluginInstance {
 
   async interruptControl(): Promise<void> {
     await this.#releaseAllHeldKeys();
+    if (!this.#closed && this.#proc) {
+      await this.#call("interrupt", {}, STDIO_INTERRUPT_TIMEOUT_MS).catch(() => {});
+    }
   }
 
   async deactivate(reason: StagePluginDeactivateReason): Promise<void> {
@@ -225,7 +255,7 @@ export class StdioStagePluginInstance implements StagePluginInstance {
   #call(
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = STDIO_RPC_TIMEOUT_MS,
+    timeoutMs: number,
   ): Promise<Record<string, unknown>> {
     const proc = this.#proc;
     if (!proc || proc.stdin.destroyed) {
@@ -270,7 +300,6 @@ export class StdioStagePluginInstance implements StagePluginInstance {
       return;
     }
 
-    // Response to a Host -> Child RPC call (`msg.id` without `msg.method`)
     if (typeof msg.id === "number" && typeof msg.method !== "string") {
       const pending = this.#pending.get(msg.id);
       if (!pending) return;
@@ -429,6 +458,12 @@ export class StdioStagePluginInstance implements StagePluginInstance {
           paths: parsed.data.paths,
         });
         this.#writeReply(reqId, { result: { ok: true } });
+        return;
+      }
+
+      if (msg.method === "host.relaunch_target") {
+        const ok = (await this.#env.requestGracefulAppRelaunch?.()) ?? false;
+        this.#writeReply(reqId, { result: { ok } });
         return;
       }
 

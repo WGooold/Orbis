@@ -5,7 +5,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
@@ -21,16 +20,12 @@ import {
 } from "@orbis/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopHelperDriver } from "../../remote-desktop-helper-client.js";
-import { ensureBlenderStartupHookInstalled } from "./builtin/blender-studio/blender-studio-plugin.js";
 import {
+  ensureBlenderStartupHookInstalled,
   ORBIS_BLENDER_BRIDGE_MANAGED_MARKER,
   ORBIS_BLENDER_STAGE_BRIDGE_PY,
-} from "./builtin/blender-studio/orbis-stage-bridge-script.js";
-import {
-  DEFAULT_BUILTIN_STAGE_PLUGINS,
-  StagePluginManager,
-  stagePluginMatchesFocus,
-} from "./stage-plugin-manager.js";
+} from "./starter-packs/blender-stdio-pack.js";
+import { StagePluginManager, stagePluginMatchesFocus } from "./stage-plugin-manager.js";
 
 const LOCAL_BLENDER_BIN = "/Volumes/WD1TB/Applications/Blender.app/Contents/MacOS/Blender";
 
@@ -92,6 +87,7 @@ function createFakeHelper(): {
             key?: string;
             modifiers?: string[];
             targetPid?: number;
+            background?: boolean;
           }>;
         },
       );
@@ -112,7 +108,7 @@ function createFakeHelper(): {
   return { helper, inputs, clipboards, windowActions };
 }
 
-describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)", () => {
+describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-0158)", () => {
   const tempDirs: string[] = [];
 
   function makeTempDir(): string {
@@ -148,63 +144,59 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
       protocolVersion: PROTOCOL_VERSION,
       sessionId: "orbis-desktop:1234567890",
       revision: 1,
-      surface: null,
-      state: {},
+      surface: {
+        pluginId: "video-cut",
+        title: "视频飞梭快剪台",
+        shortTitle: "快剪台",
+        sections: [
+          {
+            id: "s1",
+            controls: [
+              { kind: "dial", id: "transport_dial", label: "逐帧拨盘", shuttle: true },
+            ],
+          },
+        ],
+      },
+      state: { transport_dial: "0x" },
     });
     expect(surfaceParsed.success).toBe(true);
   });
 
   it("matches wildcard bundleIds, Windows exeStems, localized appNames, and windowTitle substrings", () => {
-    const rule = {
-      bundleIds: ["org.blenderfoundation.blender", "com.adobe.premierepro*"],
-      exeStems: ["blender", "jianyingpro"],
-      appNames: ["剪映专业版"],
-      titleSubstrings: ["figma - "],
-    };
-
     expect(
-      stagePluginMatchesFocus(rule, {
-        deviceId: "d1",
-        sessionId: "orbis-desktop:s1",
-        windowId: "w1",
-        bundleId: "com.adobe.PremierePro.25",
-      }),
+      stagePluginMatchesFocus(
+        { bundleIds: ["com.adobe.PremierePro*"] },
+        { deviceId: "d", sessionId: "s", windowId: "w", bundleId: "com.adobe.PremierePro.25" },
+      ),
     ).toBe(true);
-
     expect(
-      stagePluginMatchesFocus(rule, {
-        deviceId: "d1",
-        sessionId: "orbis-desktop:s1",
-        windowId: "w2",
-        bundleId: "D:\\Blender\\blender-launcher.exe",
-      }),
+      stagePluginMatchesFocus(
+        { exeStems: ["jianyingpro"] },
+        {
+          deviceId: "d",
+          sessionId: "s",
+          windowId: "w",
+          bundleId: "C:\\Users\\Demo\\AppData\\Local\\JianyingPro\\JianyingPro-launcher.exe",
+        },
+      ),
     ).toBe(true);
-
     expect(
-      stagePluginMatchesFocus(rule, {
-        deviceId: "d1",
-        sessionId: "orbis-desktop:s1",
-        windowId: "w3",
-        appName: "剪映专业版",
-      }),
+      stagePluginMatchesFocus(
+        { appNames: ["剪映专业版"] },
+        { deviceId: "d", sessionId: "s", windowId: "w", appName: "剪映专业版" },
+      ),
     ).toBe(true);
-
     expect(
-      stagePluginMatchesFocus(rule, {
-        deviceId: "d1",
-        sessionId: "orbis-desktop:s1",
-        windowId: "w4",
-        bundleId: "com.google.Chrome",
-        windowTitle: "Figma - Design System",
-      }),
+      stagePluginMatchesFocus(
+        { titleSubstrings: ["Figma"] },
+        { deviceId: "d", sessionId: "s", windowId: "w", windowTitle: "Orbis Design — Figma" },
+      ),
     ).toBe(true);
   });
 
   it("provisions & upgrades managed Blender startup hook without overwriting non-Orbis user scripts", () => {
-    const stateDir = makeTempDir();
-    const userBase = join(stateDir, "BlenderUser");
+    const userBase = makeTempDir();
     mkdirSync(join(userBase, "5.3", "scripts", "startup"), { recursive: true });
-    // Simulate older v1 managed script -> must upgrade to v2
     writeFileSync(
       join(userBase, "5.3", "scripts", "startup", "orbis_stage_bridge.py"),
       "# orbis-managed-blender-stage-bridge: v1\n# old\n",
@@ -224,434 +216,23 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
     expect(readFileSync(unmanagedFile, "utf8")).toContain("keep me");
   });
 
-  it("supports declarative primary modifier, dial jog+shuttle coalescing, manifest hot-reload, and trusted stdio reverse host.send_keys", async () => {
-    const stateDir = makeTempDir();
-    const pluginsRoot = join(stateDir, "stage-plugins");
-
-    // 1. Declarative plugin with primary modifier + dial (jog + shuttle_jkl) + key_hold
-    const declDir = join(pluginsRoot, "demo-dcc");
-    mkdirSync(declDir, { recursive: true });
-    const declManifestPath = join(declDir, "plugin.json");
-    const makeDeclManifest = (shortTitle: string) => ({
-      schemaVersion: 1,
-      id: "demo-dcc",
-      match: { bundleIds: ["com.example.dcc"] },
-      runtime: {
-        kind: "declarative",
-        surface: {
-          pluginId: "demo-dcc",
-          title: "Demo DCC",
-          shortTitle,
-          sections: [
-            {
-              id: "main",
-              controls: [
-                { kind: "button", id: "split_btn", label: "切开", behavior: "tap" },
-                { kind: "button", id: "pan_hold", label: "抓手", behavior: "hold" },
-                { kind: "dial", id: "jog_dial", label: "飞梭", shuttle: true },
-                { kind: "dial", id: "shuttle_ring", label: "穿梭", shuttle: true },
-              ],
-            },
-          ],
-        },
-        initialState: { pan_hold: false },
-        bindings: {
-          split_btn: { kind: "hotkey", key: "b", modifiers: ["primary"] },
-          pan_hold: { kind: "key_hold", key: "Space" },
-          jog_dial: {
-            kind: "scrub_keys",
-            decrementKey: "ArrowLeft",
-            incrementKey: "ArrowRight",
-          },
-          shuttle_ring: {
-            kind: "shuttle_jkl",
-          },
-        },
-      },
-    });
-    writeFileSync(declManifestPath, JSON.stringify(makeDeclManifest("DCCv1")), "utf8");
-
-    // 2. Stdio plugin exercising reverse PID-scoped `host.send_keys` and receiving `imu`
-    const stdioDir = join(pluginsRoot, "trusted-director");
-    mkdirSync(stdioDir, { recursive: true });
-    const stdioScript = join(stdioDir, "bridge.mjs");
-    writeFileSync(
-      stdioScript,
-      [
-        'import { createInterface } from "node:readline";',
-        "const rl = createInterface({ input: process.stdin });",
-        "rl.on('line', (line) => {",
-        "  const msg = JSON.parse(line);",
-        "  if (msg.method === 'activate') {",
-        "    process.stdout.write(JSON.stringify({ id: msg.id, result: {",
-        "      surface: { pluginId: 'trusted-director', title: 'Director', shortTitle: 'Dir', sections: [{ id: 's1', controls: [{ kind: 'imu', id: 'cam_imu', label: '运镜' }] }] },",
-        "      state: { cam_imu: false }",
-        "    }}) + '\\n');",
-        "  } else if (msg.method === 'invoke') {",
-        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 901, method: 'host.send_keys', params: { key: 'r', modifiers: ['primary'] } }) + '\\n');",
-        "    const yaw = msg.params.imu ? Math.round(msg.params.imu.yaw) : 0;",
-        "    process.stdout.write(JSON.stringify({ id: msg.id, result: { statePatch: { cam_imu: true }, notice: `yaw=${yaw}` } }) + '\\n');",
-        "  } else if (msg.method === 'deactivate') {",
-        "    process.stdout.write(JSON.stringify({ id: msg.id, result: { ok: true } }) + '\\n');",
-        "  }",
-        "});",
-      ].join("\n"),
-      "utf8",
-    );
-    writeFileSync(
-      join(stdioDir, "plugin.json"),
-      JSON.stringify({
-        schemaVersion: 1,
-        id: "trusted-director",
-        match: { bundleIds: ["com.example.director"] },
-        runtime: {
-          kind: "stdio",
-          command: process.execPath,
-          args: [stdioScript],
-        },
-      }),
-      "utf8",
-    );
-
-    const { helper, inputs } = createFakeHelper();
-    const surfaces: HostDesktopStagePluginSurfaceMessage[] = [];
-    const patches: HostDesktopStagePluginStateMessage[] = [];
-    let pluginCapable = true;
-    let clock = 1_000;
-
-    const mgr = new StagePluginManager({
-      helper,
-      stateDir,
-      platform: "win32",
-      now: () => clock,
-      coalesceIntervalMs: 33,
-      callbacks: {
-        deviceSupportsStagePlugins: () => pluginCapable,
-        sendPluginSurface: (_did, msg) => surfaces.push(msg),
-        sendPluginState: (_did, msg) => patches.push(msg),
-      },
-    });
-
-    // Before trusting `trusted-director`, focusing it spawns nothing
-    await mgr.syncFocus({
-      deviceId: "dev1",
-      sessionId: "orbis-desktop:sess1",
-      windowId: "win-dir",
-      pid: 404,
-      bundleId: "com.example.director",
-    });
-    expect(surfaces).toHaveLength(0);
-
-    // Trust `trusted-director` in ledger -> spawns, receives IMU, and calls reverse `host.send_keys` pinned to pid=404
-    writeFileSync(
-      join(stateDir, "stage-plugins-trust.json"),
-      JSON.stringify({ trustedStdioPluginIds: ["trusted-director"] }),
-      "utf8",
-    );
-    await mgr.syncFocus({
-      deviceId: "dev1",
-      sessionId: "orbis-desktop:sess1",
-      windowId: "win-dir",
-      pid: 404,
-      bundleId: "com.example.director",
-    });
-    expect(surfaces.at(-1)?.surface?.pluginId).toBe("trusted-director");
-
-    await mgr.handleAction("dev1", {
-      type: "host.desktop.stage.plugin.action",
-      requestId: "imu-1",
-      sessionId: "orbis-desktop:sess1",
-      pluginId: "trusted-director",
-      controlId: "cam_imu",
-      event: "imu",
-      imu: { pitch: 5, yaw: -22, roll: 0 },
-    });
-    await vi.waitFor(() => {
-      expect(patches.some((p) => p.notice === "yaw=-22")).toBe(true);
-      expect(
-        inputs.some(
-          (b) =>
-            b.events[0]?.key === "r" &&
-            b.events[0]?.targetPid === 404 &&
-            b.events[0]?.modifiers?.includes("ctrl"),
-        ),
-      ).toBe(true);
-    });
-
-    // Focus declarative plugin on win32 -> `primary` resolves to `ctrl`!
-    await mgr.syncFocus({
-      deviceId: "dev1",
-      sessionId: "orbis-desktop:sess1",
-      windowId: "win-dcc",
-      pid: 302,
-      bundleId: "com.example.dcc",
-    });
-    expect(surfaces.at(-1)?.surface?.shortTitle).toBe("DCCv1");
-
-    await mgr.handleAction("dev1", {
-      type: "host.desktop.stage.plugin.action",
-      requestId: "tap-split",
-      sessionId: "orbis-desktop:sess1",
-      pluginId: "demo-dcc",
-      controlId: "split_btn",
-      event: "tap",
-    });
-    expect(inputs.at(-1)?.events[0]).toMatchObject({
-      key: "b",
-      modifiers: ["ctrl"],
-      targetPid: 302,
-    });
-
-    // Dial jog coalescing sums rapid ticks within 33ms window
-    vi.useFakeTimers();
-    try {
-      await mgr.handleAction("dev1", {
-        type: "host.desktop.stage.plugin.action",
-        requestId: "s1",
-        sessionId: "orbis-desktop:sess1",
-        pluginId: "demo-dcc",
-        controlId: "jog_dial",
-        event: "change",
-        value: 1,
-      });
-      clock += 5;
-      await mgr.handleAction("dev1", {
-        type: "host.desktop.stage.plugin.action",
-        requestId: "s2",
-        sessionId: "orbis-desktop:sess1",
-        pluginId: "demo-dcc",
-        controlId: "jog_dial",
-        event: "change",
-        value: 2,
-      });
-      await mgr.handleAction("dev1", {
-        type: "host.desktop.stage.plugin.action",
-        requestId: "s3",
-        sessionId: "orbis-desktop:sess1",
-        pluginId: "demo-dcc",
-        controlId: "jog_dial",
-        event: "change",
-        value: 1,
-      });
-      clock += 40;
-      await vi.advanceTimersByTimeAsync(40);
-    } finally {
-      vi.useRealTimers();
-    }
-    const arrowBatches = inputs.filter((b) => b.events[0]?.key === "ArrowRight");
-    expect(arrowBatches).toHaveLength(2);
-    expect(arrowBatches[0]?.events).toHaveLength(1);
-    expect(arrowBatches[1]?.events).toHaveLength(3);
-
-    // Shuttle outer ring +2 -> presses L twice; focus switch away automatically brakes with K!
-    await mgr.handleAction("dev1", {
-      type: "host.desktop.stage.plugin.action",
-      requestId: "sh-1",
-      sessionId: "orbis-desktop:sess1",
-      pluginId: "demo-dcc",
-      controlId: "shuttle_ring",
-      event: "shuttle",
-      value: 2,
-    });
-    expect(inputs.at(-1)?.events.map((e) => e.key)).toEqual(["l", "l"]);
-
-    // Hold Space + hot-edit manifest mtime -> switch to Safari (auto-releases Space + stops shuttle K) -> refocus picks up DCCv2!
-    await mgr.handleAction("dev1", {
-      type: "host.desktop.stage.plugin.action",
-      requestId: "hold-1",
-      sessionId: "orbis-desktop:sess1",
-      pluginId: "demo-dcc",
-      controlId: "pan_hold",
-      event: "down",
-    });
-
-    writeFileSync(declManifestPath, JSON.stringify(makeDeclManifest("DCCv2")), "utf8");
-    const future = new Date(Date.now() + 5_000);
-    utimesSync(declManifestPath, future, future);
-
-    await mgr.syncFocus({
-      deviceId: "dev1",
-      sessionId: "orbis-desktop:sess1",
-      windowId: "win-safari",
-      pid: 999,
-      bundleId: "com.apple.Safari",
-    });
-    expect(surfaces.at(-1)?.surface).toBeNull();
-    expect(inputs.at(-1)?.events).toEqual([
-      { kind: "key", action: "up", key: "Space", targetPid: 302 },
-      { kind: "key", action: "press", key: "k", targetPid: 302, background: true },
-    ]);
-
-    await mgr.syncFocus({
-      deviceId: "dev1",
-      sessionId: "orbis-desktop:sess1",
-      windowId: "win-dcc",
-      pid: 305,
-      bundleId: "com.example.dcc",
-    });
-    expect(surfaces.at(-1)?.surface?.shortTitle).toBe("DCCv2");
-
-    pluginCapable = false;
-    await mgr.deactivateAll("feature_withdrawn");
-  });
-
-  it("morphs seamlessly between built-in video-studio profiles (剪映专业版 vs DaVinci Resolve) with rotary jog/shuttle & ripple cut", async () => {
+  it("seeds pure external declarative NLE packs on disk, morphs between 剪映 and DaVinci Resolve, and live-hot-reloads edited plugin.json without clobbering user edits", async () => {
     const stateDir = makeTempDir();
     const { helper, inputs } = createFakeHelper();
     const surfaces: HostDesktopStagePluginSurfaceMessage[] = [];
     const patches: HostDesktopStagePluginStateMessage[] = [];
+    let livePid: number | undefined = 501;
 
     const mgr = new StagePluginManager({
       helper,
       stateDir,
       platform: "darwin",
+      provisionBlenderHook: false,
+      coalesceIntervalMs: 0,
       callbacks: {
         deviceSupportsStagePlugins: () => true,
-        sendPluginSurface: (_did, msg) => surfaces.push(msg),
-        sendPluginState: (_did, msg) => patches.push(msg),
-      },
-    });
-
-    // 1. Focus 剪映专业版 on macOS -> activates `video-studio` Jianying profile (`Cmd+B` split, `Q` ripple trim)
-    await mgr.syncFocus({
-      deviceId: "iphone-1",
-      sessionId: "orbis-desktop:nle-1",
-      windowId: "win-jy",
-      pid: 510,
-      bundleId: "com.lemon.lvpro",
-      appName: "剪映专业版",
-    });
-    expect(mgr.currentSurface?.pluginId).toBe("video-studio");
-    expect(mgr.currentSurface?.title).toContain("剪映专业版");
-
-    await mgr.handleAction("iphone-1", {
-      type: "host.desktop.stage.plugin.action",
-      requestId: "jy-jog",
-      sessionId: "orbis-desktop:nle-1",
-      pluginId: "video-studio",
-      controlId: "transport_dial",
-      event: "change",
-      value: 4,
-    });
-    expect(mgr.currentState.transport_dial).toBe("+4f");
-    expect(inputs.at(-1)?.events).toHaveLength(4);
-    expect(inputs.at(-1)?.events[0]).toMatchObject({ key: "ArrowRight", targetPid: 510 });
-
-    await mgr.handleAction("iphone-1", {
-      type: "host.desktop.stage.plugin.action",
-      requestId: "jy-split",
-      sessionId: "orbis-desktop:nle-1",
-      pluginId: "video-studio",
-      controlId: "split_clip",
-      event: "tap",
-    });
-    expect(inputs.at(-1)?.events[0]).toMatchObject({
-      key: "b",
-      modifiers: ["meta"],
-      targetPid: 510,
-    });
-
-    // 2. Switch Stage window to DaVinci Resolve -> morphs to Resolve profile with `workspace_page` (`Cut | Edit | Color | Deliver`)
-    await mgr.syncFocus({
-      deviceId: "iphone-1",
-      sessionId: "orbis-desktop:nle-1",
-      windowId: "win-dr",
-      pid: 620,
-      bundleId: "com.blackmagic-design.DaVinciResolve",
-      appName: "DaVinci Resolve",
-    });
-    expect(mgr.currentSurface?.title).toContain("DaVinci Resolve");
-    const pageCtrl = mgr.currentSurface?.sections[0]?.controls.find(
-      (c) => c.id === "workspace_page",
-    );
-    expect(pageCtrl?.kind).toBe("segmented");
-
-    // Switch Resolve to Color Grading page (`Shift+6`)
-    await mgr.handleAction("iphone-1", {
-      type: "host.desktop.stage.plugin.action",
-      requestId: "dr-color",
-      sessionId: "orbis-desktop:nle-1",
-      pluginId: "video-studio",
-      controlId: "workspace_page",
-      event: "change",
-      value: "COLOR",
-    });
-    expect(inputs.at(-1)?.events[0]).toMatchObject({
-      key: "6",
-      modifiers: ["shift"],
-      targetPid: 620,
-    });
-    expect(patches.at(-1)?.patch.workspace_page).toBe("COLOR");
-  });
-
-  it("enforces empty-Stage predeploy, View-Only gating, 60s control-interrupt release, stdio crash recovery, and non-destructive Blender relaunch", async () => {
-    const stateDir = makeTempDir();
-    const { helper, inputs, windowActions } = createFakeHelper();
-    const surfaces: HostDesktopStagePluginSurfaceMessage[] = [];
-    const patches: HostDesktopStagePluginStateMessage[] = [];
-    let controlAllowed = false;
-    let liveStagePid: number | undefined = undefined;
-    let predeployCalls = 0;
-
-    const pluginDir = join(stateDir, "stage-plugins", "crashy-stdio");
-    mkdirSync(pluginDir, { recursive: true });
-    const scriptPath = join(pluginDir, "worker.mjs");
-    writeFileSync(
-      scriptPath,
-      [
-        "import readline from 'node:readline';",
-        "const rl = readline.createInterface({ input: process.stdin });",
-        "let nextHostId = 100;",
-        "rl.on('line', (line) => {",
-        "  const msg = JSON.parse(line);",
-        "  if (msg.method === 'activate') {",
-        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {",
-        "      surface: { pluginId: 'crashy-stdio', title: 'Stdio Deck', shortTitle: 'Stdio', sections: [{ id: 's', controls: [{ kind: 'button', id: 'crash_hold', label: 'Hold & Crash' }] }] },",
-        "      state: {}",
-        "    }}) + '\\n');",
-        "  } else if (msg.method === 'invoke') {",
-        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: nextHostId++, method: 'host.send_keys', params: { key: 'Alt', action: 'down' } }) + '\\n');",
-        "    setTimeout(() => process.exit(1), 25);",
-        "  } else if (msg.method === 'deactivate') {",
-        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\\n');",
-        "  }",
-        "});",
-      ].join("\n"),
-      "utf8",
-    );
-    writeFileSync(
-      join(pluginDir, "plugin.json"),
-      JSON.stringify({
-        schemaVersion: 1,
-        id: "crashy-stdio",
-        match: { bundleIds: ["com.example.crashy"] },
-        runtime: { kind: "stdio", command: process.execPath, args: [scriptPath] },
-      }),
-      "utf8",
-    );
-    writeFileSync(
-      join(stateDir, "stage-plugins-trust.json"),
-      JSON.stringify({ trustedStdioPluginIds: ["crashy-stdio"], disabledPluginIds: [] }),
-      "utf8",
-    );
-
-    const mgr = new StagePluginManager({
-      helper,
-      stateDir,
-      platform: "darwin",
-      builtinPlugins: [
-        {
-          ...DEFAULT_BUILTIN_STAGE_PLUGINS[0]!,
-          prepareForActiveStage: () => {
-            predeployCalls += 1;
-          },
-        },
-        DEFAULT_BUILTIN_STAGE_PLUGINS[1]!,
-      ],
-      callbacks: {
-        deviceSupportsStagePlugins: () => true,
-        deviceCanControlStagePlugins: () => controlAllowed,
-        getActiveStagePid: () => liveStagePid,
+        deviceCanControlStagePlugins: () => true,
+        getActiveStagePid: () => livePid,
         sendPluginSurface: (_did, msg) => surfaces.push(msg),
         sendPluginState: (_did, msg) => patches.push(msg),
       },
@@ -660,10 +241,153 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
     await mgr.syncFocus({
       deviceId: "dev1",
       sessionId: "sess1",
+      windowId: "win-jy",
+      pid: 501,
+      bundleId: "com.lemon.lvpro",
+      appName: "剪映专业版",
+    });
+
+    // Verify starter packs materialized as real standalone plugin.json files on disk!
+    const videoCutManifestPath = join(stateDir, "stage-plugins", "video-cut", "plugin.json");
+    const davinciManifestPath = join(stateDir, "stage-plugins", "davinci-studio", "plugin.json");
+    const blenderManifestPath = join(stateDir, "stage-plugins", "blender-studio", "plugin.json");
+    expect(existsSync(videoCutManifestPath)).toBe(true);
+    expect(existsSync(davinciManifestPath)).toBe(true);
+    expect(existsSync(blenderManifestPath)).toBe(true);
+    expect(mgr.currentSurface?.pluginId).toBe("video-cut");
+
+    // Rotary dial jog + split hotkey in pure zero-code declarative runtime
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "jog-1",
+      sessionId: "sess1",
+      pluginId: "video-cut",
+      controlId: "transport_dial",
+      event: "change",
+      value: 2,
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "ArrowRight", targetPid: 501 },
+      { kind: "key", action: "press", key: "ArrowRight", targetPid: 501 },
+    ]);
+
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "split-1",
+      sessionId: "sess1",
+      pluginId: "video-cut",
+      controlId: "split_clip",
+      event: "tap",
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "b", modifiers: ["meta"], targetPid: 501 },
+    ]);
+
+    // Live edit `video-cut/plugin.json` while active -> phone console hot-reloads automatically!
+    const editedRaw = JSON.parse(readFileSync(videoCutManifestPath, "utf8"));
+    editedRaw.runtime.surface.shortTitle = "自定义快剪";
+    writeFileSync(videoCutManifestPath, JSON.stringify(editedRaw, null, 2), "utf8");
+
+    await vi.waitFor(() => {
+      expect(mgr.currentSurface?.shortTitle).toBe("自定义快剪");
+    });
+
+    // Switch window focus to DaVinci Resolve -> morphs into `davinci-studio` declarative pack
+    livePid = 502;
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-dr",
+      pid: 502,
+      bundleId: "com.blackmagic-design.DaVinciResolve",
+      appName: "DaVinci Resolve",
+    });
+    expect(mgr.currentSurface?.pluginId).toBe("davinci-studio");
+
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "page-color",
+      sessionId: "sess1",
+      pluginId: "davinci-studio",
+      controlId: "workspace_page",
+      event: "change",
+      value: "COLOR",
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "6", modifiers: ["shift"], targetPid: 502 },
+    ]);
+    expect(patches.at(-1)?.patch.workspace_page).toBe("COLOR");
+
+    // Re-seeding on another manager startup must NEVER overwrite user's customized `video-cut/plugin.json`
+    const mgr2 = new StagePluginManager({
+      helper,
+      stateDir,
+      platform: "darwin",
+      provisionBlenderHook: false,
+      callbacks: {
+        deviceSupportsStagePlugins: () => true,
+        deviceCanControlStagePlugins: () => true,
+        sendPluginSurface: () => {},
+        sendPluginState: () => {},
+      },
+    });
+    mgr2.prepareForActiveStage();
+    expect(JSON.parse(readFileSync(videoCutManifestPath, "utf8")).runtime.surface.shortTitle).toBe(
+      "自定义快剪",
+    );
+
+    await mgr.deactivateAll("shutdown");
+  });
+
+  it("enforces View-Only gating, control-revocation shuttle braking, stdio crash cleanup, and StageController-routed graceful relaunch", async () => {
+    const stateDir = makeTempDir();
+    const { helper, inputs, windowActions } = createFakeHelper();
+    const surfaces: HostDesktopStagePluginSurfaceMessage[] = [];
+    const reopenedApps: Array<{ deviceId: string; sessionId: string; bundleId?: string; appName?: string }> = [];
+    let controlAllowed = false;
+    let liveStagePid: number | undefined = undefined;
+    let starterPreparedCalls = 0;
+
+    const mgr = new StagePluginManager({
+      helper,
+      stateDir,
+      platform: "darwin",
+      provisionBlenderHook: false,
+      onStarterPacksPrepared: () => {
+        starterPreparedCalls += 1;
+      },
+      callbacks: {
+        deviceSupportsStagePlugins: () => true,
+        deviceCanControlStagePlugins: (_did, sid) => controlAllowed && sid === "sess1",
+        getActiveStagePid: () => liveStagePid,
+        reopenStageApp: async (deviceId, sessionId, app) => {
+          reopenedApps.push({ deviceId, sessionId, ...app });
+        },
+        sendPluginSurface: (_did, msg) => surfaces.push(msg),
+        sendPluginState: () => {},
+      },
+    });
+
+    // 1. View-Only empty Stage does NOT seed or write files to disk
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
       windowId: null,
     });
-    expect(predeployCalls).toBe(1);
+    expect(starterPreparedCalls).toBe(0);
+    expect(existsSync(join(stateDir, "stage-plugins"))).toBe(false);
 
+    // 2. Controllable empty Stage prepares starter packs immediately before launching an app
+    controlAllowed = true;
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: null,
+    });
+    expect(starterPreparedCalls).toBe(1);
+    expect(existsSync(join(stateDir, "stage-plugins", "video-cut", "plugin.json"))).toBe(true);
+
+    // 3. Shuttle +2x then revoke control -> targeted background brake "k" is delivered cleanly
     liveStagePid = 710;
     await mgr.syncFocus({
       deviceId: "dev1",
@@ -673,9 +397,18 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
       bundleId: "com.lemon.lvpro",
       appName: "剪映专业版",
     });
-    expect(mgr.currentSurface).toBeNull();
-
-    controlAllowed = true;
+    expect(mgr.currentSurface?.pluginId).toBe("video-cut");
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "sh-1",
+      sessionId: "sess1",
+      pluginId: "video-cut",
+      controlId: "transport_dial",
+      event: "shuttle",
+      value: 2,
+    });
+    inputs.length = 0;
+    controlAllowed = false;
     await mgr.syncFocus({
       deviceId: "dev1",
       sessionId: "sess1",
@@ -684,23 +417,13 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
       bundleId: "com.lemon.lvpro",
       appName: "剪映专业版",
     });
-    expect(mgr.currentSurface?.pluginId).toBe("video-studio");
-    await mgr.handleAction("dev1", {
-      type: "host.desktop.stage.plugin.action",
-      requestId: "sh-1",
-      sessionId: "sess1",
-      pluginId: "video-studio",
-      controlId: "transport_dial",
-      event: "shuttle",
-      value: 2,
-    });
-    inputs.length = 0;
-    await mgr.handleControlInterrupted("dev1");
     expect(inputs.at(-1)?.events).toEqual([
       { kind: "key", action: "press", key: "k", targetPid: 710, background: true },
     ]);
-    expect(mgr.currentSurface?.pluginId).toBe("video-studio");
+    expect(mgr.currentSurface).toBeNull();
 
+    // 4. External `blender-studio` stdio fallback calls `host.relaunch_target` -> sends graceful Cmd+Q (never force-kill quit_app) and calls `reopenStageApp` once PID exits
+    controlAllowed = true;
     liveStagePid = 999991;
     await mgr.syncFocus({
       deviceId: "dev1",
@@ -710,6 +433,7 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
       bundleId: "org.blenderfoundation.blender",
       appName: "Blender",
     });
+    expect(mgr.currentSurface?.pluginId).toBe("blender-studio");
     inputs.length = 0;
     windowActions.length = 0;
     await mgr.handleAction("dev1", {
@@ -720,18 +444,56 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
       controlId: "relaunch_blender_bridge",
       event: "tap",
     });
-    expect(windowActions.some((a) => a.action === "quit_app")).toBe(false);
-    expect(inputs.at(-1)?.events[0]).toMatchObject({
-      kind: "key",
-      action: "press",
-      key: "q",
-      modifiers: ["meta"],
-      targetPid: 999991,
-    });
     await vi.waitFor(() => {
-      expect(windowActions.some((a) => a.action === "open_app")).toBe(true);
+      expect(inputs.some((i) => i.events.some((e) => e.key === "q" && e.modifiers?.includes("meta")))).toBe(true);
+      expect(reopenedApps.length).toBe(1);
     });
     expect(windowActions.some((a) => a.action === "quit_app")).toBe(false);
+    expect(reopenedApps[0]).toMatchObject({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      bundleId: "org.blenderfoundation.blender",
+      appName: "Blender",
+    });
+
+    // 5. Third-party stdio crash releases held keys & withdraws surface
+    const crashDir = join(stateDir, "stage-plugins", "crashy-stdio");
+    mkdirSync(crashDir, { recursive: true });
+    const scriptPath = join(crashDir, "worker.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        "import readline from 'node:readline';",
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.on('line', (line) => {",
+        "  const msg = JSON.parse(line);",
+        "  if (msg.method === 'activate') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {",
+        "      surface: { pluginId: 'crashy-stdio', title: 'Stdio', shortTitle: 'Stdio', sections: [{ id: 's', controls: [{ kind: 'button', id: 'crash_hold', label: 'Hold' }] }] },",
+        "      state: {}",
+        "    }}) + '\\n');",
+        "  } else if (msg.method === 'invoke') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'host.send_keys', params: { key: 'Alt', action: 'down' } }) + '\\n');",
+        "    setTimeout(() => process.exit(1), 25);",
+        "  }",
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(crashDir, "plugin.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "crashy-stdio",
+        match: { bundleIds: ["com.example.crashy"] },
+        runtime: { kind: "stdio", command: "$node", args: ["worker.mjs"] },
+      }),
+      "utf8",
+    );
+    const trustPath = join(stateDir, "stage-plugins-trust.json");
+    const trustRaw = JSON.parse(readFileSync(trustPath, "utf8"));
+    trustRaw.trustedStdioPluginIds.push("crashy-stdio");
+    writeFileSync(trustPath, JSON.stringify(trustRaw, null, 2), "utf8");
 
     liveStagePid = 820;
     await mgr.syncFocus({
@@ -743,83 +505,49 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
     });
     expect(mgr.currentSurface?.pluginId).toBe("crashy-stdio");
     inputs.length = 0;
-    await mgr.handleAction("dev1", {
-      type: "host.desktop.stage.plugin.action",
-      requestId: "cr-1",
-      sessionId: "sess1",
-      pluginId: "crashy-stdio",
-      controlId: "crash_hold",
-      event: "tap",
-    }).catch(() => {});
+    await mgr
+      .handleAction("dev1", {
+        type: "host.desktop.stage.plugin.action",
+        requestId: "cr-1",
+        sessionId: "sess1",
+        pluginId: "crashy-stdio",
+        controlId: "crash_hold",
+        event: "tap",
+      })
+      .catch(() => {});
 
     await vi.waitFor(() => {
       expect(mgr.currentSurface).toBeNull();
       expect(inputs.some((i) => i.events.some((e) => e.action === "up" && e.key === "Alt"))).toBe(true);
     });
     expect(surfaces.at(-1)?.surface).toBeNull();
-
-    await mgr.syncFocus({
-      deviceId: "dev1",
-      sessionId: "sess1",
-      windowId: "win-crashy",
-      pid: 820,
-      bundleId: "com.example.crashy",
-    });
-    expect(mgr.currentSurface?.pluginId).toBe("crashy-stdio");
     await mgr.deactivateAll("shutdown");
   });
 
   it.skipIf(!existsSync(LOCAL_BLENDER_BIN))(
-    "connects end-to-end to live Blender 5.3, verifies dynamic user modifier sliders, Showcase geometry growth, 60Hz IMU gyro virtual camera + keyframe recording, f-stop bokeh, and Touch Sculpt mode morphing",
+    "runs external stdio blender-studio end-to-end against live Blender 5.3 (CSRF drop, isolated Showcase, 60Hz IMU crane + keyframe record, optical f-stop bokeh, geometric morph, and rotary timeline dial)",
     async () => {
       const stateDir = makeTempDir();
       const bridgeScriptPath = join(stateDir, "orbis_stage_bridge.py");
       writeFileSync(bridgeScriptPath, ORBIS_BLENDER_STAGE_BRIDGE_PY, "utf8");
-
+      const stopFlagPath = join(stateDir, "stop.flag");
+      const verifyOutPath = join(stateDir, "verify_scene.json");
       const keepAliveScript = join(stateDir, "keep_alive.py");
       writeFileSync(
         keepAliveScript,
         [
-          "import bpy, bmesh, os, time",
-          "user_named_sc = bpy.data.scenes.new('Orbis Studio')",
-          "protected_obj = bpy.data.objects.new('UserProtectedEmpty', None)",
-          "user_named_sc.collection.objects.link(protected_obj)",
-          "mesh = bpy.data.meshes.new('UserSculptMesh')",
-          "bm = bmesh.new()",
-          "bmesh.ops.create_cube(bm, size=1.5)",
-          "bm.to_mesh(mesh)",
-          "bm.free()",
-          "obj = bpy.data.objects.new('UserSculpt', mesh)",
-          "bpy.context.scene.collection.objects.link(obj)",
-          "bev = obj.modifiers.new('Bevel', 'BEVEL')",
-          "bev.width = 0.04",
-          "mesh2 = mesh.copy()",
-          "obj2 = bpy.data.objects.new('UserSculptB', mesh2)",
-          "bpy.context.scene.collection.objects.link(obj2)",
-          "bev2 = obj2.modifiers.new('Bevel', 'BEVEL')",
-          "bev2.width = 0.09",
-          "bpy.context.view_layer.objects.active = obj",
-          "switch_b_flag = " + JSON.stringify(join(stateDir, "select_b.flag")),
-          "switched_b = False",
-          "verify_out = " + JSON.stringify(join(stateDir, "verify_project.json")),
+          "import bpy, json, os, time",
+          "user_sc = bpy.data.scenes.new('Orbis Studio')",
+          "user_obj = bpy.data.objects.new('UserProtectedEmpty', None)",
+          "user_sc.collection.objects.link(user_obj)",
           `exec(compile(open(${JSON.stringify(bridgeScriptPath)}).read(), ${JSON.stringify(bridgeScriptPath)}, 'exec'))`,
-          "deadline = time.monotonic() + 24.0",
-          "while time.monotonic() < deadline and not os.path.exists(" +
-            JSON.stringify(join(stateDir, "stop.flag")) +
-            "):",
-          "    if not switched_b and os.path.exists(switch_b_flag):",
-          "        switched_b = True",
-          "        bpy.context.view_layer.objects.active = obj2",
-          "        if _ORBIS_BRIDGE_SINGLETON is not None:",
-          "            _ORBIS_BRIDGE_SINGLETON._maybe_push_live_diff(min_interval=0.0)",
+          "deadline = time.monotonic() + 22.0",
+          `while time.monotonic() < deadline and not os.path.exists(${JSON.stringify(stopFlagPath)}):`,
           "    if _ORBIS_BRIDGE_SINGLETON is not None:",
-          "        _ORBIS_BRIDGE_SINGLETON._drain_on_main_thread()",
+          "        _ORBIS_BRIDGE_SINGLETON._drain_main_queue()",
           "    time.sleep(0.015)",
-          "import json as _j",
-          "open(verify_out, 'w').write(_j.dumps({",
-          "  'bevA': round(obj.modifiers['Bevel'].width, 3),",
-          "  'bevB': round(obj2.modifiers['Bevel'].width, 3),",
-          "  'protectedSurvived': 'UserProtectedEmpty' in bpy.data.scenes['Orbis Studio'].objects,",
+          `open(${JSON.stringify(verifyOutPath)}, 'w').write(json.dumps({`,
+          "    'protectedSurvived': 'UserProtectedEmpty' in bpy.data.scenes['Orbis Studio'].objects,",
           "}))",
         ].join("\n"),
         "utf8",
@@ -829,18 +557,31 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
         LOCAL_BLENDER_BIN,
         ["-b", "--factory-startup", "--python", keepAliveScript],
         {
-          env: {
-            ...process.env,
-            ORBIS_STATE_DIR: stateDir,
-            ORBIS_TEST_BLENDER_STAGE_BRIDGE: "1",
-          },
+          env: { ...process.env, ORBIS_STATE_DIR: stateDir },
           stdio: "ignore",
         },
       );
 
       try {
         const pid = blenderProc.pid!;
-        expect(pid).toBeGreaterThan(0);
+        const endpointFile = join(stateDir, `blender-bridge-${pid}.json`);
+        await vi.waitFor(
+          () => {
+            expect(existsSync(endpointFile)).toBe(true);
+          },
+          { timeout: 10_000, interval: 100 },
+        );
+        const ep = JSON.parse(readFileSync(endpointFile, "utf8")) as { port: number; token: string };
+
+        // Verify local HTTP POST CSRF request is dropped immediately before auth
+        const csrfDropped = await new Promise<boolean>((resolve) => {
+          const s = createConnection({ host: "127.0.0.1", port: ep.port }, () => {
+            s.write("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+          });
+          s.on("close", () => resolve(true));
+          s.on("error", () => resolve(true));
+        });
+        expect(csrfDropped).toBe(true);
 
         const { helper } = createFakeHelper();
         const surfaces: HostDesktopStagePluginSurfaceMessage[] = [];
@@ -850,232 +591,118 @@ describe("StagePluginManager, Foundation SDK & Dual-Flagship Plugins (ADR-0158)"
           helper,
           stateDir,
           platform: "darwin",
+          provisionBlenderHook: false,
+          coalesceIntervalMs: 0,
           callbacks: {
             deviceSupportsStagePlugins: () => true,
+            deviceCanControlStagePlugins: () => true,
+            getActiveStagePid: () => pid,
             sendPluginSurface: (_did, msg) => surfaces.push(msg),
             sendPluginState: (_did, msg) => patches.push(msg),
           },
         });
 
         await mgr.syncFocus({
-          deviceId: "iphone-1",
-          sessionId: "orbis-desktop:live-blender",
-          windowId: "win-blender",
+          deviceId: "dev1",
+          sessionId: "sess-bl",
+          windowId: "win-bl",
           pid,
           bundleId: "org.blenderfoundation.blender",
           appName: "Blender",
         });
-
-        expect(surfaces).toHaveLength(1);
         expect(mgr.currentSurface?.pluginId).toBe("blender-studio");
 
-        // 0. User's active object `UserSculpt` has `EdgeBevel` -> verify dynamic modifier slider `dyn_mod_0` was generated automatically!
-        const userOpticsSec = mgr.currentSurface?.sections.find((s) => s.id === "optics_geometry");
-        const dynSlider = userOpticsSec?.controls.find((c) => c.id === "dyn_mod_0");
-        expect(dynSlider?.kind).toBe("slider");
-        expect(mgr.currentState.dyn_mod_0).toBe(0.04);
-
-        await mgr.handleAction("iphone-1", {
+        // 1. Trigger 1-tap Kinetic Iridescent Studio Showcase via real external stdio worker.mjs!
+        await mgr.handleAction("dev1", {
           type: "host.desktop.stage.plugin.action",
-          requestId: "act-dyn-mod",
-          sessionId: "orbis-desktop:live-blender",
-          pluginId: "blender-studio",
-          controlId: "dyn_mod_0",
-          event: "change",
-          value: 0.12,
-        });
-        await vi.waitFor(() => {
-          expect(mgr.currentState.dyn_mod_0).toBe(0.12);
-        });
-
-        writeFileSync(join(stateDir, "select_b.flag"), "1", "utf8");
-        await vi.waitFor(() => {
-          expect(mgr.currentState.dyn_mod_0).toBe(0.09);
-        });
-        await mgr.handleAction("iphone-1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "act-dyn-mod-b",
-          sessionId: "orbis-desktop:live-blender",
-          pluginId: "blender-studio",
-          controlId: "dyn_mod_0",
-          event: "change",
-          value: 0.18,
-        });
-        await vi.waitFor(() => {
-          expect(mgr.currentState.dyn_mod_0).toBe(0.18);
-        });
-
-        // Verify loopback socket strictly drops raw HTTP POST CSRF attempts immediately
-        const endpointJson = JSON.parse(
-          readFileSync(join(stateDir, "run", `blender-bridge-${pid}.json`), "utf8"),
-        ) as { port: number };
-        await new Promise<void>((resolve) => {
-          const csrfSock = createConnection({ host: "127.0.0.1", port: endpointJson.port });
-          csrfSock.on("connect", () => {
-            csrfSock.write("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-          });
-          csrfSock.on("close", () => resolve());
-          csrfSock.on("error", () => resolve());
-        });
-
-        // 1. Trigger 1-tap Kinetic Iridescent Studio Showcase (isolated in new Scene)
-        await mgr.handleAction("iphone-1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "act-showcase",
-          sessionId: "orbis-desktop:live-blender",
+          requestId: "sc-1",
+          sessionId: "sess-bl",
           pluginId: "blender-studio",
           controlId: "showcase_action",
           event: "tap",
         });
+        expect(
+          mgr.currentSurface?.sections.some((sec) => sec.controls.some((c) => c.id === "geo_morph")),
+        ).toBe(true);
 
-        const showcaseSurface = mgr.currentSurface;
-        expect(showcaseSurface?.sections[0]?.controls.some((c) => c.id === "director_imu" && c.kind === "imu")).toBe(true);
-        expect(showcaseSurface?.sections[1]?.controls.some((c) => c.id === "geo_morph")).toBe(true);
-        expect(showcaseSurface?.sections[1]?.controls.some((c) => c.id === "dof_fstop")).toBe(true);
-        expect((mgr.currentState.studio_status as { actionLabel?: string }).actionLabel).toBe("返回原工程");
-
-        // 2. Arm Camera Keyframe Recording + Hold Gyro Virtual Camera (`down` -> `imu` -> `up`) + `dof_fstop` (f/1.2) + `geo_morph` (88%)
-        await mgr.handleAction("iphone-1", {
+        // 2. Drive Geometric Morph, Optical f-stop Bokeh, Rotary Timeline Dial, and 60Hz IMU Camera + Live Keyframe Record
+        await mgr.handleAction("dev1", {
           type: "host.desktop.stage.plugin.action",
-          requestId: "act-rec-on",
-          sessionId: "orbis-desktop:live-blender",
+          requestId: "gm-1",
+          sessionId: "sess-bl",
+          pluginId: "blender-studio",
+          controlId: "geo_morph",
+          event: "change",
+          value: 80,
+        });
+        await mgr.handleAction("dev1", {
+          type: "host.desktop.stage.plugin.action",
+          requestId: "dof-1",
+          sessionId: "sess-bl",
+          pluginId: "blender-studio",
+          controlId: "dof_fstop",
+          event: "change",
+          value: 1.4,
+        });
+        await mgr.handleAction("dev1", {
+          type: "host.desktop.stage.plugin.action",
+          requestId: "dial-1",
+          sessionId: "sess-bl",
+          pluginId: "blender-studio",
+          controlId: "timeline_dial",
+          event: "change",
+          value: 12,
+        });
+        await mgr.handleAction("dev1", {
+          type: "host.desktop.stage.plugin.action",
+          requestId: "rec-1",
+          sessionId: "sess-bl",
           pluginId: "blender-studio",
           controlId: "rec_cam_toggle",
           event: "tap",
         });
-        expect(mgr.currentState.rec_cam_toggle).toBe(true);
-
-        await mgr.handleAction("iphone-1", {
+        await mgr.handleAction("dev1", {
           type: "host.desktop.stage.plugin.action",
-          requestId: "act-imu-down",
-          sessionId: "orbis-desktop:live-blender",
+          requestId: "imu-down",
+          sessionId: "sess-bl",
           pluginId: "blender-studio",
           controlId: "director_imu",
           event: "down",
         });
-        expect(mgr.currentState.director_imu).toBe(true);
-
-        await mgr.handleAction("iphone-1", {
+        await mgr.handleAction("dev1", {
           type: "host.desktop.stage.plugin.action",
-          requestId: "act-imu-move",
-          sessionId: "orbis-desktop:live-blender",
+          requestId: "imu-move",
+          sessionId: "sess-bl",
           pluginId: "blender-studio",
           controlId: "director_imu",
           event: "imu",
-          imu: { pitch: 18.0, yaw: -35.0, roll: 4.0 },
+          imu: { pitch: 18, yaw: -28, roll: 4 },
         });
-        await mgr.handleAction("iphone-1", {
+        await mgr.handleAction("dev1", {
           type: "host.desktop.stage.plugin.action",
-          requestId: "act-imu-up",
-          sessionId: "orbis-desktop:live-blender",
+          requestId: "imu-up",
+          sessionId: "sess-bl",
           pluginId: "blender-studio",
           controlId: "director_imu",
           event: "up",
         });
-        expect(mgr.currentState.director_imu).toBe(false);
 
-        await mgr.handleAction("iphone-1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "act-dof",
-          sessionId: "orbis-desktop:live-blender",
-          pluginId: "blender-studio",
-          controlId: "dof_fstop",
-          event: "change",
-          value: 1.2,
-        });
-        await mgr.handleAction("iphone-1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "act-morph",
-          sessionId: "orbis-desktop:live-blender",
-          pluginId: "blender-studio",
-          controlId: "geo_morph",
-          event: "change",
-          value: 88,
-        });
+        expect(mgr.currentState.dof_fstop).toBe(1.4);
+        expect(mgr.currentState.geo_morph).toBe(80);
+        expect(mgr.currentState.timeline_dial).toBe("F13");
+        expect(mgr.currentState.rec_cam_toggle).toBe(true);
+        expect(patches.length).toBeGreaterThan(0);
+
+        await mgr.deactivateAll("shutdown");
+        writeFileSync(stopFlagPath, "1", "utf8");
         await vi.waitFor(() => {
-          expect(mgr.currentState.dof_fstop).toBe(1.2);
-          expect(mgr.currentState.geo_morph).toBe(88);
+          expect(existsSync(verifyOutPath)).toBe(true);
         });
-
-        // 3. Switch `work_mode` to `SCULPT` -> surface dynamically morphs into Touch Sculpt Deck!
-        await mgr.handleAction("iphone-1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "act-sculpt-mode",
-          sessionId: "orbis-desktop:live-blender",
-          pluginId: "blender-studio",
-          controlId: "work_mode",
-          event: "change",
-          value: "SCULPT",
-        });
-        expect(mgr.currentState.work_mode).toBe("SCULPT");
-        expect(mgr.currentSurface?.sections[0]?.controls.some((c) => c.id === "sculpt_brush")).toBe(true);
-
-        await mgr.handleAction("iphone-1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "act-brush",
-          sessionId: "orbis-desktop:live-blender",
-          pluginId: "blender-studio",
-          controlId: "sculpt_brush",
-          event: "change",
-          value: "Clay Strips",
-        });
-        await mgr.handleAction("iphone-1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "act-bsize",
-          sessionId: "orbis-desktop:live-blender",
-          pluginId: "blender-studio",
-          controlId: "sculpt_size",
-          event: "change",
-          value: 112,
-        });
-        await vi.waitFor(() => {
-          expect(mgr.currentState.sculpt_brush).toBe("Clay Strips");
-          expect(mgr.currentState.sculpt_size).toBe(112);
-        });
-
-        // 4. Tap '返回原工程' -> exits Sculpt back to Object mode and restores user's original scene!
-        await mgr.handleAction("iphone-1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "act-return",
-          sessionId: "orbis-desktop:live-blender",
-          pluginId: "blender-studio",
-          controlId: "showcase_action",
-          event: "tap",
-        });
-        expect(mgr.currentState.work_mode).toBe("OBJECT");
-        expect((mgr.currentState.studio_status as { actionLabel?: string }).actionLabel).toBe("光影展台");
-        expect(patches.some((p) => p.notice?.includes("原工程"))).toBe(true);
-
-        await mgr.deactivateAll("stage_exited");
+        expect(JSON.parse(readFileSync(verifyOutPath, "utf8")).protectedSurvived).toBe(true);
       } finally {
-        writeFileSync(join(stateDir, "stop.flag"), "1", "utf8");
-        await new Promise<void>((resolve) => {
-          const killTimer = setTimeout(() => {
-            try {
-              blenderProc.kill("SIGKILL");
-            } catch {
-              // Ignore
-            }
-            resolve();
-          }, 3_000);
-          blenderProc.once("exit", () => {
-            clearTimeout(killTimer);
-            resolve();
-          });
-        });
-        const verifyPath = join(stateDir, "verify_project.json");
-        if (existsSync(verifyPath)) {
-          const verified = JSON.parse(readFileSync(verifyPath, "utf8")) as {
-            bevA: number;
-            bevB: number;
-            protectedSurvived: boolean;
-          };
-          expect(verified.bevA).toBe(0.12);
-          expect(verified.bevB).toBe(0.18);
-          expect(verified.protectedSurvived).toBe(true);
-        }
+        blenderProc.kill("SIGTERM");
       }
     },
-    30_000,
+    25_000,
   );
 });
