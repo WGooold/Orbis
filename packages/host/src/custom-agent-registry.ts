@@ -23,9 +23,7 @@ const PORCELAIN_PALETTES: readonly { readonly lightHex: string; readonly darkHex
 
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.replace(/^\[|\]$/gu, "").toLowerCase();
-  if (normalized === "127.0.0.1" || normalized === "::1" || normalized === "localhost") {
-    return true;
-  }
+  if (normalized === "127.0.0.1" || normalized === "::1" || normalized === "localhost") return true;
   if (!normalized.startsWith("127.")) return false;
   const parts = normalized.split(".");
   return parts.length === 4 && parts.every((p) => /^\d{1,3}$/u.test(p) && Number(p) <= 255);
@@ -40,15 +38,11 @@ export function validateAcpWebSocketUrl(rawUrl: string): string {
   }
   if (parsed.protocol === "ws:") {
     if (!isLoopbackHostname(parsed.hostname)) {
-      throw new Error(
-        "Remote ACP WebSocket endpoints must use wss:// (plaintext ws:// is restricted to loopback)",
-      );
+      throw new Error("Remote ACP WebSocket endpoints must use wss:// (plaintext ws:// is restricted to loopback)");
     }
     return parsed.toString();
   }
-  if (parsed.protocol === "wss:") {
-    return parsed.toString();
-  }
+  if (parsed.protocol === "wss:") return parsed.toString();
   throw new Error(`Unsupported ACP WebSocket protocol: ${parsed.protocol}`);
 }
 
@@ -99,24 +93,30 @@ const CustomAgentRegistryFileSchema = z.strictObject({
 });
 
 export function slugifyAgentName(name: string): string {
-  const cleaned = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/gu, "-")
-    .replace(/^-+|-+$/gu, "")
-    .slice(0, 31)
-    .replace(/-+$/gu, "");
+  const cleaned = name.trim().toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-+|-+$/gu, "").slice(0, 31).replace(/-+$/gu, "");
   if (cleaned && EXT_AGENT_SLUG_REGEX.test(cleaned)) return cleaned;
-  const digest = createHash("sha256").update(name).digest("hex").slice(0, 8);
-  return `agent-${digest}`;
+  return `agent-${createHash("sha256").update(name).digest("hex").slice(0, 8)}`;
+}
+
+function allocateUniqueSlug(baseSlug: string, usedSlugs: Set<string>): string {
+  let slug = baseSlug;
+  let suffix = 2;
+  while (usedSlugs.has(slug)) slug = `${baseSlug.slice(0, 28).replace(/-+$/gu, "")}-${suffix++}`;
+  usedSlugs.add(slug);
+  return slug;
+}
+
+function extractStringRecord(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  return Object.fromEntries(
+    Object.entries(raw as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+  );
 }
 
 export function deriveMonogram(title: string, slug: string): string {
   const words = title.trim().split(/[\s_-]+/u).filter(Boolean);
   if (words.length >= 2) {
-    const first = [...words[0]!][0] ?? "";
-    const second = [...words[1]!][0] ?? "";
-    const pair = `${first}${second}`.toUpperCase();
+    const pair = `${[...words[0]!][0] ?? ""}${[...words[1]!][0] ?? ""}`.toUpperCase();
     if (pair.length >= 2) return pair.slice(0, 2);
   }
   const alnum = title.replace(/[^A-Za-z0-9]/gu, "").toUpperCase();
@@ -125,23 +125,19 @@ export function deriveMonogram(title: string, slug: string): string {
 }
 
 export function toCustomAgentDescriptor(entry: CustomAgentRegistration): CustomAgentDescriptor {
-  const kind = makeExtAgentKind(entry.slug);
   const hashByte = createHash("sha256").update(entry.slug).digest()[0] ?? 0;
-  const fallbackPalette = PORCELAIN_PALETTES[hashByte % PORCELAIN_PALETTES.length]!;
+  const palette = PORCELAIN_PALETTES[hashByte % PORCELAIN_PALETTES.length]!;
   const defaultBadge = entry.transport.mode === "acp-ws" ? "web" : "terminal";
-  const viewOnlyClose =
-    entry.transport.mode === "acp-ws"
-      ? true
-      : entry.transport.mode === "loopback"
-        ? entry.transport.viewOnlyClose ?? false
-        : false;
+  const viewOnlyClose = entry.transport.mode === "acp-ws"
+    ? true
+    : entry.transport.mode === "loopback" ? (entry.transport.viewOnlyClose ?? false) : false;
   return {
-    kind,
+    kind: makeExtAgentKind(entry.slug),
     slug: entry.slug,
     title: entry.title,
     shortTitle: entry.shortTitle ?? entry.title.slice(0, 32),
-    lightHex: entry.brand?.lightHex ?? fallbackPalette.lightHex,
-    darkHex: entry.brand?.darkHex ?? fallbackPalette.darkHex,
+    lightHex: entry.brand?.lightHex ?? palette.lightHex,
+    darkHex: entry.brand?.darkHex ?? palette.darkHex,
     monogram: entry.brand?.monogram ?? deriveMonogram(entry.title, entry.slug),
     variantBadge: entry.brand?.variantBadge !== undefined ? entry.brand.variantBadge : defaultBadge,
     transport: entry.transport.mode,
@@ -149,10 +145,7 @@ export function toCustomAgentDescriptor(entry: CustomAgentRegistration): CustomA
   };
 }
 
-function sameTransportTarget(
-  a: CustomAgentTransportConfig,
-  b: CustomAgentTransportConfig,
-): boolean {
+function sameTransportTarget(a: CustomAgentTransportConfig, b: CustomAgentTransportConfig): boolean {
   if (a.mode === "acp-ws" && b.mode === "acp-ws") return a.url === b.url;
   if (a.mode === "acp-stdio" && b.mode === "acp-stdio") {
     return a.command === b.command && JSON.stringify(a.args) === JSON.stringify(b.args);
@@ -160,80 +153,34 @@ function sameTransportTarget(
   return false;
 }
 
-/**
- * Parse industry-standard Zed / JetBrains `agent_servers` blocks into Orbis CustomAgentRegistrations
- * without requiring any Orbis-specific manifest inside the third-party agent repository.
- */
 export function parseStandardAcpAgentServers(rawConfig: unknown): CustomAgentRegistration[] {
   if (!rawConfig || typeof rawConfig !== "object" || Array.isArray(rawConfig)) {
     throw new Error("Expected JSON object containing agent_servers");
   }
-  const container = rawConfig as Record<string, unknown>;
-  const servers = container.agent_servers;
-  if (!servers || typeof servers !== "object" || Array.isArray(servers)) {
-    throw new Error("Missing agent_servers object");
-  }
+  const servers = (rawConfig as Record<string, unknown>).agent_servers;
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) throw new Error("Missing agent_servers object");
   const usedSlugs = new Set<string>();
   const results: CustomAgentRegistration[] = [];
   for (const [displayName, specRaw] of Object.entries(servers as Record<string, unknown>)) {
     if (!specRaw || typeof specRaw !== "object" || Array.isArray(specRaw)) continue;
     const spec = specRaw as Record<string, unknown>;
-    const baseSlug = slugifyAgentName(displayName);
-    let slug = baseSlug;
-    let suffix = 2;
-    while (usedSlugs.has(slug)) {
-      const base = baseSlug.slice(0, 28).replace(/-+$/gu, "");
-      slug = `${base}-${suffix++}`;
-    }
-    usedSlugs.add(slug);
-
+    const slug = allocateUniqueSlug(slugifyAgentName(displayName), usedSlugs);
+    const title = displayName.trim() || slug;
     if (typeof spec.url === "string" && spec.url.trim()) {
-      const headers =
-        spec.headers && typeof spec.headers === "object" && !Array.isArray(spec.headers)
-          ? (Object.fromEntries(
-              Object.entries(spec.headers as Record<string, unknown>).filter(
-                ([, v]) => typeof v === "string",
-              ),
-            ) as Record<string, string>)
-          : undefined;
-      results.push(
-        CustomAgentRegistrationSchema.parse({
-          slug,
-          title: displayName.trim() || slug,
-          transport: {
-            mode: "acp-ws",
-            url: spec.url.trim(),
-            ...(headers ? { headers } : {}),
-          },
-        }),
-      );
-      continue;
-    }
-
-    if (typeof spec.command === "string" && spec.command.trim()) {
-      const args = Array.isArray(spec.args)
-        ? spec.args.filter((item): item is string => typeof item === "string")
-        : [];
-      const env =
-        spec.env && typeof spec.env === "object" && !Array.isArray(spec.env)
-          ? (Object.fromEntries(
-              Object.entries(spec.env as Record<string, unknown>).filter(
-                ([, v]) => typeof v === "string",
-              ),
-            ) as Record<string, string>)
-          : undefined;
-      results.push(
-        CustomAgentRegistrationSchema.parse({
-          slug,
-          title: displayName.trim() || slug,
-          transport: {
-            mode: "acp-stdio",
-            command: spec.command.trim(),
-            args,
-            ...(env ? { env } : {}),
-          },
-        }),
-      );
+      const headers = extractStringRecord(spec.headers);
+      results.push(CustomAgentRegistrationSchema.parse({
+        slug,
+        title,
+        transport: { mode: "acp-ws", url: spec.url.trim(), ...(headers ? { headers } : {}) },
+      }));
+    } else if (typeof spec.command === "string" && spec.command.trim()) {
+      const args = Array.isArray(spec.args) ? spec.args.filter((item): item is string => typeof item === "string") : [];
+      const env = extractStringRecord(spec.env);
+      results.push(CustomAgentRegistrationSchema.parse({
+        slug,
+        title,
+        transport: { mode: "acp-stdio", command: spec.command.trim(), args, ...(env ? { env } : {}) },
+      }));
     }
   }
   return results;
@@ -263,9 +210,7 @@ export class CustomAgentRegistry {
       return await fn();
     } finally {
       release();
-      if (REGISTRY_LOCKS.get(key) === chain) {
-        REGISTRY_LOCKS.delete(key);
-      }
+      if (REGISTRY_LOCKS.get(key) === chain) REGISTRY_LOCKS.delete(key);
     }
   }
 
@@ -286,9 +231,7 @@ export class CustomAgentRegistry {
     });
   }
 
-  async #writeUnlocked(
-    entries: readonly CustomAgentRegistration[],
-  ): Promise<CustomAgentRegistration[]> {
+  async #writeUnlocked(entries: readonly CustomAgentRegistration[]): Promise<CustomAgentRegistration[]> {
     const validated = entries.map((item) => CustomAgentRegistrationSchema.parse(item));
     const slugs = new Set<string>();
     for (const entry of validated) {
@@ -298,30 +241,21 @@ export class CustomAgentRegistry {
     const parsedFile = CustomAgentRegistryFileSchema.parse({ version: 1, agents: validated });
     await mkdir(dirname(this.#filePath), { recursive: true, mode: 0o700 });
     const tmpPath = `${this.#filePath}.${process.pid}.${randomUUID()}.tmp`;
-    const payload = JSON.stringify(parsedFile, null, 2);
     try {
-      await writeFile(tmpPath, `${payload}\n`, { encoding: "utf8", mode: 0o600 });
-      let lastErr: unknown;
+      await writeFile(tmpPath, `${JSON.stringify(parsedFile, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
       const maxAttempts = process.platform === "win32" ? 6 : 1;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         try {
           await rename(tmpPath, this.#filePath);
-          lastErr = undefined;
           break;
         } catch (err) {
-          lastErr = err;
           const code = (err as NodeJS.ErrnoException)?.code;
-          if (
-            process.platform !== "win32" ||
-            attempt + 1 >= maxAttempts ||
-            (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")
-          ) {
+          if (process.platform !== "win32" || attempt + 1 >= maxAttempts || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) {
             throw err;
           }
           await delay(15 * (attempt + 1));
         }
       }
-      if (lastErr !== undefined) throw lastErr;
     } catch (error) {
       await unlink(tmpPath).catch(() => {});
       throw error;
@@ -329,24 +263,14 @@ export class CustomAgentRegistry {
     return parsedFile.agents;
   }
 
-  async list(): Promise<CustomAgentRegistration[]> {
-    return this.#withLock(() => this.#readUnlocked());
-  }
+  async list(): Promise<CustomAgentRegistration[]> { return this.#withLock(() => this.#readUnlocked()); }
 
   async saveAll(entries: readonly CustomAgentRegistration[]): Promise<CustomAgentRegistration[]> {
     return this.#withLock(() => this.#writeUnlocked(entries));
   }
 
-  async mutate(
-    mutator: (
-      existing: CustomAgentRegistration[],
-    ) => CustomAgentRegistration[] | Promise<CustomAgentRegistration[]>,
-  ): Promise<CustomAgentRegistration[]> {
-    return this.#withLock(async () => {
-      const existing = await this.#readUnlocked();
-      const next = await mutator(existing);
-      return this.#writeUnlocked(next);
-    });
+  async mutate(mutator: (existing: CustomAgentRegistration[]) => CustomAgentRegistration[] | Promise<CustomAgentRegistration[]>): Promise<CustomAgentRegistration[]> {
+    return this.#withLock(async () => this.#writeUnlocked(await mutator(await this.#readUnlocked())));
   }
 
   async create(entry: CustomAgentRegistration): Promise<CustomAgentRegistration[]> {
@@ -359,13 +283,8 @@ export class CustomAgentRegistry {
     });
   }
 
-  async upsert(
-    entry: CustomAgentRegistration,
-    options: { allowOverwrite?: boolean } = {},
-  ): Promise<CustomAgentRegistration[]> {
-    if (options.allowOverwrite === false) {
-      return this.create(entry);
-    }
+  async upsert(entry: CustomAgentRegistration, options: { allowOverwrite?: boolean } = {}): Promise<CustomAgentRegistration[]> {
+    if (options.allowOverwrite === false) return this.create(entry);
     const parsed = CustomAgentRegistrationSchema.parse(entry);
     return this.mutate((existing) => {
       const index = existing.findIndex((item) => item.slug === parsed.slug);
@@ -376,30 +295,16 @@ export class CustomAgentRegistry {
     });
   }
 
-  /**
-   * Import external `agent_servers` registrations without silently clobbering existing user
-   * configurations (`enabled: false`, custom branding, or distinct local agents sharing a title).
-   */
-  async importRegistrations(
-    imported: readonly CustomAgentRegistration[],
-  ): Promise<{ entries: CustomAgentRegistration[]; added: CustomAgentRegistration[] }> {
+  async importRegistrations(imported: readonly CustomAgentRegistration[]): Promise<{ entries: CustomAgentRegistration[]; added: CustomAgentRegistration[] }> {
     const added: CustomAgentRegistration[] = [];
     const entries = await this.mutate((existing) => {
       const next = [...existing];
       const usedSlugs = new Set(next.map((item) => item.slug));
       for (const raw of imported) {
         const candidate = CustomAgentRegistrationSchema.parse(raw);
-        const sameSlugExisting = next.find((item) => item.slug === candidate.slug);
-        if (sameSlugExisting && sameTransportTarget(sameSlugExisting.transport, candidate.transport)) {
-          continue;
-        }
-        let slug = candidate.slug;
-        let suffix = 2;
-        while (usedSlugs.has(slug)) {
-          const base = candidate.slug.slice(0, 28).replace(/-+$/gu, "");
-          slug = `${base}-${suffix++}`;
-        }
-        usedSlugs.add(slug);
+        const sameSlug = next.find((item) => item.slug === candidate.slug);
+        if (sameSlug && sameTransportTarget(sameSlug.transport, candidate.transport)) continue;
+        const slug = allocateUniqueSlug(candidate.slug, usedSlugs);
         const finalized = slug === candidate.slug ? candidate : { ...candidate, slug };
         next.push(finalized);
         added.push(finalized);
