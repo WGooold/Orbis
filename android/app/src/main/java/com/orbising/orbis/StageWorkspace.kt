@@ -330,6 +330,11 @@ private fun <T> StageSlidingSegmentedBar(
     }
 }
 
+private enum class StageAndroidCustomInputPanel {
+    PcKeyboard,
+    Shortcuts,
+}
+
 /**
  * Local `fence`-protected Android InputConnection proxy for Stage Core (ADR-0139 §4.6).
  * Keeps CJK/Pinyin marked composition strictly local and dispatches atomic commits via
@@ -339,7 +344,7 @@ private class StageDirectImeView(context: Context) : View(context) {
     var onMarkedChanged: ((String) -> Unit)? = null
     var onCommitDelta: ((StageTextCommitDelta) -> Unit)? = null
     var onSpecialKey: ((key: String, extraMods: List<RemoteDesktopModifier>) -> Unit)? = null
-    var onShortcutChar: ((Char) -> Boolean)? = null
+    var onShortcutChar: ((ch: Char, composing: Boolean) -> Boolean)? = null
     var onImeDismissRequested: (() -> Unit)? = null
     var onFocusStateChanged: ((Boolean) -> Unit)? = null
 
@@ -423,7 +428,7 @@ private class StageDirectImeView(context: Context) : View(context) {
 
     private fun dispatchCommittedText(raw: String, previousMarked: String = ""): Boolean {
         if (raw.isEmpty()) return true
-        if (raw.length == 1 && onShortcutChar?.invoke(raw[0]) == true) {
+        if (raw.length == 1 && onShortcutChar?.invoke(raw[0], false) == true) {
             composition = StageTextComposition()
             return true
         }
@@ -631,7 +636,7 @@ private class StageDirectImeView(context: Context) : View(context) {
 
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 val next = text?.toString().orEmpty()
-                if (next.length == 1 && next[0].code in 0x21..0x7E && onShortcutChar?.invoke(next[0]) == true) {
+                if (next.length == 1 && next[0].code in 0x21..0x7E && onShortcutChar?.invoke(next[0], true) == true) {
                     connEditor.compose("")
                     composition = StageTextComposition()
                     val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -865,6 +870,10 @@ private fun StageWorkspaceContent(
     var imeViewFocused by remember { mutableStateOf(false) }
     var imeRequested by remember { mutableStateOf(false) }
     var manualKeyboardOpen by remember { mutableStateOf(false) }
+    var customInputPanel by remember { mutableStateOf<StageAndroidCustomInputPanel?>(null) }
+    var lastManualInputPanel by remember { mutableStateOf<StageAndroidCustomInputPanel?>(null) }
+    var stagePcSymbolLayer by remember { mutableStateOf(false) }
+    var customDrawerHeightPx by remember { mutableFloatStateOf(0f) }
     var exitWideOverviewToken by remember { mutableStateOf(0) }
     var markedPreview by remember { mutableStateOf("") }
     var lastTapNormY by remember { mutableStateOf<Float?>(null) }
@@ -953,12 +962,46 @@ private fun StageWorkspaceContent(
     val systemImeVisible = WindowInsets.isImeVisible
     val imeBottomPx = WindowInsets.ime.getBottom(density).toFloat()
     val imeOpen = systemImeVisible && (imeViewFocused || imeRequested)
+    val keyboardOverlayOpen = imeOpen || customInputPanel != null
+    var hadSystemIme by remember { mutableStateOf(false) }
+
+    val closeAllStageInputPanels: () -> Unit = {
+        customInputPanel = null
+        customDrawerHeightPx = 0f
+        manualKeyboardOpen = false
+        imeRequested = false
+        hadSystemIme = false
+        markedPreview = ""
+        focusManager.clearFocus(force = true)
+        softwareKeyboard?.hide()
+        stageImeView?.hideKeyboard(hostActivity)
+    }
+
+    val switchStageToCustomPanel: (StageAndroidCustomInputPanel) -> Unit = { target ->
+        lastManualInputPanel = target
+        manualKeyboardOpen = true
+        customInputPanel = target
+        imeRequested = false
+        hadSystemIme = false
+        markedPreview = ""
+        focusManager.clearFocus(force = true)
+        softwareKeyboard?.hide()
+        stageImeView?.hideKeyboard(hostActivity)
+    }
+
+    val switchStageToSystemIme: () -> Unit = {
+        lastManualInputPanel = null
+        manualKeyboardOpen = true
+        customInputPanel = null
+        customDrawerHeightPx = 0f
+        focusManager.clearFocus(force = true)
+        imeRequested = true
+        stageImeView?.showKeyboard(hostActivity)
+    }
 
     LaunchedEffect(ui.controlEnabled) {
         if (!ui.controlEnabled) {
-            manualKeyboardOpen = false
-            imeRequested = false
-            stageImeView?.hideKeyboard(hostActivity)
+            closeAllStageInputPanels()
             radialDwellLatched = false
             radialFanOpen = false
             radialEverEngaged = false
@@ -968,9 +1011,6 @@ private fun StageWorkspaceContent(
     // Dismiss keyboard & release held mouse switches when Stage becomes hidden (e.g. switched to Chat)
     LaunchedEffect(stageActiveVisible) {
         if (!stageActiveVisible) {
-            manualKeyboardOpen = false
-            imeRequested = false
-            markedPreview = ""
             moreSheetOpen = false
             menuSheetOpen = false
             controller?.releaseAllMouseButtons(sendWireEvents = true)
@@ -978,21 +1018,20 @@ private fun StageWorkspaceContent(
             radialFanOpen = false
             radialEverEngaged = false
             onCancelVoice()
-            focusManager.clearFocus(force = true)
-            softwareKeyboard?.hide()
-            stageImeView?.hideKeyboard(hostActivity)
+            closeAllStageInputPanels()
         }
     }
 
     // Sync system IME dismissal (including OEM keyboard down-chevron & floating IME modes)
-    var hadSystemIme by remember { mutableStateOf(false) }
     LaunchedEffect(systemImeVisible, imeViewFocused) {
         if (systemImeVisible && (imeViewFocused || imeRequested)) {
             hadSystemIme = true
             imeRequested = true
         } else if (!systemImeVisible && hadSystemIme) {
             hadSystemIme = false
-            manualKeyboardOpen = false
+            if (customInputPanel == null) {
+                manualKeyboardOpen = false
+            }
             imeRequested = false
             markedPreview = ""
             stageImeView?.resetFenceAndMarked(restartImeIfActive = true)
@@ -1027,24 +1066,20 @@ private fun StageWorkspaceContent(
         when (action) {
             StageTapKeyboardAction.OpenAuto -> {
                 exitWideOverviewToken += 1
-                if (!imeOpen && !imeRequested) {
-                    manualKeyboardOpen = false
-                }
-                if (!imeOpen) {
-                    focusManager.clearFocus(force = true)
-                    imeRequested = true
-                    stageImeView?.showKeyboard(hostActivity)
+                if (customInputPanel == null) {
+                    if (!imeOpen && !imeRequested) {
+                        manualKeyboardOpen = false
+                    }
+                    if (!imeOpen) {
+                        focusManager.clearFocus(force = true)
+                        imeRequested = true
+                        stageImeView?.showKeyboard(hostActivity)
+                    }
                 }
             }
             StageTapKeyboardAction.DismissAuto -> {
-                if (imeOpen || imeRequested) {
-                    manualKeyboardOpen = false
-                    imeRequested = false
-                    hadSystemIme = false
-                    markedPreview = ""
-                    focusManager.clearFocus(force = true)
-                    softwareKeyboard?.hide()
-                    stageImeView?.hideKeyboard(hostActivity)
+                if (keyboardOverlayOpen || imeRequested) {
+                    closeAllStageInputPanels()
                 }
             }
             StageTapKeyboardAction.None -> Unit
@@ -1059,12 +1094,8 @@ private fun StageWorkspaceContent(
         lastObservedWindowId = nextId
         stageImeView?.resetFenceAndMarked()
         markedPreview = ""
-        if (prevId != null && prevId != nextId && (imeOpen || imeRequested) && !manualKeyboardOpen) {
-            imeRequested = false
-            hadSystemIme = false
-            focusManager.clearFocus(force = true)
-            softwareKeyboard?.hide()
-            stageImeView?.hideKeyboard(hostActivity)
+        if (prevId != null && prevId != nextId && (keyboardOverlayOpen || imeRequested) && !manualKeyboardOpen) {
+            closeAllStageInputPanels()
         }
     }
 
@@ -1104,10 +1135,8 @@ private fun StageWorkspaceContent(
 
     val openLauncher: (StageLauncherPresentation) -> Unit = { target ->
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        if (imeOpen || imeRequested) {
-            manualKeyboardOpen = false
-            imeRequested = false
-            stageImeView?.hideKeyboard(hostActivity)
+        if (keyboardOverlayOpen || imeRequested) {
+            closeAllStageInputPanels()
         }
         isPullingBottomBar = false
         launcherPresentation = target
@@ -1116,36 +1145,34 @@ private fun StageWorkspaceContent(
     val toggleKeyboard: () -> Unit = {
         if (ui.controlEnabled && connected && supported) {
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            if (imeOpen) {
-                manualKeyboardOpen = false
-                imeRequested = false
-                hadSystemIme = false
-                markedPreview = ""
-                focusManager.clearFocus(force = true)
-                softwareKeyboard?.hide()
-                stageImeView?.hideKeyboard(hostActivity)
+            if (keyboardOverlayOpen) {
+                closeAllStageInputPanels()
             } else {
                 launcherPresentation = StageLauncherPresentation.Hidden
                 moreSheetOpen = false
                 menuSheetOpen = false
-                focusManager.clearFocus(force = true)
                 manualKeyboardOpen = true
-                imeRequested = true
-                stageImeView?.showKeyboard(hostActivity)
+                val preferred = lastManualInputPanel
+                if (preferred != null) {
+                    customInputPanel = preferred
+                    imeRequested = false
+                    stageImeView?.hideKeyboard(hostActivity)
+                } else {
+                    customInputPanel = null
+                    focusManager.clearFocus(force = true)
+                    imeRequested = true
+                    stageImeView?.showKeyboard(hostActivity)
+                }
             }
         }
     }
 
-    BackHandler(enabled = stageActiveVisible && (menuSheetOpen || moreSheetOpen || launcherPresentation != StageLauncherPresentation.Hidden || imeOpen)) {
+    BackHandler(enabled = stageActiveVisible && (menuSheetOpen || moreSheetOpen || launcherPresentation != StageLauncherPresentation.Hidden || keyboardOverlayOpen)) {
         when {
             menuSheetOpen -> menuSheetOpen = false
             moreSheetOpen -> moreSheetOpen = false
             launcherPresentation != StageLauncherPresentation.Hidden -> launcherPresentation = StageLauncherPresentation.Hidden
-            imeOpen -> {
-                manualKeyboardOpen = false
-                imeRequested = false
-                stageImeView?.hideKeyboard(hostActivity)
-            }
+            keyboardOverlayOpen -> closeAllStageInputPanels()
         }
     }
 
@@ -1165,8 +1192,28 @@ private fun StageWorkspaceContent(
         0f
     }
     val bottomBarReservePx = with(density) { bottomBarReserve.toPx() }
-    val effectiveImeOverlapPx = (imeBottomPx - navBarBottomPx - bottomBarReservePx).coerceAtLeast(0f)
-    val keyRowHeightPx = if (imeOpen) with(density) { 47.dp.toPx() } else 0f
+    val systemImeOverlapPx = (imeBottomPx - navBarBottomPx - bottomBarReservePx).coerceAtLeast(0f)
+    val rawCustomDrawerPx = when (val panel = customInputPanel) {
+        null -> 0f
+        else -> if (customDrawerHeightPx > 1f) {
+            customDrawerHeightPx
+        } else {
+            val compact = liveHeightDp < 450f
+            val fallbackDp = if (panel == StageAndroidCustomInputPanel.Shortcuts) {
+                if (compact) 148.dp else 178.dp
+            } else {
+                if (compact) 204.dp else 268.dp
+            }
+            with(density) { fallbackDp.toPx() }
+        }
+    }
+    val customDrawerOverlapPx = if (customInputPanel != null) {
+        (rawCustomDrawerPx - navBarBottomPx - bottomBarReservePx).coerceAtLeast(0f)
+    } else {
+        0f
+    }
+    val effectiveImeOverlapPx = maxOf(systemImeOverlapPx, customDrawerOverlapPx)
+    val keyRowHeightPx = if (customInputPanel == null && imeOpen) with(density) { 47.dp.toPx() } else 0f
     val focusNormY = ui.stageTextFocus.caretNormRect?.centerYNorm ?: lastTapNormY
     val targetImePanY = if (effectiveImeOverlapPx <= 1f) {
         0f
@@ -1374,6 +1421,31 @@ private fun StageWorkspaceContent(
     ) {
         // Hidden Android InputConnection proxy for Stage Core local fence composition
         if (ui.controlEnabled && connected && supported) {
+            val handleStageShortcutChar: (Char, Boolean) -> Boolean = { ch, composing ->
+                val ctrl = currentController
+                val mods = ctrl?.uiState?.value?.stickyModifiers.orEmpty()
+                val nonShift = mods.any { it != RemoteDesktopModifier.Shift }
+                if (mods.isEmpty()) {
+                    false
+                } else if (composing) {
+                    if (nonShift && ch.code in 0x21..0x7E) {
+                        ctrl?.sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
+                        true
+                    } else {
+                        false
+                    }
+                } else if (ch == ' ' && nonShift) {
+                    ctrl?.sendKeyPress("Space", consumeSticky = true)
+                    true
+                } else if (ch.code in 0x21..0x7E &&
+                    (nonShift || ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9')
+                ) {
+                    ctrl?.sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
+                    true
+                } else {
+                    false
+                }
+            }
             AndroidView(
                 modifier = Modifier
                     .size(1.dp)
@@ -1388,24 +1460,12 @@ private fun StageWorkspaceContent(
                         v.onSpecialKey = { key, extraMods ->
                             currentController?.sendKeyPress(key, extraMods, consumeSticky = true)
                         }
-                        v.onShortcutChar = { ch ->
-                            val ctrl = currentController
-                            val mods = ctrl?.uiState?.value?.stickyModifiers.orEmpty()
-                            if (mods.isNotEmpty() && ch.code in 0x21..0x7E) {
-                                val nonShift = mods.any { it != RemoteDesktopModifier.Shift }
-                                if (nonShift || ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9') {
-                                    ctrl?.sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        }
+                        v.onShortcutChar = handleStageShortcutChar
                         v.onImeDismissRequested = {
                             hadSystemIme = false
-                            manualKeyboardOpen = false
+                            if (customInputPanel == null) {
+                                manualKeyboardOpen = false
+                            }
                             imeRequested = false
                             markedPreview = ""
                         }
@@ -1424,21 +1484,7 @@ private fun StageWorkspaceContent(
                     v.onSpecialKey = { key, extraMods ->
                         currentController?.sendKeyPress(key, extraMods, consumeSticky = true)
                     }
-                    v.onShortcutChar = { ch ->
-                        val ctrl = currentController
-                        val mods = ctrl?.uiState?.value?.stickyModifiers.orEmpty()
-                        if (mods.isNotEmpty() && ch.code in 0x21..0x7E) {
-                            val nonShift = mods.any { it != RemoteDesktopModifier.Shift }
-                            if (nonShift || ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9') {
-                                ctrl?.sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    }
+                    v.onShortcutChar = handleStageShortcutChar
                     stageImeView = v
                 },
                 onRelease = { v ->
@@ -1662,7 +1708,23 @@ private fun StageWorkspaceContent(
                     cDeckMode = cDeckMode,
                     onSelectCDeckMode = { next -> cDeckMode = next },
                     imeOpen = imeOpen,
-                    onToggleSystemIme = toggleKeyboard,
+                    onToggleSystemIme = {
+                        if (ui.controlEnabled && connected && supported) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (imeOpen) {
+                                closeAllStageInputPanels()
+                            } else {
+                                customInputPanel = null
+                                launcherPresentation = StageLauncherPresentation.Hidden
+                                moreSheetOpen = false
+                                menuSheetOpen = false
+                                focusManager.clearFocus(force = true)
+                                manualKeyboardOpen = true
+                                imeRequested = true
+                                stageImeView?.showKeyboard(hostActivity)
+                            }
+                        }
+                    },
                     menuOpen = menuSheetOpen,
                     moreOpen = moreSheetOpen,
                     fileInputBusy = ui.fileInputBusy,
@@ -1765,7 +1827,7 @@ private fun StageWorkspaceContent(
         val imeFadeOutMs = InteractionMotion.duration(InteractionMotion.FadeOut)
         val imeCoveringBottomBar = imeBottomPx > (navBarBottomPx + bottomBarReservePx * 0.45f)
         val showPortraitBottomBar = adaptiveLayout.chromeMode == StageAndroidChromeMode.BottomBar &&
-            !imeOpen &&
+            !keyboardOverlayOpen &&
             !imeCoveringBottomBar
 
         AnimatedVisibility(
@@ -1793,11 +1855,7 @@ private fun StageWorkspaceContent(
                 showHalfScreenToggle = adaptiveLayout.canToggleHalfScreenDeck,
                 onEnableHalfScreenDeck = {
                     performStageHapticTick(view, strong = false)
-                    if (imeOpen || imeRequested) {
-                        manualKeyboardOpen = false
-                        imeRequested = false
-                        stageImeView?.hideKeyboard(hostActivity)
-                    }
+                    closeAllStageInputPanels()
                     tabletopDeckCollapsed = false
                     manualHalfScreenDeck = true
                 },
@@ -1806,7 +1864,7 @@ private fun StageWorkspaceContent(
                 hasSecondarySplit = ui.hasStageSecondaryWindow,
                 menuOpen = menuSheetOpen,
                 moreOpen = moreSheetOpen,
-                keyboardOpen = imeOpen,
+                keyboardOpen = keyboardOverlayOpen,
                 fileInputBusy = ui.fileInputBusy,
                 supportsSharedWorkspace = supportsSharedWorkspace,
                 sharedWorkspaceOpen = sharedWorkspaceOpen,
@@ -1815,11 +1873,7 @@ private fun StageWorkspaceContent(
                 virtualMicLevel = ui.micLevel,
                 sheetController = launcherSheetController,
                 onPrefetchLauncher = {
-                    if (imeOpen || imeRequested) {
-                        manualKeyboardOpen = false
-                        imeRequested = false
-                        stageImeView?.hideKeyboard(hostActivity)
-                    }
+                    closeAllStageInputPanels()
                     isPullingBottomBar = true
                 },
                 onCommitLauncherPresentation = { target ->
@@ -1836,6 +1890,7 @@ private fun StageWorkspaceContent(
                 },
                 onOpenMenu = {
                     performStageHapticTick(view, strong = false)
+                    closeAllStageInputPanels()
                     controller?.requestStageMenu()
                     menuSheetOpen = true
                 },
@@ -1846,11 +1901,7 @@ private fun StageWorkspaceContent(
                 },
                 onOpenSharedWorkspace = onOpenSharedWorkspace?.let { openWs ->
                     {
-                        if (imeOpen || imeRequested) {
-                            manualKeyboardOpen = false
-                            imeRequested = false
-                            stageImeView?.hideKeyboard(hostActivity)
-                        }
+                        closeAllStageInputPanels()
                         moreSheetOpen = false
                         menuSheetOpen = false
                         launcherPresentation = StageLauncherPresentation.Hidden
@@ -1879,6 +1930,7 @@ private fun StageWorkspaceContent(
                 },
                 onOpenMore = {
                     performStageHapticTick(view, strong = false)
+                    closeAllStageInputPanels()
                     moreSheetOpen = true
                 },
                 modifier = Modifier
@@ -1891,7 +1943,7 @@ private fun StageWorkspaceContent(
             )
         }
 
-        if (hasHorizontalFold && tabletopDeckCollapsed && !imeOpen && launcherPresentation == StageLauncherPresentation.Hidden) {
+        if (hasHorizontalFold && tabletopDeckCollapsed && !keyboardOverlayOpen && launcherPresentation == StageLauncherPresentation.Hidden) {
             OrbisFrostedFloaterSurface(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -1929,7 +1981,7 @@ private fun StageWorkspaceContent(
 
         // Landscape compact right vertical Frosted Jade rail (or edge reveal tab when hidden, both swipeable & smoothly animated)
         AnimatedVisibility(
-            visible = isLandscape && !imeOpen && landscapeRailHidden,
+            visible = isLandscape && !keyboardOverlayOpen && landscapeRailHidden,
             enter = fadeIn(tween(imeEnterMs, easing = InteractionMotion.ReplyEase)) +
                 slideInHorizontally(tween(imeEnterMs, easing = InteractionMotion.ReplyEase)) { it },
             exit = fadeOut(tween(imeExitMs, easing = InteractionMotion.ReplyEase)) +
@@ -1999,7 +2051,7 @@ private fun StageWorkspaceContent(
         }
 
         AnimatedVisibility(
-            visible = isLandscape && !imeOpen && !landscapeRailHidden,
+            visible = isLandscape && !keyboardOverlayOpen && !landscapeRailHidden,
             enter = fadeIn(tween(imeEnterMs, easing = InteractionMotion.ReplyEase)) +
                 slideInHorizontally(tween(imeEnterMs, easing = InteractionMotion.ReplyEase)) { it / 2 },
             exit = fadeOut(tween(imeExitMs, easing = InteractionMotion.ReplyEase)) +
@@ -2029,17 +2081,14 @@ private fun StageWorkspaceContent(
                 showHalfScreenToggle = adaptiveLayout.canToggleHalfScreenDeck,
                 onEnableHalfScreenDeck = {
                     performStageHapticTick(view, strong = false)
-                    if (imeOpen || imeRequested) {
-                        manualKeyboardOpen = false
-                        imeRequested = false
-                        stageImeView?.hideKeyboard(hostActivity)
-                    }
+                    closeAllStageInputPanels()
                     tabletopDeckCollapsed = false
                     manualHalfScreenDeck = true
                 },
                 onOpenLauncher = { openLauncher(StageLauncherPresentation.Full) },
                 onOpenMenu = {
                     performStageHapticTick(view, strong = false)
+                    closeAllStageInputPanels()
                     controller?.requestStageMenu()
                     menuSheetOpen = true
                 },
@@ -2050,11 +2099,7 @@ private fun StageWorkspaceContent(
                 },
                 onOpenSharedWorkspace = onOpenSharedWorkspace?.let { openWs ->
                     {
-                        if (imeOpen || imeRequested) {
-                            manualKeyboardOpen = false
-                            imeRequested = false
-                            stageImeView?.hideKeyboard(hostActivity)
-                        }
+                        closeAllStageInputPanels()
                         moreSheetOpen = false
                         menuSheetOpen = false
                         launcherPresentation = StageLauncherPresentation.Hidden
@@ -2091,6 +2136,7 @@ private fun StageWorkspaceContent(
                 },
                 onOpenMore = {
                     performStageHapticTick(view, strong = false)
+                    closeAllStageInputPanels()
                     moreSheetOpen = true
                 },
                 modifier = Modifier
@@ -2167,7 +2213,7 @@ private fun StageWorkspaceContent(
                 }
             }
             AnimatedVisibility(
-                visible = imeOpen && ui.controlEnabled,
+                visible = customInputPanel == null && imeOpen && ui.controlEnabled,
                 enter = fadeIn(tween(imeEnterMs, easing = InteractionMotion.ReplyEase)) +
                     slideInVertically(tween(imeEnterMs, easing = InteractionMotion.ReplyEase)) { it / 2 },
                 exit = fadeOut(tween(imeExitMs, easing = InteractionMotion.ReplyEase)) +
@@ -2175,8 +2221,13 @@ private fun StageWorkspaceContent(
                 label = "stageImeModifierBarVisibility",
             ) {
                 StageImeModifierBar(
+                    isMacHost = isMacHost,
                     stickyModifiers = ui.stickyModifiers,
                     lockedModifiers = ui.lockedModifiers,
+                    onSwitchToPcKeyboard = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        switchStageToCustomPanel(StageAndroidCustomInputPanel.PcKeyboard)
+                    },
                     onToggleModifier = { mod ->
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         controller?.toggleStickyModifier(mod)
@@ -2189,13 +2240,80 @@ private fun StageWorkspaceContent(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         controller?.sendKeyPress(key, consumeSticky = true)
                     },
-                    onHideKeyboard = {
-                        imeRequested = false
-                        hadSystemIme = false
-                        markedPreview = ""
-                        stageImeView?.hideKeyboard(hostActivity)
-                    },
+                    onHideKeyboard = closeAllStageInputPanels,
                     modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = customInputPanel != null && ui.controlEnabled && launcherPresentation == StageLauncherPresentation.Hidden,
+            enter = fadeIn(tween(imeEnterMs, easing = InteractionMotion.ReplyEase)) +
+                slideInVertically(tween(imeEnterMs, easing = InteractionMotion.ReplyEase)) { it / 2 },
+            exit = fadeOut(tween(imeExitMs, easing = InteractionMotion.ReplyEase)) +
+                slideOutVertically(tween(imeExitMs, easing = InteractionMotion.ReplyEase)) { it / 2 },
+            modifier = Modifier.align(Alignment.BottomCenter),
+            label = "stageCustomPcInputDrawerVisibility",
+        ) {
+            val activeCustom = customInputPanel
+            if (activeCustom != null) {
+                StageCleanPcInputDrawer(
+                    activePanel = activeCustom,
+                    isMacHost = isMacHost,
+                    isCompactHeight = liveHeightDp < 450f,
+                    stickyModifiers = ui.stickyModifiers,
+                    lockedModifiers = ui.lockedModifiers,
+                    symbolLayer = stagePcSymbolLayer,
+                    onToggleSymbolLayer = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        stagePcSymbolLayer = !stagePcSymbolLayer
+                    },
+                    onSwitchToSystemIme = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        switchStageToSystemIme()
+                    },
+                    onToggleShortcuts = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val next = if (activeCustom == StageAndroidCustomInputPanel.Shortcuts) {
+                            StageAndroidCustomInputPanel.PcKeyboard
+                        } else {
+                            StageAndroidCustomInputPanel.Shortcuts
+                        }
+                        switchStageToCustomPanel(next)
+                    },
+                    onToggleModifier = { mod ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        controller?.toggleStickyModifier(mod)
+                    },
+                    onLockModifier = { mod ->
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        controller?.toggleLockModifier(mod)
+                    },
+                    onSendKey = { key ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        controller?.sendKeyPress(key, consumeSticky = true)
+                    },
+                    onTriggerShortcut = { item ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        if (item.id == "copy") {
+                            controller?.copyRemoteSelectionAndRead { res ->
+                                val copied = res.getOrNull().orEmpty()
+                                if (copied.isNotEmpty()) {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Orbis", copied))
+                                    transientNotice = L10n.tr("已复制并同步到手机")
+                                }
+                            }
+                        } else {
+                            controller?.sendShortcut(item)
+                        }
+                    },
+                    onDismiss = closeAllStageInputPanels,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onSizeChanged { sz ->
+                            customDrawerHeightPx = sz.height.toFloat()
+                        },
                 )
             }
         }
@@ -2269,8 +2387,12 @@ private fun StageWorkspaceContent(
             renderedNotice = effectiveNotice
         }
         val bookLeafOffsetX = if (isBookFold) (liveWidthDp * 0.25f).dp else 0.dp
+        val customDrawerBottomDp = with(density) {
+            rawCustomDrawerPx.toDp()
+        }
         val noticeBottomPadding by animateDpAsState(
             targetValue = when {
+                customInputPanel != null -> customDrawerBottomDp + 12.dp
                 imeOpen -> 56.dp
                 isTabletopMode -> (liveHeightDp * 0.5f + 16f).dp
                 !isLandscape -> 82.dp
@@ -3868,11 +3990,68 @@ private fun StageKeyboardRadialFanOverlay(
  * Compact single-row sculpted porcelain keycap modifier + arrow bar floated directly above the live soft keyboard.
  * Modifiers support tap-arm (sticky once, recessed + accent) and long-press-lock (deep recess + bottom accent bar).
  */
+@Composable
+private fun StageHeaderIconCap(
+    icon: ImageVector,
+    active: Boolean = false,
+    contentDescription: String,
+    tag: String,
+    onClick: () -> Unit,
+) {
+    val palette = LocalOrbisPalette.current
+    val shape = RoundedCornerShape(8.dp)
+    if (active) {
+        NeumorphSurface(
+            modifier = Modifier
+                .size(width = 36.dp, height = 31.dp)
+                .semantics {
+                    this.contentDescription = contentDescription
+                    this.selected = true
+                }
+                .testTag(tag),
+            shape = shape,
+            style = NeumorphStyle.Pressed,
+            shadowScale = 0.45f,
+            onClick = onClick,
+        ) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    } else {
+        Box(
+            modifier = Modifier
+                .size(width = 36.dp, height = 31.dp)
+                .clip(shape)
+                .background(palette.material.lift)
+                .border(0.65.dp, palette.hairline.copy(alpha = 0.62f), shape)
+                .clickable(role = Role.Button, onClick = onClick)
+                .semantics { this.contentDescription = contentDescription }
+                .testTag(tag),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = palette.muted,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun StageImeModifierBar(
+    isMacHost: Boolean,
     stickyModifiers: Set<RemoteDesktopModifier>,
     lockedModifiers: Set<RemoteDesktopModifier>,
+    onSwitchToPcKeyboard: () -> Unit,
     onToggleModifier: (RemoteDesktopModifier) -> Unit,
     onLockModifier: (RemoteDesktopModifier) -> Unit,
     onSendKey: (String) -> Unit,
@@ -3895,11 +4074,18 @@ private fun StageImeModifierBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(46.dp)
+                    .height(45.dp)
                     .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                StageHeaderIconCap(
+                    icon = RemoteDesktopSymbols.PcSwitch,
+                    contentDescription = L10n.tr("电脑键盘"),
+                    tag = "stage-keyboard-switch-pc",
+                    onClick = onSwitchToPcKeyboard,
+                )
+
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -3907,8 +4093,6 @@ private fun StageImeModifierBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    StageKeyCap(label = "Esc", onClick = { onSendKey("Escape") })
-                    StageKeyCap(label = "Tab", onClick = { onSendKey("Tab") })
                     StageModifierCap(
                         label = "Ctrl",
                         armed = RemoteDesktopModifier.Ctrl in stickyModifiers,
@@ -3917,14 +4101,14 @@ private fun StageImeModifierBar(
                         onLongPress = { onLockModifier(RemoteDesktopModifier.Ctrl) },
                     )
                     StageModifierCap(
-                        label = "Opt",
+                        label = if (isMacHost) "Opt" else "Alt",
                         armed = RemoteDesktopModifier.Alt in stickyModifiers,
                         locked = RemoteDesktopModifier.Alt in lockedModifiers,
                         onTap = { onToggleModifier(RemoteDesktopModifier.Alt) },
                         onLongPress = { onLockModifier(RemoteDesktopModifier.Alt) },
                     )
                     StageModifierCap(
-                        label = "Cmd",
+                        label = if (isMacHost) "Cmd" else "Win",
                         armed = RemoteDesktopModifier.Meta in stickyModifiers,
                         locked = RemoteDesktopModifier.Meta in lockedModifiers,
                         onTap = { onToggleModifier(RemoteDesktopModifier.Meta) },
@@ -3937,44 +4121,200 @@ private fun StageImeModifierBar(
                         onTap = { onToggleModifier(RemoteDesktopModifier.Shift) },
                         onLongPress = { onLockModifier(RemoteDesktopModifier.Shift) },
                     )
-                    StageArrowCap(
-                        icon = Icons.Rounded.KeyboardArrowLeft,
-                        contentDescription = L10n.tr("左方向键"),
-                        onClick = { onSendKey("ArrowLeft") },
+                    PcVirtualKeyCap(
+                        modifier = Modifier.height(31.dp).widthIn(min = 38.dp),
+                        primaryLabel = "Esc",
+                        role = RemoteDesktopPcKeyRole.Peripheral,
+                        active = false,
+                        locked = false,
+                        darkGlass = false,
+                        compact = false,
+                        repeatable = false,
+                        horizontalPadding = 8.dp,
+                        contentDescription = "Escape",
+                        tag = "stage-imekey-esc",
+                        onPress = { onSendKey("Escape") },
+                        onLongPress = null,
                     )
-                    StageArrowCap(
-                        icon = Icons.Rounded.KeyboardArrowUp,
-                        contentDescription = L10n.tr("上方向键"),
-                        onClick = { onSendKey("ArrowUp") },
+                    PcVirtualKeyCap(
+                        modifier = Modifier.height(31.dp).widthIn(min = 38.dp),
+                        primaryLabel = "Tab",
+                        role = RemoteDesktopPcKeyRole.Peripheral,
+                        active = false,
+                        locked = false,
+                        darkGlass = false,
+                        compact = false,
+                        repeatable = false,
+                        horizontalPadding = 8.dp,
+                        contentDescription = "Tab",
+                        tag = "stage-imekey-tab",
+                        onPress = { onSendKey("Tab") },
+                        onLongPress = null,
                     )
-                    StageArrowCap(
-                        icon = Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = L10n.tr("下方向键"),
-                        onClick = { onSendKey("ArrowDown") },
+                    PcVirtualKeyCap(
+                        modifier = Modifier.height(31.dp).widthIn(min = 38.dp),
+                        primaryLabel = "Del",
+                        role = RemoteDesktopPcKeyRole.Peripheral,
+                        active = false,
+                        locked = false,
+                        darkGlass = false,
+                        compact = false,
+                        repeatable = true,
+                        horizontalPadding = 8.dp,
+                        contentDescription = L10n.tr("向前删除"),
+                        tag = "stage-imekey-del",
+                        onPress = { onSendKey("Delete") },
+                        onLongPress = null,
                     )
-                    StageArrowCap(
-                        icon = Icons.Rounded.KeyboardArrowRight,
-                        contentDescription = L10n.tr("右方向键"),
-                        onClick = { onSendKey("ArrowRight") },
-                    )
-                }
-                NeumorphSurface(
-                    modifier = Modifier
-                        .size(width = 38.dp, height = 32.dp)
-                        .semantics { contentDescription = L10n.tr("隐藏键盘") },
-                    shape = RoundedCornerShape(8.dp),
-                    style = NeumorphStyle.Raised,
-                    shadowScale = 0.38f,
-                    onClick = onHideKeyboard,
-                ) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardHide,
-                            contentDescription = null,
-                            tint = palette.muted,
-                            modifier = Modifier.size(18.dp),
+                    listOf(
+                        Triple(RemoteDesktopPcKeyIcon.ArrowLeft, L10n.tr("左方向键"), "ArrowLeft"),
+                        Triple(RemoteDesktopPcKeyIcon.ArrowDown, L10n.tr("下方向键"), "ArrowDown"),
+                        Triple(RemoteDesktopPcKeyIcon.ArrowUp, L10n.tr("上方向键"), "ArrowUp"),
+                        Triple(RemoteDesktopPcKeyIcon.ArrowRight, L10n.tr("右方向键"), "ArrowRight"),
+                    ).forEach { (iconKind, desc, wireKey) ->
+                        PcVirtualKeyCap(
+                            modifier = Modifier.size(width = 33.dp, height = 31.dp),
+                            primaryLabel = "",
+                            role = RemoteDesktopPcKeyRole.Peripheral,
+                            icon = iconKind,
+                            active = false,
+                            locked = false,
+                            darkGlass = false,
+                            compact = false,
+                            repeatable = true,
+                            horizontalPadding = 4.dp,
+                            contentDescription = desc,
+                            tag = "stage-imearrow-${wireKey.lowercase()}",
+                            onPress = { onSendKey(wireKey) },
+                            onLongPress = null,
                         )
                     }
+                }
+                StageHeaderIconCap(
+                    icon = Icons.Rounded.KeyboardHide,
+                    contentDescription = L10n.tr("隐藏键盘"),
+                    tag = "stage-keyboard-dismiss",
+                    onClick = onHideKeyboard,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StageCleanPcInputDrawer(
+    activePanel: StageAndroidCustomInputPanel,
+    isMacHost: Boolean,
+    isCompactHeight: Boolean,
+    stickyModifiers: Set<RemoteDesktopModifier>,
+    lockedModifiers: Set<RemoteDesktopModifier>,
+    symbolLayer: Boolean,
+    onToggleSymbolLayer: () -> Unit,
+    onSwitchToSystemIme: () -> Unit,
+    onToggleShortcuts: () -> Unit,
+    onToggleModifier: (RemoteDesktopModifier) -> Unit,
+    onLockModifier: (RemoteDesktopModifier) -> Unit,
+    onSendKey: (String) -> Unit,
+    onTriggerShortcut: (RemoteDesktopShortcutItem) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalOrbisPalette.current
+    val shortcutsActive = activePanel == StageAndroidCustomInputPanel.Shortcuts
+    val shortcuts = remember(isMacHost) { remoteDesktopShortcuts(isMacHost) }
+
+    Column(
+        modifier = modifier
+            .background(palette.material.base)
+            .navigationBarsPadding()
+            .displayCutoutPadding()
+            .testTag("stage-pc-input-drawer"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(0.75.dp)
+                .background(palette.hairline),
+        )
+        CompositionLocalProvider(LocalOrbisSurface provides null) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 720.dp)
+                    .fillMaxWidth()
+                    .padding(
+                        start = 8.dp,
+                        end = 8.dp,
+                        top = 5.dp,
+                        bottom = if (isCompactHeight) 4.dp else 8.dp,
+                    ),
+                verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 4.dp else 6.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(if (isCompactHeight) 34.dp else 38.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    StageHeaderIconCap(
+                        icon = RemoteDesktopSymbols.Globe,
+                        contentDescription = L10n.tr("手机输入法"),
+                        tag = "stage-keyboard-switch-ime",
+                        onClick = onSwitchToSystemIme,
+                    )
+                    StageHeaderIconCap(
+                        icon = RemoteDesktopSymbols.Shortcuts,
+                        active = shortcutsActive,
+                        contentDescription = L10n.tr("组合键"),
+                        tag = "stage-keyboard-switch-shortcuts",
+                        onClick = onToggleShortcuts,
+                    )
+
+                    if (activePanel == StageAndroidCustomInputPanel.PcKeyboard) {
+                        OrbisPcFunctionStripRow(
+                            isMacHost = isMacHost,
+                            isCompactHeight = isCompactHeight,
+                            darkGlass = false,
+                            idPrefix = "stage-pckey",
+                            onPressKey = onSendKey,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+
+                    StageHeaderIconCap(
+                        icon = Icons.Rounded.KeyboardHide,
+                        contentDescription = L10n.tr("隐藏键盘"),
+                        tag = "stage-keyboard-dismiss",
+                        onClick = onDismiss,
+                    )
+                }
+
+                if (activePanel == StageAndroidCustomInputPanel.PcKeyboard) {
+                    OrbisCleanPcKeyboardGrid(
+                        isMacHost = isMacHost,
+                        stickyModifiers = stickyModifiers,
+                        lockedModifiers = lockedModifiers,
+                        symbolLayer = symbolLayer,
+                        onToggleSymbolLayer = onToggleSymbolLayer,
+                        isCompactHeight = isCompactHeight,
+                        darkGlass = false,
+                        idPrefix = "stage-pckey",
+                        onToggleModifier = onToggleModifier,
+                        onLockModifier = onLockModifier,
+                        onPressKey = onSendKey,
+                    )
+                } else {
+                    OrbisCoreShortcutsGrid(
+                        shortcuts = shortcuts,
+                        isCompactHeight = isCompactHeight,
+                        darkGlass = false,
+                        idPrefix = "stage-shortcut",
+                        onTriggerShortcut = onTriggerShortcut,
+                        modifier = Modifier.padding(vertical = if (isCompactHeight) 4.dp else 8.dp),
+                    )
                 }
             }
         }
@@ -4055,33 +4395,6 @@ private fun StageModifierCap(
                         .background(palette.accent),
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun StageArrowCap(
-    icon: ImageVector,
-    contentDescription: String,
-    onClick: () -> Unit,
-) {
-    val palette = LocalOrbisPalette.current
-    NeumorphSurface(
-        modifier = Modifier
-            .size(32.dp)
-            .semantics { this.contentDescription = contentDescription },
-        shape = RoundedCornerShape(8.dp),
-        style = NeumorphStyle.Raised,
-        shadowScale = 0.38f,
-        onClick = onClick,
-    ) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = palette.ink,
-                modifier = Modifier.size(18.dp),
-            )
         }
     }
 }

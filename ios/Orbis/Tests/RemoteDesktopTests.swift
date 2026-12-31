@@ -1052,10 +1052,67 @@ struct RemoteDesktopTests {
         #expect(macForceQuit?.modifiers == [.meta, .alt])
         let macSigint = macShortcuts.first { $0.id == "terminal_sigint" }
         #expect(macSigint?.modifiers == [.ctrl])
+        #expect(winShortcuts.count == 8)
+        #expect(macShortcuts.count == 8)
 
-        #expect(remoteDesktopPcFunctionStripKeys(isMacHost: false).contains { $0.id == "f12" })
-        #expect(remoteDesktopPcMainRows(isMacHost: false, symbolLayer: false).count == 5)
-        #expect(remoteDesktopPcMainRows(isMacHost: true, symbolLayer: true).count == 5)
+        let winFn = remoteDesktopPcFunctionStripKeys(isMacHost: false)
+        let macFn = remoteDesktopPcFunctionStripKeys(isMacHost: true)
+        #expect(winFn.prefix(7).map(\.id) == ["esc", "tab", "del", "arr_left", "arr_down", "arr_up", "arr_right"])
+        #expect(macFn.first { $0.id == "del" }?.label == "Del")
+        #expect(winFn.contains { $0.id == "f12" })
+        #expect(winFn.contains { $0.id == "ins" })
+        #expect(!macFn.contains { $0.id == "ins" })
+
+        let abcRows = remoteDesktopPcMainRows(isMacHost: false, symbolLayer: false)
+        let symRows = remoteDesktopPcMainRows(isMacHost: true, symbolLayer: true)
+        #expect(abcRows.count == 5)
+        #expect(symRows.count == 5)
+        for row in abcRows + symRows {
+            let totalWeight = row.reduce(CGFloat(0)) { $0 + $1.weight }
+            #expect(abs(totalWeight - 10.0) < 0.001)
+            for spec in row {
+                let hasCjk = spec.label.unicodeScalars.contains { $0.value >= 0x4E00 && $0.value <= 0x9FFF }
+                #expect(!hasCjk)
+            }
+        }
+        #expect(abcRows[3].last?.id == "bksp")
+        #expect(abcRows[4].last?.id == "enter")
+        #expect(abcRows[4].first { $0.id == "space" }?.label == "")
+        #expect(abcRows[4].first?.label == "#+=")
+        #expect(symRows[4].first?.label == "ABC")
+
+        let allAsciiSymbols = Set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".map { String($0) })
+        var reachableSymbols = Set<String>()
+        for spec in abcRows[0] {
+            if let s = spec.shiftLabel { reachableSymbols.insert(s) }
+        }
+        for row in symRows[1...3] {
+            for spec in row where spec.role == .character && !spec.label.isEmpty {
+                reachableSymbols.insert(spec.label)
+            }
+        }
+        #expect(reachableSymbols == allAsciiSymbols)
+
+        // Armed Ctrl + spacebar from phone IME sends Ctrl+Space key press instead of raw space text
+        desktop.toggleModifier(.ctrl)
+        desktop.sendText(" ")
+        let spaceChord = (sent.last?["events"] as? [[String: Any]])?.first
+        #expect(spaceChord?["kind"] as? String == "key")
+        #expect(spaceChord?["key"] as? String == "Space")
+        #expect(spaceChord?["modifiers"] as? [String] == ["ctrl"])
+        #expect(desktop.stickyModifiers.isEmpty)
+
+        // Armed Shift alone intercepts 1-char ASCII alnum in Stage IME commit and symbol layer exposes US-ANSI shiftLabels
+        var shiftOnlyMods = RemoteDesktopStickyModifiers()
+        shiftOnlyMods.toggle(.shift)
+        #expect(remoteDesktopShouldInterceptImeScalar(UnicodeScalar("a"), stickyModifiers: shiftOnlyMods))
+        #expect(remoteDesktopShouldInterceptImeScalar(UnicodeScalar("1"), stickyModifiers: shiftOnlyMods))
+        #expect(!remoteDesktopShouldInterceptImeScalar(UnicodeScalar(" "), stickyModifiers: shiftOnlyMods))
+        #expect(symRows[1].first { $0.label == "-" }?.shiftLabel == "_")
+        #expect(symRows[1].first { $0.label == "[" }?.shiftLabel == "{")
+        #expect(symRows[2].first { $0.label == ";" }?.shiftLabel == ":")
+        #expect(symRows[2].first { $0.label == "/" }?.shiftLabel == "?")
+        #expect(symRows[3].first { $0.label == "," }?.shiftLabel == "<")
     }
 
     @Test("Filters Fake-IP TUN UDP candidates (198.18.0.0/15) and coalesces 60fps ACKs without delaying first ACK or PLI")

@@ -1185,12 +1185,61 @@ class RemoteDesktopTest {
             // Terminal SIGINT on Mac must still use real Ctrl+C
             val macSigint = macShortcuts.first { it.id == "terminal_sigint" }
             assertEquals(listOf(RemoteDesktopModifier.Ctrl), macSigint.modifiers)
+            assertEquals(8, winShortcuts.size)
+            assertEquals(8, macShortcuts.size)
 
             val pcFn = remoteDesktopPcFunctionStripKeys(isMacHost = false)
+            val macFn = remoteDesktopPcFunctionStripKeys(isMacHost = true)
+            assertEquals(
+                listOf("esc", "tab", "del", "arr_left", "arr_down", "arr_up", "arr_right"),
+                pcFn.take(7).map { it.id },
+            )
+            assertEquals("Del", macFn.first { it.id == "del" }.label)
             assertTrue(pcFn.any { it.id == "f12" })
             assertTrue(pcFn.any { it.id == "del" && it.repeatable })
-            assertEquals(5, remoteDesktopPcMainRows(isMacHost = false, symbolLayer = false).size)
-            assertEquals(5, remoteDesktopPcMainRows(isMacHost = true, symbolLayer = true).size)
+
+            val abcRows = remoteDesktopPcMainRows(isMacHost = false, symbolLayer = false)
+            val symRows = remoteDesktopPcMainRows(isMacHost = true, symbolLayer = true)
+            assertEquals(5, abcRows.size)
+            assertEquals(5, symRows.size)
+            for (row in abcRows + symRows) {
+                val sumWeight = row.sumOf { it.weight.toDouble() }
+                assertEquals(10.0, sumWeight, 0.001)
+                for (spec in row) {
+                    assertFalse(spec.label.any { ch -> ch.code in 0x4E00..0x9FFF })
+                }
+            }
+            assertEquals("bksp", abcRows[3].last().id)
+            assertEquals("enter", abcRows[4].last().id)
+            assertEquals("", abcRows[4].first { it.id == "space" }.label)
+            assertEquals("#+=", abcRows[4].first().label)
+            assertEquals("ABC", symRows[4].first().label)
+
+            val expectedSymbols = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".map { it.toString() }.toSet()
+            val actualSymbols = buildSet {
+                abcRows[0].mapNotNullTo(this) { it.shiftLabel }
+                for (r in listOf(symRows[1], symRows[2], symRows[3])) {
+                    r.filter { it.role == RemoteDesktopPcKeyRole.Character && it.label.isNotEmpty() }
+                        .mapTo(this) { it.label }
+                }
+            }
+            assertEquals(expectedSymbols, actualSymbols)
+
+            // Armed Ctrl + spacebar from phone IME sends Ctrl+Space key press instead of raw space text
+            controller.toggleStickyModifier(RemoteDesktopModifier.Ctrl)
+            controller.handleDirectKeyboardText(" ")
+            val spaceEv = sentInputs.last()["events"]!!.jsonArray[0].jsonObject
+            assertEquals("key", spaceEv["kind"]!!.jsonPrimitive.content)
+            assertEquals("Space", spaceEv["key"]!!.jsonPrimitive.content)
+            assertEquals(listOf("ctrl"), spaceEv["modifiers"]!!.jsonArray.map { it.jsonPrimitive.content })
+            assertTrue(controller.uiState.value.stickyModifiers.isEmpty())
+
+            // Verify US-ANSI shiftLabel mapping on symbol layer punctuation keys
+            assertEquals("_", symRows[1].first { it.label == "-" }.shiftLabel)
+            assertEquals("{", symRows[1].first { it.label == "[" }.shiftLabel)
+            assertEquals(":", symRows[2].first { it.label == ";" }.shiftLabel)
+            assertEquals("?", symRows[2].first { it.label == "/" }.shiftLabel)
+            assertEquals("<", symRows[3].first { it.label == "," }.shiftLabel)
         } finally {
             controller.close()
             scope.cancel()
