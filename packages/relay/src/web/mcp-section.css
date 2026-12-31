@@ -5,6 +5,7 @@
   row-gap: 34px;
 }
 #mcp h2 { font-size: clamp(37px,3.78vw,54px); }
+:root:lang(en) #mcp h2 { font-size: clamp(34px,3.45vw,50px); line-height: 1.06; letter-spacing: -.042em; }
 .workbench { grid-area: 1/2/3/3; align-self: center; position: relative; }
 .display {
   width: 92%;
@@ -69,6 +70,7 @@
 @media (max-width: 840px) {
   #mcp { gap: 21px; }
   #mcp h2 { font-size: clamp(21px,6.35vw,33px); }
+  :root:lang(en) #mcp h2 { font-size: clamp(25px,6.8vw,34px); line-height: 1.1; letter-spacing: -.038em; }
   .workbench { width: 100%; }
   .access { gap: 13px; margin-top: 11px; font-size: 12px; }
   .access .ico { width: 16px; }

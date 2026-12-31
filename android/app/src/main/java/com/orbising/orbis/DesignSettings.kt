@@ -19,17 +19,23 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
 /** Design alignment: settings share one card inset, typography scale, and neumorphic controls. */
@@ -108,8 +114,10 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
         Column(
             Modifier.fillMaxSize().padding(padding).cloudRhythm(CloudPlacement.Settings).verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(24.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
+            val palette = LocalOrbisPalette.current
+            val rowTitleStyle = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
             if (state.supportsHostBot && state.botSnapshot?.enabled != false) {
                 SettingsGroup(L10n.tr("工作模式"), padding = 16.dp, tag = "settings-app-mode-group") {
                     OrbisAppModeSwitcher()
@@ -119,9 +127,15 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(
+                        OrbisSymbols.Computer,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(
                             state.hostName ?: L10n.tr("电脑"),
                             style = MaterialTheme.typography.titleMedium,
@@ -148,6 +162,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 SettingsRowDivider()
                 SettingsRow(
                     title = L10n.tr("资源管理"),
+                    icon = Icons.Rounded.Memory,
                     tag = "settings-resources",
                     value = state.hostResourceSnapshot?.let { formatResourceBytes(it.summary.trackedBytes) },
                     onClick = { if (onOpenResources != null) onOpenResources() else fallbackResourcesOpen = true },
@@ -156,6 +171,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                     SettingsRowDivider()
                     SettingsRow(
                         title = L10n.tr("远程桌面"),
+                        icon = OrbisSymbols.RemoteDesktop,
                         tag = "settings-remote-desktop",
                         onClick = { if (onOpenRemoteDesktop != null) onOpenRemoteDesktop() else fallbackRemoteDesktopOpen = true },
                     )
@@ -175,12 +191,18 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Icon(
+                            Icons.Rounded.NotificationsNone,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(
                                 desktopNotifTitle,
-                                style = MaterialTheme.typography.titleMedium,
+                                style = rowTitleStyle,
                             )
                             Text(
                                 desktopNotifHint,
@@ -221,10 +243,16 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(telemetryTitle, style = MaterialTheme.typography.titleMedium)
+                    Icon(
+                        Icons.Rounded.Shield,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(telemetryTitle, style = rowTitleStyle)
                         if (statusText.isNotEmpty()) {
                             Text(
                                 statusText,
@@ -275,12 +303,18 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    Icon(
+                        OrbisSymbols.Tune,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
                     Text(
                         showToolOutputTitle,
                         Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = rowTitleStyle,
                     )
                     NeumorphSwitch(
                         checked = AppChatPreferences.showToolOutput,
@@ -293,12 +327,18 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    Icon(
+                        Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
                     Text(
                         showPromptSuggestionsTitle,
                         Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = rowTitleStyle,
                     )
                     NeumorphSwitch(
                         checked = AppChatPreferences.showPromptSuggestions,
@@ -311,6 +351,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 SettingsRowDivider()
                 SettingsRow(
                     title = L10n.tr("语音输入"),
+                    icon = Icons.Rounded.Mic,
                     tag = "settings-voice-input",
                     value = voiceInputSummary,
                     onClick = { voiceInputOpen = true },
@@ -325,6 +366,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 }
                 SettingsRow(
                     title = L10n.tr("语言"),
+                    icon = Icons.Rounded.Language,
                     tag = "settings-language",
                     value = languageLabel,
                     onClick = { languageOpen = true },
@@ -350,10 +392,16 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(L10n.tr("当前版本"), style = MaterialTheme.typography.titleMedium)
+                    Icon(
+                        Icons.Rounded.Verified,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(L10n.tr("当前版本"), style = rowTitleStyle)
                         Text(
                             detailText,
                             style = MaterialTheme.typography.labelMedium,
@@ -492,7 +540,7 @@ private fun OrbisCloudVoiceSettingsSheet(
                                         text = L10n.tr(preset.displayName),
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                         style = MaterialTheme.typography.labelMedium.copy(
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                         ),
                                         color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                     )
@@ -670,6 +718,47 @@ private fun OrbisCloudVoiceSettingsSheet(
 }
 
 @Composable
+private fun Modifier.porcelainSettingsRim(cornerRadius: Dp = 20.dp): Modifier {
+    val palette = LocalOrbisPalette.current
+    val dark = LocalOrbisDarkTheme.current
+    return this.drawWithContent {
+        drawContent()
+        val strokePx = 0.75.dp.toPx()
+        val half = strokePx / 2f
+        val c = (cornerRadius.toPx() - half).coerceAtLeast(0f)
+        if (size.width > strokePx * 2f && size.height > strokePx * 2f) {
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    0f to palette.material.lightShadow.copy(alpha = if (dark) 0.34f else 0.80f),
+                    0.55f to palette.hairline.copy(alpha = 0.48f),
+                    1f to palette.material.darkShadow.copy(alpha = 0.22f),
+                    start = Offset.Zero,
+                    end = Offset(size.width, size.height),
+                ),
+                topLeft = Offset(half, half),
+                size = Size(size.width - strokePx, size.height - strokePx),
+                cornerRadius = CornerRadius(c, c),
+                style = Stroke(width = strokePx),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsSectionTitle(title: String) {
+    val isEnglish = AppLocalization.language == AppLanguage.English
+    Text(
+        title,
+        style = MaterialTheme.typography.labelMedium.copy(
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = if (isEnglish) 0.25.sp else 0.sp,
+        ),
+        color = LocalOrbisPalette.current.muted,
+        modifier = Modifier.padding(horizontal = 4.dp),
+    )
+}
+
+@Composable
 internal fun SettingsGroup(
     title: String,
     padding: androidx.compose.ui.unit.Dp = 16.dp,
@@ -677,14 +766,15 @@ internal fun SettingsGroup(
     tag: String = "",
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(
-            title,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 4.dp),
-        )
-        NeumorphSurface(Modifier.fillMaxWidth().testTag(tag), shape = RoundedCornerShape(24.dp), contentPadding = padding) {
+    val shape = RoundedCornerShape(20.dp)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SettingsSectionTitle(title)
+        NeumorphSurface(
+            Modifier.fillMaxWidth().porcelainSettingsRim(20.dp).testTag(tag),
+            shape = shape,
+            shadowScale = 0.45f,
+            contentPadding = padding,
+        ) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(spacing), content = content)
         }
     }
@@ -697,14 +787,15 @@ private fun SettingsListGroup(
     tag: String = "",
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(
-            title,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 4.dp),
-        )
-        NeumorphSurface(Modifier.fillMaxWidth().testTag(tag), shape = RoundedCornerShape(24.dp), contentPadding = 0.dp) {
+    val shape = RoundedCornerShape(20.dp)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        SettingsSectionTitle(title)
+        NeumorphSurface(
+            Modifier.fillMaxWidth().porcelainSettingsRim(20.dp).testTag(tag),
+            shape = shape,
+            shadowScale = 0.45f,
+            contentPadding = 0.dp,
+        ) {
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 content = content,
@@ -720,7 +811,7 @@ private fun SettingsRowDivider() {
             .fillMaxWidth()
             .padding(vertical = 4.dp)
             .height(1.dp)
-            .background(LocalOrbisPalette.current.hairline.copy(alpha = 0.6f)),
+            .background(LocalOrbisPalette.current.hairline.copy(alpha = 0.52f)),
     )
 }
 
@@ -795,11 +886,13 @@ private fun SettingsCompactActionPill(
 private fun SettingsRow(
     title: String,
     sub: String = "",
+    icon: ImageVector? = null,
     tag: String,
     value: String? = null,
     minHeight: androidx.compose.ui.unit.Dp = 48.dp,
     onClick: () -> Unit,
 ) {
+    val palette = LocalOrbisPalette.current
     Row(
         Modifier.fillMaxWidth().heightIn(min = minHeight).testTag(tag).orbisKeyboardFocus().clickable(
             interactionSource = remember { MutableInteractionSource() },
@@ -808,10 +901,23 @@ private fun SettingsRow(
             onClick = onClick,
         ),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (icon != null) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = palette.accent,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (sub.isNotEmpty()) {
                 Text(
                     sub,
@@ -825,17 +931,19 @@ private fun SettingsRow(
         if (!value.isNullOrEmpty()) {
             Text(
                 value,
+                modifier = Modifier.widthIn(max = 112.dp),
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = palette.muted,
                 maxLines = 1,
                 softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         Icon(
             OrbisSymbols.ChevronRight,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(18.dp),
+            tint = palette.muted,
+            modifier = Modifier.size(17.dp),
         )
     }
 }
@@ -853,9 +961,14 @@ internal fun ChoiceRow(title: String, sub: String, selected: Boolean, tag: Strin
                 AgentIconRecess(Modifier.fillMaxSize(), CircleShape)
                 if (selected) Box(Modifier.size(10.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title, style = MaterialTheme.typography.titleMedium,
-                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                )
                 if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             trailingContent?.invoke()
@@ -923,7 +1036,7 @@ internal fun AppearancePicker() {
                         Text(
                             if (dark) L10n.tr("深色") else L10n.tr("浅色"),
                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             style = MaterialTheme.typography.labelMedium,
                         )
                     }
@@ -951,7 +1064,9 @@ internal fun AppearancePicker() {
                 Text(
                     L10n.tr("跟随系统"),
                     Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontWeight = if (systemSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
                     color = if (systemSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 )
                 if (systemSelected) {
@@ -970,8 +1085,11 @@ internal fun AppearancePicker() {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(L10n.tr("材质"), Modifier.align(Alignment.CenterVertically).padding(end = 12.dp),
-                style = MaterialTheme.typography.titleMedium)
+            Text(
+                L10n.tr("材质"),
+                Modifier.align(Alignment.CenterVertically).padding(end = 12.dp),
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+            )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 OrbisMaterial.entries.forEach { material ->
                     val selected = AppAppearance.material == material
@@ -1003,7 +1121,7 @@ internal fun AppearancePicker() {
                         Text(
                             if (material == OrbisMaterial.Mist) L10n.tr("雾蓝") else L10n.tr("灰绿"),
                             style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -1013,6 +1131,7 @@ internal fun AppearancePicker() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CloudStyleSettingsSection() {
     val style = LocalCloudStyle.current
@@ -1020,13 +1139,17 @@ private fun CloudStyleSettingsSection() {
     val systemReduced = !android.animation.ValueAnimator.areAnimatorsEnabled()
     val palette = LocalOrbisPalette.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        // Palette swatches + reset action
-        Row(
+        // Palette swatches + reset action (FlowRow wraps Reset cleanly on narrow/large-type screens)
+        FlowRow(
             Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.align(Alignment.CenterVertically),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 CloudPalette.entries.forEach { choice ->
                     val selected = style.ink == choice
                     val label = when (choice) {
@@ -1106,15 +1229,18 @@ private fun CloudStyleSettingsSection() {
                         Text(
                             label,
                             style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
             }
             val isDefault = style == CloudStyleSettings.Default
             Row(
-                Modifier.heightIn(min = 40.dp)
+                Modifier.align(Alignment.CenterVertically)
+                    .heightIn(min = 40.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .testTag("cloud-style-reset")
                     .clickable(enabled = !isDefault, role = Role.Button) { AppCloudStyle.reset() }
@@ -1133,6 +1259,8 @@ private fun CloudStyleSettingsSection() {
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = if (isDefault) palette.faint else MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         }
@@ -1165,8 +1293,10 @@ private fun CloudStyleSettingsSection() {
                         Text(
                             label,
                             style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
@@ -1292,10 +1422,11 @@ private fun CloudStyleSettingsSection() {
                         }
                         Text(
                             label,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }

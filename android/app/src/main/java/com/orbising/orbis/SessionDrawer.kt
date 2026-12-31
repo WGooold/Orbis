@@ -6,8 +6,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +31,8 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -68,8 +72,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
@@ -90,6 +97,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 internal enum class DrawerAgentFilter(
     val key: String,
@@ -523,54 +531,95 @@ internal fun SessionDrawer(
                 .imePadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
+            val palette = LocalOrbisPalette.current
+            val searchInteraction = remember { MutableInteractionSource() }
+            val searchFocused by searchInteraction.collectIsFocusedAsState()
+            val searchShape = CircleShape
             Row(
                 Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        modifier = Modifier.weight(1f),
-                        placeholder = { MotionText(L10n.tr("搜索目录或会话"), style = MaterialTheme.typography.bodyMedium) },
-                        leadingIcon = { Icon(OrbisSymbols.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                        trailingIcon = if (query.isNotEmpty()) {
-                        {
-                            NeumorphIconButton(
-                                onClick = { query = "" },
-                                icon = OrbisSymbols.Close,
-                                contentDescription = L10n.tr("清除搜索"),
-                                size = 28.dp,
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 42.dp)
+                            .orbisFieldFocus(searchFocused, searchShape),
+                        shape = searchShape,
+                        style = NeumorphStyle.Pressed,
+                        shadowScale = 0.56f,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 42.dp)
+                                .padding(start = 13.dp, end = if (query.isNotEmpty()) 6.dp else 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                OrbisSymbols.Search,
+                                contentDescription = null,
+                                tint = palette.muted,
+                                modifier = Modifier.size(17.dp),
                             )
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                if (query.isEmpty()) {
+                                    MotionText(
+                                        L10n.tr("搜索目录或会话"),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.muted.copy(alpha = 0.82f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                BasicTextField(
+                                    value = query,
+                                    onValueChange = { query = it },
+                                    singleLine = true,
+                                    interactionSource = searchInteraction,
+                                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = palette.ink),
+                                    cursorBrush = SolidColor(palette.accent),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            if (query.isNotEmpty()) {
+                                NeumorphIconButton(
+                                    onClick = { query = "" },
+                                    icon = OrbisSymbols.Close,
+                                    contentDescription = L10n.tr("清除搜索"),
+                                    size = 28.dp,
+                                    compact = true,
+                                )
+                            }
                         }
-                    } else null,
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyMedium,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
-                        colors = neumorphFieldColors(),
-                        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
-                    )
-                    NeumorphIconButton(
-                        onClick = { showArchived = !showArchived },
-                        icon = if (showArchived) Icons.Rounded.Archive else OrbisSymbols.Archive,
-                        contentDescription = if (showArchived) L10n.tr("查看未归档会话") else L10n.tr("查看已归档会话"),
-                        modifier = Modifier.testTag("drawer-archive-toggle").semantics { selected = showArchived },
-                        tint = if (showArchived) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = if (showArchived) NeumorphStyle.Pressed else NeumorphStyle.Raised,
-                    )
-                    DrawerAgentFilterMenu(
-                        selected = agentFilter,
-                        onSelect = { savedAgentFilterKey = it.key },
-                        providerOptions = providerOptions,
-                        providerFilterKey = providerKey,
-                        onSelectProvider = { requestedProviderKey = it },
-                        onRequestProviders = onRequestProviders,
-                        visibleFilters = visibleDrawerAgentFilters(state, agentFilter, enabledAgentKinds),
-                        unifiedCodex = unifiedCodex,
-                    )
-
+                    }
                 }
+                NeumorphIconButton(
+                    onClick = { showArchived = !showArchived },
+                    icon = if (showArchived) Icons.Rounded.Archive else OrbisSymbols.Archive,
+                    contentDescription = if (showArchived) L10n.tr("查看未归档会话") else L10n.tr("查看已归档会话"),
+                    modifier = Modifier.testTag("drawer-archive-toggle").semantics { selected = showArchived },
+                    tint = if (showArchived) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = if (showArchived) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                )
+                DrawerAgentFilterMenu(
+                    selected = agentFilter,
+                    onSelect = { savedAgentFilterKey = it.key },
+                    providerOptions = providerOptions,
+                    providerFilterKey = providerKey,
+                    onSelectProvider = { requestedProviderKey = it },
+                    onRequestProviders = onRequestProviders,
+                    visibleFilters = visibleDrawerAgentFilters(state, agentFilter, enabledAgentKinds),
+                    unifiedCodex = unifiedCodex,
+                )
+            }
             if (agentFilter.hasProviderFilter) {
                 MotionText(
                     L10n.tr("{0}，{1}", agentLabel, providerLabel),
@@ -731,10 +780,10 @@ internal fun SessionDrawer(
                                                 .orbisKeyboardFocus().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { showAllSessions = !showAllSessions },
                                                 verticalAlignment = Alignment.CenterVertically) {
                                                 Text(if (showAllSessions) L10n.tr("收起较早会话") else L10n.tr("查看全部 {0} 条", maxOf(directory.sessions.size, directoryTotalForPath(queryResult?.directoryTotals, directory.cwd))),
-                                                    modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                                                    modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
                                                     color = MaterialTheme.colorScheme.primary)
                                                 Icon(if (showAllSessions) Icons.Rounded.ExpandLess else OrbisSymbols.ChevronRight,
-                                                    contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                                    contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                                             }
                                         }
                                         if (directory.cwd.isNotBlank()) {
@@ -756,13 +805,13 @@ internal fun SessionDrawer(
                 }
                 if (allDirectoryItems.size > 3 && searchTerm.isEmpty()) {
                     item(key = "directory-preview-more", contentType = "directory-more") {
-                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 6.dp)
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 8.dp)
                             .orbisKeyboardFocus().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { showAllDirectories = !showAllDirectories },
                             verticalAlignment = Alignment.CenterVertically) {
                             Text(if (showAllDirectories) L10n.tr("收起工作目录") else L10n.tr("查看全部 {0} 个工作目录", directoryCount),
-                                modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                             Icon(if (showAllDirectories) Icons.Rounded.ExpandLess else OrbisSymbols.ChevronRight,
-                                contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                         }
                     }
                 }
@@ -770,12 +819,6 @@ internal fun SessionDrawer(
             // 「电脑」贴着抽屉底部：它是当前所在的主机，不是列表的筛选条件。
             // 多 Host 后它同时是切换入口：点开选另一台电脑，或取消当前这台。
             if (hosts.isNotEmpty()) {
-                // 细线给列表收口：页脚必须被读成列表之外的一段，而不是最后一张目录卡片。
-                HorizontalDivider(
-                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp),
-                    thickness = 1.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                )
                 DrawerHostSwitcher(
                     hosts = hosts,
                     activeHostId = activeHostId,
@@ -817,39 +860,88 @@ private fun DrawerHostSwitcher(
     var pendingUnpair by remember { mutableStateOf<HostSnapshot?>(null) }
     LaunchedEffect(activeHostId, hosts.map { it.hostId }) { expanded = false; computers = false }
     val active = hosts.firstOrNull { it.hostId == activeHostId }
+    val palette = LocalOrbisPalette.current
+    val dark = LocalOrbisDarkTheme.current
+    val cardShape = RoundedCornerShape(16.dp)
+    val cardRimBrush = remember(palette, dark) {
+        Brush.linearGradient(
+            listOf(
+                palette.material.lightShadow.copy(alpha = if (dark) 0.34f else 0.78f),
+                palette.hairline.copy(alpha = 0.52f),
+            ),
+        )
+    }
     Box(
         Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp),
     ) {
         Box(
-            modifier = Modifier.fillMaxWidth().orbisKeyboardFocus().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { computers = false; expanded = true },
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(palette.material.lift)
+                .border(0.7.dp, cardRimBrush, cardShape)
+                .orbisKeyboardFocus()
+                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                    computers = false
+                    expanded = true
+                },
         ) {
             Row(
-                Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget).padding(horizontal = 8.dp, vertical = 8.dp),
+                Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget).padding(horizontal = 12.dp, vertical = 9.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(OrbisSymbols.Computer, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(active?.name ?: L10n.tr("未连接"), style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(Modifier.size(5.dp).background(if (active?.state?.e2eReady == true) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant, CircleShape))
-                        Text(if (active?.state?.e2eReady == true) L10n.tr("已连接") else L10n.tr("离线"),
-                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Box(
+                    Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.material.base)
+                        .border(0.6.dp, palette.hairline.copy(alpha = 0.55f), RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(OrbisSymbols.Computer, null, Modifier.size(17.dp), tint = palette.accent)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        active?.name ?: L10n.tr("未连接"),
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Box(
+                            Modifier.size(6.dp).background(
+                                if (active?.state?.e2eReady == true) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                CircleShape,
+                            ),
+                        )
+                        Text(
+                            if (active?.state?.e2eReady == true) L10n.tr("已连接") else L10n.tr("离线"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
                 if (hosts.size > 1) {
                     Text(
                         L10n.tr("{0} 台", hosts.size),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = palette.muted,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(palette.material.base)
+                            .border(0.6.dp, palette.hairline.copy(alpha = 0.55f), CircleShape)
+                            .padding(horizontal = 8.dp, vertical = 2.5.dp),
                     )
                 }
                 Icon(
                     OrbisSymbols.ChevronRight,
                     contentDescription = if (hosts.size > 1) L10n.tr("切换电脑") else null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(17.dp),
+                    tint = palette.muted,
                 )
             }
         }
@@ -909,20 +1001,38 @@ private fun DrawerHostSwitcher(
 @Composable
 private fun DrawerDirectoryHeader(directory: CachedDirectoryGroup, expanded: Boolean, createEnabled: Boolean,
     onCreate: () -> Unit, onClick: () -> Unit) {
+    val palette = LocalOrbisPalette.current
     val rotation by animateFloatAsState(if (expanded) 90f else 0f,
         androidx.compose.animation.core.tween(InteractionMotion.duration(InteractionMotion.Collapse)), label = "directory-disclosure")
     NeumorphSurface(Modifier.fillMaxWidth().testTag("drawer-directory-${directory.cwd}")
         .semantics { stateDescription = if (expanded) L10n.tr("已展开") else L10n.tr("已收起") },
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp), shadowScale = 0.4f, onClick = onClick, flat = true) {
+        shape = RoundedCornerShape(12.dp), shadowScale = 0.4f, onClick = onClick, flat = true) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(if (expanded) OrbisSymbols.FolderFill else OrbisSymbols.Folder, null, modifier = Modifier.size(20.dp),
-                tint = if (expanded) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(directoryDisplayName(directory.cwd).ifBlank { L10n.tr("未记录目录") }, Modifier.weight(1f),
-                style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${directory.sessions.size}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            Icon(if (expanded) OrbisSymbols.FolderFill else OrbisSymbols.Folder, null, modifier = Modifier.size(19.dp),
+                tint = if (expanded) palette.accent else palette.muted)
+            Text(
+                directoryDisplayName(directory.cwd).ifBlank { L10n.tr("未记录目录") },
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 14.5.sp,
+                    fontWeight = if (expanded) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                "${directory.sessions.size}",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.muted,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(palette.material.lift)
+                    .border(0.6.dp, palette.hairline.copy(alpha = 0.55f), CircleShape)
+                    .padding(horizontal = 7.dp, vertical = 1.5.dp),
+            )
             Icon(OrbisSymbols.ChevronRight, if (expanded) L10n.tr("收起目录") else L10n.tr("展开目录"),
-                modifier = Modifier.size(16.dp).rotate(rotation), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                modifier = Modifier.size(16.dp).rotate(rotation), tint = palette.muted)
         }
     }
 }

@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
@@ -211,6 +212,8 @@ internal fun StreamingMarkdownText(
     val path = LocalRevealPath.current
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val density = LocalDensity.current
+    val fontFamilyResolver = LocalFontFamilyResolver.current
+    val isEnglish = AppLocalization.language == AppLanguage.English
     val foreground = if (style.color.isSpecified) style.color else LocalContentColor.current
     val nativePaint = remember { Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG) }
     val filters = remember(density.density) {
@@ -247,17 +250,29 @@ internal fun StreamingMarkdownText(
             active.forEach { (start, end, progress) ->
                 val span = text.spanStyles.lastOrNull { start >= it.start && start < it.end }?.item
                 val weight = span?.fontWeight ?: style.fontWeight ?: FontWeight.Normal
-                val family = if ((span?.fontFamily ?: style.fontFamily) == FontFamily.Monospace) "monospace" else "sans-serif"
-                val bold = weight >= FontWeight.SemiBold
-                val italic = (span?.fontStyle ?: style.fontStyle) == FontStyle.Italic
-                val nativeStyle = when {
-                    bold && italic -> Typeface.BOLD_ITALIC
-                    bold -> Typeface.BOLD
-                    italic -> Typeface.ITALIC
-                    else -> Typeface.NORMAL
+                val resolvedFamily = span?.fontFamily ?: style.fontFamily
+                val resolvedStyle = span?.fontStyle ?: style.fontStyle ?: FontStyle.Normal
+                val resolvedTypeface = (fontFamilyResolver.resolve(
+                    fontFamily = resolvedFamily,
+                    fontWeight = weight,
+                    fontStyle = resolvedStyle,
+                ).value as? Typeface)
+                if (resolvedTypeface != null) {
+                    nativePaint.typeface = resolvedTypeface
+                } else {
+                    val family = if (resolvedFamily == FontFamily.Monospace) "monospace" else "sans-serif"
+                    val bold = weight >= FontWeight.SemiBold
+                    val italic = resolvedStyle == FontStyle.Italic
+                    val nativeStyle = when {
+                        bold && italic -> Typeface.BOLD_ITALIC
+                        bold -> Typeface.BOLD
+                        italic -> Typeface.ITALIC
+                        else -> Typeface.NORMAL
+                    }
+                    nativePaint.typeface = Typeface.create(family, nativeStyle)
                 }
-                nativePaint.typeface = Typeface.create(family, nativeStyle)
-                nativePaint.fontFeatureSettings = style.fontFeatureSettings ?: "tnum"
+                nativePaint.textLocale = if (isEnglish) Locale.ENGLISH else Locale.getDefault()
+                nativePaint.fontFeatureSettings = style.fontFeatureSettings ?: if (isEnglish) "" else "tnum"
                 nativePaint.textSize = with(density) { style.fontSize.toPx() }
                 nativePaint.color = (span?.color?.takeIf { it.isSpecified } ?: foreground).toArgb()
                 nativePaint.alpha = (255 * progress).toInt()

@@ -58,7 +58,9 @@
 .cinema-site .download-card .button:active { background: var(--surface-base); box-shadow: var(--inset-md); }
 .cinema-site .platform-downloads { min-height: var(--control-height); margin: 20px 0 0; }
 .cinema-site .platform-downloads[aria-busy=true] { color: var(--ink-muted); }
-.cinema-site :is(.checksum-link,.portable-link,.release-link,.site-footer a,.site-header nav a) { display: inline-flex; align-items: center; min-height: var(--touch-target); }
+.cinema-site :is(.checksum-link,.portable-link,.release-link,.site-footer a,.site-footer .footer-lang,.site-header nav a) { display: inline-flex; align-items: center; min-height: var(--touch-target); }
+.cinema-site .site-footer .footer-lang { padding: 0; background: none; font: inherit; color: inherit; }
+.cinema-site .site-footer :is(a,.footer-lang):hover { color: var(--accent); }
 .cinema-site .site-header .brand { color: var(--ink); }
 .cinema-site .site-footer { border: 0; gap: var(--space-20); }
 .cinema-site .site-footer .brand { font: 600 20px/28px var(--font-sans); }
@@ -131,14 +133,16 @@
 }
 @media(max-width:700px) {
   .cinema-site .shell { padding-inline: var(--space-20); }
-  .cinema-site .site-header { column-gap: 8px; }
+  .cinema-site .site-header { position: relative; column-gap: 8px; }
   .cinema-site .site-header nav { gap: 8px; font-size: 11px; }
   .cinema-site .site-header nav .ico { display: none; }
   /* Dock the community shortcut beside appearance while the six-step guide is on screen. */
   .cinema-site:has(#stage[data-in-view]) .wechat-fab { position: absolute; top: 12px; right: 168px; bottom: auto; }
+  :root:lang(en) .cinema-site:has(#stage[data-in-view]) .wechat-fab { right: 184px; }
   .cinema-site:has(#stage[data-in-view]) .wechat-trigger { width: 48px; justify-content: center; padding: 0; box-shadow: none; background: none; border: none; }
   .cinema-site:has(#stage[data-in-view]) .wechat-trigger span { display: none; }
   .cinema-site:has(#stage[data-in-view]) .wechat-popover { top: 56px; right: -152px; bottom: auto; transform-origin: top right; }
+  :root:lang(en) .cinema-site:has(#stage[data-in-view]) .wechat-popover { right: -168px; }
   .cinema-site .site-header .button.small { font-size: 12px; padding-inline: 12px; }
   .cinema-site .hero-download { margin-top: 20px; }
   .cinema-site .hero-actions { gap: 10px; }
@@ -146,7 +150,8 @@
   .cinema-site .download-more-toggle { font-size: 12px; padding: 6px 10px; }
   .cinema-site .download-grid { gap: var(--space-12); }
   .cinema-site .download-card.is-recommended { order: -1; }
-  .appearance-popover { right: -48px; }
+  .appearance-menu { position: static; }
+  .appearance-popover { right: var(--space-20); top: 64px; width: min(296px, calc(100vw - 32px)); }
   .cinema-site .site-footer { padding-bottom: 84px; }
   .wechat-fab { right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom)); }
 }

@@ -40,7 +40,9 @@
 .kicker::before { content:''; width: 22px; height: 14px; background: repeating-linear-gradient(100deg,currentColor 0 3px,transparent 3px 7px); }
 .story h2 { margin: 20px 0; font-size: clamp(42px,4.35vw,63px); line-height: 1.18; font-weight: 680; letter-spacing: -.05em; }
 .story h2 span { display: block; }
+:root:lang(en) .story h2 { font-size: clamp(38px,3.85vw,56px); line-height: 1.06; letter-spacing: -.042em; }
 .intro-text { color: var(--ink-muted); font-size: clamp(16px,1.36vw,20px); line-height: 1.7; text-wrap: balance; max-width: 25em; }
+:root:lang(en) .intro-text { line-height: 1.56; letter-spacing: -.012em; max-width: 28em; }
 .story-controls { min-width: 0; align-self: start; }
 .control-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 22px; }
 .story h3 { font-size: clamp(18px,1.55vw,23px); line-height: 1.35; letter-spacing: -.035em; font-weight: 620; }
@@ -80,6 +82,7 @@
 .connected { font-size: 13px; color: var(--success); }
 .connected::before { content:''; width: 7px; height: 7px; border-radius: 100%; background: currentColor; box-shadow: 0 0 0 4px color-mix(in srgb,currentColor 10%,transparent); animation: breathe 2.4s ease-in-out infinite; }
 .conversation { padding: 21px 20px 0; font-size: 16px; line-height: 1.55; }
+:root:lang(en) .conversation { line-height: 1.46; }
 .request { width: fit-content; max-width: 96%; margin-left: auto; padding: 11px 16px; border-radius: 21px 21px 5px 21px; background: var(--accent-soft); color: var(--ink); font-size: 16px; line-height: 24px; }
 .reply { margin: 19px 0 7px; }
 .reply img { width: 24px; height: 24px; object-fit: contain; }
@@ -174,6 +177,8 @@
   .kicker::before { width: 15px; height: 11px; }
   .story h2 { margin: 7px 0; font-size: clamp(22px,6.65vw,35px); }
   .story h2 span { display: inline; }
+  :root:lang(en) .story h2 { font-size: clamp(25px,6.8vw,34px); line-height: 1.1; letter-spacing: -.038em; }
+  :root:lang(en) .story h2 span { display: block; }
   .intro-text { font-size: 14px; margin: auto; text-wrap: balance; }
   .control-title { margin-bottom: 14px; }
   .control-title > span { font-size: 13px; }

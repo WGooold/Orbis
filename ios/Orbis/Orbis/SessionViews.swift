@@ -224,16 +224,19 @@ struct SessionDrawerView: View, Equatable {
         let selectedIds = selectedSessionIds
         let visibleDirectories = state.showAllDirectories || searching ? directories : Array(directories.prefix(3))
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
+            HStack(spacing: 8) {
                 HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(OrbisPalette(scheme).secondary)
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(OrbisPalette(scheme).secondary)
                     TextField(L10n.tr("搜索目录或会话"), text: $state.query).font(.orbisBody())
+                        .lineLimit(1)
                         .focused($searchFocused).submitLabel(.search).onSubmit { searchFocused = false }
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
                     if !state.query.isEmpty {
                         OrbisIconButton(symbol: "xmark", label: L10n.tr("清除搜索"), size: 28) { state.query = "" }
                     }
-                }.padding(.leading, 16).frame(minHeight: 56).orbisField(focused: searchFocused)
+                }.padding(.leading, 14).padding(.trailing, state.query.isEmpty ? 14 : 6).frame(minHeight: 42).orbisField(focused: searchFocused)
                 OrbisIconButton(symbol: state.archived ? "archivebox.fill" : "archivebox",
                     label: state.archived ? L10n.tr("查看未归档会话") : L10n.tr("查看已归档会话"),
                     tint: state.archived ? OrbisPalette(scheme).accent : OrbisPalette(scheme).secondary,

@@ -1,6 +1,6 @@
 export const root = document.getElementById('stage')
 export const $ = (selector) => root.querySelector(selector)
-export const tr = (zh, en) => (root.lang === 'en' ? en : zh)
+export const tr = (zh, en) => ((root.lang || document.documentElement.lang) === 'en' ? en : zh)
 export const clamp = (v, min = 0, max = 1) => Math.max(min, Math.min(v, max))
 export const two = (v) => String(v).padStart(2, '0')
 export const files = ['figma.svg', 'blender.svg', 'premiere.svg', 'excel.svg', 'xcode.png', 'cursor.svg']

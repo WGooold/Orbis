@@ -377,8 +377,12 @@
     display: inline;
   }
   #stage:lang(en) h1 {
-    font-size: clamp(17px, 5.04vw, 27px);
-    letter-spacing: -0.035em;
+    font-size: clamp(25px, 6.8vw, 34px);
+    line-height: 1.1;
+    letter-spacing: -0.038em;
+  }
+  #stage:lang(en) h1 span {
+    display: block;
   }
   #stage:lang(en) #explain {
     min-height: 3.4em;

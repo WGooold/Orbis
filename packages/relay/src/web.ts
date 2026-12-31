@@ -13,6 +13,7 @@ const assets = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/admin/": ["admin.html", "text/html; charset=utf-8"],
   "/assets/styles.css": ["styles.css", "text/css; charset=utf-8"],
+  "/assets/lang.js": ["lang.js", "text/javascript; charset=utf-8"],
   "/assets/site.js": ["site.js", "text/javascript; charset=utf-8"],
   "/assets/admin.js": ["admin.js", "text/javascript; charset=utf-8"],
   "/assets/orbis.png": ["orbis.png", "image/png"],

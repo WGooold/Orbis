@@ -2053,7 +2053,8 @@ internal fun RuntimeListScreen(
                             }
                             OrbisBrandTagline(
                                 text = "Nothing But the Remote",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = LocalOrbisPalette.current.muted.copy(alpha = 0.8f),
+                                modifier = Modifier.padding(top = 1.dp),
                             )
                         }
                     },
@@ -2199,20 +2200,69 @@ internal fun RuntimeListScreen(
                         item(key = "status") { HomeFirstLoadStatus(preparedSync ?: state.homeSyncStatus, state.e2eReady, onRetryHome) }
                     } else if (visibleRuntimes.isEmpty() && launchIntro == null) {
                         item(key = "empty") {
-                            Column(Modifier.fillMaxWidth().heightIn(min = 180.dp).testTag("home-session-empty"),
-                                verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(OrbisSymbols.Computer, contentDescription = null, modifier = Modifier.size(44.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            val palette = LocalOrbisPalette.current
+                            Column(
+                                Modifier.fillMaxWidth().heightIn(min = 210.dp).padding(vertical = 20.dp).testTag("home-session-empty"),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                NeumorphSurface(
+                                    modifier = Modifier.size(56.dp),
+                                    shape = CircleShape,
+                                    style = NeumorphStyle.Pressed,
+                                    shadowScale = 0.42f,
+                                ) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            OrbisSymbols.ChatBubble,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(23.dp),
+                                            tint = palette.accent.copy(alpha = 0.82f),
+                                        )
+                                    }
+                                }
                                 Spacer(Modifier.height(14.dp))
-                                Text(L10n.tr("暂无在线会话"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    L10n.tr("暂无在线会话"),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = palette.ink,
+                                )
+                                if (state.canCreateSessionOn(activeHostId)) {
+                                    Spacer(Modifier.height(5.dp))
+                                    Text(
+                                        L10n.tr("点右上角 + 新建会话"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.muted,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
                                 if (state.canOpenRemoteDesktop && onOpenRemoteDesktop != null) {
                                     Spacer(Modifier.height(16.dp))
-                                    NeumorphActionButton(
+                                    NeumorphSurface(
+                                        modifier = Modifier.heightIn(min = RemoteUi.TouchTarget).testTag("home-empty-remote-desktop"),
+                                        shape = CircleShape,
+                                        style = NeumorphStyle.Raised,
+                                        shadowScale = 0.45f,
                                         onClick = onOpenRemoteDesktop,
-                                        text = L10n.tr("远程桌面"),
-                                        icon = OrbisSymbols.RemoteDesktop,
-                                        modifier = Modifier.testTag("home-empty-remote-desktop"),
-                                    )
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 22.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(
+                                                OrbisSymbols.RemoteDesktop,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                L10n.tr("远程桌面"),
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -6424,25 +6474,25 @@ private fun HomeHostSwitcher(
     var expanded by remember { mutableStateOf(false) }
     val label: @Composable () -> Unit = {
         Row(
-            Modifier.heightIn(min = 40.dp).padding(horizontal = if (hosts.size > 1) 12.dp else 4.dp),
+            Modifier.heightIn(min = 38.dp).padding(horizontal = if (hosts.size > 1) 13.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            Icon(OrbisSymbols.Computer, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-            Text(name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1,
+            Icon(OrbisSymbols.Computer, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(17.dp))
+            Text(name, style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.5.sp), fontWeight = FontWeight.SemiBold, maxLines = 1,
                 overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
             // 其他电脑上有待确认：列表只显示当前电脑后，这里提醒去切换（菜单里写明是哪台）。
             if (hosts.any { it.hostId != activeHostId && it.hasPendingInteraction }) {
                 Box(Modifier.size(7.dp).clip(CircleShape).background(MaterialTheme.colorScheme.error)
                     .semantics { contentDescription = L10n.tr("其他电脑有待确认") })
             }
-            if (hosts.size > 1) Icon(Icons.Rounded.UnfoldMore, contentDescription = L10n.tr("切换电脑"), modifier = Modifier.size(16.dp),
+            if (hosts.size > 1) Icon(Icons.Rounded.UnfoldMore, contentDescription = L10n.tr("切换电脑"), modifier = Modifier.size(15.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
     Box(modifier, contentAlignment = Alignment.CenterStart) {
         if (hosts.size > 1) {
-            NeumorphSurface(shape = RemoteUi.ControlShape, shadowScale = 0.6f, onClick = { expanded = true }) { label() }
+            NeumorphSurface(shape = CircleShape, shadowScale = 0.38f, onClick = { expanded = true }) { label() }
         } else label()
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             hosts.forEach { host ->

@@ -103,6 +103,36 @@ struct LocalizationTests {
         #expect(L10n.hostText("设置", language: .english) == "设置")
         #expect(L10n.hostText("Vendor custom 工作区可写 label", language: .english) == "Vendor custom 工作区可写 label")
     }
+
+    @Test func englishMicrocopyAndDesktopBridgeStatusesStayConciseAndLocalized() {
+        for (key, expected) in [
+            ("审查通过", "Approved"),
+            ("需要修改", "Changes requested"),
+            ("桥已就绪", "Bridge ready"),
+            ("待加载扩展", "Load extension"),
+            ("需重启桌面端", "Restart desktop"),
+            ("其他设备已启用", "Enabled on another device"),
+            ("青花", "Cobalt"),
+            ("黛金", "Gilt"),
+            ("资源管理", "Resource manager"),
+            ("中/英", "IME"),
+            ("搜索目录或会话", "Search sessions…"),
+            ("工作目录", "Workspace"),
+            ("跟随手机", "System"),
+            ("点右上角 + 新建会话", "Tap + above to start a new session"),
+        ] {
+            #expect(L10n.format(key, language: .english) == expected)
+            #expect(L10n.format(key, language: .chinese) == key)
+        }
+        #expect(L10n.format("查看全部 {0} 个工作目录", arguments: ["26"], language: .english) == "Show all 26 folders")
+        #expect(L10n.format("{0} 个目录", arguments: ["26"], language: .english) == "26 folders")
+        #expect(
+            L10n.hostText("检测到 Antigravity Desktop 已在运行，首次启用插件请重启一次 Antigravity App", language: .english)
+                == "Antigravity Desktop was already running. Restart the Antigravity app once to finish enabling the plugin."
+        )
+        #expect(L10n.hostText("Sidecar 已连接（PID 4821）", language: .english) == "Sidecar connected (PID 4821).")
+        #expect(L10n.hostText("已连接 Chrome Gemini 网页", language: .english) == "Connected to Gemini Web in Chrome.")
+    }
 }
 
 
