@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { z } from "zod";
 import {
   BLENDER_STUDIO_STARTER_PACK,
   ensureBlenderStartupHookInstalled,
@@ -27,14 +28,90 @@ interface StarterMetaRecord {
   hashes: Record<string, string>;
 }
 
-interface TrustLedgerFile {
-  trustedStdioPluginIds: string[];
-  disabledPluginIds: string[];
-  seededStarterTrustIds?: string[];
+const StagePluginTrustLedgerSchema = z
+  .object({
+    trustedStdioPluginIds: z.array(z.string()).optional(),
+    disabledPluginIds: z.array(z.string()).optional(),
+  })
+  .passthrough();
+
+export interface LoadedStagePluginTrustLedger {
+  trustedStdioIds: Set<string>;
+  disabledIds: Set<string>;
+  corrupted: boolean;
 }
 
 function sha256Text(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+const OFFICIAL_TRUSTED_STDIO_HASHES: ReadonlyMap<
+  string,
+  Readonly<Record<string, string>>
+> = new Map(
+  OFFICIAL_STARTER_STAGE_PLUGIN_PACKS.filter((p) => p.trustedStdio).map((pack) => [
+    pack.id,
+    Object.fromEntries(
+      Object.entries(pack.files).map(([relName, content]) => [relName, sha256Text(content)]),
+    ),
+  ]),
+);
+
+/**
+ * Returns true iff `pluginId` is an official starter `stdio` pack and every file in `packDir`
+ * matches the exact unmodified official starter SHA-256 hashes. If a user or community fork
+ * modifies `plugin.json` or `worker.mjs`, automatic starter trust no longer applies and explicit
+ * user approval in `stage-plugins-trust.json` (`trustedStdioPluginIds`) is required.
+ */
+export function isVerifiedOfficialStarterStdioPack(
+  pluginId: string,
+  packDir: string,
+): boolean {
+  const expected = OFFICIAL_TRUSTED_STDIO_HASHES.get(pluginId);
+  if (!expected) return false;
+  try {
+    for (const [relName, expectedHash] of Object.entries(expected)) {
+      const targetPath = join(packDir, relName);
+      if (!existsSync(targetPath)) return false;
+      const actualHash = sha256Text(readFileSync(targetPath, "utf8"));
+      if (actualHash !== expectedHash) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readStagePluginTrustLedger(
+  stateDir: string | undefined,
+  log?: ((line: string) => void) | undefined,
+): LoadedStagePluginTrustLedger {
+  const trustedStdioIds = new Set<string>();
+  const disabledIds = new Set<string>();
+  if (!stateDir) return { trustedStdioIds, disabledIds, corrupted: false };
+  const trustFile = join(stateDir, "stage-plugins-trust.json");
+  if (!existsSync(trustFile)) {
+    return { trustedStdioIds, disabledIds, corrupted: false };
+  }
+  try {
+    const raw = JSON.parse(readFileSync(trustFile, "utf8"));
+    const parsed = StagePluginTrustLedgerSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new Error(parsed.error.issues.map((i) => i.message).join("; "));
+    }
+    for (const id of parsed.data.trustedStdioPluginIds ?? []) {
+      trustedStdioIds.add(id);
+    }
+    for (const id of parsed.data.disabledPluginIds ?? []) {
+      disabledIds.add(id);
+    }
+    return { trustedStdioIds, disabledIds, corrupted: false };
+  } catch (err) {
+    log?.(
+      `StagePluginManager failed closed on invalid trust ledger ${trustFile}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return { trustedStdioIds: new Set(), disabledIds: new Set(), corrupted: true };
+  }
 }
 
 function atomicWriteText(targetPath: string, content: string): void {
@@ -42,54 +119,6 @@ function atomicWriteText(targetPath: string, content: string): void {
   const tmpPath = `${targetPath}.${process.pid}.tmp`;
   writeFileSync(tmpPath, content, "utf8");
   renameSync(tmpPath, targetPath);
-}
-
-function readTrustLedger(
-  trustFile: string,
-  log?: ((line: string) => void) | undefined,
-): { ledger: TrustLedgerFile; corrupted: boolean } {
-  if (!existsSync(trustFile)) {
-    return {
-      ledger: {
-        trustedStdioPluginIds: [],
-        disabledPluginIds: [],
-        seededStarterTrustIds: [],
-      },
-      corrupted: false,
-    };
-  }
-  try {
-    const raw = JSON.parse(readFileSync(trustFile, "utf8")) as Record<string, unknown>;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      throw new Error("trust ledger root must be a JSON object");
-    }
-    return {
-      ledger: {
-        trustedStdioPluginIds: Array.isArray(raw.trustedStdioPluginIds)
-          ? raw.trustedStdioPluginIds.filter((x): x is string => typeof x === "string")
-          : [],
-        disabledPluginIds: Array.isArray(raw.disabledPluginIds)
-          ? raw.disabledPluginIds.filter((x): x is string => typeof x === "string")
-          : [],
-        seededStarterTrustIds: Array.isArray(raw.seededStarterTrustIds)
-          ? raw.seededStarterTrustIds.filter((x): x is string => typeof x === "string")
-          : [],
-      },
-      corrupted: false,
-    };
-  } catch (err) {
-    log?.(
-      `StagePluginManager preserved unreadable trust ledger ${trustFile}: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    return {
-      ledger: {
-        trustedStdioPluginIds: [],
-        disabledPluginIds: [],
-        seededStarterTrustIds: [],
-      },
-      corrupted: true,
-    };
-  }
 }
 
 /**
@@ -109,12 +138,8 @@ export function seedStarterStagePluginPacks(options: {
   const pluginsRoot = join(options.stateDir, "stage-plugins");
   mkdirSync(pluginsRoot, { recursive: true });
 
-  const trustFile = join(options.stateDir, "stage-plugins-trust.json");
-  const { ledger, corrupted: trustLedgerCorrupted } = readTrustLedger(trustFile, options.log);
-  const trustedSet = new Set(ledger.trustedStdioPluginIds);
-  const disabledSet = new Set(ledger.disabledPluginIds);
-  const seededTrustSet = new Set(ledger.seededStarterTrustIds ?? []);
-  let ledgerDirty = false;
+  const { trustedStdioIds, disabledIds, corrupted: trustLedgerCorrupted } =
+    readStagePluginTrustLedger(options.stateDir, options.log);
 
   for (const pack of OFFICIAL_STARTER_STAGE_PLUGIN_PACKS) {
     const packDir = join(pluginsRoot, pack.id);
@@ -136,7 +161,6 @@ export function seedStarterStagePluginPacks(options: {
     mkdirSync(packDir, { recursive: true });
     const nextHashes: Record<string, string> = { ...(prevMeta?.hashes ?? {}) };
     let wroteAny = false;
-    let allFilesVerifiedOfficial = true;
 
     for (const [relName, content] of Object.entries(pack.files)) {
       const targetPath = join(packDir, relName);
@@ -161,8 +185,6 @@ export function seedStarterStagePluginPacks(options: {
         atomicWriteText(targetPath, content);
         nextHashes[relName] = targetHash;
         wroteAny = true;
-      } else {
-        allFilesVerifiedOfficial = false;
       }
     }
 
@@ -172,42 +194,16 @@ export function seedStarterStagePluginPacks(options: {
         `${JSON.stringify({ generation: STARTER_PACK_GENERATION, hashes: nextHashes }, null, 2)}\n`,
       );
     }
-
-    if (
-      !trustLedgerCorrupted &&
-      allFilesVerifiedOfficial &&
-      pack.trustedStdio &&
-      !seededTrustSet.has(pack.id)
-    ) {
-      seededTrustSet.add(pack.id);
-      if (!disabledSet.has(pack.id)) {
-        trustedSet.add(pack.id);
-      }
-      ledgerDirty = true;
-    }
   }
 
-  if (ledgerDirty && !trustLedgerCorrupted) {
-    atomicWriteText(
-      trustFile,
-      `${JSON.stringify(
-        {
-          trustedStdioPluginIds: [...trustedSet],
-          disabledPluginIds: [...disabledSet],
-          seededStarterTrustIds: [...seededTrustSet],
-        },
-        null,
-        2,
-      )}\n`,
-    );
-  }
-
-  if (
+  const blenderPackDir = join(pluginsRoot, "blender-studio");
+  const blenderTrusted =
     !trustLedgerCorrupted &&
-    options.provisionBlenderHook !== false &&
-    trustedSet.has("blender-studio") &&
-    !disabledSet.has("blender-studio")
-  ) {
+    !disabledIds.has("blender-studio") &&
+    (trustedStdioIds.has("blender-studio") ||
+      isVerifiedOfficialStarterStdioPack("blender-studio", blenderPackDir));
+
+  if (options.provisionBlenderHook !== false && blenderTrusted) {
     ensureBlenderStartupHookInstalled({
       ...(options.platform !== undefined ? { platform: options.platform } : {}),
       ...(options.log !== undefined ? { log: options.log } : {}),

@@ -30,7 +30,11 @@ import type {
   StagePluginInvokeInput,
   StagePluginMatchRule,
 } from "./stage-plugin-types.js";
-import { seedStarterStagePluginPacks } from "./starter-packs/seed-starter-packs.js";
+import {
+  isVerifiedOfficialStarterStdioPack,
+  readStagePluginTrustLedger,
+  seedStarterStagePluginPacks,
+} from "./starter-packs/seed-starter-packs.js";
 import { StdioStagePluginInstance } from "./stdio-plugin-runner.js";
 
 const CONTINUOUS_COALESCE_INTERVAL_MS = 33;
@@ -226,6 +230,7 @@ export class StagePluginManager {
   #transitionChain: Promise<void> = Promise.resolve();
 
   #activeOwner: { deviceId: string; sessionId: string } | undefined;
+  #latestRequestedFocusTarget: StagePluginFocusTarget | undefined;
   #activeFocusTarget: StagePluginFocusTarget | undefined;
   #activeTargetPid: number | undefined;
   #activeInstance: StagePluginInstance | undefined;
@@ -325,6 +330,7 @@ export class StagePluginManager {
     target: StagePluginFocusTarget | null,
     reasonIfDeactivating: StagePluginDeactivateReason = "focus_changed",
   ): Promise<void> {
+    this.#latestRequestedFocusTarget = target ?? undefined;
     const next = this.#transitionChain.then(
       () => this.#runSyncFocus(target, reasonIfDeactivating),
       () => this.#runSyncFocus(target, reasonIfDeactivating),
@@ -355,23 +361,13 @@ export class StagePluginManager {
     if (request.event === "shuttle" && request.value === 0) {
       const shuttleQk = this.#queueKey(request.controlId, "shuttle");
       this.#clearQueueTimer(shuttleQk);
-      this.#queuedChanges.delete(shuttleQk);
-      const inflight = this.#inFlightPromises.get(shuttleQk);
-      if (inflight) {
-        await inflight;
-      }
-      if (
-        this.#activeInstance !== targetInstance ||
-        this.#queuedChanges.has(shuttleQk) ||
-        !this.#canDeviceControl(deviceId, request.sessionId)
-      ) {
-        return;
-      }
-      await this.#dispatchInvoke({
+      this.#queuedChanges.set(shuttleQk, {
         controlId: request.controlId,
         event: "shuttle",
         value: 0,
       });
+      this.#lastChangeSentAt.delete(shuttleQk);
+      await this.#drainQueueKey(shuttleQk);
       return;
     }
 
@@ -614,7 +610,7 @@ export class StagePluginManager {
   }
 
   #isTargetStillControllable(target: StagePluginFocusTarget): boolean {
-    const cur = this.#activeFocusTarget;
+    const cur = this.#latestRequestedFocusTarget;
     if (
       !cur ||
       cur.deviceId !== target.deviceId ||
@@ -901,7 +897,7 @@ export class StagePluginManager {
       }
       if (this.#queuedChanges.has(qk)) {
         const now = this.#now();
-        const lastAt = this.#lastChangeSentAt.get(qk) ?? now;
+        const lastAt = this.#lastChangeSentAt.get(qk) ?? -Infinity;
         const waitMs = Math.max(0, this.#coalesceIntervalMs - (now - lastAt));
         if (waitMs === 0) {
           await this.#drainQueueKey(qk);
@@ -1064,47 +1060,18 @@ export class StagePluginManager {
   }
 
   #findMatchingDescriptor(target: StagePluginFocusTarget): StagePluginDescriptor | undefined {
-    const { trustedStdioIds, disabledIds } = this.#loadPluginTrustAndDisableLedger();
-    const descriptors = this.#loadInstalledDescriptors(trustedStdioIds, disabledIds);
+    const { trustedStdioIds, disabledIds, corrupted } = readStagePluginTrustLedger(
+      this.#env.stateDir,
+      this.#env.log,
+    );
+    const descriptors = this.#loadInstalledDescriptors(trustedStdioIds, disabledIds, corrupted);
     return descriptors.find((d) => d.trusted && stagePluginMatchesFocus(d.match, target));
-  }
-
-  #loadPluginTrustAndDisableLedger(): {
-    trustedStdioIds: Set<string>;
-    disabledIds: Set<string>;
-  } {
-    const trustedStdioIds = new Set<string>();
-    const disabledIds = new Set<string>();
-    if (!this.#env.stateDir) return { trustedStdioIds, disabledIds };
-    const trustFile = join(this.#env.stateDir, "stage-plugins-trust.json");
-    if (!existsSync(trustFile)) return { trustedStdioIds, disabledIds };
-    try {
-      const raw = JSON.parse(readFileSync(trustFile, "utf8")) as Record<string, unknown>;
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-        throw new Error("trust ledger root must be a JSON object");
-      }
-      if (Array.isArray(raw.trustedStdioPluginIds)) {
-        for (const x of raw.trustedStdioPluginIds) {
-          if (typeof x === "string") trustedStdioIds.add(x);
-        }
-      }
-      if (Array.isArray(raw.disabledPluginIds)) {
-        for (const x of raw.disabledPluginIds) {
-          if (typeof x === "string") disabledIds.add(x);
-        }
-      }
-    } catch (err) {
-      this.#env.log?.(
-        `StagePluginManager failed closed on invalid trust ledger ${trustFile}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      trustedStdioIds.clear();
-    }
-    return { trustedStdioIds, disabledIds };
   }
 
   #loadInstalledDescriptors(
     trustedStdio: ReadonlySet<string>,
     disabledIds: ReadonlySet<string>,
+    ledgerCorrupted: boolean,
   ): StagePluginDescriptor[] {
     if (!this.#env.stateDir) return [];
     const root = join(this.#env.stateDir, "stage-plugins");
@@ -1154,6 +1121,9 @@ export class StagePluginManager {
               manifestPath,
             });
           } else {
+            const isTrustedStdio =
+              !ledgerCorrupted &&
+              (trustedStdio.has(m.id) || isVerifiedOfficialStarterStdioPack(m.id, dirPath));
             results.push({
               id: m.id,
               match: m.match,
@@ -1165,7 +1135,7 @@ export class StagePluginManager {
                 activateTimeoutMs: m.runtime.activateTimeoutMs,
                 invokeTimeoutMs: m.runtime.invokeTimeoutMs,
               },
-              trusted: trustedStdio.has(m.id),
+              trusted: isTrustedStdio,
               manifestPath,
             });
           }

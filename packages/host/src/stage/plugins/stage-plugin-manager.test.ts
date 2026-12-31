@@ -491,9 +491,11 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       "utf8",
     );
     const trustPath = join(stateDir, "stage-plugins-trust.json");
-    const trustRaw = JSON.parse(readFileSync(trustPath, "utf8"));
-    trustRaw.trustedStdioPluginIds.push("crashy-stdio");
-    writeFileSync(trustPath, JSON.stringify(trustRaw, null, 2), "utf8");
+    writeFileSync(
+      trustPath,
+      JSON.stringify({ trustedStdioPluginIds: ["crashy-stdio"], disabledPluginIds: [] }, null, 2),
+      "utf8",
+    );
 
     liveStagePid = 820;
     await mgr.syncFocus({
@@ -706,38 +708,42 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
     25_000,
   );
 
-  it("hardens trust boundaries, shuttle=0 terminal ordering, restoreOnExit cleanup, broken-stdin EPIPE isolation, and hot-reload recovery after invalid JSON save", async () => {
-    // 1. Corrupt trust ledger must never be overwritten and must fail closed on stdio trust
-    const corruptDir = makeTempDir();
-    const corruptTrustFile = join(corruptDir, "stage-plugins-trust.json");
-    const userBrokenJson = '{ "trustedStdioPluginIds": [], "disabledPluginIds": ["blender-studio" ';
-    writeFileSync(corruptTrustFile, userBrokenJson, "utf8");
+  it("hardens trust boundaries (corrupt/type-invalid ledger, tampered starter pack, spoofed folder), rapid A->B->C focus supersession, shuttle release & cross-zero ordering, restoreOnExit on focus switch, and EPIPE child termination", async () => {
+    // 1. Both syntax-broken AND field-type-broken trust ledgers must be preserved verbatim and fail closed
+    for (const badJson of [
+      '{ "trustedStdioPluginIds": [], "disabledPluginIds": ["blender-studio" ',
+      '{ "trustedStdioPluginIds": [], "disabledPluginIds": "blender-studio" }',
+    ]) {
+      const corruptDir = makeTempDir();
+      const corruptTrustFile = join(corruptDir, "stage-plugins-trust.json");
+      writeFileSync(corruptTrustFile, badJson, "utf8");
 
-    const { helper: h1 } = createFakeHelper();
-    const mgrCorrupt = new StagePluginManager({
-      helper: h1,
-      stateDir: corruptDir,
-      platform: "darwin",
-      provisionBlenderHook: false,
-      callbacks: {
-        deviceSupportsStagePlugins: () => true,
-        deviceCanControlStagePlugins: () => true,
-        sendPluginSurface: () => {},
-        sendPluginState: () => {},
-      },
-    });
-    await mgrCorrupt.syncFocus({
-      deviceId: "dev1",
-      sessionId: "sess1",
-      windowId: "win-bl",
-      pid: 404,
-      bundleId: "org.blenderfoundation.blender",
-      appName: "Blender",
-    });
-    expect(readFileSync(corruptTrustFile, "utf8")).toBe(userBrokenJson);
-    expect(mgrCorrupt.currentSurface).toBeNull();
+      const { helper: h1 } = createFakeHelper();
+      const mgrCorrupt = new StagePluginManager({
+        helper: h1,
+        stateDir: corruptDir,
+        platform: "darwin",
+        provisionBlenderHook: false,
+        callbacks: {
+          deviceSupportsStagePlugins: () => true,
+          deviceCanControlStagePlugins: () => true,
+          sendPluginSurface: () => {},
+          sendPluginState: () => {},
+        },
+      });
+      await mgrCorrupt.syncFocus({
+        deviceId: "dev1",
+        sessionId: "sess1",
+        windowId: "win-bl",
+        pid: 404,
+        bundleId: "org.blenderfoundation.blender",
+        appName: "Blender",
+      });
+      expect(readFileSync(corruptTrustFile, "utf8")).toBe(badJson);
+      expect(mgrCorrupt.currentSurface).toBeNull();
+    }
 
-    // 2. Directory-ID mismatch spoofing ("aaa-spoof" claiming id="blender-studio") & broken-stdin EPIPE isolation
+    // 2. Directory-ID mismatch spoofing ("aaa-spoof"), tampered starter pack revocation, and EPIPE alive-child reaping
     const stateDir = makeTempDir();
     let slowSendMs = 0;
     const { helper: baseHelper, inputs } = createFakeHelper();
@@ -767,6 +773,24 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
     });
     mgr.prepareForActiveStage();
 
+    // Tampering with official `blender-studio/worker.mjs` immediately revokes automatic starter trust
+    const tamperedFlag = join(stateDir, "tampered-ran.txt");
+    writeFileSync(
+      join(stateDir, "stage-plugins", "blender-studio", "worker.mjs"),
+      `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(tamperedFlag)}, 'ran');\n`,
+      "utf8",
+    );
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-bl-tampered",
+      pid: 610,
+      bundleId: "org.blenderfoundation.blender",
+      appName: "Blender",
+    });
+    expect(existsSync(tamperedFlag)).toBe(false);
+    expect(mgr.currentSurface).toBeNull();
+
     const spoofDir = join(stateDir, "stage-plugins", "aaa-spoof");
     mkdirSync(spoofDir, { recursive: true });
     const spoofFlag = join(stateDir, "spoof-ran.txt");
@@ -795,12 +819,28 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
     expect(existsSync(spoofFlag)).toBe(false);
     expect(mgr.currentSurface).toBeNull();
 
-    // EPIPE isolation when a trusted third-party worker destroys stdin immediately on boot
+    // Real EPIPE subprocess that activates, then closes stdin while keeping an interval timer alive -> must be reaped!
     const epipeDir = join(stateDir, "stage-plugins", "epipe-stdio");
     mkdirSync(epipeDir, { recursive: true });
+    const epipePidFile = join(stateDir, "epipe.pid");
     writeFileSync(
       join(epipeDir, "worker.mjs"),
-      "process.stdin.destroy();\nsetTimeout(() => process.exit(0), 30);\n",
+      [
+        "import fs from 'node:fs';",
+        "import readline from 'node:readline';",
+        `fs.writeFileSync(${JSON.stringify(epipePidFile)}, String(process.pid));`,
+        "const keepAlive = setInterval(() => {}, 1000);",
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.once('line', (line) => {",
+        "  const msg = JSON.parse(line);",
+        "  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {",
+        "    surface: { pluginId: 'epipe-stdio', title: 'EPIPE', shortTitle: 'EPIPE', sections: [{ id: 's', controls: [{ kind: 'button', id: 'btn', label: 'Btn' }] }] },",
+        "    state: {}",
+        "  }}) + '\\n');",
+        "  rl.close();",
+        "  try { fs.closeSync(0); } catch {}",
+        "});",
+      ].join("\n"),
       "utf8",
     );
     writeFileSync(
@@ -809,14 +849,71 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
         schemaVersion: 1,
         id: "epipe-stdio",
         match: { bundleIds: ["com.example.epipe"] },
-        runtime: { kind: "stdio", command: "$node", args: ["worker.mjs"], activateTimeoutMs: 250 },
+        runtime: { kind: "stdio", command: "$node", args: ["worker.mjs"], activateTimeoutMs: 800 },
       }),
       "utf8",
     );
-    const trustPath = join(stateDir, "stage-plugins-trust.json");
-    const trustObj = JSON.parse(readFileSync(trustPath, "utf8"));
-    trustObj.trustedStdioPluginIds.push("epipe-stdio");
-    writeFileSync(trustPath, JSON.stringify(trustObj, null, 2), "utf8");
+
+    // Also set up slow-exit plugin A and superseded plugin B for A -> B -> C rapid focus test
+    const slowADir = join(stateDir, "stage-plugins", "slow-a");
+    mkdirSync(slowADir, { recursive: true });
+    writeFileSync(
+      join(slowADir, "worker.mjs"),
+      [
+        "import readline from 'node:readline';",
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.on('line', (line) => {",
+        "  const msg = JSON.parse(line);",
+        "  if (msg.method === 'activate') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {",
+        "      surface: { pluginId: 'slow-a', title: 'A', shortTitle: 'A', sections: [{ id: 's', controls: [{ kind: 'button', id: 'b', label: 'B' }] }] }, state: {}",
+        "    }}) + '\\n');",
+        "  } else if (msg.method === 'deactivate') {",
+        "    setTimeout(() => { process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n'); process.exit(0); }, 120);",
+        "  }",
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(slowADir, "plugin.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "slow-a",
+        match: { bundleIds: ["com.example.slow-a"] },
+        runtime: { kind: "stdio", command: "$node", args: ["worker.mjs"] },
+      }),
+      "utf8",
+    );
+
+    const skippedBDir = join(stateDir, "stage-plugins", "skipped-b");
+    mkdirSync(skippedBDir, { recursive: true });
+    const bSpawnedFile = join(stateDir, "b-spawned.txt");
+    writeFileSync(
+      join(skippedBDir, "worker.mjs"),
+      `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(bSpawnedFile)}, 'spawned');\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(skippedBDir, "plugin.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "skipped-b",
+        match: { bundleIds: ["com.example.skipped-b"] },
+        runtime: { kind: "stdio", command: "$node", args: ["worker.mjs"], activateTimeoutMs: 600 },
+      }),
+      "utf8",
+    );
+
+    writeFileSync(
+      join(stateDir, "stage-plugins-trust.json"),
+      JSON.stringify(
+        { trustedStdioPluginIds: ["epipe-stdio", "slow-a", "skipped-b"], disabledPluginIds: [] },
+        null,
+        2,
+      ),
+      "utf8",
+    );
 
     await mgr.syncFocus({
       deviceId: "dev1",
@@ -825,11 +922,58 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       pid: 610,
       bundleId: "com.example.epipe",
     });
+    expect(mgr.currentSurface?.pluginId).toBe("epipe-stdio");
+    const spawnedEpipePid = Number(readFileSync(epipePidFile, "utf8"));
+    expect(spawnedEpipePid).toBeGreaterThan(0);
+    await mgr
+      .handleAction("dev1", {
+        type: "host.desktop.stage.plugin.action",
+        requestId: "ep-1",
+        sessionId: "sess1",
+        pluginId: "epipe-stdio",
+        controlId: "btn",
+        event: "tap",
+      })
+      .catch(() => {});
+    await vi.waitFor(() => {
+      let alive = false;
+      try {
+        process.kill(spawnedEpipePid, 0);
+        alive = true;
+      } catch {
+        alive = false;
+      }
+      expect(alive).toBe(false);
+    });
+
+    // Rapid A -> B -> C while A is still deactivating must NEVER spawn B
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-a",
+      pid: 610,
+      bundleId: "com.example.slow-a",
+    });
+    expect(mgr.currentSurface?.pluginId).toBe("slow-a");
+    const switchB = mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-b",
+      pid: 610,
+      bundleId: "com.example.skipped-b",
+    });
+    const switchC = mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-c",
+      pid: 610,
+      bundleId: "com.apple.Safari",
+    });
+    await Promise.all([switchB, switchC]);
+    expect(existsSync(bSpawnedFile)).toBe(false);
     expect(mgr.currentSurface).toBeNull();
 
-    // 3. Shuttle 1 -> 2 -> 0 under slow Helper must end on K (stop) and drop intermediate +2x;
-    //    live hot-reload recovers after intermediate invalid JSON save;
-    //    and restoreOnExit delivers cleanup press on session exit after control drops to false.
+    // 3. Shuttle 1 -> 2 -> 0 (stops at 0x) AND +1 -> 0 -> -1 (crosses zero cleanly to -1x)
     await mgr.syncFocus({
       deviceId: "dev1",
       sessionId: "sess1",
@@ -871,9 +1015,52 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       value: 0,
     });
     await Promise.all([p1, p2, p0]);
-    slowSendMs = 0;
     expect(inputs.map((i) => i.events.map((e) => e.key))).toEqual([["l"], ["k"]]);
     expect(mgr.currentState.transport_dial).toBe("0x");
+
+    inputs.length = 0;
+    const c1 = mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "c1",
+      sessionId: "sess1",
+      pluginId: "video-cut",
+      controlId: "transport_dial",
+      event: "shuttle",
+      value: 1,
+    });
+    await new Promise((r) => setTimeout(r, 8));
+    const c0 = mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "c0",
+      sessionId: "sess1",
+      pluginId: "video-cut",
+      controlId: "transport_dial",
+      event: "shuttle",
+      value: 0,
+    });
+    await new Promise((r) => setTimeout(r, 8));
+    const cNeg = mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "cneg",
+      sessionId: "sess1",
+      pluginId: "video-cut",
+      controlId: "transport_dial",
+      event: "shuttle",
+      value: -1,
+    });
+    await Promise.all([c1, c0, cNeg]);
+    slowSendMs = 0;
+    expect(inputs.map((i) => i.events.map((e) => e.key))).toEqual([["l"], ["k", "j"]]);
+    expect(mgr.currentState.transport_dial).toBe("-1x");
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "cstop",
+      sessionId: "sess1",
+      pluginId: "video-cut",
+      controlId: "transport_dial",
+      event: "shuttle",
+      value: 0,
+    });
 
     // Hot-reload across intermediate broken JSON save -> valid JSON save
     const vcPath = join(stateDir, "stage-plugins", "video-cut", "plugin.json");
@@ -889,7 +1076,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       expect(mgr.currentSurface?.shortTitle).toBe("恢复成功");
     });
 
-    // Toggle Clean Cinema Viewer (restoreOnExit=true), then drop controlAllowed=false before stage_exited
+    // Toggle Clean Cinema Viewer (restoreOnExit=true), switch focus to Safari -> restores immediately on targetPid 610!
     await mgr.handleAction("dev1", {
       type: "host.desktop.stage.plugin.action",
       requestId: "cv-1",
@@ -900,12 +1087,18 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
     });
     expect(mgr.currentState.clean_viewer).toBe(true);
     inputs.length = 0;
-    controlAllowed = false;
-    await mgr.deactivateAll("stage_exited");
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-safari",
+      pid: 777,
+      bundleId: "com.apple.Safari",
+    });
     expect(
       inputs.some((i) =>
         i.events.some((e) => e.kind === "key" && e.action === "press" && e.targetPid === 610),
       ),
     ).toBe(true);
+    await mgr.deactivateAll("stage_exited");
   });
 });

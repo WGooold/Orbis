@@ -119,7 +119,11 @@ export class StdioStagePluginInstance implements StagePluginInstance {
         this.#closed = true;
         this.#rl?.close();
         this.#rl = undefined;
+        const liveProc = this.#proc;
         this.#proc = undefined;
+        if (liveProc) {
+          StdioStagePluginInstance.#terminateChildProcess(liveProc);
+        }
         void this.#releaseAllHeldKeys();
         this.#callbacks?.onUnexpectedExit?.();
       }
@@ -130,6 +134,9 @@ export class StdioStagePluginInstance implements StagePluginInstance {
     });
     proc.stdin.on("error", (err) => {
       handleChildTerminated(err instanceof Error ? err : new Error(String(err)));
+    });
+    proc.stdin.on("close", () => {
+      handleChildTerminated(new Error("stdio_plugin_stdin_closed"));
     });
     proc.stdout.on("error", (err) => {
       handleChildTerminated(err instanceof Error ? err : new Error(String(err)));
@@ -222,6 +229,31 @@ export class StdioStagePluginInstance implements StagePluginInstance {
     }
   }
 
+  static #terminateChildProcess(proc: ChildProcessWithoutNullStreams): void {
+    try {
+      proc.stdin.end();
+    } catch {
+      // Ignore already-closed stdin.
+    }
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        // Ignore already-dead process.
+      }
+      const forceKillTimer = setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // Ignore already-exited process.
+          }
+        }
+      }, 500);
+      forceKillTimer.unref?.();
+    }
+  }
+
   async deactivate(reason: StagePluginDeactivateReason): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
@@ -236,28 +268,7 @@ export class StdioStagePluginInstance implements StagePluginInstance {
       this.#rl?.close();
       this.#rl = undefined;
       this.#failAllPending(new Error("stdio_plugin_deactivated"));
-      try {
-        proc.stdin.end();
-      } catch {
-        // Ignore already-closed stdin.
-      }
-      if (proc.exitCode === null && proc.signalCode === null) {
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // Ignore already-dead process.
-        }
-        const forceKillTimer = setTimeout(() => {
-          if (proc.exitCode === null && proc.signalCode === null) {
-            try {
-              proc.kill("SIGKILL");
-            } catch {
-              // Ignore already-exited process.
-            }
-          }
-        }, 500);
-        forceKillTimer.unref?.();
-      }
+      StdioStagePluginInstance.#terminateChildProcess(proc);
       this.#proc = undefined;
     }
   }

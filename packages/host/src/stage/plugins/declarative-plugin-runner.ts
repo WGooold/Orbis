@@ -314,9 +314,9 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
     }
   }
 
-  async deactivate(reason: StagePluginDeactivateReason): Promise<void> {
+  async deactivate(_reason: StagePluginDeactivateReason): Promise<void> {
     await this.#releaseHeldAndShuttle();
-    if (reason !== "focus_changed" && this.#restorableToggles.size > 0) {
+    if (this.#restorableToggles.size > 0) {
       const pid = this.#target?.pid;
       const restoreEvents = [...this.#restorableToggles.values()].map((t) => ({
         kind: "key" as const,
@@ -327,8 +327,6 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
       }));
       this.#restorableToggles.clear();
       await this.#env.helper.sendInput({ events: restoreEvents }).catch(() => {});
-    } else {
-      this.#restorableToggles.clear();
     }
     this.#callbacks = undefined;
   }
