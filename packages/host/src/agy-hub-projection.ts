@@ -446,6 +446,8 @@ export interface AgyHubToolRecord {
   readonly argumentsJson?: string | undefined;
   readonly outputText?: string | undefined;
   readonly errorText?: string | undefined;
+  readonly fullOutputUri?: string | undefined;
+  readonly preferDiskOutput?: boolean | undefined;
   readonly summary: ToolSummary;
 }
 
@@ -512,6 +514,16 @@ function extractGenericArg(args: unknown, ...keys: string[]): string {
   return "";
 }
 
+function formatDiffStatsSummary(raw: unknown): string {
+  if (!isRecord(raw)) return "";
+  const hasAdd = typeof raw.additions === "number" && Number.isFinite(raw.additions);
+  const hasDel = typeof raw.deletions === "number" && Number.isFinite(raw.deletions);
+  if (!hasAdd && !hasDel) return "";
+  const add = hasAdd ? Math.max(0, Math.trunc(raw.additions as number)) : 0;
+  const del = hasDel ? Math.max(0, Math.trunc(raw.deletions as number)) : 0;
+  return `+${add} / -${del}`;
+}
+
 function parseStepToolFacts(
   step: Record<string, unknown>,
   stepIndex: number,
@@ -520,7 +532,10 @@ function parseStepToolFacts(
   inputSummary?: string | undefined;
   argumentsJson?: string | undefined;
   outputText?: string | undefined;
+  resultPreview?: string | undefined;
   errorText?: string | undefined;
+  fullOutputUri?: string | undefined;
+  preferDiskOutput?: boolean | undefined;
   exitCode?: number | undefined;
   userRejected?: boolean | undefined;
 } | undefined {
@@ -618,7 +633,7 @@ function parseStepToolFacts(
         ...(typeof vf.startLine === "number" && vf.startLine > 0 ? { startLine: vf.startLine } : {}),
         ...(typeof vf.endLine === "number" && vf.endLine > 0 ? { endLine: vf.endLine } : {}),
       }),
-      ...(out ? { outputText: out } : {}),
+      ...(out ? { outputText: out } : { preferDiskOutput: true }),
       ...(topErrorText ? { errorText: topErrorText } : {}),
     };
   }
@@ -635,6 +650,7 @@ function parseStepToolFacts(
     const fc = isRecord(step.fileChange) ? step.fileChange : {};
     const wf = isRecord(step.writeToFile) ? step.writeToFile : {};
     const actionSpec = isRecord(ca.actionSpec) ? ca.actionSpec : {};
+    const specCmd = isRecord(actionSpec.command) ? actionSpec.command : undefined;
     let specUri = "";
     for (const key of ["createFile", "editFile", "deleteFile"]) {
       const node = isRecord(actionSpec[key]) ? actionSpec[key] : undefined;
@@ -644,16 +660,36 @@ function parseStepToolFacts(
         break;
       }
     }
+    if (!specUri && specCmd && isRecord(specCmd.file)) {
+      specUri = asString(specCmd.file.absoluteUri);
+    }
+    if (!specUri && isRecord(ca.actionResult)) {
+      for (const key of ["create", "edit", "delete"]) {
+        const node = ca.actionResult[key];
+        if (!isRecord(node)) continue;
+        const p = asString(node.absoluteUri) || (isRecord(node.file) ? asString(node.file.absoluteUri) : "");
+        if (p) {
+          specUri = p;
+          break;
+        }
+      }
+    }
     const path =
       decodeUriOrKeep(fc.absolutePathUri || specUri || wf.targetFileUri) ||
       extractGenericArg(parsedMetaArgs, "TargetFile", "targetFile", "path", "AbsolutePath");
     const desc = asString(ca.description) || asString(ca.codeInstruction) || asString(fc.instruction);
     const diff = asString(fc.diff);
+    const diffSummary = formatDiffStatsSummary(ca.diffStats);
+    const isCreate =
+      stepType === "CORTEX_STEP_TYPE_WRITE_TO_FILE" ||
+      specCmd?.isCreate === true ||
+      isRecord(actionSpec.createFile);
     return {
-      toolName: metaToolName || (stepType === "CORTEX_STEP_TYPE_WRITE_TO_FILE" ? "write_to_file" : "replace_file_content"),
+      toolName: metaToolName || (isCreate ? "write_to_file" : "replace_file_content"),
       ...((path || desc) ? { inputSummary: (path || desc).slice(0, 512) } : {}),
       argumentsJson: prettyArgs({ ...(path ? { path } : {}), ...(desc ? { description: desc } : {}) }),
-      ...(diff ? { outputText: diff } : desc ? { outputText: desc } : {}),
+      ...(diff ? { outputText: diff } : desc ? { outputText: desc } : { preferDiskOutput: true }),
+      ...(diffSummary ? { resultPreview: diffSummary } : {}),
       ...(topErrorText ? { errorText: topErrorText } : {}),
     };
   }
@@ -787,19 +823,58 @@ function parseStepToolFacts(
     const gen = isRecord(step.generic) ? step.generic : {};
     const genArgs = gen.args;
     const genResult = isRecord(gen.result) ? gen.result : {};
+    const fullOutputUri = asString(genResult.fullOutputUri).trim() || undefined;
+    const renderInfo = isRecord(genResult.stepRenderInfo) ? genResult.stepRenderInfo : undefined;
+    if (renderInfo?.hidden === true) {
+      return undefined;
+    }
+
     let terminalCmd = "";
+    let terminalCwd = "";
+    let terminalOutput = "";
     let terminalExitCode: number | undefined;
-    const renderInfo = isRecord(genResult.stepRenderInfo) ? genResult.stepRenderInfo : {};
-    const blocks = Array.isArray(renderInfo.contentBlocks) ? renderInfo.contentBlocks : [];
+    const markdownBlocks: string[] = [];
+    const blocks = renderInfo && Array.isArray(renderInfo.contentBlocks) ? renderInfo.contentBlocks : [];
     for (const blk of blocks) {
-      if (isRecord(blk) && isRecord(blk.terminal)) {
+      if (!isRecord(blk)) continue;
+      if (isRecord(blk.terminal) && !terminalCmd) {
         terminalCmd = asString(blk.terminal.command);
+        terminalCwd = asString(blk.terminal.cwd);
+        terminalOutput = asString(blk.terminal.output);
         if (typeof blk.terminal.exitCode === "number" && Number.isInteger(blk.terminal.exitCode)) {
           terminalExitCode = blk.terminal.exitCode;
         }
-        break;
       }
+      const md = asString(blk.markdown).trim();
+      if (md) markdownBlocks.push(md);
     }
+
+    let renderPath = "";
+    let startLine: number | undefined;
+    let endLine: number | undefined;
+    let diffSummary = "";
+    const titleTexts: string[] = [];
+    const titleParts = renderInfo && Array.isArray(renderInfo.titleParts) ? renderInfo.titleParts : [];
+    for (const part of titleParts) {
+      if (!isRecord(part)) continue;
+      if (isRecord(part.file) && !renderPath) {
+        renderPath = decodeUriOrKeep(part.file.uri);
+        if (typeof part.file.startLine === "number" && part.file.startLine > 0) {
+          startLine = part.file.startLine;
+        }
+        if (typeof part.file.endLine === "number" && part.file.endLine > 0) {
+          endLine = part.file.endLine;
+        }
+      }
+      if (isRecord(part.fileDiff)) {
+        if (!renderPath) renderPath = decodeUriOrKeep(part.fileDiff.uri);
+        if (!diffSummary) diffSummary = formatDiffStatsSummary(part.fileDiff.diffStats);
+      }
+      const txt = asString(part.text).trim();
+      if (txt && !txt.startsWith("·")) titleTexts.push(txt);
+    }
+    const renderTitle = titleTexts.join(" ").trim() || asString(renderInfo?.title).trim();
+
     const toolName = clipToolIdentity(metaToolName || (terminalCmd ? "run_command" : `step_${stepIndex}`), "tool");
     const inputSummary =
       terminalCmd ||
@@ -818,17 +893,51 @@ function parseStepToolFacts(
         "path",
         "url",
       ) ||
+      renderPath ||
+      renderTitle ||
       metaSummary;
-    const rawOut = typeof genResult.result === "string"
-      ? genResult.result
-      : Object.keys(genResult).length > 0
-        ? JSON.stringify(genResult, null, 2)
-        : "";
+
+    let fallbackArgs: Record<string, unknown> | undefined;
+    if (isRecord(genArgs)) {
+      fallbackArgs = genArgs;
+    } else if (terminalCmd) {
+      fallbackArgs = { commandLine: terminalCmd, ...(terminalCwd ? { cwd: terminalCwd } : {}) };
+    } else if (renderPath) {
+      fallbackArgs = {
+        path: renderPath,
+        ...(startLine !== undefined ? { startLine } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+      };
+    } else if (isRecord(genResult.payload)) {
+      fallbackArgs = genResult.payload;
+    }
+
+    const hasRenderEnvelope = renderInfo !== undefined || fullOutputUri !== undefined;
+    const renderPreview =
+      [terminalOutput, ...markdownBlocks].filter(Boolean).join("\n\n") ||
+      asString(renderInfo?.markdown).trim() ||
+      diffSummary;
+    const rawOut =
+      typeof genResult.result === "string"
+        ? genResult.result
+        : hasRenderEnvelope
+          ? renderPreview
+          : Object.keys(genResult).length > 0
+            ? JSON.stringify(genResult, null, 2)
+            : "";
+    const preferDiskOutput =
+      Boolean(fullOutputUri) ||
+      asString(step.status) === "CORTEX_STEP_STATUS_CLEARED" ||
+      (hasRenderEnvelope && typeof genResult.result !== "string");
+
     return {
       toolName,
       ...(inputSummary ? { inputSummary: inputSummary.slice(0, 512) } : {}),
-      argumentsJson: prettyArgs(isRecord(genArgs) ? genArgs : undefined),
+      argumentsJson: prettyArgs(fallbackArgs),
       ...(rawOut ? { outputText: rawOut } : {}),
+      ...(renderPreview ? { resultPreview: renderPreview } : {}),
+      ...(fullOutputUri ? { fullOutputUri } : {}),
+      ...(preferDiskOutput ? { preferDiskOutput: true } : {}),
       ...(topErrorText ? { errorText: topErrorText } : {}),
       ...(terminalExitCode !== undefined ? { exitCode: terminalExitCode } : {}),
     };
@@ -883,6 +992,7 @@ export function projectAgyHubSteps(options: {
   hostId: string;
   cascadeRunning: boolean;
   toolContentReadable: boolean;
+  diskOutputReadable?: boolean | undefined;
   modelCatalog?: AgyHubModelCatalog | undefined;
   reconcileUserMessage?: ((
     stepIndex: number,
@@ -922,7 +1032,7 @@ export function projectAgyHubSteps(options: {
       const step = options.stepsByIndex.get(stepIndex)!;
       const stepType = asString(step.type);
       const status = asString(step.status);
-      if (status === "CORTEX_STEP_STATUS_CLEARED" || status === "CORTEX_STEP_STATUS_INVALID") {
+      if (status === "CORTEX_STEP_STATUS_INVALID") {
         continue;
       }
       const inFlight = isInFlightStepStatus(status);
@@ -991,7 +1101,7 @@ export function projectAgyHubSteps(options: {
     const step = options.stepsByIndex.get(stepIndex)!;
     const stepType = asString(step.type);
     const status = asString(step.status);
-    if (status === "CORTEX_STEP_STATUS_CLEARED" || status === "CORTEX_STEP_STATUS_INVALID") {
+    if (status === "CORTEX_STEP_STATUS_INVALID") {
       continue;
     }
     if (INTERNAL_SKIP_STEP_TYPES.has(stepType) && !isRecord(step.generic)) {
@@ -1202,7 +1312,9 @@ export function projectAgyHubSteps(options: {
       });
     }
     const outputBody = toolFacts.outputText ?? toolFacts.errorText;
-    if (outputBody !== undefined && outputBody.length > 0) {
+    const preferDiskOutput = Boolean(toolFacts.preferDiskOutput) || status === "CORTEX_STEP_STATUS_CLEARED";
+    const canReadDiskOutput = Boolean(options.diskOutputReadable) && phase === "finished" && preferDiskOutput;
+    if ((outputBody !== undefined && outputBody.length > 0) || canReadDiskOutput) {
       contents.push({
         part: "output",
         format: "text",
@@ -1211,6 +1323,7 @@ export function projectAgyHubSteps(options: {
       });
     }
 
+    const previewText = toolFacts.outputText || toolFacts.resultPreview;
     const currentOrder = toolOrder++;
     const summary = createToolSummary({
       tool: { agent, toolCallId },
@@ -1223,7 +1336,7 @@ export function projectAgyHubSteps(options: {
       ...(toolFacts.exitCode !== undefined ? { exitCode: toolFacts.exitCode } : {}),
       ...(durationMs !== undefined ? { durationMs } : {}),
       ...(toolFacts.inputSummary ? { inputSummary: toolFacts.inputSummary } : {}),
-      ...(toolFacts.outputText && !isError ? { resultSummary: toolFacts.outputText.slice(0, 1024) } : {}),
+      ...(previewText && !isError ? { resultSummary: previewText.slice(0, 1024) } : {}),
       ...(toolFacts.errorText ? { errorSummary: toolFacts.errorText.slice(0, 1024) } : {}),
       contents,
     });
@@ -1238,6 +1351,8 @@ export function projectAgyHubSteps(options: {
       ...(toolFacts.argumentsJson !== undefined ? { argumentsJson: toolFacts.argumentsJson } : {}),
       ...(outputBody !== undefined ? { outputText: outputBody } : {}),
       ...(toolFacts.errorText !== undefined ? { errorText: toolFacts.errorText } : {}),
+      ...(toolFacts.fullOutputUri ? { fullOutputUri: toolFacts.fullOutputUri } : {}),
+      ...(preferDiskOutput ? { preferDiskOutput: true } : {}),
       summary,
     });
 

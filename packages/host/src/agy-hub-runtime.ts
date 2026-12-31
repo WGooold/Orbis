@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { open, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   RUNTIME_CLOSE_CAPABILITY,
@@ -38,7 +40,7 @@ import type {
   CommandDispatch,
 } from "./agent-backend.js";
 import { AgyAgentTasks } from "./agy-agent-tasks.js";
-import { parseAgyWorkspaceUris } from "./agy-desktop-catalog.js";
+import { decodeAgyWorkspaceUri, parseAgyWorkspaceUris } from "./agy-desktop-catalog.js";
 import { extractAgyUserRequestText, normalizeUserMatchText } from "./agy-desktop-transcript.js";
 import type { AgyHubStreamSubscription } from "./agy-hub-client.js";
 import {
@@ -141,6 +143,7 @@ interface ParsedHubSummary {
 interface ActiveHubSession {
   readonly publicId: string;
   readonly nativeId: string;
+  readonly brainDir?: string | undefined;
   trajectoryId: string;
   row: AgentSessionSummary;
   readonly stepsByIndex: Map<number, Record<string, unknown>>;
@@ -269,6 +272,137 @@ function clampToolPartBodyToLimit(body: string): string {
     end--;
   }
   return `${buf.subarray(0, end).toString("utf8")}${TOOL_PART_TRUNCATE_NOTICE}`;
+}
+
+const TRANSCRIPT_TIMESTAMP_HEADER_RE = /^Created At: [^\r\n]+\r?\nCompleted At: [^\r\n]+\r?\n/u;
+const TRANSCRIPT_LEADING_STEP_INDEX_RE = /^\s*\{\s*"step_index"\s*:\s*(\d+)\b/u;
+
+function isPathStrictlyInside(parentRealPath: string, candidateRealPath: string): boolean {
+  const rel = relative(parentRealPath, candidateRealPath);
+  return Boolean(rel) && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+async function readBoundedConfinedTextFile(
+  sessionRealRoot: string,
+  candidatePath: string,
+): Promise<string | undefined> {
+  const realCandidate = await realpath(candidatePath).catch(() => "");
+  if (!realCandidate || !isPathStrictlyInside(sessionRealRoot, realCandidate)) {
+    return undefined;
+  }
+  const fh = await open(realCandidate, "r").catch(() => undefined);
+  if (!fh) return undefined;
+  try {
+    const info = await fh.stat();
+    if (!info.isFile()) return undefined;
+    const maxReadBytes = Math.min(info.size, MAX_TOOL_PART_UTF8_BYTES + 256);
+    if (maxReadBytes <= 0) return "";
+    const buf = Buffer.allocUnsafe(maxReadBytes);
+    let total = 0;
+    while (total < maxReadBytes) {
+      const { bytesRead } = await fh.read(buf, total, maxReadBytes - total, total);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+    }
+    return buf.subarray(0, total).toString("utf8");
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+async function readStepContentFromTranscriptJsonl(
+  sessionRealRoot: string,
+  transcriptPath: string,
+  stepIndex: number,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const realTranscript = await realpath(transcriptPath).catch(() => "");
+  if (!realTranscript || !isPathStrictlyInside(sessionRealRoot, realTranscript)) {
+    return undefined;
+  }
+  const fallbackNeedle = new RegExp(`"step_index"\\s*:\\s*${stepIndex}(?!\\d)`, "u");
+  const stream = createReadStream(realTranscript, { encoding: "utf8", highWaterMark: 64 * 1024 });
+  const rl = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
+  try {
+    for await (const line of rl) {
+      if (signal?.aborted) throw new ToolContentReadError("cancelled");
+      if (!line) continue;
+      const lead = TRANSCRIPT_LEADING_STEP_INDEX_RE.exec(line);
+      if (lead) {
+        if (Number(lead[1]) !== stepIndex) continue;
+      } else if (!fallbackNeedle.test(line)) {
+        continue;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!isRecord(parsed) || parsed.step_index !== stepIndex) continue;
+      if (typeof parsed.content !== "string") return undefined;
+      return parsed.content.replace(TRANSCRIPT_TIMESTAMP_HEADER_RE, "");
+    }
+    return undefined;
+  } catch (error) {
+    if (error instanceof ToolContentReadError) throw error;
+    return undefined;
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+}
+
+async function readAgySessionStepDiskOutput(
+  brainDir: string,
+  nativeId: string,
+  stepIndex: number,
+  fullOutputUri?: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (!validNativeId(nativeId) || !Number.isInteger(stepIndex) || stepIndex < 0) {
+    return undefined;
+  }
+  const realBrain = await realpath(brainDir).catch(() => "");
+  if (!realBrain) return undefined;
+  const sessionRealRoot = await realpath(join(realBrain, nativeId)).catch(() => "");
+  if (!sessionRealRoot || !isPathStrictlyInside(realBrain, sessionRealRoot)) {
+    return undefined;
+  }
+
+  let triedUriPath = "";
+  if (fullOutputUri) {
+    const decoded = decodeAgyWorkspaceUri(fullOutputUri);
+    if (decoded) {
+      triedUriPath = decoded;
+      const fromUri = await readBoundedConfinedTextFile(sessionRealRoot, decoded);
+      if (fromUri !== undefined) return fromUri;
+    }
+  }
+  if (signal?.aborted) throw new ToolContentReadError("cancelled");
+
+  const stepOutputPath = join(sessionRealRoot, ".system_generated", "steps", String(stepIndex), "output.txt");
+  if (stepOutputPath !== triedUriPath) {
+    const fromStepFile = await readBoundedConfinedTextFile(sessionRealRoot, stepOutputPath);
+    if (fromStepFile !== undefined) return fromStepFile;
+  }
+  if (signal?.aborted) throw new ToolContentReadError("cancelled");
+
+  const logsDir = join(sessionRealRoot, ".system_generated", "logs");
+  const fromFull = await readStepContentFromTranscriptJsonl(
+    sessionRealRoot,
+    join(logsDir, "transcript_full.jsonl"),
+    stepIndex,
+    signal,
+  );
+  if (fromFull !== undefined) return fromFull;
+
+  return await readStepContentFromTranscriptJsonl(
+    sessionRealRoot,
+    join(logsDir, "transcript.jsonl"),
+    stepIndex,
+    signal,
+  );
 }
 
 export class AgyHubRuntime implements AgentBackend {
@@ -1252,7 +1386,7 @@ export class AgyHubRuntime implements AgentBackend {
     for (const [stepIndex, step] of session.stepsByIndex) {
       const stepType = asString(step.type);
       const status = asString(step.status);
-      if (status === "CORTEX_STEP_STATUS_QUEUED" || status === "CORTEX_STEP_STATUS_CLEARED" || status === "CORTEX_STEP_STATUS_INVALID") {
+      if (status === "CORTEX_STEP_STATUS_QUEUED" || status === "CORTEX_STEP_STATUS_INVALID") {
         continue;
       }
       if (isRecord(step.userInput) || stepType === "CORTEX_STEP_TYPE_USER_INPUT") {
@@ -1593,6 +1727,7 @@ export class AgyHubRuntime implements AgentBackend {
     const session: ActiveHubSession = {
       publicId: id,
       nativeId,
+      ...(brainDir ? { brainDir } : {}),
       trajectoryId: initialTrajectoryId || nativeId,
       row,
       stepsByIndex: initialSteps,
@@ -1818,6 +1953,7 @@ export class AgyHubRuntime implements AgentBackend {
       hostId: this.#toolHostId,
       cascadeRunning: session.turnActive,
       toolContentReadable: this.#toolStore !== undefined,
+      diskOutputReadable: Boolean(session.brainDir),
       modelCatalog: this.#modelCatalog,
       reconcileUserMessage: (stepIndex, cleanText, clientMessageId) =>
         this.#reconcileOptimisticUser(session, stepIndex, cleanText, clientMessageId),
@@ -3774,12 +3910,21 @@ export class AgyHubRuntime implements AgentBackend {
 
     const record = session.tools.get(request.locator.tool.toolCallId);
     if (!record) throw new ToolContentReadError("content_unavailable");
-    const part = agyHubToolPartContent(record, request.locator);
-    if (!part) throw new ToolContentReadError("content_unavailable");
-
-    const boundedBody = clampToolPartBodyToLimit(part.body);
     const locatorKey = toolContentLocatorId(request.locator);
-    const bodySignature = createHash("sha256").update(boundedBody).digest("hex");
+    const isOutputPart = request.locator.part === "output" || request.locator.part === "result";
+    const canTryDiskOutput =
+      isOutputPart &&
+      record.phase === "finished" &&
+      Boolean(session.brainDir) &&
+      (record.preferDiskOutput === true || record.outputText === undefined);
+    const diskCacheSig = canTryDiskOutput
+      ? `disk:${session.nativeId}:${record.stepIndex}:${record.fullOutputUri ?? ""}`
+      : undefined;
+
+    const inlinePart = !canTryDiskOutput ? agyHubToolPartContent(record, request.locator) : undefined;
+    if (!canTryDiskOutput && !inlinePart) {
+      throw new ToolContentReadError("content_unavailable");
+    }
 
     const runExclusive = async (): Promise<ToolContentPage> => {
       if (signal?.aborted) throw new ToolContentReadError("cancelled");
@@ -3788,10 +3933,7 @@ export class AgyHubRuntime implements AgentBackend {
       }
 
       const currentSig = this.#hydratedToolKeys.get(locatorKey);
-      if (request.read !== null && currentSig !== bodySignature) {
-        throw new ToolContentReadError("content_version_invalid");
-      }
-      if (currentSig === bodySignature) {
+      if (diskCacheSig && currentSig === diskCacheSig) {
         try {
           return await store.read(owner, request, signal);
         } catch (error) {
@@ -3806,7 +3948,50 @@ export class AgyHubRuntime implements AgentBackend {
         }
       }
 
-      const begun = await store.begin(request.locator, part.format);
+      let resolvedPart = inlinePart;
+      let targetSig: string;
+      if (canTryDiskOutput) {
+        const diskBody = session.brainDir
+          ? await readAgySessionStepDiskOutput(
+              session.brainDir,
+              session.nativeId,
+              record.stepIndex,
+              record.fullOutputUri,
+              signal,
+            )
+          : undefined;
+        if (diskBody !== undefined) {
+          resolvedPart = { format: "text", body: diskBody };
+          targetSig = diskCacheSig!;
+        } else {
+          resolvedPart = agyHubToolPartContent(record, request.locator);
+          if (!resolvedPart) throw new ToolContentReadError("content_unavailable");
+          targetSig = createHash("sha256").update(clampToolPartBodyToLimit(resolvedPart.body)).digest("hex");
+        }
+      } else {
+        targetSig = createHash("sha256").update(clampToolPartBodyToLimit(resolvedPart!.body)).digest("hex");
+      }
+
+      if (request.read !== null && currentSig !== targetSig) {
+        throw new ToolContentReadError("content_version_invalid");
+      }
+      if (currentSig === targetSig) {
+        try {
+          return await store.read(owner, request, signal);
+        } catch (error) {
+          if (
+            request.read !== null ||
+            !(error instanceof ToolContentReadError) ||
+            !["content_expired", "content_unavailable"].includes(error.reason)
+          ) {
+            throw error;
+          }
+          this.#hydratedToolKeys.delete(locatorKey);
+        }
+      }
+
+      const boundedBody = clampToolPartBodyToLimit(resolvedPart!.body);
+      const begun = await store.begin(request.locator, resolvedPart!.format);
       for (let offset = 0; offset < boundedBody.length; ) {
         let end = Math.min(boundedBody.length, offset + 64 * 1024);
         const prevCode = boundedBody.charCodeAt(end - 1);
@@ -3815,7 +4000,7 @@ export class AgyHubRuntime implements AgentBackend {
         offset = end;
       }
       await store.finish(request.locator, begun.contentEpoch);
-      this.#hydratedToolKeys.set(locatorKey, bodySignature);
+      this.#hydratedToolKeys.set(locatorKey, targetSig);
       while (this.#hydratedToolKeys.size > 512) {
         this.#hydratedToolKeys.delete(this.#hydratedToolKeys.keys().next().value!);
       }

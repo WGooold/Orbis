@@ -2372,4 +2372,388 @@ if (args[0] === "__daemon__") {
       await rm(root, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it("retains CORTEX_STEP_STATUS_CLEARED history for upward paging, protects cleared user bindings, and loads evicted tool outputs on-demand from brain disk", async () => {
+    const server = new MockHubServer();
+    await server.start();
+    const root = await mkdtemp(join(tmpdir(), "orbis-agy-cleared-"));
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "state");
+    const brainDir = join(root, "brain");
+    const nativeId = "cleared-conv-1";
+    const sessionId = `agy:${nativeId}`;
+    await mkdir(workspace, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+
+    const sysGenDir = join(brainDir, nativeId, ".system_generated");
+    await mkdir(join(sysGenDir, "steps", "3"), { recursive: true });
+    await mkdir(join(sysGenDir, "steps", "9"), { recursive: true });
+    await mkdir(join(sysGenDir, "logs"), { recursive: true });
+
+    const readmeUri = pathToFileURL(join(workspace, "AGENTS.override.md")).href;
+    const ktUri = pathToFileURL(join(workspace, "RemoteDesktop.kt")).href;
+    const swiftUri = pathToFileURL(join(workspace, "StageModels.swift")).href;
+    const manageOutPath = join(sysGenDir, "steps", "9", "output.txt");
+    const manageOutUri = pathToFileURL(manageOutPath).href;
+    const outsideSecretPath = join(root, "outside-secret.txt");
+    await writeFile(outsideSecretPath, "TOP_SECRET_DO_NOT_READ", "utf8");
+    const outsideUri = pathToFileURL(outsideSecretPath).href;
+
+    await writeFile(
+      join(sysGenDir, "steps", "3", "output.txt"),
+      "Command exited with code 127.\n\nCommand output:\nzsh:1: operation not permitted: rg\n",
+      "utf8",
+    );
+    await writeFile(manageOutPath, "Task task-1092 finished: 9/9 iOS Simulator P2P scenarios passed.\n", "utf8");
+    await writeFile(
+      join(sysGenDir, "logs", "transcript_full.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", content: "continue" }),
+        JSON.stringify({
+          step_index: 2,
+          type: "GENERIC",
+          status: "DONE",
+          content:
+            "Created At: 2026-12-30T22:52:25+08:00\nCompleted At: 2026-12-30T22:52:26+08:00\nShowing lines 1-59 of 59\n1: # Orbis Local Override\n",
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: "GENERIC",
+          status: "DONE",
+          exit_code: 127,
+          content: "Created At: 2026-12-30T22:52:26+08:00\nCompleted At: 2026-12-30T22:52:28+08:00\nshort fallback",
+        }),
+        JSON.stringify({
+          step_index: 4,
+          type: "GENERIC",
+          status: "DONE",
+          content:
+            "Created At: 2026-12-31T02:05:08+08:00\nCompleted At: 2026-12-31T02:05:56+08:00\nApplied 25 edits in RemoteDesktop.kt (+186/-48 lines).",
+        }),
+        JSON.stringify({
+          step_index: 8,
+          type: "GENERIC",
+          status: "DONE",
+          content:
+            "Created At: 2026-12-31T02:06:06+08:00\nCompleted At: 2026-12-31T02:07:13+08:00\nAdded 24 lines to StageModels.swift.",
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const initialSteps: Record<string, unknown>[] = [
+      {
+        type: "CORTEX_STEP_TYPE_USER_INPUT",
+        status: "CORTEX_STEP_STATUS_CLEARED",
+        metadata: { createdAt: "2026-12-30T14:52:15Z" },
+        userInput: { items: [{ text: "continue" }] },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        status: "CORTEX_STEP_STATUS_CLEARED",
+        metadata: { createdAt: "2026-12-30T14:52:16Z", completedAt: "2026-12-30T14:52:20Z" },
+        plannerResponse: { providerAssignedMessageId: "evicted-thinking-only" },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_GENERIC",
+        status: "CORTEX_STEP_STATUS_CLEARED",
+        metadata: { toolCall: { id: "call_read", name: "read_file" } },
+        generic: {
+          result: {
+            stepRenderInfo: {
+              titlePrefix: "Analyzed",
+              titleParts: [{ file: { uri: readmeUri, startLine: 1, endLine: 59 } }],
+            },
+          },
+        },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_GENERIC",
+        status: "CORTEX_STEP_STATUS_CLEARED",
+        metadata: { toolCall: { id: "call_cmd", name: "run_command" } },
+        generic: {
+          result: {
+            stepRenderInfo: {
+              titlePrefix: "Ran",
+              titleParts: [{ text: "search native mode" }, { text: "· Exited with code 127" }],
+              contentBlocks: [
+                {
+                  terminal: {
+                    command: "rg -n VideoToolbox packages",
+                    cwd: workspace,
+                    exitCode: 127,
+                    output: "zsh:1: operation not permitted: rg\r\n",
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_GENERIC",
+        status: "CORTEX_STEP_STATUS_CLEARED",
+        metadata: { toolCall: { id: "call_edit", name: "edit_file" } },
+        generic: {
+          result: {
+            stepRenderInfo: {
+              titlePrefix: "Edited",
+              titleParts: [
+                { file: { uri: ktUri } },
+                { fileDiff: { uri: ktUri, diffStats: { additions: 186, deletions: 48 } } },
+              ],
+            },
+          },
+        },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_GENERIC",
+        status: "CORTEX_STEP_STATUS_CLEARED",
+        metadata: { toolCall: { id: "call_hidden_steps", name: "update_steps" } },
+        generic: {
+          result: {
+            stepRenderInfo: {
+              title: "Checklist update",
+              markdown: "- [x] Step 1",
+              hidden: true,
+            },
+          },
+        },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        status: "CORTEX_STEP_STATUS_CLEARED",
+        metadata: { createdAt: "2026-12-30T15:00:00Z", completedAt: "2026-12-30T15:00:05Z" },
+        plannerResponse: { response: "第一轮根因分析：Mac 原生模式快滑糊源自在帧率与码率分配模型错位。" },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_USER_INPUT",
+        status: "CORTEX_STEP_STATUS_DONE",
+        metadata: { createdAt: "2026-12-30T18:00:00Z" },
+        userInput: { items: [{ text: "继续修复并跑完双端回归" }] },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_CODE_ACTION",
+        status: "CORTEX_STEP_STATUS_DONE",
+        codeAction: {
+          actionSpec: { command: { isEdit: true, file: { absoluteUri: swiftUri } } },
+          diffStats: { additions: 24 },
+        },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_GENERIC",
+        status: "CORTEX_STEP_STATUS_DONE",
+        metadata: { toolCall: { id: "call_task", name: "manage_task" } },
+        generic: {
+          result: {
+            fullOutputUri: manageOutUri,
+            payload: { action: "status", taskIds: ["task-1092"] },
+            stepRenderInfo: {
+              titlePrefix: "Checked task",
+              titleParts: [{ text: "Run iOS Simulator P2P gate" }],
+              contentBlocks: [{ markdown: "**Status**: RUNNING" }],
+            },
+          },
+        },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_GENERIC",
+        status: "CORTEX_STEP_STATUS_CLEARED",
+        metadata: { toolCall: { id: "call_escape", name: "read_file" } },
+        generic: {
+          result: {
+            fullOutputUri: outsideUri,
+            stepRenderInfo: {
+              titleParts: [{ text: "escape attempt" }],
+            },
+          },
+        },
+      },
+      {
+        type: "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        status: "CORTEX_STEP_STATUS_DONE",
+        metadata: { createdAt: "2026-12-30T18:25:00Z", completedAt: "2026-12-30T18:25:10Z" },
+        plannerResponse: { response: "已完成全链路重构与热更新。" },
+      },
+    ];
+
+    server.trajectories.set(nativeId, {
+      summary: "Explain macOS native scrolling blur issue",
+      stepCount: initialSteps.length,
+      status: "CASCADE_RUN_STATUS_IDLE",
+      workspaces: [{ workspaceFolderAbsoluteUri: pathToFileURL(workspace).href }],
+      annotations: { title: "Explain macOS native scrolling blur issue", archived: false },
+    });
+    server.stepsByCascade.set(nativeId, initialSteps);
+
+    try {
+      const client = new AgyHubClient({ origin: server.origin, token: "csrf-fixture-token" });
+      const hubConn: AgyHubServiceConnection = {
+        transport: "hub",
+        owner: "shared",
+        client,
+        workspaces: new AgyHubWorkspaceTracker(client),
+        origin: server.origin,
+        pid: 9033,
+        brainDir,
+        mintBootstrapUrl: () => client.mintBootstrapUrl(),
+        stop: async () => client.close(),
+      };
+      const runtime = new AgyRuntime(async () => hubConn, "host-cleared");
+      const toolStore = await ToolContentStore.create({ directory: stateDir, producerId: "agy-cleared" });
+      runtime.setToolContentStore(toolStore, "host-cleared");
+
+      const events: RuntimeEvent[] = [];
+      runtime.setEventSink(ev => {
+        RuntimeEventSchema.parse(ev);
+        events.push(ev);
+      });
+
+      await runtime.start();
+      await runtime.activate({ type: "resume", sessionId }, { spawnMode: "headless" });
+      await vi.waitFor(() => expect((server.stateSubscribers.get(nativeId)?.size ?? 0) > 0).toBe(true));
+
+      // 1. Preview sync with maxEntries=4 leaves hasOlder=true, and paging upward with beforeEntryId reaches step 0!
+      const previewStart = events.length;
+      runtime.dispatchCommand(sessionId, "cmd-preview-cleared", {
+        type: "session.sync",
+        sessionId,
+        syncId: "sync-preview-cleared",
+        range: "preview",
+        maxEntries: 4,
+      });
+      const previewSnap = events
+        .slice(previewStart)
+        .find(
+          (e): e is Extract<RuntimeEvent, { type: "session.snapshot" }> =>
+            e.type === "session.snapshot" && e.syncId === "sync-preview-cleared",
+        )!;
+      expect(previewSnap).toBeDefined();
+      expect(previewSnap.hasOlder).toBe(true);
+      expect(previewSnap.entries[0]?.parentId).not.toBeNull();
+
+      const pageStart = events.length;
+      runtime.dispatchCommand(sessionId, "cmd-older-cleared", {
+        type: "session.sync",
+        sessionId,
+        syncId: "sync-older-cleared",
+        range: "history",
+        beforeEntryId: previewSnap.entries[0]!.entryId,
+        maxEntries: 20,
+      });
+      const olderSnap = events
+        .slice(pageStart)
+        .find(
+          (e): e is Extract<RuntimeEvent, { type: "session.snapshot" }> =>
+            e.type === "session.snapshot" && e.syncId === "sync-older-cleared",
+        )!;
+      expect(olderSnap).toBeDefined();
+      expect(olderSnap.hasOlder).toBe(false);
+      expect(olderSnap.entries[0]?.entryId).toBe("agy-hub-entry:s0:u");
+      expect(olderSnap.entries[0]?.parentId).toBeNull();
+      // Hidden update_steps (step 5) must NOT appear as a bogus tool entry!
+      expect(olderSnap.entries.some(e => e.entryId === "agy-hub-entry:s5:tool")).toBe(false);
+      // Cleared assistant reply (step 6) IS preserved!
+      expect(olderSnap.entries.some(e => e.entryId === "agy-hub-entry:s6:a:0")).toBe(true);
+
+      // 2. stepRenderInfo summaries & synthesized args on CLEARED steps + PROD_UI CODE_ACTION command.file path:
+      const s2Entry = await runtime.readSessionEntry(sessionId, sessionId, "agy-hub-entry:s2:tool");
+      const s2Summary = (s2Entry?.data.message as ChatMessage).toolSummary!;
+      expect(s2Summary.toolName).toBe("read_file");
+      expect(s2Summary.inputSummary?.text).toBe(join(workspace, "AGENTS.override.md"));
+      expect(s2Summary.resultSummary).toBeUndefined(); // must NOT dump raw {"stepRenderInfo":...} JSON!
+
+      const s3Entry = await runtime.readSessionEntry(sessionId, sessionId, "agy-hub-entry:s3:tool");
+      const s3Summary = (s3Entry?.data.message as ChatMessage).toolSummary!;
+      expect(s3Summary.toolName).toBe("run_command");
+      expect(s3Summary.inputSummary?.text).toBe("rg -n VideoToolbox packages");
+      expect(s3Summary.exitCode).toBe(127);
+      expect(s3Summary.isError).toBe(true);
+
+      const s4Entry = await runtime.readSessionEntry(sessionId, sessionId, "agy-hub-entry:s4:tool");
+      const s4Summary = (s4Entry?.data.message as ChatMessage).toolSummary!;
+      expect(s4Summary.toolName).toBe("edit_file");
+      expect(s4Summary.inputSummary?.text).toBe(join(workspace, "RemoteDesktop.kt"));
+      expect(s4Summary.resultSummary?.text).toBe("+186 / -48");
+
+      const s8Entry = await runtime.readSessionEntry(sessionId, sessionId, "agy-hub-entry:s8:tool");
+      const s8Summary = (s8Entry?.data.message as ChatMessage).toolSummary!;
+      expect(s8Summary.inputSummary?.text).toBe(join(workspace, "StageModels.swift"));
+      expect(s8Summary.resultSummary?.text).toBe("+24 / -0");
+
+      // 3. On-demand toolContents.read loads CLEARED outputs from transcript_full.jsonl (step 2 & 4)
+      //    and steps/<idx>/output.txt (step 3 & DONE fullOutputUri step 9), and blocks outside-session URIs (step 10)!
+      const readToolPart = (tool: typeof s2Summary.tool, part: "arguments" | "output") =>
+        runtime.toolContents.read("dev-1", {
+          type: "session.tool.content.read",
+          requestId: `req-${tool.toolCallId}-${part}`,
+          runtimeId: sessionId,
+          viewerId: "viewer-1",
+          locator: { projectionVersion: 1, tool, part },
+          read: null,
+          offset: 0,
+          maxBytes: 16 * 1024,
+        });
+
+      const s2Args = await readToolPart(s2Summary.tool, "arguments");
+      expect(JSON.parse(s2Args.text)).toEqual({
+        path: join(workspace, "AGENTS.override.md"),
+        startLine: 1,
+        endLine: 59,
+      });
+      const s2Out = await readToolPart(s2Summary.tool, "output");
+      expect(s2Out.text).toBe("Showing lines 1-59 of 59\n1: # Orbis Local Override\n");
+
+      const s3Out = await readToolPart(s3Summary.tool, "output");
+      expect(s3Out.text).toContain("Command exited with code 127.");
+
+      const s4Out = await readToolPart(s4Summary.tool, "output");
+      expect(s4Out.text).toBe("Applied 25 edits in RemoteDesktop.kt (+186/-48 lines).");
+
+      const s8Out = await readToolPart(s8Summary.tool, "output");
+      expect(s8Out.text).toBe("Added 24 lines to StageModels.swift.");
+
+      const s9Entry = await runtime.readSessionEntry(sessionId, sessionId, "agy-hub-entry:s9:tool");
+      const s9Summary = (s9Entry?.data.message as ChatMessage).toolSummary!;
+      const s9Out = await readToolPart(s9Summary.tool, "output");
+      expect(s9Out.text).toBe("Task task-1092 finished: 9/9 iOS Simulator P2P scenarios passed.\n");
+
+      const s10Entry = await runtime.readSessionEntry(sessionId, sessionId, "agy-hub-entry:s10:tool");
+      const s10Summary = (s10Entry?.data.message as ChatMessage).toolSummary!;
+      await expect(readToolPart(s10Summary.tool, "output")).rejects.toMatchObject({ reason: "content_unavailable" });
+
+      // 4. Sending a new "continue" prompt must NOT hijack CLEARED historical step 0's messageId!
+      runtime.dispatchCommand(sessionId, "cmd-new-continue", {
+        type: "user_message",
+        messageId: "msg-after-cleared",
+        text: "continue",
+      });
+      await vi.waitFor(() =>
+        expect(
+          server.calls.some(c => c.method === "SendUserCascadeMessage" && c.body.clientMessageId === "msg-after-cleared"),
+        ).toBe(true),
+      );
+      server.pushStateUpdate(nativeId, {
+        conversationId: nativeId,
+        trajectoryId: nativeId,
+        status: "CASCADE_RUN_STATUS_IDLE",
+        fullyIdle: true,
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [0],
+            totalLength: initialSteps.length,
+            steps: [initialSteps[0]!],
+          },
+        },
+      });
+      const step0After = await runtime.readSessionEntry(sessionId, sessionId, "agy-hub-entry:s0:u");
+      expect((step0After?.data.message as ChatMessage).messageId).toBe("agy-hub-msg:s0:u:0");
+
+      await runtime.stop();
+      await toolStore.dispose();
+    } finally {
+      await server.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
