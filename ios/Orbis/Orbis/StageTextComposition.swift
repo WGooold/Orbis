@@ -196,6 +196,7 @@ struct StageDirectImeProxy: UIViewRepresentable {
     let resetToken: Int
     var isSecureTextTarget: Bool = false
     let shouldInterceptCommandModifiers: () -> Bool
+    var shouldInterceptCommittedScalar: ((UnicodeScalar) -> Bool)? = nil
     let onCommitDelta: (StageTextCommitDelta) -> Void
     let onPressCommandChar: (String) -> Void
     let onBackspace: () -> Void
@@ -260,12 +261,16 @@ struct StageDirectImeProxy: UIViewRepresentable {
                currentText.hasPrefix(composition.committedBuffer),
                let lastChar = currentText.last,
                let scalar = String(lastChar).unicodeScalars.first,
-               scalar.value >= 0x21, scalar.value <= 0x7e,
-               parent.shouldInterceptCommandModifiers() {
+               scalar.value >= 0x20, scalar.value <= 0x7e,
+               (parent.shouldInterceptCommittedScalar?(scalar) ?? parent.shouldInterceptCommandModifiers()) {
                 syncingFieldText = true
                 field.text = composition.committedBuffer
                 syncingFieldText = false
-                parent.onPressCommandChar(String(lastChar).lowercased())
+                if scalar.value == 0x20 {
+                    parent.onPressKey("Space")
+                } else {
+                    parent.onPressCommandChar(String(lastChar).lowercased())
+                }
                 return
             }
 

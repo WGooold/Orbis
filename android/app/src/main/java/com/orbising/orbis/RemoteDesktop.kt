@@ -6383,67 +6383,47 @@ internal data class RemoteDesktopShortcutItem(
 internal fun remoteDesktopShortcuts(isMacHost: Boolean): List<RemoteDesktopShortcutItem> {
     val primary = if (isMacHost) RemoteDesktopModifier.Meta else RemoteDesktopModifier.Ctrl
     val pLabel = if (isMacHost) "⌘" else "Ctrl+"
-    val sLabel = if (isMacHost) "⇧" else "Shift+"
     return buildList {
-        // 1. Editing
         add(RemoteDesktopShortcutItem("copy", RemoteDesktopShortcutCategory.Edit, "复制", "${pLabel}C", "c", listOf(primary)))
-        add(RemoteDesktopShortcutItem("cut", RemoteDesktopShortcutCategory.Edit, "剪切", "${pLabel}X", "x", listOf(primary)))
         add(RemoteDesktopShortcutItem("paste", RemoteDesktopShortcutCategory.Edit, "粘贴", "${pLabel}V", "v", listOf(primary)))
-        add(RemoteDesktopShortcutItem("select_all", RemoteDesktopShortcutCategory.Edit, "全选", "${pLabel}A", "a", listOf(primary)))
         add(RemoteDesktopShortcutItem("undo", RemoteDesktopShortcutCategory.Edit, "撤销", "${pLabel}Z", "z", listOf(primary)))
-        if (isMacHost) {
-            add(RemoteDesktopShortcutItem("redo", RemoteDesktopShortcutCategory.Edit, "重做", "⇧⌘Z", "z", listOf(RemoteDesktopModifier.Meta, RemoteDesktopModifier.Shift)))
-        } else {
-            add(RemoteDesktopShortcutItem("redo", RemoteDesktopShortcutCategory.Edit, "重做", "Ctrl+Y", "y", listOf(RemoteDesktopModifier.Ctrl)))
-        }
         add(RemoteDesktopShortcutItem("save", RemoteDesktopShortcutCategory.Edit, "保存", "${pLabel}S", "s", listOf(primary)))
-        add(RemoteDesktopShortcutItem("find", RemoteDesktopShortcutCategory.Edit, "查找", "${pLabel}F", "f", listOf(primary)))
 
-        // 2. Window & OS
         if (isMacHost) {
             add(RemoteDesktopShortcutItem("switch_window", RemoteDesktopShortcutCategory.System, "切窗口", "⌘Tab", "Tab", listOf(RemoteDesktopModifier.Meta)))
-            add(RemoteDesktopShortcutItem("mission_control", RemoteDesktopShortcutCategory.System, "调度中心", "⌃↑", "ArrowUp", listOf(RemoteDesktopModifier.Ctrl)))
-            add(RemoteDesktopShortcutItem("show_desktop", RemoteDesktopShortcutCategory.System, "显示桌面", "F11", "F11", emptyList()))
-            add(RemoteDesktopShortcutItem("left_desktop", RemoteDesktopShortcutCategory.System, "左桌面", "⌃←", "ArrowLeft", listOf(RemoteDesktopModifier.Ctrl)))
-            add(RemoteDesktopShortcutItem("right_desktop", RemoteDesktopShortcutCategory.System, "右桌面", "⌃→", "ArrowRight", listOf(RemoteDesktopModifier.Ctrl)))
-            add(RemoteDesktopShortcutItem("spotlight", RemoteDesktopShortcutCategory.System, "聚焦搜索", "⌘Space", "Space", listOf(RemoteDesktopModifier.Meta)))
-            add(RemoteDesktopShortcutItem("switch_ime", RemoteDesktopShortcutCategory.System, "切输入法", "⌃Space", "Space", listOf(RemoteDesktopModifier.Ctrl)))
-            add(RemoteDesktopShortcutItem("screenshot", RemoteDesktopShortcutCategory.System, "截图", "⇧⌘4", "4", listOf(RemoteDesktopModifier.Meta, RemoteDesktopModifier.Shift)))
-            add(RemoteDesktopShortcutItem("hide_app", RemoteDesktopShortcutCategory.System, "隐藏应用", "⌘H", "h", listOf(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopShortcutItem("terminal_sigint", RemoteDesktopShortcutCategory.DevWeb, "终端中断", "⌃C", "c", listOf(RemoteDesktopModifier.Ctrl)))
             add(RemoteDesktopShortcutItem("force_quit", RemoteDesktopShortcutCategory.System, "强制退出", "⌥⌘Esc", "Escape", listOf(RemoteDesktopModifier.Meta, RemoteDesktopModifier.Alt)))
             add(RemoteDesktopShortcutItem("close_window", RemoteDesktopShortcutCategory.System, "退出应用", "⌘Q", "q", listOf(RemoteDesktopModifier.Meta)))
         } else {
             add(RemoteDesktopShortcutItem("switch_window", RemoteDesktopShortcutCategory.System, "切窗口", "Alt+Tab", "Tab", listOf(RemoteDesktopModifier.Alt)))
-            add(RemoteDesktopShortcutItem("task_view", RemoteDesktopShortcutCategory.System, "任务视图", "Win+Tab", "Tab", listOf(RemoteDesktopModifier.Meta)))
-            add(RemoteDesktopShortcutItem("show_desktop", RemoteDesktopShortcutCategory.System, "显示桌面", "Win+D", "d", listOf(RemoteDesktopModifier.Meta)))
-            add(RemoteDesktopShortcutItem("left_desktop", RemoteDesktopShortcutCategory.System, "左桌面", "Ctrl+Win+←", "ArrowLeft", listOf(RemoteDesktopModifier.Ctrl, RemoteDesktopModifier.Meta)))
-            add(RemoteDesktopShortcutItem("right_desktop", RemoteDesktopShortcutCategory.System, "右桌面", "Ctrl+Win+→", "ArrowRight", listOf(RemoteDesktopModifier.Ctrl, RemoteDesktopModifier.Meta)))
-            add(RemoteDesktopShortcutItem("explorer", RemoteDesktopShortcutCategory.System, "文件管理", "Win+E", "e", listOf(RemoteDesktopModifier.Meta)))
-            add(RemoteDesktopShortcutItem("run_dialog", RemoteDesktopShortcutCategory.System, "运行", "Win+R", "r", listOf(RemoteDesktopModifier.Meta)))
-            add(RemoteDesktopShortcutItem("switch_ime", RemoteDesktopShortcutCategory.System, "切输入法", "Win+Space", "Space", listOf(RemoteDesktopModifier.Meta)))
-            add(RemoteDesktopShortcutItem("screenshot", RemoteDesktopShortcutCategory.System, "截图", "Win+Shift+S", "s", listOf(RemoteDesktopModifier.Meta, RemoteDesktopModifier.Shift)))
+            add(RemoteDesktopShortcutItem("terminal_sigint", RemoteDesktopShortcutCategory.DevWeb, "终端中断", "Ctrl+C", "c", listOf(RemoteDesktopModifier.Ctrl)))
             add(RemoteDesktopShortcutItem("task_manager", RemoteDesktopShortcutCategory.System, "任务管理", "Ctrl+Shift+Esc", "Escape", listOf(RemoteDesktopModifier.Ctrl, RemoteDesktopModifier.Shift)))
             add(RemoteDesktopShortcutItem("close_window", RemoteDesktopShortcutCategory.System, "关闭窗口", "Alt+F4", "F4", listOf(RemoteDesktopModifier.Alt)))
         }
-
-        // 3. Browser, IDE & Terminal
-        add(RemoteDesktopShortcutItem("new_tab", RemoteDesktopShortcutCategory.DevWeb, "新建标签", "${pLabel}T", "t", listOf(primary)))
-        add(RemoteDesktopShortcutItem("close_tab", RemoteDesktopShortcutCategory.DevWeb, "关闭标签", "${pLabel}W", "w", listOf(primary)))
-        add(RemoteDesktopShortcutItem("reopen_tab", RemoteDesktopShortcutCategory.DevWeb, "恢复标签", if (isMacHost) "⇧⌘T" else "Ctrl+Shift+T", "t", listOf(primary, RemoteDesktopModifier.Shift)))
-        add(RemoteDesktopShortcutItem("next_tab", RemoteDesktopShortcutCategory.DevWeb, "切标签页", if (isMacHost) "⌃Tab" else "Ctrl+Tab", "Tab", listOf(RemoteDesktopModifier.Ctrl)))
-        add(RemoteDesktopShortcutItem("refresh", RemoteDesktopShortcutCategory.DevWeb, "刷新", "${pLabel}R", "r", listOf(primary)))
-        add(RemoteDesktopShortcutItem("address_bar", RemoteDesktopShortcutCategory.DevWeb, "地址栏", "${pLabel}L", "l", listOf(primary)))
-        add(RemoteDesktopShortcutItem("command_palette", RemoteDesktopShortcutCategory.DevWeb, "命令面板", if (isMacHost) "${sLabel}${pLabel}P" else "Ctrl+Shift+P", "p", listOf(primary, RemoteDesktopModifier.Shift)))
-        add(RemoteDesktopShortcutItem("toggle_terminal", RemoteDesktopShortcutCategory.DevWeb, "开关终端", if (isMacHost) "⌃`" else "Ctrl+`", "`", listOf(RemoteDesktopModifier.Ctrl)))
-        add(RemoteDesktopShortcutItem("toggle_comment", RemoteDesktopShortcutCategory.DevWeb, "代码注释", "${pLabel}/", "/", listOf(primary)))
-        add(RemoteDesktopShortcutItem("terminal_sigint", RemoteDesktopShortcutCategory.DevWeb, "终端中断", if (isMacHost) "⌃C" else "Ctrl+C", "c", listOf(RemoteDesktopModifier.Ctrl)))
     }
+}
+
+internal enum class RemoteDesktopPcKeyRole {
+    Character,
+    Peripheral,
+    Spacer,
+}
+
+internal enum class RemoteDesktopPcKeyIcon {
+    Shift,
+    Backspace,
+    Enter,
+    ArrowLeft,
+    ArrowDown,
+    ArrowUp,
+    ArrowRight,
 }
 
 internal sealed interface RemoteDesktopPcKeyAction {
     data class SendKey(val wireKey: String) : RemoteDesktopPcKeyAction
     data class Modifier(val modifier: RemoteDesktopModifier) : RemoteDesktopPcKeyAction
     data object ToggleSymbols : RemoteDesktopPcKeyAction
+    data object Spacer : RemoteDesktopPcKeyAction
 }
 
 internal data class RemoteDesktopPcKeySpec(
@@ -6452,25 +6432,46 @@ internal data class RemoteDesktopPcKeySpec(
     val shiftLabel: String? = null,
     val weight: Float = 1f,
     val repeatable: Boolean = false,
+    val role: RemoteDesktopPcKeyRole = RemoteDesktopPcKeyRole.Character,
+    val icon: RemoteDesktopPcKeyIcon? = null,
     val action: RemoteDesktopPcKeyAction,
     val spokenZh: String? = null,
 )
 
 internal fun remoteDesktopPcFunctionStripKeys(isMacHost: Boolean): List<RemoteDesktopPcKeySpec> = buildList {
-    add(RemoteDesktopPcKeySpec("esc", "Esc", action = RemoteDesktopPcKeyAction.SendKey("Escape")))
-    add(RemoteDesktopPcKeySpec("tab", "Tab", action = RemoteDesktopPcKeyAction.SendKey("Tab")))
-    add(RemoteDesktopPcKeySpec("del", if (isMacHost) "⌦ Del" else "Del", repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("Delete"), spokenZh = "向前删除"))
-    add(RemoteDesktopPcKeySpec("home", "Home", action = RemoteDesktopPcKeyAction.SendKey("Home")))
-    add(RemoteDesktopPcKeySpec("end", "End", action = RemoteDesktopPcKeyAction.SendKey("End")))
-    add(RemoteDesktopPcKeySpec("pgup", "PgUp", repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("PageUp")))
-    add(RemoteDesktopPcKeySpec("pgdn", "PgDn", repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("PageDown")))
+    add(RemoteDesktopPcKeySpec("esc", "Esc", role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.SendKey("Escape")))
+    add(RemoteDesktopPcKeySpec("tab", "Tab", role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.SendKey("Tab")))
+    add(RemoteDesktopPcKeySpec("del", "Del", repeatable = true, role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.SendKey("Delete"), spokenZh = "向前删除"))
+    add(RemoteDesktopPcKeySpec("arr_left", "←", repeatable = true, role = RemoteDesktopPcKeyRole.Peripheral, icon = RemoteDesktopPcKeyIcon.ArrowLeft, action = RemoteDesktopPcKeyAction.SendKey("ArrowLeft"), spokenZh = "左方向键"))
+    add(RemoteDesktopPcKeySpec("arr_down", "↓", repeatable = true, role = RemoteDesktopPcKeyRole.Peripheral, icon = RemoteDesktopPcKeyIcon.ArrowDown, action = RemoteDesktopPcKeyAction.SendKey("ArrowDown"), spokenZh = "下方向键"))
+    add(RemoteDesktopPcKeySpec("arr_up", "↑", repeatable = true, role = RemoteDesktopPcKeyRole.Peripheral, icon = RemoteDesktopPcKeyIcon.ArrowUp, action = RemoteDesktopPcKeyAction.SendKey("ArrowUp"), spokenZh = "上方向键"))
+    add(RemoteDesktopPcKeySpec("arr_right", "→", repeatable = true, role = RemoteDesktopPcKeyRole.Peripheral, icon = RemoteDesktopPcKeyIcon.ArrowRight, action = RemoteDesktopPcKeyAction.SendKey("ArrowRight"), spokenZh = "右方向键"))
+    add(RemoteDesktopPcKeySpec("home", "Home", role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.SendKey("Home")))
+    add(RemoteDesktopPcKeySpec("end", "End", role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.SendKey("End")))
+    add(RemoteDesktopPcKeySpec("pgup", "PgUp", repeatable = true, role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.SendKey("PageUp")))
+    add(RemoteDesktopPcKeySpec("pgdn", "PgDn", repeatable = true, role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.SendKey("PageDown")))
     if (!isMacHost) {
-        add(RemoteDesktopPcKeySpec("ins", "Ins", action = RemoteDesktopPcKeyAction.SendKey("Insert")))
-        add(RemoteDesktopPcKeySpec("prtsc", "PrtSc", action = RemoteDesktopPcKeyAction.SendKey("PrintScreen")))
+        add(RemoteDesktopPcKeySpec("ins", "Ins", role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.SendKey("Insert")))
+        add(RemoteDesktopPcKeySpec("prtsc", "PrtSc", role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.SendKey("PrintScreen")))
     }
     for (f in 1..12) {
-        add(RemoteDesktopPcKeySpec("f$f", "F$f", action = RemoteDesktopPcKeyAction.SendKey("F$f")))
+        add(RemoteDesktopPcKeySpec("f$f", "F$f", role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.SendKey("F$f")))
     }
+}
+
+internal fun remoteDesktopPcSymbolShiftLabel(sym: String): String? = when (sym) {
+    "`" -> "~"
+    "-" -> "_"
+    "=" -> "+"
+    "[" -> "{"
+    "]" -> "}"
+    "\\" -> "|"
+    ";" -> ":"
+    "'" -> "\""
+    "," -> "<"
+    "." -> ">"
+    "/" -> "?"
+    else -> null
 }
 
 internal fun remoteDesktopPcMainRows(
@@ -6483,67 +6484,86 @@ internal fun remoteDesktopPcMainRows(
         for (i in digits.indices) {
             val d = digits[i].toString()
             val s = digitShift[i].toString()
-            add(RemoteDesktopPcKeySpec("d_$d", d, shiftLabel = s, action = RemoteDesktopPcKeyAction.SendKey(d)))
+            add(RemoteDesktopPcKeySpec("d_$d", d, shiftLabel = s, role = RemoteDesktopPcKeyRole.Character, action = RemoteDesktopPcKeyAction.SendKey(d)))
         }
-        add(RemoteDesktopPcKeySpec("bksp", "⌫", weight = 1.3f, repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("Backspace"), spokenZh = "退格"))
     }
 
     val row2 = if (!symbolLayer) {
         "qwertyuiop".map { ch ->
             val s = ch.toString()
-            RemoteDesktopPcKeySpec("k_$s", s, shiftLabel = s.uppercase(), action = RemoteDesktopPcKeyAction.SendKey(s))
+            RemoteDesktopPcKeySpec("k_$s", s, shiftLabel = s.uppercase(), role = RemoteDesktopPcKeyRole.Character, action = RemoteDesktopPcKeyAction.SendKey(s))
         }
     } else {
-        listOf("`", "~", "-", "_", "=", "+", "[", "{", "]", "}").mapIndexed { idx, sym ->
-            RemoteDesktopPcKeySpec("sym2_$idx", sym, action = RemoteDesktopPcKeyAction.SendKey(sym))
+        listOf("`", "~", "-", "_", "=", "+", "[", "]", "{", "}").mapIndexed { idx, sym ->
+            RemoteDesktopPcKeySpec(
+                "sym2_$idx",
+                sym,
+                shiftLabel = remoteDesktopPcSymbolShiftLabel(sym),
+                role = RemoteDesktopPcKeyRole.Character,
+                action = RemoteDesktopPcKeyAction.SendKey(sym),
+            )
         }
     }
 
     val row3 = buildList {
+        add(RemoteDesktopPcKeySpec("pad3_l", "", weight = 0.5f, role = RemoteDesktopPcKeyRole.Spacer, action = RemoteDesktopPcKeyAction.Spacer))
         if (!symbolLayer) {
             "asdfghjkl".forEach { ch ->
                 val s = ch.toString()
-                add(RemoteDesktopPcKeySpec("k_$s", s, shiftLabel = s.uppercase(), action = RemoteDesktopPcKeyAction.SendKey(s)))
+                add(RemoteDesktopPcKeySpec("k_$s", s, shiftLabel = s.uppercase(), role = RemoteDesktopPcKeyRole.Character, action = RemoteDesktopPcKeyAction.SendKey(s)))
             }
         } else {
-            listOf("\\", "|", ";", ":", "'", "\"", ",", "<", ".").forEachIndexed { idx, sym ->
-                add(RemoteDesktopPcKeySpec("sym3_$idx", sym, action = RemoteDesktopPcKeyAction.SendKey(sym)))
+            listOf("\\", "|", ";", ":", "'", "\"", "<", ">", "/").forEachIndexed { idx, sym ->
+                add(
+                    RemoteDesktopPcKeySpec(
+                        "sym3_$idx",
+                        sym,
+                        shiftLabel = remoteDesktopPcSymbolShiftLabel(sym),
+                        role = RemoteDesktopPcKeyRole.Character,
+                        action = RemoteDesktopPcKeyAction.SendKey(sym),
+                    ),
+                )
             }
         }
-        add(RemoteDesktopPcKeySpec("enter", "↵", weight = 1.45f, action = RemoteDesktopPcKeyAction.SendKey("Enter"), spokenZh = "Enter"))
+        add(RemoteDesktopPcKeySpec("pad3_r", "", weight = 0.5f, role = RemoteDesktopPcKeyRole.Spacer, action = RemoteDesktopPcKeyAction.Spacer))
     }
 
     val row4 = buildList {
-        add(RemoteDesktopPcKeySpec("mod_shift", "⇧", weight = 1.35f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Shift), spokenZh = "Shift"))
+        add(RemoteDesktopPcKeySpec("mod_shift", "Shift", weight = 1.5f, role = RemoteDesktopPcKeyRole.Peripheral, icon = RemoteDesktopPcKeyIcon.Shift, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Shift), spokenZh = "Shift"))
         if (!symbolLayer) {
             "zxcvbnm".forEach { ch ->
                 val s = ch.toString()
-                add(RemoteDesktopPcKeySpec("k_$s", s, shiftLabel = s.uppercase(), action = RemoteDesktopPcKeyAction.SendKey(s)))
+                add(RemoteDesktopPcKeySpec("k_$s", s, shiftLabel = s.uppercase(), role = RemoteDesktopPcKeyRole.Character, action = RemoteDesktopPcKeyAction.SendKey(s)))
             }
-            add(RemoteDesktopPcKeySpec("k_slash", "/", shiftLabel = "?", action = RemoteDesktopPcKeyAction.SendKey("/")))
         } else {
-            listOf(">", "/", "?", "!", "@", "#", "$", "%").forEachIndexed { idx, sym ->
-                add(RemoteDesktopPcKeySpec("sym4_$idx", sym, action = RemoteDesktopPcKeyAction.SendKey(sym)))
+            listOf(",", ".", "?", "!", "@", "#", "$").forEachIndexed { idx, sym ->
+                add(
+                    RemoteDesktopPcKeySpec(
+                        "sym4_$idx",
+                        sym,
+                        shiftLabel = remoteDesktopPcSymbolShiftLabel(sym),
+                        role = RemoteDesktopPcKeyRole.Character,
+                        action = RemoteDesktopPcKeyAction.SendKey(sym),
+                    ),
+                )
             }
         }
-        add(RemoteDesktopPcKeySpec("arr_up", "↑", weight = 1.15f, repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("ArrowUp"), spokenZh = "Arrow Up"))
+        add(RemoteDesktopPcKeySpec("bksp", "Backspace", weight = 1.5f, repeatable = true, role = RemoteDesktopPcKeyRole.Peripheral, icon = RemoteDesktopPcKeyIcon.Backspace, action = RemoteDesktopPcKeyAction.SendKey("Backspace"), spokenZh = "退格"))
     }
 
     val row5 = buildList {
+        add(RemoteDesktopPcKeySpec("toggle_sym", if (symbolLayer) "ABC" else "#+=", weight = 1.15f, role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.ToggleSymbols, spokenZh = "符号"))
         if (isMacHost) {
-            add(RemoteDesktopPcKeySpec("mod_ctrl", "Ctrl", weight = 1.15f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Ctrl)))
-            add(RemoteDesktopPcKeySpec("mod_alt", "Opt", weight = 1.1f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Alt)))
-            add(RemoteDesktopPcKeySpec("mod_meta", "Cmd", weight = 1.15f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopPcKeySpec("mod_ctrl", "Ctrl", weight = 1.15f, role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Ctrl)))
+            add(RemoteDesktopPcKeySpec("mod_alt", "Opt", weight = 1.10f, role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Alt)))
+            add(RemoteDesktopPcKeySpec("mod_meta", "Cmd", weight = 1.15f, role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Meta)))
         } else {
-            add(RemoteDesktopPcKeySpec("mod_ctrl", "Ctrl", weight = 1.15f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Ctrl)))
-            add(RemoteDesktopPcKeySpec("mod_meta", "Win", weight = 1.1f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Meta)))
-            add(RemoteDesktopPcKeySpec("mod_alt", "Alt", weight = 1.1f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Alt)))
+            add(RemoteDesktopPcKeySpec("mod_ctrl", "Ctrl", weight = 1.15f, role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Ctrl)))
+            add(RemoteDesktopPcKeySpec("mod_meta", "Win", weight = 1.10f, role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopPcKeySpec("mod_alt", "Alt", weight = 1.15f, role = RemoteDesktopPcKeyRole.Peripheral, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Alt)))
         }
-        add(RemoteDesktopPcKeySpec("toggle_sym", if (symbolLayer) "ABC" else "符号", weight = 1.2f, action = RemoteDesktopPcKeyAction.ToggleSymbols))
-        add(RemoteDesktopPcKeySpec("space", "Space", weight = 2.65f, action = RemoteDesktopPcKeyAction.SendKey("Space"), spokenZh = "空格"))
-        add(RemoteDesktopPcKeySpec("arr_left", "←", weight = 1.05f, repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("ArrowLeft"), spokenZh = "Arrow Left"))
-        add(RemoteDesktopPcKeySpec("arr_down", "↓", weight = 1.05f, repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("ArrowDown"), spokenZh = "Arrow Down"))
-        add(RemoteDesktopPcKeySpec("arr_right", "→", weight = 1.05f, repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("ArrowRight"), spokenZh = "Arrow Right"))
+        add(RemoteDesktopPcKeySpec("space", "", weight = 3.95f, role = RemoteDesktopPcKeyRole.Character, action = RemoteDesktopPcKeyAction.SendKey("Space"), spokenZh = "空格"))
+        add(RemoteDesktopPcKeySpec("enter", "Enter", weight = 1.50f, role = RemoteDesktopPcKeyRole.Peripheral, icon = RemoteDesktopPcKeyIcon.Enter, action = RemoteDesktopPcKeyAction.SendKey("Enter"), spokenZh = "Enter"))
     }
 
     return listOf(row1, row2, row3, row4, row5)
@@ -10336,8 +10356,12 @@ internal class RemoteDesktopController(
 
         if (current.stickyModifiers.isNotEmpty() && text.length == 1) {
             val ch = text[0]
+            val nonShift = current.stickyModifiers.any { it != RemoteDesktopModifier.Shift }
+            if (ch == ' ' && nonShift) {
+                sendKeyPress("Space", consumeSticky = true)
+                return
+            }
             if (ch.code in 0x21..0x7E) {
-                val nonShift = current.stickyModifiers.any { it != RemoteDesktopModifier.Shift }
                 if (nonShift || ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9') {
                     sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
                     return

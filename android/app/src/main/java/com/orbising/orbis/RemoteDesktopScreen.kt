@@ -456,6 +456,184 @@ internal object RemoteDesktopSymbols {
         }
     }
 
+    /** Framed Command square (`command.square`) for switching to PC Keyboard. */
+    val PcSwitch: ImageVector by lazy {
+        icon("PcSwitch") {
+            path(stroke = Ink, strokeLineWidth = 1.7f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(6.5f, 3.5f)
+                horizontalLineTo(17.5f)
+                quadTo(20.5f, 3.5f, 20.5f, 6.5f)
+                verticalLineTo(17.5f)
+                quadTo(20.5f, 20.5f, 17.5f, 20.5f)
+                horizontalLineTo(6.5f)
+                quadTo(3.5f, 20.5f, 3.5f, 17.5f)
+                verticalLineTo(6.5f)
+                quadTo(3.5f, 3.5f, 6.5f, 3.5f)
+                close()
+                // Inner ⌘
+                moveTo(10.2f, 10.2f)
+                horizontalLineTo(13.8f)
+                verticalLineTo(13.8f)
+                horizontalLineTo(10.2f)
+                close()
+                moveTo(10.2f, 10.2f)
+                verticalLineTo(8.5f)
+                arcTo(1.7f, 1.7f, 0f, true, false, 8.5f, 10.2f)
+                horizontalLineTo(10.2f)
+                moveTo(13.8f, 10.2f)
+                horizontalLineTo(15.5f)
+                arcTo(1.7f, 1.7f, 0f, true, false, 13.8f, 8.5f)
+                verticalLineTo(10.2f)
+                moveTo(13.8f, 13.8f)
+                verticalLineTo(15.5f)
+                arcTo(1.7f, 1.7f, 0f, true, false, 15.5f, 13.8f)
+                horizontalLineTo(13.8f)
+                moveTo(10.2f, 13.8f)
+                horizontalLineTo(8.5f)
+                arcTo(1.7f, 1.7f, 0f, true, false, 10.2f, 15.5f)
+                verticalLineTo(13.8f)
+            }
+        }
+    }
+
+    /** Clean geometric Globe icon for returning to phone System IME. */
+    val Globe: ImageVector by lazy {
+        icon("Globe") {
+            path(stroke = Ink, strokeLineWidth = 1.75f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 3.2f)
+                arcTo(8.8f, 8.8f, 0f, true, true, 11.99f, 3.2f)
+                close()
+                moveTo(3.5f, 12f)
+                horizontalLineTo(20.5f)
+                moveTo(12f, 3.3f)
+                quadTo(16.2f, 7.6f, 16.2f, 12f)
+                quadTo(16.2f, 16.4f, 12f, 20.7f)
+                moveTo(12f, 3.3f)
+                quadTo(7.8f, 7.6f, 7.8f, 12f)
+                quadTo(7.8f, 16.4f, 12f, 20.7f)
+            }
+        }
+    }
+
+    /** Clean geometric Shift outline arrow. */
+    val KeyShift: ImageVector by lazy {
+        icon("KeyShift") {
+            path(stroke = Ink, strokeLineWidth = 1.85f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 4.5f)
+                lineTo(19.2f, 12.2f)
+                horizontalLineTo(15.2f)
+                verticalLineTo(18.8f)
+                horizontalLineTo(8.8f)
+                verticalLineTo(12.2f)
+                horizontalLineTo(4.8f)
+                close()
+            }
+        }
+    }
+
+    /** Filled Shift arrow when locked. */
+    val KeyShiftLocked: ImageVector by lazy {
+        icon("KeyShiftLocked") {
+            path(fill = Ink) {
+                moveTo(12f, 4.2f)
+                lineTo(19.5f, 12.3f)
+                horizontalLineTo(15.3f)
+                verticalLineTo(19.0f)
+                horizontalLineTo(8.7f)
+                verticalLineTo(12.3f)
+                horizontalLineTo(4.5f)
+                close()
+            }
+        }
+    }
+
+    /** Clean geometric Backspace (`delete.left`) outline with inner cross. */
+    val KeyBackspace: ImageVector by lazy {
+        icon("KeyBackspace") {
+            path(stroke = Ink, strokeLineWidth = 1.75f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(8.8f, 6.2f)
+                horizontalLineTo(18.6f)
+                quadTo(20.4f, 6.2f, 20.4f, 8.0f)
+                verticalLineTo(16.0f)
+                quadTo(20.4f, 17.8f, 18.6f, 17.8f)
+                horizontalLineTo(8.8f)
+                lineTo(3.6f, 12.0f)
+                close()
+                moveTo(11.6f, 9.7f)
+                lineTo(16.2f, 14.3f)
+                moveTo(16.2f, 9.7f)
+                lineTo(11.6f, 14.3f)
+            }
+        }
+    }
+
+    /** Clean geometric Return (`↵`) corner arrow. */
+    val KeyReturn: ImageVector by lazy {
+        icon("KeyReturn") {
+            path(stroke = Ink, strokeLineWidth = 1.85f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(18.5f, 6.5f)
+                verticalLineTo(12.2f)
+                quadTo(18.5f, 14.5f, 16.2f, 14.5f)
+                horizontalLineTo(5.5f)
+                moveTo(9.2f, 10.8f)
+                lineTo(5.2f, 14.5f)
+                lineTo(9.2f, 18.2f)
+            }
+        }
+    }
+
+    /** Clean geometric Left Arrow (`←`) matching keyboard icon stroke weight. */
+    val KeyArrowLeft: ImageVector by lazy {
+        icon("KeyArrowLeft") {
+            path(stroke = Ink, strokeLineWidth = 1.85f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(18.2f, 12.0f)
+                horizontalLineTo(5.8f)
+                moveTo(10.2f, 7.6f)
+                lineTo(5.8f, 12.0f)
+                lineTo(10.2f, 16.4f)
+            }
+        }
+    }
+
+    /** Clean geometric Right Arrow (`→`) matching keyboard icon stroke weight. */
+    val KeyArrowRight: ImageVector by lazy {
+        icon("KeyArrowRight") {
+            path(stroke = Ink, strokeLineWidth = 1.85f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(5.8f, 12.0f)
+                horizontalLineTo(18.2f)
+                moveTo(13.8f, 7.6f)
+                lineTo(18.2f, 12.0f)
+                lineTo(13.8f, 16.4f)
+            }
+        }
+    }
+
+    /** Clean geometric Up Arrow (`↑`) matching keyboard icon stroke weight. */
+    val KeyArrowUp: ImageVector by lazy {
+        icon("KeyArrowUp") {
+            path(stroke = Ink, strokeLineWidth = 1.85f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12.0f, 18.2f)
+                verticalLineTo(5.8f)
+                moveTo(7.6f, 10.2f)
+                lineTo(12.0f, 5.8f)
+                lineTo(16.4f, 10.2f)
+            }
+        }
+    }
+
+    /** Clean geometric Down Arrow (`↓`) matching keyboard icon stroke weight. */
+    val KeyArrowDown: ImageVector by lazy {
+        icon("KeyArrowDown") {
+            path(stroke = Ink, strokeLineWidth = 1.85f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12.0f, 5.8f)
+                verticalLineTo(18.2f)
+                moveTo(7.6f, 13.8f)
+                lineTo(12.0f, 18.2f)
+                lineTo(16.4f, 13.8f)
+            }
+        }
+    }
+
     /** Interactive control pointer cursor. */
     val ControlActive: ImageVector by lazy {
         icon("ControlActive") {
@@ -7781,13 +7959,6 @@ private fun RemoteDesktopControlDock(
     onToggleMiniEditBar: (() -> Unit)? = null,
 ) {
     val allShortcuts = remember(isMacHost) { remoteDesktopShortcuts(isMacHost) }
-    val quickStripShortcuts = remember(allShortcuts) {
-        val quickIds = listOf(
-            "copy", "paste", "cut", "save", "undo", "redo", "select_all", "find",
-            "switch_window", "close_tab", "task_manager", "force_quit", "show_desktop", "command_palette",
-        )
-        quickIds.mapNotNull { id -> allShortcuts.firstOrNull { it.id == id } }
-    }
     val keyboardActive = inputPanel == RemoteDesktopInputPanel.PcKeyboard ||
         inputPanel == RemoteDesktopInputPanel.SystemIme ||
         imeActive
@@ -8147,20 +8318,9 @@ private fun RemoteDesktopControlDock(
                                 onClick = { onPressKey("Delete", emptyList(), true) },
                             )
                             DockKeyCap(label = "←", contentDescription = "Arrow Left", darkGlass = darkGlass, compact = singleRowSystemIme, repeatable = true, onClick = { onPressKey("ArrowLeft", emptyList(), true) })
-                            DockKeyCap(label = "↑", contentDescription = "Arrow Up", darkGlass = darkGlass, compact = singleRowSystemIme, repeatable = true, onClick = { onPressKey("ArrowUp", emptyList(), true) })
                             DockKeyCap(label = "↓", contentDescription = "Arrow Down", darkGlass = darkGlass, compact = singleRowSystemIme, repeatable = true, onClick = { onPressKey("ArrowDown", emptyList(), true) })
+                            DockKeyCap(label = "↑", contentDescription = "Arrow Up", darkGlass = darkGlass, compact = singleRowSystemIme, repeatable = true, onClick = { onPressKey("ArrowUp", emptyList(), true) })
                             DockKeyCap(label = "→", contentDescription = "Arrow Right", darkGlass = darkGlass, compact = singleRowSystemIme, repeatable = true, onClick = { onPressKey("ArrowRight", emptyList(), true) })
-
-                            KeyStripDivider(darkGlass = darkGlass)
-
-                            quickStripShortcuts.forEach { shortcut ->
-                                DockKeyCap(
-                                    label = L10n.tr(shortcut.titleZh),
-                                    darkGlass = darkGlass,
-                                    compact = singleRowSystemIme,
-                                    onClick = { onTriggerShortcut(shortcut) },
-                                )
-                            }
                         }
 
                         if (singleRowSystemIme) {
@@ -8383,7 +8543,6 @@ private fun RemoteDesktopInputModeHeader(
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val inlineBadge = maxWidth >= 520.dp
         val compactTabs = darkGlass || maxWidth < 430.dp
         Column(
             modifier = Modifier.fillMaxWidth(),
@@ -8443,7 +8602,7 @@ private fun RemoteDesktopInputModeHeader(
                         onClick = onOpenFileInput,
                     )
 
-                    if (inlineBadge && activeBadge.isNotEmpty()) {
+                    if (activeBadge.isNotEmpty()) {
                         ActiveModifiersClearPill(
                             activeBadge = activeBadge,
                             darkGlass = darkGlass,
@@ -8468,27 +8627,6 @@ private fun RemoteDesktopInputModeHeader(
                         contentDescription = null,
                         tint = if (darkGlass) RemoteDesktopTokens.HudOnDark else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp),
-                    )
-                }
-            }
-
-            if (!inlineBadge && activeBadge.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    ActiveModifiersClearPill(
-                        activeBadge = activeBadge,
-                        darkGlass = darkGlass,
-                        onClearModifiers = onClearModifiers,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        L10n.tr("长按修饰键可锁定"),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (darkGlass) RemoteDesktopTokens.HudOnDarkMuted else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
                     )
                 }
             }
@@ -8602,6 +8740,152 @@ private fun ModeHeaderTabPill(
 }
 
 @Composable
+internal fun OrbisPcFunctionStripRow(
+    isMacHost: Boolean,
+    isCompactHeight: Boolean,
+    darkGlass: Boolean,
+    idPrefix: String,
+    onPressKey: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val fnStrip = remember(isMacHost) { remoteDesktopPcFunctionStripKeys(isMacHost) }
+    val fnRowHeight = if (isCompactHeight) 25.dp else 30.dp
+
+    CompositionLocalProvider(LocalOrbisSurface provides null) {
+        Row(
+            modifier = modifier
+                .contentOwnsHorizontalDrag(enabled = true)
+                .horizontalScroll(rememberScrollState())
+                .padding(vertical = 1.dp)
+                .testTag("$idPrefix-fn-strip"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (isCompactHeight) 4.dp else 5.dp),
+        ) {
+            fnStrip.forEach { spec ->
+                val sendKey = (spec.action as? RemoteDesktopPcKeyAction.SendKey)?.wireKey ?: return@forEach
+                val isArrow = spec.icon != null
+                PcVirtualKeyCap(
+                    modifier = Modifier
+                        .height(fnRowHeight)
+                        .widthIn(
+                            min = if (isArrow) {
+                                if (isCompactHeight) 31.dp else 34.dp
+                            } else {
+                                if (isCompactHeight) 36.dp else 40.dp
+                            },
+                        ),
+                    primaryLabel = spec.label,
+                    role = RemoteDesktopPcKeyRole.Peripheral,
+                    icon = spec.icon,
+                    active = false,
+                    locked = false,
+                    darkGlass = darkGlass,
+                    compact = isCompactHeight,
+                    repeatable = spec.repeatable,
+                    horizontalPadding = if (isArrow) 4.dp else 8.dp,
+                    contentDescription = spec.spokenZh?.let(L10n::tr) ?: spec.label,
+                    tag = "$idPrefix-${spec.id}",
+                    onPress = { onPressKey(sendKey) },
+                    onLongPress = null,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun OrbisCleanPcKeyboardGrid(
+    isMacHost: Boolean,
+    stickyModifiers: Set<RemoteDesktopModifier>,
+    lockedModifiers: Set<RemoteDesktopModifier>,
+    symbolLayer: Boolean,
+    onToggleSymbolLayer: () -> Unit,
+    isCompactHeight: Boolean,
+    darkGlass: Boolean,
+    idPrefix: String,
+    onToggleModifier: (RemoteDesktopModifier) -> Unit,
+    onLockModifier: (RemoteDesktopModifier) -> Unit,
+    onPressKey: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shiftActive = RemoteDesktopModifier.Shift in stickyModifiers
+    val mainRows = remember(isMacHost, symbolLayer) { remoteDesktopPcMainRows(isMacHost, symbolLayer) }
+    val rowHeight = if (isCompactHeight) 27.dp else 38.dp
+    val rowGap = if (isCompactHeight) 3.5.dp else 4.5.dp
+
+    CompositionLocalProvider(LocalOrbisSurface provides null) {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(rowGap),
+        ) {
+            mainRows.forEach { rowSpecs ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(rowGap),
+                ) {
+                    rowSpecs.forEach { spec ->
+                        if (spec.role == RemoteDesktopPcKeyRole.Spacer) {
+                            Spacer(
+                                modifier = Modifier
+                                    .weight(spec.weight)
+                                    .height(rowHeight),
+                            )
+                        } else {
+                            val mod = (spec.action as? RemoteDesktopPcKeyAction.Modifier)?.modifier
+                            val isModActive = if (mod != null) {
+                                mod in stickyModifiers
+                            } else {
+                                spec.action is RemoteDesktopPcKeyAction.ToggleSymbols && symbolLayer
+                            }
+                            val isModLocked = mod != null && mod in lockedModifiers
+                            val isLetter = spec.label.length == 1 && spec.label[0] in 'a'..'z'
+                            val displayPrimary = when {
+                                spec.action is RemoteDesktopPcKeyAction.ToggleSymbols ->
+                                    if (symbolLayer) "ABC" else "#+="
+                                isLetter -> if (shiftActive) spec.label.uppercase() else spec.label
+                                shiftActive && spec.shiftLabel != null -> spec.shiftLabel
+                                else -> spec.label
+                            }
+
+                            PcVirtualKeyCap(
+                                modifier = Modifier
+                                    .weight(spec.weight)
+                                    .height(rowHeight),
+                                primaryLabel = displayPrimary,
+                                role = spec.role,
+                                icon = spec.icon,
+                                active = isModActive,
+                                locked = isModLocked,
+                                darkGlass = darkGlass,
+                                compact = isCompactHeight,
+                                repeatable = spec.repeatable,
+                                contentDescription = spec.spokenZh?.let(L10n::tr)
+                                    ?: displayPrimary.ifEmpty { "Space" },
+                                tag = "$idPrefix-${spec.id}",
+                                onPress = {
+                                    when (val act = spec.action) {
+                                        is RemoteDesktopPcKeyAction.Modifier -> onToggleModifier(act.modifier)
+                                        is RemoteDesktopPcKeyAction.ToggleSymbols -> onToggleSymbolLayer()
+                                        is RemoteDesktopPcKeyAction.SendKey -> onPressKey(act.wireKey)
+                                        is RemoteDesktopPcKeyAction.Spacer -> Unit
+                                    }
+                                },
+                                onLongPress = if (mod != null) {
+                                    { onLockModifier(mod) }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun RemoteDesktopPcKeyboardPanel(
     isMacHost: Boolean,
     stickyModifiers: Set<RemoteDesktopModifier>,
@@ -8613,12 +8897,7 @@ private fun RemoteDesktopPcKeyboardPanel(
     onPressKey: (String) -> Unit,
 ) {
     var symbolLayer by remember { mutableStateOf(false) }
-    val shiftActive = RemoteDesktopModifier.Shift in stickyModifiers
-    val fnStrip = remember(isMacHost) { remoteDesktopPcFunctionStripKeys(isMacHost) }
-    val mainRows = remember(isMacHost, symbolLayer) { remoteDesktopPcMainRows(isMacHost, symbolLayer) }
-    val rowHeight = if (isCompactHeight) 25.dp else 37.dp
-    val fnRowHeight = if (isCompactHeight) 23.dp else 32.dp
-    val rowGap = if (isCompactHeight) 2.5.dp else 4.dp
+    val rowGap = if (isCompactHeight) 3.dp else 4.5.dp
 
     Column(
         modifier = Modifier
@@ -8626,106 +8905,38 @@ private fun RemoteDesktopPcKeyboardPanel(
             .testTag("remote-desktop-pc-keyboard"),
         verticalArrangement = Arrangement.spacedBy(rowGap),
     ) {
-        // Scrollable top Function & Navigation strip: Esc, Tab, Del, Home, End, PgUp, PgDn, Ins, PrtSc, F1..F12
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .contentOwnsHorizontalDrag(enabled = true)
-                .horizontalScroll(rememberScrollState())
-                .testTag("remote-desktop-pc-fn-strip"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            fnStrip.forEach { spec ->
-                val sendKey = (spec.action as? RemoteDesktopPcKeyAction.SendKey)?.wireKey ?: return@forEach
-                PcVirtualKeyCap(
-                    modifier = Modifier
-                        .height(fnRowHeight)
-                        .widthIn(min = if (isCompactHeight) 38.dp else 42.dp),
-                    primaryLabel = spec.label,
-                    secondaryLabel = null,
-                    active = false,
-                    locked = false,
-                    darkGlass = darkGlass,
-                    compact = isCompactHeight,
-                    repeatable = spec.repeatable,
-                    horizontalPadding = 8.dp,
-                    contentDescription = spec.spokenZh?.let(L10n::tr) ?: spec.label,
-                    tag = "remote-desktop-pckey-${spec.id}",
-                    onPress = { onPressKey(sendKey) },
-                    onLongPress = null,
-                )
-            }
-        }
+        OrbisPcFunctionStripRow(
+            isMacHost = isMacHost,
+            isCompactHeight = isCompactHeight,
+            darkGlass = darkGlass,
+            idPrefix = "remote-desktop-pckey",
+            onPressKey = onPressKey,
+            modifier = Modifier.fillMaxWidth(),
+        )
 
-        // 5 full-width weighted PC Keyboard rows
-        mainRows.forEach { rowSpecs ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (isCompactHeight) 3.dp else 3.5.dp),
-            ) {
-                rowSpecs.forEach { spec ->
-                    val mod = (spec.action as? RemoteDesktopPcKeyAction.Modifier)?.modifier
-                    val isModActive = if (mod != null) {
-                        mod in stickyModifiers
-                    } else {
-                        spec.action is RemoteDesktopPcKeyAction.ToggleSymbols && symbolLayer
-                    }
-                    val isModLocked = mod != null && mod in lockedModifiers
-                    val isLetter = spec.label.length == 1 && spec.label[0] in 'a'..'z'
-                    val displayPrimary = when {
-                        spec.action is RemoteDesktopPcKeyAction.ToggleSymbols ->
-                            if (symbolLayer) "ABC" else L10n.tr("符号")
-                        spec.id == "space" -> L10n.tr("空格")
-                        isLetter -> if (shiftActive) spec.label.uppercase() else spec.label
-                        shiftActive && spec.shiftLabel != null -> spec.shiftLabel
-                        else -> spec.label
-                    }
-                    val displaySecondary = when {
-                        isLetter || spec.shiftLabel == null -> null
-                        shiftActive -> spec.label
-                        else -> spec.shiftLabel
-                    }
-
-                    PcVirtualKeyCap(
-                        modifier = Modifier
-                            .weight(spec.weight)
-                            .height(rowHeight),
-                        primaryLabel = displayPrimary,
-                        secondaryLabel = displaySecondary,
-                        active = isModActive,
-                        locked = isModLocked,
-                        darkGlass = darkGlass,
-                        compact = isCompactHeight,
-                        repeatable = spec.repeatable,
-                        contentDescription = spec.spokenZh?.let(L10n::tr) ?: displayPrimary,
-                        tag = "remote-desktop-pckey-${spec.id}",
-                        onPress = {
-                            when (val act = spec.action) {
-                                is RemoteDesktopPcKeyAction.Modifier -> onToggleModifier(act.modifier)
-                                is RemoteDesktopPcKeyAction.ToggleSymbols -> symbolLayer = !symbolLayer
-                                is RemoteDesktopPcKeyAction.SendKey -> onPressKey(act.wireKey)
-                            }
-                        },
-                        onLongPress = if (mod != null) {
-                            { onLockModifier(mod) }
-                        } else {
-                            null
-                        },
-                    )
-                }
-            }
-        }
+        OrbisCleanPcKeyboardGrid(
+            isMacHost = isMacHost,
+            stickyModifiers = stickyModifiers,
+            lockedModifiers = lockedModifiers,
+            symbolLayer = symbolLayer,
+            onToggleSymbolLayer = { symbolLayer = !symbolLayer },
+            isCompactHeight = isCompactHeight,
+            darkGlass = darkGlass,
+            idPrefix = "remote-desktop-pckey",
+            onToggleModifier = onToggleModifier,
+            onLockModifier = onLockModifier,
+            onPressKey = onPressKey,
+        )
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PcVirtualKeyCap(
+internal fun PcVirtualKeyCap(
     modifier: Modifier,
     primaryLabel: String,
-    secondaryLabel: String?,
+    role: RemoteDesktopPcKeyRole = RemoteDesktopPcKeyRole.Character,
+    icon: RemoteDesktopPcKeyIcon? = null,
     active: Boolean,
     locked: Boolean,
     darkGlass: Boolean,
@@ -8737,52 +8948,79 @@ private fun PcVirtualKeyCap(
     onPress: () -> Unit,
     onLongPress: (() -> Unit)?,
 ) {
+    val palette = LocalOrbisPalette.current
     val currentOnPress by rememberUpdatedState(onPress)
     val currentOnLongPress by rememberUpdatedState(onLongPress)
     val scope = rememberCoroutineScope()
     var isPressedDown by remember { mutableStateOf(false) }
 
-    val shape = RoundedCornerShape(if (compact) 7.dp else 8.dp)
-    val bg = when {
-        darkGlass && active -> MaterialTheme.colorScheme.primary
-        darkGlass && isPressedDown -> RemoteDesktopTokens.HudButtonActiveFill
-        darkGlass -> RemoteDesktopTokens.HudButtonFill
-        active -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-        isPressedDown -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
-        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f)
-    }
-    val borderColor = when {
-        active -> MaterialTheme.colorScheme.primary.copy(alpha = if (darkGlass) 0.9f else 0.55f)
-        darkGlass -> RemoteDesktopTokens.HudGlassBorder
-        else -> LocalOrbisPalette.current.hairline.copy(alpha = 0.65f)
-    }
+    val shape = RoundedCornerShape(if (compact) 7.5.dp else 8.5.dp)
+    val isCharacter = role == RemoteDesktopPcKeyRole.Character
+    val sunken = active || isPressedDown
+
     val fg = when {
         darkGlass && active -> MaterialTheme.colorScheme.onPrimary
-        darkGlass -> RemoteDesktopTokens.HudOnDark
-        active -> MaterialTheme.colorScheme.primary
-        else -> MaterialTheme.colorScheme.onSurface
+        darkGlass && isCharacter -> RemoteDesktopTokens.HudOnDark
+        darkGlass -> RemoteDesktopTokens.HudOnDarkMuted
+        active -> palette.accent
+        isCharacter -> palette.ink
+        else -> palette.muted
     }
-    val secondaryFg = fg.copy(alpha = 0.56f)
+
+    val iconVector: ImageVector? = when (icon) {
+        RemoteDesktopPcKeyIcon.Shift ->
+            if (locked) RemoteDesktopSymbols.KeyShiftLocked else RemoteDesktopSymbols.KeyShift
+        RemoteDesktopPcKeyIcon.Backspace -> RemoteDesktopSymbols.KeyBackspace
+        RemoteDesktopPcKeyIcon.Enter -> RemoteDesktopSymbols.KeyReturn
+        RemoteDesktopPcKeyIcon.ArrowLeft -> RemoteDesktopSymbols.KeyArrowLeft
+        RemoteDesktopPcKeyIcon.ArrowDown -> RemoteDesktopSymbols.KeyArrowDown
+        RemoteDesktopPcKeyIcon.ArrowUp -> RemoteDesktopSymbols.KeyArrowUp
+        RemoteDesktopPcKeyIcon.ArrowRight -> RemoteDesktopSymbols.KeyArrowRight
+        null -> null
+    }
 
     val interactionModifier = if (repeatable) {
         Modifier.pointerInput(repeatable) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
-                down.consume()
                 isPressedDown = true
-                currentOnPress()
+                var repeatStarted = false
+                var cancelledByScroll = false
+                val slop = viewConfiguration.touchSlop
                 val repeatJob = scope.launch {
-                    delay(400L)
-                    while (isActive) {
+                    delay(320L)
+                    if (!cancelledByScroll) {
+                        repeatStarted = true
                         currentOnPress()
-                        delay(45L)
+                        while (isActive && !cancelledByScroll) {
+                            delay(45L)
+                            if (!cancelledByScroll) {
+                                currentOnPress()
+                            }
+                        }
                     }
                 }
                 try {
                     while (true) {
                         val ev = awaitPointerEvent()
-                        if (ev.changes.none { it.pressed }) break
-                        ev.changes.forEach { it.consume() }
+                        val change = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!repeatStarted &&
+                            (change.isConsumed || (change.position - down.position).getDistance() > slop)
+                        ) {
+                            cancelledByScroll = true
+                            repeatJob.cancel()
+                            break
+                        }
+                        if (!change.pressed) {
+                            change.consume()
+                            break
+                        }
+                        if (repeatStarted) {
+                            change.consume()
+                        }
+                    }
+                    if (!cancelledByScroll && !repeatStarted) {
+                        currentOnPress()
                     }
                 } finally {
                     repeatJob.cancel()
@@ -8798,56 +9036,154 @@ private fun PcVirtualKeyCap(
         )
     }
 
-    Box(
-        modifier = modifier
-            .clip(shape)
-            .background(bg)
-            .border(0.8.dp, borderColor, shape)
-            .then(interactionModifier)
-            .semantics(mergeDescendants = true) {
-                if (contentDescription != null) this.contentDescription = contentDescription
-                if (active) this.selected = true
-                if (locked) this.stateDescription = L10n.tr("已锁定")
-            }
-            .then(if (tag != null) Modifier.testTag(tag) else Modifier)
-            .padding(horizontal = horizontalPadding),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (secondaryLabel != null && !compact) {
+    val semanticsAndTag = Modifier
+        .then(interactionModifier)
+        .semantics(mergeDescendants = true) {
+            if (contentDescription != null) this.contentDescription = contentDescription
+            if (active) this.selected = true
+            if (locked) this.stateDescription = L10n.tr("已锁定")
+        }
+        .then(if (tag != null) Modifier.testTag(tag) else Modifier)
+
+    val innerContent: @Composable BoxScope.() -> Unit = {
+        if (iconVector != null) {
+            val iconSize = if (compact) 15.dp else 17.dp
+            Icon(
+                imageVector = iconVector,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(iconSize),
+            )
+        } else if (primaryLabel.isNotEmpty()) {
             Text(
-                secondaryLabel,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 1.dp, end = 3.dp),
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 8.5.sp,
-                    lineHeight = 9.sp,
-                    fontWeight = FontWeight.Medium,
+                primaryLabel,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontSize = if (isCharacter) {
+                        if (compact) 13.5.sp else 16.sp
+                    } else {
+                        if (compact) 10.5.sp else 12.sp
+                    },
+                    fontFamily = if (isCharacter) FontFamily.Default else FontFamily.Monospace,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                 ),
-                color = secondaryFg,
+                color = fg,
                 maxLines = 1,
+                softWrap = false,
+                textAlign = TextAlign.Center,
             )
         }
-        Text(
-            primaryLabel,
-            style = MaterialTheme.typography.labelMedium.copy(
-                fontSize = if (compact) 11.5.sp else 13.sp,
-                fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
-            ),
-            color = fg,
-            maxLines = 1,
-            softWrap = false,
-            textAlign = TextAlign.Center,
-        )
         if (locked) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 2.dp)
-                    .size(width = 12.dp, height = 2.5.dp)
+                    .padding(bottom = 2.5.dp)
+                    .size(width = 13.dp, height = 2.5.dp)
                     .clip(CircleShape)
-                    .background(fg),
+                    .background(if (darkGlass) MaterialTheme.colorScheme.onPrimary else palette.accent),
             )
+        }
+    }
+
+    // Stable outer gesture/semantics container so toggling `sunken` (`isPressedDown`) never
+    // unmounts `pointerInput` / `combinedClickable` mid-hold during key auto-repeat.
+    Box(
+        modifier = modifier.then(semanticsAndTag),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (darkGlass) {
+            val bg = when {
+                active -> MaterialTheme.colorScheme.primary
+                sunken -> RemoteDesktopTokens.HudButtonActiveFill
+                isCharacter -> RemoteDesktopTokens.HudButtonFill.copy(alpha = 0.16f)
+                else -> RemoteDesktopTokens.HudButtonFill.copy(alpha = 0.09f)
+            }
+            val borderColor = when {
+                active -> MaterialTheme.colorScheme.primary.copy(alpha = 0.9f)
+                else -> RemoteDesktopTokens.HudGlassBorder
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(shape)
+                    .background(bg)
+                    .border(0.75.dp, borderColor, shape)
+                    .padding(horizontal = horizontalPadding),
+                contentAlignment = Alignment.Center,
+                content = innerContent,
+            )
+        } else if (sunken || isCharacter) {
+            NeumorphSurface(
+                modifier = Modifier.fillMaxSize(),
+                shape = shape,
+                style = if (sunken) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                shadowScale = when {
+                    sunken && locked -> 0.62f
+                    sunken -> 0.44f
+                    else -> 0.36f
+                },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = horizontalPadding),
+                    contentAlignment = Alignment.Center,
+                    content = innerContent,
+                )
+            }
+        } else {
+            // Unarmed peripheral/modifier keys sit calmly on flat `surface-lift` so character keys stand out
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(shape)
+                    .background(palette.material.lift)
+                    .border(0.65.dp, palette.hairline.copy(alpha = 0.62f), shape)
+                    .padding(horizontal = horizontalPadding),
+                contentAlignment = Alignment.Center,
+                content = innerContent,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun OrbisCoreShortcutsGrid(
+    shortcuts: List<RemoteDesktopShortcutItem>,
+    isCompactHeight: Boolean,
+    darkGlass: Boolean,
+    idPrefix: String,
+    onTriggerShortcut: (RemoteDesktopShortcutItem) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val rows = remember(shortcuts) { shortcuts.chunked(4) }
+    val gap = if (isCompactHeight) 5.dp else 6.dp
+
+    CompositionLocalProvider(LocalOrbisSurface provides null) {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            rows.forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                ) {
+                    rowItems.forEach { item ->
+                        ShortcutActionTile(
+                            modifier = Modifier.weight(1f),
+                            title = L10n.tr(item.titleZh),
+                            chord = item.chordLabel,
+                            compact = isCompactHeight,
+                            darkGlass = darkGlass,
+                            tag = "$idPrefix-${item.id}",
+                            onClick = { onTriggerShortcut(item) },
+                        )
+                    }
+                    repeat(4 - rowItems.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
         }
     }
 }
@@ -8859,101 +9195,14 @@ private fun RemoteDesktopShortcutsPanel(
     darkGlass: Boolean,
     onTriggerShortcut: (RemoteDesktopShortcutItem) -> Unit,
 ) {
-    var selectedCategory by remember { mutableStateOf<RemoteDesktopShortcutCategory?>(null) }
-    val filtered = remember(shortcuts, selectedCategory) {
-        if (selectedCategory == null) shortcuts else shortcuts.filter { it.category == selectedCategory }
-    }
-    val columns = if (isCompactHeight) 5 else 4
-    val rows = remember(filtered, columns) { filtered.chunked(columns) }
-    val maxGridHeight = if (isCompactHeight) 116.dp else 184.dp
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("remote-desktop-shortcuts-panel"),
-        verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 4.dp else 6.dp),
-    ) {
-        // Category filter row
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .contentOwnsHorizontalDrag(enabled = true)
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            val categories: List<Pair<RemoteDesktopShortcutCategory?, String>> = buildList {
-                add(null to L10n.tr("全部"))
-                RemoteDesktopShortcutCategory.entries.forEach { cat ->
-                    add(cat to L10n.tr(cat.titleZh))
-                }
-            }
-            categories.forEach { (cat, label) ->
-                val active = selectedCategory == cat
-                val chipBg = when {
-                    darkGlass && active -> RemoteDesktopTokens.HudButtonActiveFill
-                    darkGlass -> RemoteDesktopTokens.HudButtonFill.copy(alpha = 0.08f)
-                    active -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                    else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
-                }
-                val chipFg = when {
-                    darkGlass && active -> Color.White
-                    darkGlass -> RemoteDesktopTokens.HudOnDarkMuted
-                    active -> MaterialTheme.colorScheme.primary
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(chipBg)
-                        .clickable(role = Role.Tab) { selectedCategory = cat }
-                        .semantics { selected = active }
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        label,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        ),
-                        color = chipFg,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-
-        // Scrollable shortcut grid
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxGridHeight)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 4.dp else 5.dp),
-        ) {
-            rows.forEach { rowItems ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(if (isCompactHeight) 4.dp else 5.dp),
-                ) {
-                    rowItems.forEach { item ->
-                        ShortcutActionTile(
-                            modifier = Modifier.weight(1f),
-                            title = L10n.tr(item.titleZh),
-                            chord = item.chordLabel,
-                            compact = isCompactHeight,
-                            darkGlass = darkGlass,
-                            tag = "remote-desktop-shortcut-${item.id}",
-                            onClick = { onTriggerShortcut(item) },
-                        )
-                    }
-                    repeat(columns - rowItems.size) {
-                        Spacer(Modifier.weight(1f))
-                    }
-                }
-            }
-        }
-    }
+    OrbisCoreShortcutsGrid(
+        shortcuts = shortcuts,
+        isCompactHeight = isCompactHeight,
+        darkGlass = darkGlass,
+        idPrefix = "remote-desktop-shortcut",
+        onTriggerShortcut = onTriggerShortcut,
+        modifier = Modifier.testTag("remote-desktop-shortcuts-panel"),
+    )
 }
 
 @Composable
@@ -8966,53 +9215,66 @@ private fun ShortcutActionTile(
     tag: String,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(9.dp)
-    val bg = if (darkGlass) {
-        RemoteDesktopTokens.HudButtonFill
-    } else {
-        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f)
-    }
-    val border = if (darkGlass) {
-        RemoteDesktopTokens.HudGlassBorder
-    } else {
-        LocalOrbisPalette.current.hairline.copy(alpha = 0.65f)
-    }
-    val titleColor = if (darkGlass) RemoteDesktopTokens.HudOnDark else MaterialTheme.colorScheme.onSurface
-    val chordColor = if (darkGlass) RemoteDesktopTokens.HudOnDarkMuted.copy(alpha = 0.72f) else MaterialTheme.colorScheme.onSurfaceVariant
+    val palette = LocalOrbisPalette.current
+    val shape = RoundedCornerShape(if (compact) 9.dp else 11.dp)
+    val titleColor = if (darkGlass) RemoteDesktopTokens.HudOnDark else palette.ink
+    val chordColor = if (darkGlass) RemoteDesktopTokens.HudOnDarkMuted.copy(alpha = 0.72f) else palette.muted
 
-    Column(
-        modifier = modifier
-            .heightIn(min = if (compact) 38.dp else 44.dp)
-            .clip(shape)
-            .background(bg)
-            .border(0.8.dp, border, shape)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 5.dp, vertical = if (compact) 4.dp else 5.dp)
-            .testTag(tag),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(
-            title,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontSize = if (compact) 11.sp else 11.5.sp,
-                fontWeight = FontWeight.SemiBold,
-            ),
-            color = titleColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            chord,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontSize = if (compact) 9.sp else 9.5.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Medium,
-            ),
-            color = chordColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+    val tileBody: @Composable () -> Unit = {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = if (compact) 42.dp else 50.dp)
+                .padding(horizontal = 5.dp, vertical = if (compact) 4.dp else 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                title,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = if (compact) 11.5.sp else 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                color = titleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                chord,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = if (compact) 9.5.sp else 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                ),
+                color = chordColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+
+    if (darkGlass) {
+        Box(
+            modifier = modifier
+                .clip(shape)
+                .background(RemoteDesktopTokens.HudButtonFill)
+                .border(0.75.dp, RemoteDesktopTokens.HudGlassBorder, shape)
+                .clickable(role = Role.Button, onClick = onClick)
+                .testTag(tag),
+        ) {
+            tileBody()
+        }
+    } else {
+        NeumorphSurface(
+            modifier = modifier.testTag(tag),
+            shape = shape,
+            style = NeumorphStyle.Raised,
+            shadowScale = 0.34f,
+            onClick = onClick,
+        ) {
+            tileBody()
+        }
     }
 }
 

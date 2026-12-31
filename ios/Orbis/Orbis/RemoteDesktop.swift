@@ -600,69 +600,52 @@ struct RemoteDesktopShortcutItem: Identifiable, Equatable, Sendable {
 func remoteDesktopShortcuts(isMacHost: Bool) -> [RemoteDesktopShortcutItem] {
     let primary: RemoteDesktopModifier = isMacHost ? .meta : .ctrl
     let pLabel = isMacHost ? "⌘" : "Ctrl+"
-    let sLabel = isMacHost ? "⇧" : "Shift+"
     var items: [RemoteDesktopShortcutItem] = [
         RemoteDesktopShortcutItem(id: "copy", category: .edit, titleZh: "复制", chordLabel: "\(pLabel)C", key: "c", modifiers: [primary]),
-        RemoteDesktopShortcutItem(id: "cut", category: .edit, titleZh: "剪切", chordLabel: "\(pLabel)X", key: "x", modifiers: [primary]),
         RemoteDesktopShortcutItem(id: "paste", category: .edit, titleZh: "粘贴", chordLabel: "\(pLabel)V", key: "v", modifiers: [primary]),
-        RemoteDesktopShortcutItem(id: "select_all", category: .edit, titleZh: "全选", chordLabel: "\(pLabel)A", key: "a", modifiers: [primary]),
         RemoteDesktopShortcutItem(id: "undo", category: .edit, titleZh: "撤销", chordLabel: "\(pLabel)Z", key: "z", modifiers: [primary]),
-        isMacHost
-            ? RemoteDesktopShortcutItem(id: "redo", category: .edit, titleZh: "重做", chordLabel: "⇧⌘Z", key: "z", modifiers: [.meta, .shift])
-            : RemoteDesktopShortcutItem(id: "redo", category: .edit, titleZh: "重做", chordLabel: "Ctrl+Y", key: "y", modifiers: [.ctrl]),
         RemoteDesktopShortcutItem(id: "save", category: .edit, titleZh: "保存", chordLabel: "\(pLabel)S", key: "s", modifiers: [primary]),
-        RemoteDesktopShortcutItem(id: "find", category: .edit, titleZh: "查找", chordLabel: "\(pLabel)F", key: "f", modifiers: [primary]),
     ]
 
     if isMacHost {
         items.append(contentsOf: [
             RemoteDesktopShortcutItem(id: "switch_window", category: .system, titleZh: "切窗口", chordLabel: "⌘Tab", key: "Tab", modifiers: [.meta]),
-            RemoteDesktopShortcutItem(id: "mission_control", category: .system, titleZh: "调度中心", chordLabel: "⌃↑", key: "ArrowUp", modifiers: [.ctrl]),
-            RemoteDesktopShortcutItem(id: "show_desktop", category: .system, titleZh: "显示桌面", chordLabel: "F11", key: "F11", modifiers: []),
-            RemoteDesktopShortcutItem(id: "left_desktop", category: .system, titleZh: "左桌面", chordLabel: "⌃←", key: "ArrowLeft", modifiers: [.ctrl]),
-            RemoteDesktopShortcutItem(id: "right_desktop", category: .system, titleZh: "右桌面", chordLabel: "⌃→", key: "ArrowRight", modifiers: [.ctrl]),
-            RemoteDesktopShortcutItem(id: "spotlight", category: .system, titleZh: "聚焦搜索", chordLabel: "⌘Space", key: "Space", modifiers: [.meta]),
-            RemoteDesktopShortcutItem(id: "switch_ime", category: .system, titleZh: "切输入法", chordLabel: "⌃Space", key: "Space", modifiers: [.ctrl]),
-            RemoteDesktopShortcutItem(id: "screenshot", category: .system, titleZh: "截图", chordLabel: "⇧⌘4", key: "4", modifiers: [.meta, .shift]),
-            RemoteDesktopShortcutItem(id: "hide_app", category: .system, titleZh: "隐藏应用", chordLabel: "⌘H", key: "h", modifiers: [.meta]),
+            RemoteDesktopShortcutItem(id: "terminal_sigint", category: .devWeb, titleZh: "终端中断", chordLabel: "⌃C", key: "c", modifiers: [.ctrl]),
             RemoteDesktopShortcutItem(id: "force_quit", category: .system, titleZh: "强制退出", chordLabel: "⌥⌘Esc", key: "Escape", modifiers: [.meta, .alt]),
             RemoteDesktopShortcutItem(id: "close_window", category: .system, titleZh: "退出应用", chordLabel: "⌘Q", key: "q", modifiers: [.meta]),
         ])
     } else {
         items.append(contentsOf: [
             RemoteDesktopShortcutItem(id: "switch_window", category: .system, titleZh: "切窗口", chordLabel: "Alt+Tab", key: "Tab", modifiers: [.alt]),
-            RemoteDesktopShortcutItem(id: "task_view", category: .system, titleZh: "任务视图", chordLabel: "Win+Tab", key: "Tab", modifiers: [.meta]),
-            RemoteDesktopShortcutItem(id: "show_desktop", category: .system, titleZh: "显示桌面", chordLabel: "Win+D", key: "d", modifiers: [.meta]),
-            RemoteDesktopShortcutItem(id: "left_desktop", category: .system, titleZh: "左桌面", chordLabel: "Ctrl+Win+←", key: "ArrowLeft", modifiers: [.ctrl, .meta]),
-            RemoteDesktopShortcutItem(id: "right_desktop", category: .system, titleZh: "右桌面", chordLabel: "Ctrl+Win+→", key: "ArrowRight", modifiers: [.ctrl, .meta]),
-            RemoteDesktopShortcutItem(id: "explorer", category: .system, titleZh: "文件管理", chordLabel: "Win+E", key: "e", modifiers: [.meta]),
-            RemoteDesktopShortcutItem(id: "run_dialog", category: .system, titleZh: "运行", chordLabel: "Win+R", key: "r", modifiers: [.meta]),
-            RemoteDesktopShortcutItem(id: "switch_ime", category: .system, titleZh: "切输入法", chordLabel: "Win+Space", key: "Space", modifiers: [.meta]),
-            RemoteDesktopShortcutItem(id: "screenshot", category: .system, titleZh: "截图", chordLabel: "Win+Shift+S", key: "s", modifiers: [.meta, .shift]),
+            RemoteDesktopShortcutItem(id: "terminal_sigint", category: .devWeb, titleZh: "终端中断", chordLabel: "Ctrl+C", key: "c", modifiers: [.ctrl]),
             RemoteDesktopShortcutItem(id: "task_manager", category: .system, titleZh: "任务管理", chordLabel: "Ctrl+Shift+Esc", key: "Escape", modifiers: [.ctrl, .shift]),
             RemoteDesktopShortcutItem(id: "close_window", category: .system, titleZh: "关闭窗口", chordLabel: "Alt+F4", key: "F4", modifiers: [.alt]),
         ])
     }
-
-    items.append(contentsOf: [
-        RemoteDesktopShortcutItem(id: "new_tab", category: .devWeb, titleZh: "新建标签", chordLabel: "\(pLabel)T", key: "t", modifiers: [primary]),
-        RemoteDesktopShortcutItem(id: "close_tab", category: .devWeb, titleZh: "关闭标签", chordLabel: "\(pLabel)W", key: "w", modifiers: [primary]),
-        RemoteDesktopShortcutItem(id: "reopen_tab", category: .devWeb, titleZh: "恢复标签", chordLabel: isMacHost ? "⇧⌘T" : "Ctrl+Shift+T", key: "t", modifiers: [primary, .shift]),
-        RemoteDesktopShortcutItem(id: "next_tab", category: .devWeb, titleZh: "切标签页", chordLabel: isMacHost ? "⌃Tab" : "Ctrl+Tab", key: "Tab", modifiers: [.ctrl]),
-        RemoteDesktopShortcutItem(id: "refresh", category: .devWeb, titleZh: "刷新", chordLabel: "\(pLabel)R", key: "r", modifiers: [primary]),
-        RemoteDesktopShortcutItem(id: "address_bar", category: .devWeb, titleZh: "地址栏", chordLabel: "\(pLabel)L", key: "l", modifiers: [primary]),
-        RemoteDesktopShortcutItem(id: "command_palette", category: .devWeb, titleZh: "命令面板", chordLabel: isMacHost ? "\(sLabel)\(pLabel)P" : "Ctrl+Shift+P", key: "p", modifiers: [primary, .shift]),
-        RemoteDesktopShortcutItem(id: "toggle_terminal", category: .devWeb, titleZh: "开关终端", chordLabel: isMacHost ? "⌃`" : "Ctrl+`", key: "`", modifiers: [.ctrl]),
-        RemoteDesktopShortcutItem(id: "toggle_comment", category: .devWeb, titleZh: "代码注释", chordLabel: "\(pLabel)/", key: "/", modifiers: [primary]),
-        RemoteDesktopShortcutItem(id: "terminal_sigint", category: .devWeb, titleZh: "终端中断", chordLabel: isMacHost ? "⌃C" : "Ctrl+C", key: "c", modifiers: [.ctrl]),
-    ])
     return items
+}
+
+enum RemoteDesktopPcKeyRole: Equatable, Sendable {
+    case character
+    case peripheral
+    case spacer
+}
+
+enum RemoteDesktopPcKeyIcon: String, Equatable, Sendable {
+    case shift
+    case backspace
+    case enter
+    case arrowLeft
+    case arrowDown
+    case arrowUp
+    case arrowRight
 }
 
 enum RemoteDesktopPcKeyAction: Equatable, Sendable {
     case sendKey(String)
     case modifier(RemoteDesktopModifier)
     case toggleSymbols
+    case spacer
 }
 
 struct RemoteDesktopPcKeySpec: Identifiable, Equatable, Sendable {
@@ -671,28 +654,68 @@ struct RemoteDesktopPcKeySpec: Identifiable, Equatable, Sendable {
     var shiftLabel: String? = nil
     var weight: CGFloat = 1.0
     var repeatable: Bool = false
+    var role: RemoteDesktopPcKeyRole = .character
+    var icon: RemoteDesktopPcKeyIcon? = nil
     let action: RemoteDesktopPcKeyAction
     var spokenZh: String? = nil
 }
 
 func remoteDesktopPcFunctionStripKeys(isMacHost: Bool) -> [RemoteDesktopPcKeySpec] {
     var out: [RemoteDesktopPcKeySpec] = [
-        RemoteDesktopPcKeySpec(id: "esc", label: "Esc", action: .sendKey("Escape")),
-        RemoteDesktopPcKeySpec(id: "tab", label: "Tab", action: .sendKey("Tab")),
-        RemoteDesktopPcKeySpec(id: "del", label: isMacHost ? "⌦ Del" : "Del", repeatable: true, action: .sendKey("Delete"), spokenZh: "向前删除"),
-        RemoteDesktopPcKeySpec(id: "home", label: "Home", action: .sendKey("Home")),
-        RemoteDesktopPcKeySpec(id: "end", label: "End", action: .sendKey("End")),
-        RemoteDesktopPcKeySpec(id: "pgup", label: "PgUp", repeatable: true, action: .sendKey("PageUp")),
-        RemoteDesktopPcKeySpec(id: "pgdn", label: "PgDn", repeatable: true, action: .sendKey("PageDown")),
+        RemoteDesktopPcKeySpec(id: "esc", label: "Esc", role: .peripheral, action: .sendKey("Escape")),
+        RemoteDesktopPcKeySpec(id: "tab", label: "Tab", role: .peripheral, action: .sendKey("Tab")),
+        RemoteDesktopPcKeySpec(id: "del", label: "Del", repeatable: true, role: .peripheral, action: .sendKey("Delete"), spokenZh: "向前删除"),
+        RemoteDesktopPcKeySpec(id: "arr_left", label: "←", repeatable: true, role: .peripheral, icon: .arrowLeft, action: .sendKey("ArrowLeft"), spokenZh: "左方向键"),
+        RemoteDesktopPcKeySpec(id: "arr_down", label: "↓", repeatable: true, role: .peripheral, icon: .arrowDown, action: .sendKey("ArrowDown"), spokenZh: "下方向键"),
+        RemoteDesktopPcKeySpec(id: "arr_up", label: "↑", repeatable: true, role: .peripheral, icon: .arrowUp, action: .sendKey("ArrowUp"), spokenZh: "上方向键"),
+        RemoteDesktopPcKeySpec(id: "arr_right", label: "→", repeatable: true, role: .peripheral, icon: .arrowRight, action: .sendKey("ArrowRight"), spokenZh: "右方向键"),
+        RemoteDesktopPcKeySpec(id: "home", label: "Home", role: .peripheral, action: .sendKey("Home")),
+        RemoteDesktopPcKeySpec(id: "end", label: "End", role: .peripheral, action: .sendKey("End")),
+        RemoteDesktopPcKeySpec(id: "pgup", label: "PgUp", repeatable: true, role: .peripheral, action: .sendKey("PageUp")),
+        RemoteDesktopPcKeySpec(id: "pgdn", label: "PgDn", repeatable: true, role: .peripheral, action: .sendKey("PageDown")),
     ]
     if !isMacHost {
-        out.append(RemoteDesktopPcKeySpec(id: "ins", label: "Ins", action: .sendKey("Insert")))
-        out.append(RemoteDesktopPcKeySpec(id: "prtsc", label: "PrtSc", action: .sendKey("PrintScreen")))
+        out.append(RemoteDesktopPcKeySpec(id: "ins", label: "Ins", role: .peripheral, action: .sendKey("Insert")))
+        out.append(RemoteDesktopPcKeySpec(id: "prtsc", label: "PrtSc", role: .peripheral, action: .sendKey("PrintScreen")))
     }
     for f in 1...12 {
-        out.append(RemoteDesktopPcKeySpec(id: "f\(f)", label: "F\(f)", action: .sendKey("F\(f)")))
+        out.append(RemoteDesktopPcKeySpec(id: "f\(f)", label: "F\(f)", role: .peripheral, action: .sendKey("F\(f)")))
     }
     return out
+}
+
+func remoteDesktopPcSymbolShiftLabel(_ sym: String) -> String? {
+    switch sym {
+    case "`": return "~"
+    case "-": return "_"
+    case "=": return "+"
+    case "[": return "{"
+    case "]": return "}"
+    case "\\": return "|"
+    case ";": return ":"
+    case "'": return "\""
+    case ",": return "<"
+    case ".": return ">"
+    case "/": return "?"
+    default: return nil
+    }
+}
+
+func remoteDesktopShouldInterceptImeScalar(
+    _ scalar: UnicodeScalar,
+    stickyModifiers: RemoteDesktopStickyModifiers
+) -> Bool {
+    guard !stickyModifiers.isEmpty else { return false }
+    if scalar.value == 0x20 {
+        return stickyModifiers.hasNonShiftArmed
+    }
+    guard scalar.value >= 0x21, scalar.value <= 0x7e else { return false }
+    if stickyModifiers.hasNonShiftArmed {
+        return true
+    }
+    return (scalar.value >= 0x30 && scalar.value <= 0x39)
+        || (scalar.value >= 0x41 && scalar.value <= 0x5a)
+        || (scalar.value >= 0x61 && scalar.value <= 0x7a)
 }
 
 func remoteDesktopPcMainRows(isMacHost: Bool, symbolLayer: Bool) -> [[RemoteDesktopPcKeySpec]] {
@@ -702,66 +725,89 @@ func remoteDesktopPcMainRows(isMacHost: Bool, symbolLayer: Bool) -> [[RemoteDesk
     for i in 0..<digits.count {
         let d = String(digits[i])
         let s = String(digitShift[i])
-        row1.append(RemoteDesktopPcKeySpec(id: "d_\(d)", label: d, shiftLabel: s, action: .sendKey(d)))
+        row1.append(RemoteDesktopPcKeySpec(id: "d_\(d)", label: d, shiftLabel: s, role: .character, action: .sendKey(d)))
     }
-    row1.append(RemoteDesktopPcKeySpec(id: "bksp", label: "⌫", weight: 1.3, repeatable: true, action: .sendKey("Backspace"), spokenZh: "退格"))
 
     let row2: [RemoteDesktopPcKeySpec]
     if !symbolLayer {
         row2 = Array("qwertyuiop").map { ch in
             let s = String(ch)
-            return RemoteDesktopPcKeySpec(id: "k_\(s)", label: s, shiftLabel: s.uppercased(), action: .sendKey(s))
+            return RemoteDesktopPcKeySpec(id: "k_\(s)", label: s, shiftLabel: s.uppercased(), role: .character, action: .sendKey(s))
         }
     } else {
-        row2 = ["`", "~", "-", "_", "=", "+", "[", "{", "]", "}"].enumerated().map { idx, sym in
-            RemoteDesktopPcKeySpec(id: "sym2_\(idx)", label: sym, action: .sendKey(sym))
+        row2 = ["`", "~", "-", "_", "=", "+", "[", "]", "{", "}"].enumerated().map { idx, sym in
+            RemoteDesktopPcKeySpec(
+                id: "sym2_\(idx)",
+                label: sym,
+                shiftLabel: remoteDesktopPcSymbolShiftLabel(sym),
+                role: .character,
+                action: .sendKey(sym)
+            )
         }
     }
 
-    var row3: [RemoteDesktopPcKeySpec] = []
+    var row3: [RemoteDesktopPcKeySpec] = [
+        RemoteDesktopPcKeySpec(id: "pad3_l", label: "", weight: 0.5, role: .spacer, action: .spacer),
+    ]
     if !symbolLayer {
         for ch in "asdfghjkl" {
             let s = String(ch)
-            row3.append(RemoteDesktopPcKeySpec(id: "k_\(s)", label: s, shiftLabel: s.uppercased(), action: .sendKey(s)))
+            row3.append(RemoteDesktopPcKeySpec(id: "k_\(s)", label: s, shiftLabel: s.uppercased(), role: .character, action: .sendKey(s)))
         }
     } else {
-        for (idx, sym) in ["\\", "|", ";", ":", "'", "\"", ",", "<", "."].enumerated() {
-            row3.append(RemoteDesktopPcKeySpec(id: "sym3_\(idx)", label: sym, action: .sendKey(sym)))
+        for (idx, sym) in ["\\", "|", ";", ":", "'", "\"", "<", ">", "/"].enumerated() {
+            row3.append(
+                RemoteDesktopPcKeySpec(
+                    id: "sym3_\(idx)",
+                    label: sym,
+                    shiftLabel: remoteDesktopPcSymbolShiftLabel(sym),
+                    role: .character,
+                    action: .sendKey(sym)
+                )
+            )
         }
     }
-    row3.append(RemoteDesktopPcKeySpec(id: "enter", label: "↵", weight: 1.45, action: .sendKey("Enter"), spokenZh: "Enter"))
+    row3.append(RemoteDesktopPcKeySpec(id: "pad3_r", label: "", weight: 0.5, role: .spacer, action: .spacer))
 
     var row4: [RemoteDesktopPcKeySpec] = [
-        RemoteDesktopPcKeySpec(id: "mod_shift", label: "⇧", weight: 1.35, action: .modifier(.shift), spokenZh: "Shift")
+        RemoteDesktopPcKeySpec(id: "mod_shift", label: "Shift", weight: 1.5, role: .peripheral, icon: .shift, action: .modifier(.shift), spokenZh: "Shift"),
     ]
     if !symbolLayer {
         for ch in "zxcvbnm" {
             let s = String(ch)
-            row4.append(RemoteDesktopPcKeySpec(id: "k_\(s)", label: s, shiftLabel: s.uppercased(), action: .sendKey(s)))
+            row4.append(RemoteDesktopPcKeySpec(id: "k_\(s)", label: s, shiftLabel: s.uppercased(), role: .character, action: .sendKey(s)))
         }
-        row4.append(RemoteDesktopPcKeySpec(id: "k_slash", label: "/", shiftLabel: "?", action: .sendKey("/")))
     } else {
-        for (idx, sym) in [">", "/", "?", "!", "@", "#", "$", "%"].enumerated() {
-            row4.append(RemoteDesktopPcKeySpec(id: "sym4_\(idx)", label: sym, action: .sendKey(sym)))
+        for (idx, sym) in [",", ".", "?", "!", "@", "#", "$"].enumerated() {
+            row4.append(
+                RemoteDesktopPcKeySpec(
+                    id: "sym4_\(idx)",
+                    label: sym,
+                    shiftLabel: remoteDesktopPcSymbolShiftLabel(sym),
+                    role: .character,
+                    action: .sendKey(sym)
+                )
+            )
         }
     }
-    row4.append(RemoteDesktopPcKeySpec(id: "arr_up", label: "↑", weight: 1.15, repeatable: true, action: .sendKey("ArrowUp"), spokenZh: "Arrow Up"))
+    row4.append(
+        RemoteDesktopPcKeySpec(id: "bksp", label: "Backspace", weight: 1.5, repeatable: true, role: .peripheral, icon: .backspace, action: .sendKey("Backspace"), spokenZh: "退格")
+    )
 
-    var row5: [RemoteDesktopPcKeySpec] = []
+    var row5: [RemoteDesktopPcKeySpec] = [
+        RemoteDesktopPcKeySpec(id: "toggle_sym", label: symbolLayer ? "ABC" : "#+=", weight: 1.15, role: .peripheral, action: .toggleSymbols, spokenZh: "符号"),
+    ]
     if isMacHost {
-        row5.append(RemoteDesktopPcKeySpec(id: "mod_ctrl", label: "Ctrl", weight: 1.15, action: .modifier(.ctrl)))
-        row5.append(RemoteDesktopPcKeySpec(id: "mod_alt", label: "Opt", weight: 1.1, action: .modifier(.alt)))
-        row5.append(RemoteDesktopPcKeySpec(id: "mod_meta", label: "Cmd", weight: 1.15, action: .modifier(.meta)))
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_ctrl", label: "Ctrl", weight: 1.15, role: .peripheral, action: .modifier(.ctrl)))
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_alt", label: "Opt", weight: 1.10, role: .peripheral, action: .modifier(.alt)))
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_meta", label: "Cmd", weight: 1.15, role: .peripheral, action: .modifier(.meta)))
     } else {
-        row5.append(RemoteDesktopPcKeySpec(id: "mod_ctrl", label: "Ctrl", weight: 1.15, action: .modifier(.ctrl)))
-        row5.append(RemoteDesktopPcKeySpec(id: "mod_meta", label: "Win", weight: 1.1, action: .modifier(.meta)))
-        row5.append(RemoteDesktopPcKeySpec(id: "mod_alt", label: "Alt", weight: 1.1, action: .modifier(.alt)))
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_ctrl", label: "Ctrl", weight: 1.15, role: .peripheral, action: .modifier(.ctrl)))
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_meta", label: "Win", weight: 1.10, role: .peripheral, action: .modifier(.meta)))
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_alt", label: "Alt", weight: 1.15, role: .peripheral, action: .modifier(.alt)))
     }
-    row5.append(RemoteDesktopPcKeySpec(id: "toggle_sym", label: symbolLayer ? "ABC" : "符号", weight: 1.2, action: .toggleSymbols))
-    row5.append(RemoteDesktopPcKeySpec(id: "space", label: "Space", weight: 2.65, action: .sendKey("Space"), spokenZh: "空格"))
-    row5.append(RemoteDesktopPcKeySpec(id: "arr_left", label: "←", weight: 1.05, repeatable: true, action: .sendKey("ArrowLeft"), spokenZh: "Arrow Left"))
-    row5.append(RemoteDesktopPcKeySpec(id: "arr_down", label: "↓", weight: 1.05, repeatable: true, action: .sendKey("ArrowDown"), spokenZh: "Arrow Down"))
-    row5.append(RemoteDesktopPcKeySpec(id: "arr_right", label: "→", weight: 1.05, repeatable: true, action: .sendKey("ArrowRight"), spokenZh: "Arrow Right"))
+    row5.append(RemoteDesktopPcKeySpec(id: "space", label: "", weight: 3.95, role: .character, action: .sendKey("Space"), spokenZh: "空格"))
+    row5.append(RemoteDesktopPcKeySpec(id: "enter", label: "Enter", weight: 1.50, role: .peripheral, icon: .enter, action: .sendKey("Enter"), spokenZh: "Enter"))
 
     return [row1, row2, row3, row4, row5]
 }
@@ -9531,17 +9577,15 @@ final class RemoteDesktopController: ObservableObject {
 
     func sendText(_ text: String) {
         guard controlEnabled, let sessionId = activeSessionId, !text.isEmpty else { return }
-        if !stickyModifiers.isEmpty,
-           text.count == 1,
+        if text.count == 1,
            let scalar = text.unicodeScalars.first,
-           scalar.value >= 0x21, scalar.value <= 0x7e {
-            let isAlnum = (scalar.value >= 0x30 && scalar.value <= 0x39)
-                || (scalar.value >= 0x41 && scalar.value <= 0x5a)
-                || (scalar.value >= 0x61 && scalar.value <= 0x7a)
-            if stickyModifiers.hasNonShiftArmed || isAlnum {
+           remoteDesktopShouldInterceptImeScalar(scalar, stickyModifiers: stickyModifiers) {
+            if scalar.value == 0x20 {
+                sendKeyPress("Space")
+            } else {
                 sendKeyPress(text.lowercased())
-                return
             }
+            return
         }
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -11440,6 +11484,17 @@ final class RemoteDesktopController: ObservableObject {
                 }
             }
             _ = writeHostClipboardAndPaste(normalized)
+            return
+        }
+        if safeBackspaces == 0,
+           text.count == 1,
+           let scalar = text.unicodeScalars.first,
+           remoteDesktopShouldInterceptImeScalar(scalar, stickyModifiers: stickyModifiers) {
+            if scalar.value == 0x20 {
+                sendKeyPress("Space")
+            } else {
+                sendKeyPress(text.lowercased())
+            }
             return
         }
         if supportsDesktopStage {

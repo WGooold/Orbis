@@ -241,9 +241,18 @@ struct StageWorkspaceView: View {
     @State private var isPullingBottomBar = false
     @State private var activeSheetDragHeightPt: CGFloat? = nil
     @State private var dragDetentZone: StageLauncherPresentation = .closed
+    private enum StageCustomInputPanel: String, Equatable {
+        case pcKeyboard
+        case shortcuts
+    }
+
     @State private var keyboardFocused = false
     @State private var manualKeyboardOpen = false
     @State private var keyboardVisibleHeight: CGFloat = 0
+    @State private var customInputPanel: StageCustomInputPanel? = nil
+    @State private var lastManualInputPanel: StageCustomInputPanel? = nil
+    @State private var stagePcSymbolLayer = false
+    @State private var customDrawerHeightPt: CGFloat = 0
     @State private var composingPreview = ""
     @State private var landscapeRailHidden = false
     @State private var moreSheetOpen = false
@@ -295,7 +304,54 @@ struct StageWorkspaceView: View {
     }
 
     private var keyboardActive: Bool {
-        keyboardFocused || keyboardVisibleHeight > 1
+        keyboardFocused || keyboardVisibleHeight > 1 || customInputPanel != nil
+    }
+
+    private var effectiveKeyboardBottomOverlap: CGFloat {
+        guard let panel = customInputPanel else { return keyboardVisibleHeight }
+        let compact = containerHeightState < 450
+        let fallbackH: CGFloat = (panel == .shortcuts) ? (compact ? 148 : 178) : (compact ? 204 : 268)
+        let customH: CGFloat = customDrawerHeightPt > 1 ? customDrawerHeightPt : fallbackH
+        return max(keyboardVisibleHeight, customH)
+    }
+
+    private func closeAllStageInputPanels() {
+        customInputPanel = nil
+        customDrawerHeightPt = 0
+        manualKeyboardOpen = false
+        keyboardFocused = false
+        composingPreview = ""
+    }
+
+    private func toggleManualStageKeyboard() {
+        if keyboardActive {
+            closeAllStageInputPanels()
+        } else {
+            manualKeyboardOpen = true
+            if let preferred = lastManualInputPanel {
+                customInputPanel = preferred
+                keyboardFocused = false
+            } else {
+                customInputPanel = nil
+                keyboardFocused = true
+            }
+        }
+    }
+
+    private func switchStageToCustomPanel(_ panel: StageCustomInputPanel) {
+        lastManualInputPanel = panel
+        manualKeyboardOpen = true
+        customInputPanel = panel
+        composingPreview = ""
+        keyboardFocused = false
+    }
+
+    private func switchStageToSystemIme() {
+        lastManualInputPanel = nil
+        manualKeyboardOpen = true
+        customInputPanel = nil
+        customDrawerHeightPt = 0
+        keyboardFocused = true
     }
 
     private var ownsActiveStageViewport: Bool {
@@ -315,12 +371,14 @@ struct StageWorkspaceView: View {
     private var activeImePanY: CGFloat {
         guard keyboardActive else { return 0 }
         let focusNormY = desktop.stageTextFocus.caretNormRect?.centerNormY ?? desktop.stageLastTapNormY
-        let effectiveKeyboardOverlap = max(0, keyboardVisibleHeight - canvasBottomChromeInset)
+        let overlap = effectiveKeyboardBottomOverlap
+        let effectiveKeyboardOverlap = max(0, overlap - canvasBottomChromeInset)
         guard effectiveKeyboardOverlap > 1 else { return 0 }
+        let extraTopStripH: CGFloat = (customInputPanel == nil && keyboardVisibleHeight > 0) ? 44 : 0
         return computeStageImePanY(
             canvasHeight: canvasViewportSize.height,
             keyboardHeight: effectiveKeyboardOverlap,
-            keyRowHeight: keyboardVisibleHeight > 0 ? 44 : 0,
+            keyRowHeight: extraTopStripH,
             focusNormY: focusNormY,
             breathingMargin: 88.0
         )
@@ -534,11 +592,13 @@ struct StageWorkspaceView: View {
 
                         StageDirectImeProxy(
                             isFocused: Binding(
-                                get: { ownsActiveStageViewport && keyboardFocused && desktop.controlEnabled && launcherState == .closed },
+                                get: { ownsActiveStageViewport && customInputPanel == nil && keyboardFocused && desktop.controlEnabled && launcherState == .closed },
                                 set: { next in
                                     keyboardFocused = next
                                     if !next {
-                                        manualKeyboardOpen = false
+                                        if customInputPanel == nil {
+                                            manualKeyboardOpen = false
+                                        }
                                         composingPreview = ""
                                     }
                                 }
@@ -547,6 +607,9 @@ struct StageWorkspaceView: View {
                             isSecureTextTarget: desktop.stageTextFocus.secure,
                             shouldInterceptCommandModifiers: {
                                 desktop.stickyModifiers.hasNonShiftArmed
+                            },
+                            shouldInterceptCommittedScalar: { scalar in
+                                remoteDesktopShouldInterceptImeScalar(scalar, stickyModifiers: desktop.stickyModifiers)
                             },
                             onCommitDelta: { delta in
                                 desktop.sendStageTextCommit(text: delta.text, backspacesBefore: delta.backspacesBefore)
@@ -637,8 +700,7 @@ struct StageWorkspaceView: View {
                                     },
                                     onOpenMenu: {
                                         OrbisHaptics.selectionChanged()
-                                        manualKeyboardOpen = false
-                                        keyboardFocused = false
+                                        closeAllStageInputPanels()
                                         activeSheetDragHeightPt = nil
                                         launcherState = .closed
                                         desktop.requestStageMenuList()
@@ -647,10 +709,10 @@ struct StageWorkspaceView: View {
                                     onToggleSystemIme: {
                                         OrbisHaptics.selectionChanged()
                                         withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
-                                            if keyboardActive {
-                                                manualKeyboardOpen = false
-                                                keyboardFocused = false
+                                            if keyboardFocused || keyboardVisibleHeight > 1 {
+                                                closeAllStageInputPanels()
                                             } else {
+                                                customInputPanel = nil
                                                 manualKeyboardOpen = true
                                                 keyboardFocused = true
                                             }
@@ -676,8 +738,7 @@ struct StageWorkspaceView: View {
                                         }
                                     },
                                     onOpenSharedWorkspace: {
-                                        manualKeyboardOpen = false
-                                        keyboardFocused = false
+                                        closeAllStageInputPanels()
                                         moreSheetOpen = false
                                         menuSheetOpen = false
                                         onOpenSharedWorkspace?()
@@ -693,8 +754,7 @@ struct StageWorkspaceView: View {
                                     },
                                     onOpenMore: {
                                         OrbisHaptics.selectionChanged()
-                                        manualKeyboardOpen = false
-                                        keyboardFocused = false
+                                        closeAllStageInputPanels()
                                         activeSheetDragHeightPt = nil
                                         launcherState = .closed
                                         moreSheetOpen = true
@@ -867,7 +927,11 @@ struct StageWorkspaceView: View {
 
                         if let toast = activeToastMessage ?? (desktop.fileInputBusy ? (L10n.tr("正在输入 {0}…", desktop.fileInputLabel ?? L10n.tr("文件")) + " (\(min(100, max(0, Int(((desktop.fileInputProgress ?? 0) * 100.0).rounded()))))%)") : nil), launcherState == .closed {
                             let toastBottom: CGFloat = {
-                                if keyboardActive { return keyboardVisibleHeight + 56 }
+                                if keyboardActive {
+                                    return customInputPanel != nil
+                                        ? (effectiveKeyboardBottomOverlap + 12)
+                                        : (keyboardVisibleHeight + 56)
+                                }
                                 if isTabletopMode {
                                     return max(18, geo.size.height - layout.primaryOverlayFrame.maxY + 14)
                                 }
@@ -1121,8 +1185,7 @@ struct StageWorkspaceView: View {
                     }
                     .onChange(of: desktop.controlEnabled) { _, enabled in
                         if !enabled {
-                            manualKeyboardOpen = false
-                            keyboardFocused = false
+                            closeAllStageInputPanels()
                             cancelRadialLatchDwell()
                             radialFanOpen = false
                             radialEverEngaged = false
@@ -1142,12 +1205,12 @@ struct StageWorkspaceView: View {
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
 
-            // Floating single-row porcelain keycap modifier & arrow bar OUTSIDE `.ignoresSafeArea(.keyboard)`
-            // so it rides flush above the iOS soft keyboard.
+            // Floating porcelain keyboard bar (System IME mode) or full Tactile Porcelain PC Keyboard / Core Shortcuts drawer
+            // OUTSIDE `.ignoresSafeArea(.keyboard)` so System IME mode rides flush above iOS soft keyboard.
             if keyboardActive && desktop.controlEnabled && launcherState == .closed {
                 VStack(spacing: 0) {
                     Spacer(minLength: 0)
-                    if !composingPreview.isEmpty {
+                    if customInputPanel == nil && !composingPreview.isEmpty {
                         HStack {
                             Text(composingPreview)
                                 .font(.orbisLabel(.semibold))
@@ -1162,7 +1225,11 @@ struct StageWorkspaceView: View {
                         .padding(.bottom, 6)
                         .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottomLeading)))
                     }
-                    stageModifierKeyBar(p: p)
+                    if let activeCustomPanel = customInputPanel {
+                        stageCleanPcInputDrawer(p: p, activePanel: activeCustomPanel)
+                    } else {
+                        stageModifierKeyBar(p: p)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .animation(reduced ? nil : .easeOut(duration: 0.16), value: composingPreview.isEmpty)
@@ -1171,6 +1238,7 @@ struct StageWorkspaceView: View {
             }
         }
         .animation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90), value: keyboardActive)
+        .animation(reduced ? nil : .spring(response: 0.24, dampingFraction: 0.92), value: customInputPanel)
         .environment(\.orbisAppearance, OrbisAppearance.mist.rawValue)
         .statusBarHidden(false)
         .sheet(isPresented: $moreSheetOpen) {
@@ -1180,39 +1248,34 @@ struct StageWorkspaceView: View {
                 onOpenSharedWorkspace: onOpenSharedWorkspace.map { openWs in
                     {
                         moreSheetOpen = false
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                         openWs()
                     }
                 },
                 onOpenBarcodeScanner: onOpenBarcodeScanner.map { fn in
                     {
                         moreSheetOpen = false
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                         fn()
                     }
                 },
                 onOpenSignaturePad: onOpenSignaturePad.map { fn in
                     {
                         moreSheetOpen = false
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                         fn()
                     }
                 },
                 onScanScreenQr: onScanScreenQr.map { fn in
                     {
                         moreSheetOpen = false
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                         fn()
                     }
                 },
                 onSwitchToChat: {
                     moreSheetOpen = false
-                    manualKeyboardOpen = false
-                    keyboardFocused = false
+                    closeAllStageInputPanels()
                     onSwitchToChat()
                 },
                 onDismiss: { moreSheetOpen = false },
@@ -1245,10 +1308,8 @@ struct StageWorkspaceView: View {
         }
         .onChange(of: isForegroundVisible) { _, visible in
             if !visible {
-                manualKeyboardOpen = false
-                keyboardFocused = false
+                closeAllStageInputPanels()
                 keyboardVisibleHeight = 0
-                composingPreview = ""
                 moreSheetOpen = false
                 menuSheetOpen = false
                 onVoicePressCancel()
@@ -1258,10 +1319,8 @@ struct StageWorkspaceView: View {
             if active && canvasViewportSize.width >= 80 && canvasViewportSize.height >= 80 {
                 syncViewportSize(canvasViewportSize)
             } else if !active {
-                manualKeyboardOpen = false
-                keyboardFocused = false
+                closeAllStageInputPanels()
                 keyboardVisibleHeight = 0
-                composingPreview = ""
                 moreSheetOpen = false
                 menuSheetOpen = false
             }
@@ -1296,19 +1355,20 @@ struct StageWorkspaceView: View {
                 if wideViewportIndicator?.isOverview == true {
                     toggleOverviewToken += 1
                 }
-                if !keyboardActive {
-                    manualKeyboardOpen = false
-                }
-                if !keyboardFocused {
-                    withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
-                        keyboardFocused = true
+                if customInputPanel == nil {
+                    if !keyboardActive {
+                        manualKeyboardOpen = false
+                    }
+                    if !keyboardFocused {
+                        withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
+                            keyboardFocused = true
+                        }
                     }
                 }
             case .dismissAuto:
                 if keyboardActive {
-                    manualKeyboardOpen = false
                     withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                     }
                 }
             case .none:
@@ -1329,7 +1389,7 @@ struct StageWorkspaceView: View {
         .onChange(of: desktop.stageState?.activeWindowId) { prevId, nextId in
             if prevId != nil, prevId != nextId, keyboardActive, !manualKeyboardOpen {
                 withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
-                    keyboardFocused = false
+                    closeAllStageInputPanels()
                 }
             }
         }
@@ -1337,8 +1397,7 @@ struct StageWorkspaceView: View {
             let open = next != .closed || isPullingBottomBar
             desktop.setStageLauncherOpen(open)
             if next != .closed {
-                manualKeyboardOpen = false
-                keyboardFocused = false
+                closeAllStageInputPanels()
                 desktop.requestStageLauncherList(includeThumbnails: true)
             } else {
                 openFullLauncherInDockEdit = false
@@ -1388,8 +1447,7 @@ struct StageWorkspaceView: View {
                     },
                     onEnableHalfScreenDeck: {
                         OrbisHaptics.selectionChanged()
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                         withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
                             tabletopDeckCollapsed = false
                             manualHalfScreenDeck = true
@@ -1398,13 +1456,7 @@ struct StageWorkspaceView: View {
                     onToggleKeyboard: {
                         OrbisHaptics.selectionChanged()
                         withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
-                            if keyboardActive {
-                                manualKeyboardOpen = false
-                                keyboardFocused = false
-                            } else {
-                                manualKeyboardOpen = true
-                                keyboardFocused = true
-                            }
+                            toggleManualStageKeyboard()
                         }
                     },
                     onQuickRadialAction: { action in
@@ -1412,16 +1464,14 @@ struct StageWorkspaceView: View {
                     },
                     onOpenMenu: {
                         OrbisHaptics.selectionChanged()
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                         activeSheetDragHeightPt = nil
                         launcherState = .closed
                         desktop.requestStageMenuList()
                         menuSheetOpen = true
                     },
                     onOpenSharedWorkspace: {
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                         moreSheetOpen = false
                         menuSheetOpen = false
                         onOpenSharedWorkspace?()
@@ -1445,8 +1495,7 @@ struct StageWorkspaceView: View {
                     },
                     onOpenMore: {
                         OrbisHaptics.selectionChanged()
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                         activeSheetDragHeightPt = nil
                         launcherState = .closed
                         moreSheetOpen = true
@@ -1688,8 +1737,7 @@ struct StageWorkspaceView: View {
                     disabled: !desktop.controlEnabled
                 ) {
                     OrbisHaptics.selectionChanged()
-                    manualKeyboardOpen = false
-                    keyboardFocused = false
+                    closeAllStageInputPanels()
                     activeSheetDragHeightPt = nil
                     launcherState = .closed
                     desktop.requestStageMenuList()
@@ -1713,8 +1761,7 @@ struct StageWorkspaceView: View {
                         active: manualHalfScreenDeck
                     ) {
                         OrbisHaptics.selectionChanged()
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                         withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
                             tabletopDeckCollapsed = false
                             manualHalfScreenDeck = true
@@ -1733,8 +1780,7 @@ struct StageWorkspaceView: View {
                         sharedWorkspaceOpen: sharedWorkspaceOpen,
                         items: fileInputMenuItems,
                         onOpenSharedWorkspace: {
-                            manualKeyboardOpen = false
-                            keyboardFocused = false
+                            closeAllStageInputPanels()
                             moreSheetOpen = false
                             menuSheetOpen = false
                             onOpenSharedWorkspace?()
@@ -1776,7 +1822,7 @@ struct StageWorkspaceView: View {
                     active: moreSheetOpen
                 ) {
                     OrbisHaptics.selectionChanged()
-                    keyboardFocused = false
+                    closeAllStageInputPanels()
                     activeSheetDragHeightPt = nil
                     launcherState = .closed
                     moreSheetOpen = true
@@ -1797,8 +1843,7 @@ struct StageWorkspaceView: View {
                     if !isPullingBottomBar && up > 2 {
                         isPullingBottomBar = true
                         dragDetentZone = .closed
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                     }
                     guard isPullingBottomBar else { return }
                     pullDragOffset = min(0, value.translation.height)
@@ -1940,13 +1985,7 @@ struct StageWorkspaceView: View {
             onShortTap: {
                 OrbisHaptics.selectionChanged()
                 withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
-                    if keyboardActive {
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
-                    } else {
-                        manualKeyboardOpen = true
-                        keyboardFocused = true
-                    }
+                    toggleManualStageKeyboard()
                 }
             },
             onFanOpen: { center, fingerPt in
@@ -2058,8 +2097,7 @@ struct StageWorkspaceView: View {
                         size: btnSize,
                         active: manualHalfScreenDeck
                     ) {
-                        manualKeyboardOpen = false
-                        keyboardFocused = false
+                        closeAllStageInputPanels()
                         withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
                             tabletopDeckCollapsed = false
                             manualHalfScreenDeck = true
@@ -2075,8 +2113,7 @@ struct StageWorkspaceView: View {
                     active: menuSheetOpen,
                     disabled: !desktop.controlEnabled
                 ) {
-                    manualKeyboardOpen = false
-                    keyboardFocused = false
+                    closeAllStageInputPanels()
                     activeSheetDragHeightPt = nil
                     launcherState = .closed
                     desktop.requestStageMenuList()
@@ -2100,8 +2137,7 @@ struct StageWorkspaceView: View {
                         sharedWorkspaceOpen: sharedWorkspaceOpen,
                         items: fileInputMenuItems,
                         onOpenSharedWorkspace: {
-                            manualKeyboardOpen = false
-                            keyboardFocused = false
+                            closeAllStageInputPanels()
                             moreSheetOpen = false
                             menuSheetOpen = false
                             onOpenSharedWorkspace?()
@@ -2144,8 +2180,7 @@ struct StageWorkspaceView: View {
                     }
                 }
                 railButton(p: p, symbol: "ellipsis", label: L10n.tr("更多操作"), size: btnSize, active: moreSheetOpen) {
-                    manualKeyboardOpen = false
-                    keyboardFocused = false
+                    closeAllStageInputPanels()
                     activeSheetDragHeightPt = nil
                     launcherState = .closed
                     moreSheetOpen = true
@@ -2221,61 +2256,97 @@ struct StageWorkspaceView: View {
         )
     }
 
-    // MARK: - Single-Row Porcelain Keycap Modifier & Arrow Bar
+    // MARK: - Single-Row Porcelain Keycap Bar & Clean PC Keyboard / Core Shortcuts Drawer
+
+    private func stageHeaderIconCap(
+        p: OrbisPalette,
+        symbol: String,
+        active: Bool = false,
+        accessibility: String,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return Button {
+            OrbisHaptics.selectionChanged()
+            action()
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(active ? p.accent : p.secondary)
+                .frame(width: 36, height: 31)
+                .background {
+                    if active {
+                        Color.clear.stagePorcelainSurface(shape, palette: p, inset: true, intensity: 0.45)
+                    } else {
+                        shape
+                            .fill(p.lift)
+                            .overlay(shape.strokeBorder(p.outline.opacity(0.58), lineWidth: 0.65))
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibility)
+        .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
+        .accessibilityIdentifier(identifier)
+    }
 
     private func stageModifierKeyBar(p: OrbisPalette) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
+            stageHeaderIconCap(
+                p: p,
+                symbol: "command.square",
+                accessibility: L10n.tr("电脑键盘"),
+                identifier: "stage-keyboard-switch-pc"
+            ) {
+                withAnimation(reduced ? nil : .spring(response: 0.24, dampingFraction: 0.92)) {
+                    switchStageToCustomPanel(.pcKeyboard)
+                }
+            }
+            .padding(.leading, 8)
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
+                    stageModifierCap(p: p, .ctrl)
+                    stageModifierCap(p: p, .alt)
+                    stageModifierCap(p: p, .meta)
+                    stageModifierCap(p: p, .shift)
                     stageKeycap(p: p, title: "Esc", accessibility: "Escape") {
                         desktop.sendKeyPress("Escape")
                     }
                     stageKeycap(p: p, title: "Tab", accessibility: "Tab") {
                         desktop.sendKeyPress("Tab")
                     }
-                    stageModifierCap(p: p, .ctrl)
-                    stageModifierCap(p: p, .alt)
-                    stageModifierCap(p: p, .meta)
-                    stageModifierCap(p: p, .shift)
-                    stageKeycap(p: p, title: "←", accessibility: L10n.tr("左方向键")) {
+                    stageKeycap(p: p, title: "Del", accessibility: L10n.tr("向前删除"), repeatable: true) {
+                        desktop.sendKeyPress("Delete")
+                    }
+                    stageArrowIconCap(p: p, symbol: "arrow.left", accessibility: L10n.tr("左方向键")) {
                         desktop.sendKeyPress("ArrowLeft")
                     }
-                    stageKeycap(p: p, title: "↓", accessibility: L10n.tr("下方向键")) {
+                    stageArrowIconCap(p: p, symbol: "arrow.down", accessibility: L10n.tr("下方向键")) {
                         desktop.sendKeyPress("ArrowDown")
                     }
-                    stageKeycap(p: p, title: "↑", accessibility: L10n.tr("上方向键")) {
+                    stageArrowIconCap(p: p, symbol: "arrow.up", accessibility: L10n.tr("上方向键")) {
                         desktop.sendKeyPress("ArrowUp")
                     }
-                    stageKeycap(p: p, title: "→", accessibility: L10n.tr("右方向键")) {
+                    stageArrowIconCap(p: p, symbol: "arrow.right", accessibility: L10n.tr("右方向键")) {
                         desktop.sendKeyPress("ArrowRight")
                     }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 2)
                 .padding(.vertical, 5)
             }
 
-            Button {
-                OrbisHaptics.selectionChanged()
+            stageHeaderIconCap(
+                p: p,
+                symbol: "keyboard.chevron.compact.down",
+                accessibility: L10n.tr("收起键盘"),
+                identifier: "stage-keyboard-dismiss"
+            ) {
                 withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
-                    manualKeyboardOpen = false
-                    keyboardFocused = false
+                    closeAllStageInputPanels()
                 }
-            } label: {
-                Image(systemName: "keyboard.chevron.compact.down")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(p.secondary)
-                    .frame(width: 38, height: 32)
             }
-            .buttonStyle(
-                StagePorcelainButtonStyle(
-                    shape: RoundedRectangle(cornerRadius: 8, style: .continuous),
-                    palette: p,
-                    selected: false,
-                    intensity: 0.4
-                )
-            )
-            .accessibilityLabel(L10n.tr("收起键盘"))
-            .accessibilityIdentifier("stage-keyboard-dismiss")
             .padding(.trailing, 8)
         }
         .frame(height: 44)
@@ -2287,59 +2358,220 @@ struct StageWorkspaceView: View {
         }
     }
 
-    private func stageKeycap(p: OrbisPalette, title: String, accessibility: String, action: @escaping () -> Void) -> some View {
-        Button {
-            OrbisHaptics.selectionChanged()
-            action()
-        } label: {
-            Text(title)
-                .font(.orbisCaption(.semibold))
-                .foregroundStyle(p.text)
-                .padding(.horizontal, 10)
-                .frame(minWidth: 34, minHeight: 32)
+    private func stageCleanPcInputDrawer(p: OrbisPalette, activePanel: StageCustomInputPanel) -> some View {
+        let isMac = platform == "darwin"
+        let compact = containerHeightState < 450
+        let shortcutsActive = activePanel == .shortcuts
+
+        return VStack(spacing: compact ? 4 : 6) {
+            HStack(spacing: 6) {
+                stageHeaderIconCap(
+                    p: p,
+                    symbol: "globe",
+                    accessibility: L10n.tr("手机输入法"),
+                    identifier: "stage-keyboard-switch-ime"
+                ) {
+                    withAnimation(reduced ? nil : .spring(response: 0.24, dampingFraction: 0.92)) {
+                        switchStageToSystemIme()
+                    }
+                }
+
+                stageHeaderIconCap(
+                    p: p,
+                    symbol: "command",
+                    active: shortcutsActive,
+                    accessibility: L10n.tr("组合键"),
+                    identifier: "stage-keyboard-switch-shortcuts"
+                ) {
+                    withAnimation(reduced ? nil : .spring(response: 0.24, dampingFraction: 0.92)) {
+                        switchStageToCustomPanel(shortcutsActive ? .pcKeyboard : .shortcuts)
+                    }
+                }
+
+                if activePanel == .pcKeyboard {
+                    OrbisPcFunctionStripScrollView(
+                        isMacHost: isMac,
+                        compact: compact,
+                        darkGlass: false,
+                        palette: p,
+                        darkHud: p,
+                        idPrefix: "stage-pckey",
+                        onPressKey: { wireKey in
+                            desktop.sendKeyPress(wireKey)
+                        }
+                    )
+                } else {
+                    Spacer(minLength: 0)
+                }
+
+                stageHeaderIconCap(
+                    p: p,
+                    symbol: "keyboard.chevron.compact.down",
+                    accessibility: L10n.tr("收起键盘"),
+                    identifier: "stage-keyboard-dismiss"
+                ) {
+                    withAnimation(reduced ? nil : .spring(response: 0.26, dampingFraction: 0.90)) {
+                        closeAllStageInputPanels()
+                    }
+                }
+            }
+            .frame(height: compact ? 34 : 38)
+
+            if activePanel == .pcKeyboard {
+                OrbisCleanPcKeyboardGridView(
+                    isMacHost: isMac,
+                    stickyModifiers: desktop.stickyModifiers,
+                    symbolLayerActive: $stagePcSymbolLayer,
+                    compact: compact,
+                    darkGlass: false,
+                    palette: p,
+                    darkHud: p,
+                    idPrefix: "stage-pckey",
+                    onPressKey: { wireKey in
+                        desktop.sendKeyPress(wireKey)
+                    },
+                    onToggleModifier: { mod in
+                        desktop.toggleModifier(mod)
+                    },
+                    onToggleLockModifier: { mod in
+                        desktop.toggleLockModifier(mod)
+                    }
+                )
+            } else {
+                OrbisCoreShortcutsGridView(
+                    isMacHost: isMac,
+                    compact: compact,
+                    darkGlass: false,
+                    palette: p,
+                    darkHud: p,
+                    idPrefix: "stage-shortcut",
+                    onTrigger: { item in
+                        desktop.sendShortcut(item)
+                    }
+                )
+                .padding(.vertical, compact ? 4 : 8)
+            }
         }
-        .buttonStyle(
-            StagePorcelainButtonStyle(
-                shape: RoundedRectangle(cornerRadius: 8, style: .continuous),
-                palette: p,
-                selected: false,
-                intensity: 0.4
-            )
+        .padding(.horizontal, 8)
+        .padding(.top, 5)
+        .padding(.bottom, compact ? 4 : 8)
+        .frame(maxWidth: 720)
+        .frame(maxWidth: .infinity)
+        .background(p.base.ignoresSafeArea(.container, edges: [.horizontal, .bottom]))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(p.outline)
+                .frame(height: 0.65)
+                .ignoresSafeArea(.container, edges: .horizontal)
+        }
+        .background {
+            GeometryReader { drawerGeo in
+                Color.clear
+                    .onAppear {
+                        customDrawerHeightPt = drawerGeo.size.height
+                    }
+                    .onChange(of: drawerGeo.size.height) { _, nextH in
+                        if abs(customDrawerHeightPt - nextH) > 0.5 {
+                            customDrawerHeightPt = nextH
+                        }
+                    }
+                    .onDisappear {
+                        if customInputPanel == nil {
+                            customDrawerHeightPt = 0
+                        }
+                    }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("stage-pc-input-drawer")
+    }
+
+    private func stageKeycap(
+        p: OrbisPalette,
+        title: String,
+        accessibility: String,
+        repeatable: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        RemoteDesktopPcKeyCapView(
+            primaryLabel: title,
+            role: .peripheral,
+            icon: nil,
+            active: false,
+            locked: false,
+            repeatable: repeatable,
+            compact: false,
+            darkGlass: false,
+            palette: p,
+            darkHud: p,
+            accessibilityLabel: accessibility,
+            identifier: "stage-imekey-\(title.lowercased())",
+            onPress: action,
+            onLongPress: nil
         )
-        .accessibilityLabel(accessibility)
+        .frame(minWidth: 38, minHeight: 31, maxHeight: 31)
+    }
+
+    private func stageArrowIconCap(
+        p: OrbisPalette,
+        symbol: String,
+        accessibility: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let icon: RemoteDesktopPcKeyIcon = {
+            switch symbol {
+            case "arrow.left": return .arrowLeft
+            case "arrow.down": return .arrowDown
+            case "arrow.up": return .arrowUp
+            default: return .arrowRight
+            }
+        }()
+        return RemoteDesktopPcKeyCapView(
+            primaryLabel: "",
+            role: .peripheral,
+            icon: icon,
+            active: false,
+            locked: false,
+            repeatable: true,
+            compact: false,
+            darkGlass: false,
+            palette: p,
+            darkHud: p,
+            accessibilityLabel: accessibility,
+            identifier: "stage-imearrow-\(symbol)",
+            onPress: action,
+            onLongPress: nil
+        )
+        .frame(width: 33, height: 31)
     }
 
     private func stageModifierCap(p: OrbisPalette, _ modifier: RemoteDesktopModifier) -> some View {
         let armed = desktop.stickyModifiers.isArmed(modifier)
         let locked = desktop.stickyModifiers.isLocked(modifier)
         let label = modifier.keycapLabel(platform: platform)
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-
-        return ZStack(alignment: .bottom) {
-            Text(label)
-                .font(.orbisCaption(armed ? .semibold : .medium))
-                .foregroundStyle(armed ? p.accent : p.text)
-                .padding(.horizontal, 9)
-                .frame(minWidth: 36, minHeight: 32)
-                .stagePorcelainSurface(shape, palette: p, inset: armed, intensity: locked ? 0.65 : 0.42)
-            if locked {
-                Capsule()
-                    .fill(p.accent)
-                    .frame(width: 14, height: 2.5)
-                    .padding(.bottom, 2.5)
+        return RemoteDesktopPcKeyCapView(
+            primaryLabel: label,
+            role: .peripheral,
+            icon: nil,
+            active: armed,
+            locked: locked,
+            repeatable: false,
+            compact: false,
+            darkGlass: false,
+            palette: p,
+            darkHud: p,
+            accessibilityLabel: label,
+            identifier: "stage-imemod-\(modifier.rawValue)",
+            onPress: {
+                OrbisHaptics.selectionChanged()
+                desktop.toggleModifier(modifier)
+            },
+            onLongPress: {
+                OrbisHaptics.commit()
+                desktop.toggleLockModifier(modifier)
             }
-        }
-        .contentShape(shape)
-        .onTapGesture {
-            OrbisHaptics.selectionChanged()
-            desktop.toggleModifier(modifier)
-        }
-        .onLongPressGesture(minimumDuration: 0.32) {
-            OrbisHaptics.commit()
-            desktop.toggleLockModifier(modifier)
-        }
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(armed ? [.isButton, .isSelected] : .isButton)
+        )
+        .frame(minWidth: 40, minHeight: 31, maxHeight: 31)
     }
 
     // MARK: - Opaque Porcelain Curtain Overlays (Zero Unresized Frame Leak)
