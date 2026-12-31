@@ -128,6 +128,15 @@ export class StdioStagePluginInstance implements StagePluginInstance {
     proc.on("error", (err) => {
       handleChildTerminated(err instanceof Error ? err : new Error(String(err)));
     });
+    proc.stdin.on("error", (err) => {
+      handleChildTerminated(err instanceof Error ? err : new Error(String(err)));
+    });
+    proc.stdout.on("error", (err) => {
+      handleChildTerminated(err instanceof Error ? err : new Error(String(err)));
+    });
+    proc.stderr.on("error", () => {
+      // Ignore stderr pipe errors during teardown.
+    });
     proc.on("close", () => {
       handleChildTerminated(new Error("stdio_plugin_exited"));
     });
@@ -137,6 +146,9 @@ export class StdioStagePluginInstance implements StagePluginInstance {
 
     const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity });
     this.#rl = rl;
+    rl.on("error", (err) => {
+      handleChildTerminated(err instanceof Error ? err : new Error(String(err)));
+    });
     rl.on("line", (line) => {
       this.#handleStdoutLine(line);
     });
@@ -224,12 +236,27 @@ export class StdioStagePluginInstance implements StagePluginInstance {
       this.#rl?.close();
       this.#rl = undefined;
       this.#failAllPending(new Error("stdio_plugin_deactivated"));
-      if (proc.exitCode === null && !proc.killed) {
+      try {
+        proc.stdin.end();
+      } catch {
+        // Ignore already-closed stdin.
+      }
+      if (proc.exitCode === null && proc.signalCode === null) {
         try {
           proc.kill("SIGTERM");
         } catch {
           // Ignore already-dead process.
         }
+        const forceKillTimer = setTimeout(() => {
+          if (proc.exitCode === null && proc.signalCode === null) {
+            try {
+              proc.kill("SIGKILL");
+            } catch {
+              // Ignore already-exited process.
+            }
+          }
+        }, 500);
+        forceKillTimer.unref?.();
       }
       this.#proc = undefined;
     }

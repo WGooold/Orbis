@@ -323,7 +323,7 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
         action: "press" as const,
         key: t.key,
         ...(t.modifiers ? { modifiers: [...t.modifiers] } : {}),
-        ...(pid !== undefined ? { targetPid: pid } : {}),
+        ...(pid !== undefined ? { targetPid: pid, background: true } : {}),
       }));
       this.#restorableToggles.clear();
       await this.#env.helper.sendInput({ events: restoreEvents }).catch(() => {});

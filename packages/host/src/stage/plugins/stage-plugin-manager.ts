@@ -233,6 +233,8 @@ export class StagePluginManager {
   #activeInstanceKey: string | undefined;
   #activeManifestMtimeMs: number | undefined;
   #liveManifestWatcher: FSWatcher | undefined;
+  #watchedManifestDir: string | undefined;
+  #watchedTargetSignature: string | undefined;
   #liveReloadTimer: NodeJS.Timeout | undefined;
   #pendingRelaunch:
     | {
@@ -250,7 +252,7 @@ export class StagePluginManager {
   readonly #additiveDeltaControlIds = new Set<string>();
   readonly #segmentedControlIds = new Set<string>();
 
-  readonly #inFlightKeys = new Set<string>();
+  readonly #inFlightPromises = new Map<string, Promise<void>>();
   readonly #lastChangeSentAt = new Map<string, number>();
   readonly #queuedChanges = new Map<string, QueuedContinuousPayload>();
   readonly #changeTimers = new Map<string, NodeJS.Timeout>();
@@ -349,9 +351,56 @@ export class StagePluginManager {
       return;
     }
 
+    const targetInstance = this.#activeInstance;
+    if (request.event === "shuttle" && request.value === 0) {
+      const shuttleQk = this.#queueKey(request.controlId, "shuttle");
+      this.#clearQueueTimer(shuttleQk);
+      this.#queuedChanges.delete(shuttleQk);
+      const inflight = this.#inFlightPromises.get(shuttleQk);
+      if (inflight) {
+        await inflight;
+      }
+      if (
+        this.#activeInstance !== targetInstance ||
+        this.#queuedChanges.has(shuttleQk) ||
+        !this.#canDeviceControl(deviceId, request.sessionId)
+      ) {
+        return;
+      }
+      await this.#dispatchInvoke({
+        controlId: request.controlId,
+        event: "shuttle",
+        value: 0,
+      });
+      return;
+    }
+
+    if (request.event === "up") {
+      for (const ev of ["imu", "shuttle"] as const) {
+        const qk = this.#queueKey(request.controlId, ev);
+        this.#clearQueueTimer(qk);
+        this.#queuedChanges.delete(qk);
+        const inflight = this.#inFlightPromises.get(qk);
+        if (inflight) {
+          await inflight;
+        }
+      }
+      await this.#flushPendingForControl(request.controlId);
+      if (
+        this.#activeInstance !== targetInstance ||
+        !this.#canDeviceControl(deviceId, request.sessionId)
+      ) {
+        return;
+      }
+      await this.#dispatchInvoke({
+        controlId: request.controlId,
+        event: "up",
+      });
+      return;
+    }
+
     const isImmediateDiscrete =
-      (request.event === "shuttle" && request.value === 0) ||
-      (request.event === "change" && this.#segmentedControlIds.has(request.controlId));
+      request.event === "change" && this.#segmentedControlIds.has(request.controlId);
     if (
       (request.event === "change" || request.event === "shuttle" || request.event === "imu") &&
       !isImmediateDiscrete
@@ -366,6 +415,12 @@ export class StagePluginManager {
     }
 
     await this.#flushPendingForControl(request.controlId);
+    if (
+      this.#activeInstance !== targetInstance ||
+      !this.#canDeviceControl(deviceId, request.sessionId)
+    ) {
+      return;
+    }
     await this.#dispatchInvoke({
       controlId: request.controlId,
       event: request.event,
@@ -514,13 +569,31 @@ export class StagePluginManager {
       }
       this.#liveManifestWatcher = undefined;
     }
+    this.#watchedManifestDir = undefined;
+    this.#watchedTargetSignature = undefined;
   }
 
-  #startLiveManifestWatch(manifestPath: string | undefined): void {
+  static #targetWatchSignature(target: StagePluginFocusTarget): string {
+    return `${target.pid ?? ""}|${target.bundleId ?? ""}|${target.appName ?? ""}`;
+  }
+
+  #ensureLiveManifestWatch(
+    manifestPath: string | undefined,
+    target: StagePluginFocusTarget,
+  ): void {
+    if (!manifestPath) {
+      this.#stopLiveManifestWatch();
+      return;
+    }
+    const dir = dirname(manifestPath);
+    const sig = StagePluginManager.#targetWatchSignature(target);
+    if (this.#liveManifestWatcher && this.#watchedManifestDir === dir) {
+      this.#watchedTargetSignature = sig;
+      return;
+    }
     this.#stopLiveManifestWatch();
-    if (!manifestPath) return;
     try {
-      const watcher = watch(dirname(manifestPath), () => {
+      const watcher = watch(dir, () => {
         if (this.#liveReloadTimer) clearTimeout(this.#liveReloadTimer);
         const timer = setTimeout(() => {
           this.#liveReloadTimer = undefined;
@@ -533,9 +606,28 @@ export class StagePluginManager {
       });
       watcher.unref?.();
       this.#liveManifestWatcher = watcher;
+      this.#watchedManifestDir = dir;
+      this.#watchedTargetSignature = sig;
     } catch {
       // Directory watch unsupported on exotic filesystem; focus-change mtimeMs check still works.
     }
+  }
+
+  #isTargetStillControllable(target: StagePluginFocusTarget): boolean {
+    const cur = this.#activeFocusTarget;
+    if (
+      !cur ||
+      cur.deviceId !== target.deviceId ||
+      cur.sessionId !== target.sessionId ||
+      cur.windowId !== target.windowId ||
+      cur.pid !== target.pid
+    ) {
+      return false;
+    }
+    return (
+      this.#callbacks.deviceSupportsStagePlugins(target.deviceId) &&
+      this.#canDeviceControl(target.deviceId, target.sessionId)
+    );
   }
 
   #clearAllContinuousTimers(): void {
@@ -544,7 +636,7 @@ export class StagePluginManager {
     }
     this.#changeTimers.clear();
     this.#queuedChanges.clear();
-    this.#inFlightKeys.clear();
+    this.#inFlightPromises.clear();
     this.#lastChangeSentAt.clear();
   }
 
@@ -574,6 +666,7 @@ export class StagePluginManager {
     }
 
     if (!target || !target.windowId || !canUsePlugins) {
+      this.#stopLiveManifestWatch();
       const prevOwner = this.#activeOwner;
       const hadSurface = this.#currentSurface !== null;
       await this.#teardownActiveInstance(reason);
@@ -594,6 +687,12 @@ export class StagePluginManager {
 
     const descriptor = this.#findMatchingDescriptor(target);
     if (!descriptor) {
+      const keepWatchingSameAppAfterInvalidSave =
+        this.#liveManifestWatcher !== undefined &&
+        this.#watchedTargetSignature === StagePluginManager.#targetWatchSignature(target);
+      if (!keepWatchingSameAppAfterInvalidSave) {
+        this.#stopLiveManifestWatch();
+      }
       const hadSurface = this.#currentSurface !== null;
       await this.#teardownActiveInstance("focus_changed");
       this.#activeOwner = { deviceId: target.deviceId, sessionId: target.sessionId };
@@ -606,12 +705,13 @@ export class StagePluginManager {
     const manifestMtimeMs = descriptor.manifestPath
       ? this.#manifestCache.get(descriptor.manifestPath)?.mtimeMs
       : undefined;
-    const instanceKey = `${descriptor.id}:${target.pid ?? target.windowId}`;
+    const instanceKey = `${descriptor.id}:${target.pid ?? "nopid"}:${target.windowId}`;
     if (
       this.#activeInstance &&
       this.#activeInstanceKey === instanceKey &&
       this.#activeManifestMtimeMs === manifestMtimeMs
     ) {
+      this.#ensureLiveManifestWatch(descriptor.manifestPath, target);
       const sessionChanged =
         this.#activeOwner?.deviceId !== target.deviceId ||
         this.#activeOwner?.sessionId !== target.sessionId;
@@ -629,11 +729,19 @@ export class StagePluginManager {
 
     const hadSurface = this.#currentSurface !== null;
     await this.#teardownActiveInstance("focus_changed");
+    if (!this.#isTargetStillControllable(target)) {
+      this.#stopLiveManifestWatch();
+      if (hadSurface) {
+        this.#emitSurface(target.deviceId, target.sessionId, null, {});
+      }
+      return;
+    }
     this.#activeOwner = { deviceId: target.deviceId, sessionId: target.sessionId };
 
     const { scopedEnv, withLifecycleRelease } = this.#createScopedPluginEnv(target);
     const instance = this.#instantiatePlugin(descriptor, scopedEnv);
     if (!instance) {
+      this.#stopLiveManifestWatch();
       if (hadSurface) {
         this.#emitSurface(target.deviceId, target.sessionId, null, {});
       }
@@ -670,7 +778,6 @@ export class StagePluginManager {
           if (this.#activeInstance !== instance) return;
           const owner = this.#activeOwner;
           const shouldWithdraw = this.#currentSurface !== null;
-          this.#stopLiveManifestWatch();
           this.#clearAllContinuousTimers();
           this.#activeInstance = undefined;
           this.#activeReleaseRunner = undefined;
@@ -684,8 +791,11 @@ export class StagePluginManager {
         log: this.#env.log,
       });
 
-      if (!activated) {
+      if (!activated || !this.#isTargetStillControllable(target)) {
         await withLifecycleRelease(() => instance.deactivate("shutdown")).catch(() => {});
+        if (!this.#isTargetStillControllable(target)) {
+          this.#stopLiveManifestWatch();
+        }
         if (hadSurface) {
           this.#emitSurface(target.deviceId, target.sessionId, null, {});
         }
@@ -696,7 +806,7 @@ export class StagePluginManager {
       this.#activeReleaseRunner = withLifecycleRelease;
       this.#activeInstanceKey = instanceKey;
       this.#activeManifestMtimeMs = manifestMtimeMs;
-      this.#startLiveManifestWatch(descriptor.manifestPath);
+      this.#ensureLiveManifestWatch(descriptor.manifestPath, target);
       this.#setCurrentSurface(activated.surface, activated.state);
       this.#emitSurface(
         target.deviceId,
@@ -709,6 +819,7 @@ export class StagePluginManager {
         `StagePluginManager activate failed (${descriptor.id}): ${err instanceof Error ? err.message : String(err)}`,
       );
       await withLifecycleRelease(() => instance.deactivate("shutdown")).catch(() => {});
+      this.#ensureLiveManifestWatch(descriptor.manifestPath, target);
       if (hadSurface) {
         this.#emitSurface(target.deviceId, target.sessionId, null, {});
       }
@@ -736,7 +847,7 @@ export class StagePluginManager {
       this.#queuedChanges.set(qk, payload);
     }
 
-    if (this.#inFlightKeys.has(qk)) {
+    if (this.#inFlightPromises.has(qk)) {
       return;
     }
 
@@ -764,23 +875,30 @@ export class StagePluginManager {
     for (const ev of ["change", "shuttle", "imu"] as const) {
       const qk = this.#queueKey(controlId, ev);
       this.#clearQueueTimer(qk);
-      if (this.#queuedChanges.has(qk) && !this.#inFlightKeys.has(qk)) {
+      const inflight = this.#inFlightPromises.get(qk);
+      if (inflight) {
+        await inflight;
+      }
+      if (this.#queuedChanges.has(qk) && !this.#inFlightPromises.has(qk)) {
         await this.#drainQueueKey(qk);
       }
     }
   }
 
   async #drainQueueKey(qk: string): Promise<void> {
-    if (this.#inFlightKeys.has(qk)) return;
+    if (this.#inFlightPromises.has(qk)) return;
     const next = this.#queuedChanges.get(qk);
     if (!next) return;
     this.#queuedChanges.delete(qk);
-    this.#inFlightKeys.add(qk);
     this.#lastChangeSentAt.set(qk, this.#now());
+    const runPromise = this.#dispatchInvoke(next);
+    this.#inFlightPromises.set(qk, runPromise);
     try {
-      await this.#dispatchInvoke(next);
+      await runPromise;
     } finally {
-      this.#inFlightKeys.delete(qk);
+      if (this.#inFlightPromises.get(qk) === runPromise) {
+        this.#inFlightPromises.delete(qk);
+      }
       if (this.#queuedChanges.has(qk)) {
         const now = this.#now();
         const lastAt = this.#lastChangeSentAt.get(qk) ?? now;
@@ -881,7 +999,6 @@ export class StagePluginManager {
   }
 
   async #teardownActiveInstance(reason: StagePluginDeactivateReason): Promise<void> {
-    this.#stopLiveManifestWatch();
     this.#clearAllContinuousTimers();
 
     const prev = this.#activeInstance;
@@ -963,6 +1080,9 @@ export class StagePluginManager {
     if (!existsSync(trustFile)) return { trustedStdioIds, disabledIds };
     try {
       const raw = JSON.parse(readFileSync(trustFile, "utf8")) as Record<string, unknown>;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error("trust ledger root must be a JSON object");
+      }
       if (Array.isArray(raw.trustedStdioPluginIds)) {
         for (const x of raw.trustedStdioPluginIds) {
           if (typeof x === "string") trustedStdioIds.add(x);
@@ -973,8 +1093,11 @@ export class StagePluginManager {
           if (typeof x === "string") disabledIds.add(x);
         }
       }
-    } catch {
-      // Ignore malformed ledger file.
+    } catch (err) {
+      this.#env.log?.(
+        `StagePluginManager failed closed on invalid trust ledger ${trustFile}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      trustedStdioIds.clear();
     }
     return { trustedStdioIds, disabledIds };
   }
@@ -1014,7 +1137,14 @@ export class StagePluginManager {
             this.#manifestCache.set(manifestPath, cached);
           }
           const m = cached.manifest;
-          if (!m || disabledIds.has(m.id)) continue;
+          if (!m) continue;
+          if (m.id !== entry.name) {
+            this.#env.log?.(
+              `StagePluginManager ignored ${manifestPath}: manifest id "${m.id}" must match folder "${entry.name}"`,
+            );
+            continue;
+          }
+          if (disabledIds.has(m.id)) continue;
           if (m.runtime.kind === "declarative") {
             results.push({
               id: m.id,

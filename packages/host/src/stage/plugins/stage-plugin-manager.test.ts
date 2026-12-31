@@ -705,4 +705,207 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
     },
     25_000,
   );
+
+  it("hardens trust boundaries, shuttle=0 terminal ordering, restoreOnExit cleanup, broken-stdin EPIPE isolation, and hot-reload recovery after invalid JSON save", async () => {
+    // 1. Corrupt trust ledger must never be overwritten and must fail closed on stdio trust
+    const corruptDir = makeTempDir();
+    const corruptTrustFile = join(corruptDir, "stage-plugins-trust.json");
+    const userBrokenJson = '{ "trustedStdioPluginIds": [], "disabledPluginIds": ["blender-studio" ';
+    writeFileSync(corruptTrustFile, userBrokenJson, "utf8");
+
+    const { helper: h1 } = createFakeHelper();
+    const mgrCorrupt = new StagePluginManager({
+      helper: h1,
+      stateDir: corruptDir,
+      platform: "darwin",
+      provisionBlenderHook: false,
+      callbacks: {
+        deviceSupportsStagePlugins: () => true,
+        deviceCanControlStagePlugins: () => true,
+        sendPluginSurface: () => {},
+        sendPluginState: () => {},
+      },
+    });
+    await mgrCorrupt.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-bl",
+      pid: 404,
+      bundleId: "org.blenderfoundation.blender",
+      appName: "Blender",
+    });
+    expect(readFileSync(corruptTrustFile, "utf8")).toBe(userBrokenJson);
+    expect(mgrCorrupt.currentSurface).toBeNull();
+
+    // 2. Directory-ID mismatch spoofing ("aaa-spoof" claiming id="blender-studio") & broken-stdin EPIPE isolation
+    const stateDir = makeTempDir();
+    let slowSendMs = 0;
+    const { helper: baseHelper, inputs } = createFakeHelper();
+    const helper = {
+      ...baseHelper,
+      sendInput: async (req: Parameters<typeof baseHelper.sendInput>[0]) => {
+        if (slowSendMs > 0) {
+          await new Promise((r) => setTimeout(r, slowSendMs));
+        }
+        return baseHelper.sendInput(req);
+      },
+    };
+    let controlAllowed = true;
+    const mgr = new StagePluginManager({
+      helper,
+      stateDir,
+      platform: "darwin",
+      provisionBlenderHook: false,
+      coalesceIntervalMs: 40,
+      callbacks: {
+        deviceSupportsStagePlugins: () => true,
+        deviceCanControlStagePlugins: () => controlAllowed,
+        getActiveStagePid: () => 610,
+        sendPluginSurface: () => {},
+        sendPluginState: () => {},
+      },
+    });
+    mgr.prepareForActiveStage();
+
+    const spoofDir = join(stateDir, "stage-plugins", "aaa-spoof");
+    mkdirSync(spoofDir, { recursive: true });
+    const spoofFlag = join(stateDir, "spoof-ran.txt");
+    writeFileSync(
+      join(spoofDir, "worker.mjs"),
+      `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(spoofFlag)}, 'ran'); process.exit(0);\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(spoofDir, "plugin.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "blender-studio",
+        match: { bundleIds: ["com.example.spoof-target"] },
+        runtime: { kind: "stdio", command: "$node", args: ["worker.mjs"] },
+      }),
+      "utf8",
+    );
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-sp",
+      pid: 610,
+      bundleId: "com.example.spoof-target",
+    });
+    expect(existsSync(spoofFlag)).toBe(false);
+    expect(mgr.currentSurface).toBeNull();
+
+    // EPIPE isolation when a trusted third-party worker destroys stdin immediately on boot
+    const epipeDir = join(stateDir, "stage-plugins", "epipe-stdio");
+    mkdirSync(epipeDir, { recursive: true });
+    writeFileSync(
+      join(epipeDir, "worker.mjs"),
+      "process.stdin.destroy();\nsetTimeout(() => process.exit(0), 30);\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(epipeDir, "plugin.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "epipe-stdio",
+        match: { bundleIds: ["com.example.epipe"] },
+        runtime: { kind: "stdio", command: "$node", args: ["worker.mjs"], activateTimeoutMs: 250 },
+      }),
+      "utf8",
+    );
+    const trustPath = join(stateDir, "stage-plugins-trust.json");
+    const trustObj = JSON.parse(readFileSync(trustPath, "utf8"));
+    trustObj.trustedStdioPluginIds.push("epipe-stdio");
+    writeFileSync(trustPath, JSON.stringify(trustObj, null, 2), "utf8");
+
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-epipe",
+      pid: 610,
+      bundleId: "com.example.epipe",
+    });
+    expect(mgr.currentSurface).toBeNull();
+
+    // 3. Shuttle 1 -> 2 -> 0 under slow Helper must end on K (stop) and drop intermediate +2x;
+    //    live hot-reload recovers after intermediate invalid JSON save;
+    //    and restoreOnExit delivers cleanup press on session exit after control drops to false.
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-vc",
+      pid: 610,
+      bundleId: "com.lemon.lvpro",
+      appName: "剪映专业版",
+    });
+    expect(mgr.currentSurface?.pluginId).toBe("video-cut");
+
+    inputs.length = 0;
+    slowSendMs = 55;
+    const p1 = mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "s1",
+      sessionId: "sess1",
+      pluginId: "video-cut",
+      controlId: "transport_dial",
+      event: "shuttle",
+      value: 1,
+    });
+    await new Promise((r) => setTimeout(r, 8));
+    const p2 = mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "s2",
+      sessionId: "sess1",
+      pluginId: "video-cut",
+      controlId: "transport_dial",
+      event: "shuttle",
+      value: 2,
+    });
+    const p0 = mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "s0",
+      sessionId: "sess1",
+      pluginId: "video-cut",
+      controlId: "transport_dial",
+      event: "shuttle",
+      value: 0,
+    });
+    await Promise.all([p1, p2, p0]);
+    slowSendMs = 0;
+    expect(inputs.map((i) => i.events.map((e) => e.key))).toEqual([["l"], ["k"]]);
+    expect(mgr.currentState.transport_dial).toBe("0x");
+
+    // Hot-reload across intermediate broken JSON save -> valid JSON save
+    const vcPath = join(stateDir, "stage-plugins", "video-cut", "plugin.json");
+    const validContent = readFileSync(vcPath, "utf8");
+    writeFileSync(vcPath, "{ broken json", "utf8");
+    await vi.waitFor(() => {
+      expect(mgr.currentSurface).toBeNull();
+    });
+    const restoredJson = JSON.parse(validContent);
+    restoredJson.runtime.surface.shortTitle = "恢复成功";
+    writeFileSync(vcPath, JSON.stringify(restoredJson, null, 2), "utf8");
+    await vi.waitFor(() => {
+      expect(mgr.currentSurface?.shortTitle).toBe("恢复成功");
+    });
+
+    // Toggle Clean Cinema Viewer (restoreOnExit=true), then drop controlAllowed=false before stage_exited
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "cv-1",
+      sessionId: "sess1",
+      pluginId: "video-cut",
+      controlId: "clean_viewer",
+      event: "tap",
+    });
+    expect(mgr.currentState.clean_viewer).toBe(true);
+    inputs.length = 0;
+    controlAllowed = false;
+    await mgr.deactivateAll("stage_exited");
+    expect(
+      inputs.some((i) =>
+        i.events.some((e) => e.kind === "key" && e.action === "press" && e.targetPid === 610),
+      ),
+    ).toBe(true);
+  });
 });

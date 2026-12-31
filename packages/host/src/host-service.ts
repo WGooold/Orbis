@@ -3370,7 +3370,7 @@ export class HostService {
     if (envelope.type?.startsWith("host.desktop.stage.") && !this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_STAGE)) {
       return undefined;
     }
-    if (envelope.type?.startsWith("host.desktop.stage.plugin.") && !this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_STAGE_PLUGINS)) {
+    if (envelope.type?.startsWith("host.desktop.stage.plugin.") && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE_PLUGINS)) {
       return undefined;
     }
     if (envelope.type === "host.desktop.notification" && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS)) {

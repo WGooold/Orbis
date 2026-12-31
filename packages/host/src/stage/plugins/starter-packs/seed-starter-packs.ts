@@ -44,32 +44,50 @@ function atomicWriteText(targetPath: string, content: string): void {
   renameSync(tmpPath, targetPath);
 }
 
-function readTrustLedger(trustFile: string): TrustLedgerFile {
+function readTrustLedger(
+  trustFile: string,
+  log?: ((line: string) => void) | undefined,
+): { ledger: TrustLedgerFile; corrupted: boolean } {
   if (!existsSync(trustFile)) {
     return {
-      trustedStdioPluginIds: [],
-      disabledPluginIds: [],
-      seededStarterTrustIds: [],
+      ledger: {
+        trustedStdioPluginIds: [],
+        disabledPluginIds: [],
+        seededStarterTrustIds: [],
+      },
+      corrupted: false,
     };
   }
   try {
     const raw = JSON.parse(readFileSync(trustFile, "utf8")) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("trust ledger root must be a JSON object");
+    }
     return {
-      trustedStdioPluginIds: Array.isArray(raw.trustedStdioPluginIds)
-        ? raw.trustedStdioPluginIds.filter((x): x is string => typeof x === "string")
-        : [],
-      disabledPluginIds: Array.isArray(raw.disabledPluginIds)
-        ? raw.disabledPluginIds.filter((x): x is string => typeof x === "string")
-        : [],
-      seededStarterTrustIds: Array.isArray(raw.seededStarterTrustIds)
-        ? raw.seededStarterTrustIds.filter((x): x is string => typeof x === "string")
-        : [],
+      ledger: {
+        trustedStdioPluginIds: Array.isArray(raw.trustedStdioPluginIds)
+          ? raw.trustedStdioPluginIds.filter((x): x is string => typeof x === "string")
+          : [],
+        disabledPluginIds: Array.isArray(raw.disabledPluginIds)
+          ? raw.disabledPluginIds.filter((x): x is string => typeof x === "string")
+          : [],
+        seededStarterTrustIds: Array.isArray(raw.seededStarterTrustIds)
+          ? raw.seededStarterTrustIds.filter((x): x is string => typeof x === "string")
+          : [],
+      },
+      corrupted: false,
     };
-  } catch {
+  } catch (err) {
+    log?.(
+      `StagePluginManager preserved unreadable trust ledger ${trustFile}: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return {
-      trustedStdioPluginIds: [],
-      disabledPluginIds: [],
-      seededStarterTrustIds: [],
+      ledger: {
+        trustedStdioPluginIds: [],
+        disabledPluginIds: [],
+        seededStarterTrustIds: [],
+      },
+      corrupted: true,
     };
   }
 }
@@ -92,7 +110,7 @@ export function seedStarterStagePluginPacks(options: {
   mkdirSync(pluginsRoot, { recursive: true });
 
   const trustFile = join(options.stateDir, "stage-plugins-trust.json");
-  const ledger = readTrustLedger(trustFile);
+  const { ledger, corrupted: trustLedgerCorrupted } = readTrustLedger(trustFile, options.log);
   const trustedSet = new Set(ledger.trustedStdioPluginIds);
   const disabledSet = new Set(ledger.disabledPluginIds);
   const seededTrustSet = new Set(ledger.seededStarterTrustIds ?? []);
@@ -118,6 +136,7 @@ export function seedStarterStagePluginPacks(options: {
     mkdirSync(packDir, { recursive: true });
     const nextHashes: Record<string, string> = { ...(prevMeta?.hashes ?? {}) };
     let wroteAny = false;
+    let allFilesVerifiedOfficial = true;
 
     for (const [relName, content] of Object.entries(pack.files)) {
       const targetPath = join(packDir, relName);
@@ -142,6 +161,8 @@ export function seedStarterStagePluginPacks(options: {
         atomicWriteText(targetPath, content);
         nextHashes[relName] = targetHash;
         wroteAny = true;
+      } else {
+        allFilesVerifiedOfficial = false;
       }
     }
 
@@ -152,7 +173,12 @@ export function seedStarterStagePluginPacks(options: {
       );
     }
 
-    if (pack.trustedStdio && !seededTrustSet.has(pack.id)) {
+    if (
+      !trustLedgerCorrupted &&
+      allFilesVerifiedOfficial &&
+      pack.trustedStdio &&
+      !seededTrustSet.has(pack.id)
+    ) {
       seededTrustSet.add(pack.id);
       if (!disabledSet.has(pack.id)) {
         trustedSet.add(pack.id);
@@ -161,7 +187,7 @@ export function seedStarterStagePluginPacks(options: {
     }
   }
 
-  if (ledgerDirty) {
+  if (ledgerDirty && !trustLedgerCorrupted) {
     atomicWriteText(
       trustFile,
       `${JSON.stringify(
@@ -176,7 +202,12 @@ export function seedStarterStagePluginPacks(options: {
     );
   }
 
-  if (options.provisionBlenderHook !== false && !disabledSet.has("blender-studio")) {
+  if (
+    !trustLedgerCorrupted &&
+    options.provisionBlenderHook !== false &&
+    trustedSet.has("blender-studio") &&
+    !disabledSet.has("blender-studio")
+  ) {
     ensureBlenderStartupHookInstalled({
       ...(options.platform !== undefined ? { platform: options.platform } : {}),
       ...(options.log !== undefined ? { log: options.log } : {}),

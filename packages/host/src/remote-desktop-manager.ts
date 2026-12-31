@@ -1785,13 +1785,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (!session || !this.#stageController.isStageActiveFor(deviceId, session.sessionId)) {
       return;
     }
-    this.#stagePluginManager.prepareForActiveStage();
     const focus = this.#stageController.getActiveFocusTarget();
-    if (focus) {
-      void this.#stagePluginManager.syncFocus(focus, "focus_changed").then(() => {
-        this.#stagePluginManager.flushSurfaceToOwner(deviceId, session.sessionId);
-      });
-    }
+    void this.#stagePluginManager.syncFocus(focus, "focus_changed").then(() => {
+      this.#stagePluginManager.flushSurfaceToOwner(deviceId, session.sessionId);
+    });
   }
 
   #syncActiveStagePluginForDevice(deviceId: string): void {
