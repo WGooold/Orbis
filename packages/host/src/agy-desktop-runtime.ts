@@ -3450,8 +3450,11 @@ export class AgyDesktopRuntime implements AgentBackend {
     }
 
     session.syncingTranscript = true;
-    let pass!: Promise<boolean>;
-    pass = this.#runSingleTranscriptSyncPass(session, options?.holdPendingTools, () => pass);
+    const pass: Promise<boolean> = this.#runSingleTranscriptSyncPass(
+      session,
+      options?.holdPendingTools,
+      () => pass,
+    );
     session.activeTranscriptSync = pass;
     return await pass;
   }
@@ -3604,8 +3607,11 @@ export class AgyDesktopRuntime implements AgentBackend {
         if (nextQueued) nextQueued.resolve(false);
       } else {
         const nextHold = nextQueued.flushPending ? false : nextQueued.explicitHold;
-        let nextPass!: Promise<boolean>;
-        nextPass = this.#runSingleTranscriptSyncPass(session, nextHold, () => nextPass);
+        const nextPass: Promise<boolean> = this.#runSingleTranscriptSyncPass(
+          session,
+          nextHold,
+          () => nextPass,
+        );
         session.activeTranscriptSync = nextPass;
         void nextPass.then(nextOk => nextQueued.resolve(nextOk));
       }

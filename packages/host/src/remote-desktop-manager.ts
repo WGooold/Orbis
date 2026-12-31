@@ -3273,14 +3273,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
             request.clipboardSyncEnabled !== undefined ||
             request.requestKeyframe !== undefined;
           if (hasNonUdpFields) {
-            const {
-              udpCandidates: _c,
-              udpCandidateGeneration: _g,
-              udpSupportsExplicitNomination: _n,
-              udpNatKind: _k,
-              udpPortDelta: _d,
-              ...nonUdpConfigure
-            } = request;
+            const nonUdpConfigure = { ...request };
+            delete nonUdpConfigure.udpCandidates;
+            delete nonUdpConfigure.udpCandidateGeneration;
+            delete nonUdpConfigure.udpSupportsExplicitNomination;
+            delete nonUdpConfigure.udpNatKind;
+            delete nonUdpConfigure.udpPortDelta;
             pendingQueue.push(nonUdpConfigure);
           }
         } else {

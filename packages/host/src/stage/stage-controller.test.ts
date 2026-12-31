@@ -253,7 +253,7 @@ describe("StageController", () => {
 
   afterEach(async () => {
     for (const dir of tempDirs.splice(0)) {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
     }
   });
 
@@ -787,6 +787,22 @@ describe("StageController", () => {
         isMinimized: false,
       },
     ];
+    const openAppResult = (params: { bundleId?: string | undefined; appName?: string | undefined }) => ({
+      ok: true as const,
+      action: "open_app" as const,
+      ...(params.bundleId !== undefined ? { bundleId: params.bundleId } : {}),
+      ...(params.appName !== undefined ? { appName: params.appName } : {}),
+    });
+    const fallbackActionResult = <A extends string>(params: {
+      action: A;
+      windowId?: string | undefined;
+      pid?: number | undefined;
+    }) => ({
+      ok: true as const,
+      action: params.action,
+      ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
+      ...(params.pid !== undefined ? { pid: params.pid } : {}),
+    });
     helper.onStageWindowAction = async (params) => {
       if (params.action === "open_app" && params.appId?.includes("2022.3.62f1")) {
         unity2022LaunchCount += 1;
@@ -800,7 +816,7 @@ describe("StageController", () => {
             originalFrame: { x: 120, y: 120, width: 1200, height: 760 },
           });
         }, 10);
-        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+        return openAppResult(params);
       }
       if (params.action === "open_app" && params.appId?.startsWith("shell:AppsFolder\\Microsoft.WindowsNotepad_")) {
         setTimeout(() => {
@@ -813,7 +829,7 @@ describe("StageController", () => {
             originalFrame: { x: 200, y: 200, width: 900, height: 640 },
           });
         }, 10);
-        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+        return openAppResult(params);
       }
       if (params.action === "open_app" && params.appId === "D:\\Blender\\blender-launcher.exe") {
         setTimeout(() => {
@@ -826,9 +842,9 @@ describe("StageController", () => {
             originalFrame: { x: 80, y: 80, width: 1440, height: 900 },
           });
         }, 10);
-        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+        return openAppResult(params);
       }
-      return { ok: true, action: params.action, windowId: params.windowId, pid: params.pid };
+      return fallbackActionResult(params);
     };
 
     const unity2022Res = await controller.handleWindowAction("dev-1", {
@@ -920,7 +936,7 @@ describe("StageController", () => {
             },
           ];
         }, 65);
-        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+        return openAppResult(params);
       }
       if (params.action === "open_app" && params.appId?.includes("IntelliJ IDEA 2025.1")) {
         idea2025Launches += 1;
@@ -934,15 +950,17 @@ describe("StageController", () => {
             originalFrame: { x: 130, y: 130, width: 1400, height: 900 },
           });
         }, 10);
-        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+        return openAppResult(params);
       }
       if (params.action === "open_app" && params.appId?.endsWith("!microsoft.windowslive.calendar")) {
         calendarLaunches += 1;
+        const calBundleId =
+          "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar";
         const calWin: StageLauncherWindow = {
           windowId: "win-msix-calendar",
           pid: 9402,
           appName: "日历",
-          bundleId: "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+          bundleId: calBundleId,
           title: "日历",
           bounds: { x: 180, y: 180, width: 1100, height: 760 },
           isFocused: false,
@@ -955,11 +973,11 @@ describe("StageController", () => {
             windowId: "win-msix-calendar",
             pid: 9402,
             appName: "日历",
-            bundleId: calWin.bundleId,
+            bundleId: calBundleId,
             originalFrame: calWin.bounds,
           });
         }, 10);
-        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+        return openAppResult(params);
       }
       if (params.action === "quit_app" && params.appId?.endsWith("!microsoft.windowslive.calendar")) {
         return {
@@ -981,9 +999,9 @@ describe("StageController", () => {
             originalFrame: { x: 300, y: 300, width: 420, height: 220 },
           });
         }, 10);
-        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+        return openAppResult(params);
       }
-      return { ok: true, action: params.action, windowId: params.windowId, pid: params.pid };
+      return fallbackActionResult(params);
     };
 
     const idleRes = await controller.handleWindowAction("dev-1", {

@@ -70,7 +70,7 @@
 | 电脑 | macOS（Apple Silicon / Intel） | [下载 Orbis Host](https://orbising.com/#download)，按芯片类型选择 DMG。 |
 | 服务器 | Linux CLI（Ubuntu 22.04+，x64 / ARM64） | [查看 CLI 预览包](https://orbising.com/#download)；解压后使用 `./orbis`，无需桌面或另装 Node.js。 |
 | 电脑 | Linux GUI | 尚未提供桌面安装包。 |
-| 手机 | Android | [下载 Orbis App APK](https://orbising.com/downloads/orbis.apk)。 |
+| 手机 | Android | [下载 Orbis App APK](https://downloads.orbising.com/downloads/orbis.apk)。 |
 | 手机 | iOS | [加入 iOS TestFlight 测试](https://testflight.apple.com/join/9zGP1NZX)，通过 TestFlight 安装 Orbis App。 |
 
 Orbis 目前为预览版。最新安装包和发布状态以官网为准，历史版本见 [GitHub Releases](https://github.com/WGooold/Orbis/releases)。
@@ -97,7 +97,7 @@ Relay 会统计主页访问、下载类别与字节数、注册/配对码事件�
 欢迎交流使用体验、提出想法，或一起讨论遇到的问题。使用微信扫描下方二维码加入 **Orbis 交流群**。
 
 <p align="center">
-  <img src="https://orbising.com/downloads/wechat-group.png" width="360" alt="Orbis 微信交流群二维码，生成后 7 天内有效">
+  <img src="https://downloads.orbising.com/downloads/wechat-group.png" width="360" alt="Orbis 微信交流群二维码，生成后 7 天内有效">
 </p>
 
 二维码自生成起 **7 天内有效**；重新进入微信二维码页面会更新。如果已失效，可在 [GitHub Issues](https://github.com/WGooold/Orbis/issues) 留言请求更新。反馈问题时，请附上设备系统、Orbis 版本和复现步骤。

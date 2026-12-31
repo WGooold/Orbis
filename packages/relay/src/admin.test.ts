@@ -327,7 +327,34 @@ describe("Relay web console", () => {
         iosBuild: null,
       });
     }
-    expect(await fetch(`${base}/downloads/${linuxName}`).then(response => response.text())).toBe("Linux CLI artifact");
+    const linuxFull = await fetch(`${base}/downloads/${linuxName}`);
+    expect(linuxFull.headers.get("accept-ranges")).toBe("bytes");
+    expect(linuxFull.headers.get("etag")).toBe(`"${"1".repeat(64)}"`);
+    expect(await linuxFull.text()).toBe("Linux CLI artifact");
+    const linuxBounded = await fetch(`${base}/downloads/${linuxName}`, { headers: { Range: "bytes=0-4" } });
+    expect(linuxBounded.status).toBe(206);
+    expect(linuxBounded.headers.get("content-range")).toBe("bytes 0-4/18");
+    expect(linuxBounded.headers.get("content-length")).toBe("5");
+    expect(await linuxBounded.text()).toBe("Linux");
+    const linuxOpen = await fetch(`${base}/downloads/${linuxName}`, { headers: { Range: "bytes=10-" } });
+    expect(linuxOpen.status).toBe(206);
+    expect(linuxOpen.headers.get("content-range")).toBe("bytes 10-17/18");
+    expect(await linuxOpen.text()).toBe("artifact");
+    const linuxSuffix = await fetch(`${base}/downloads/${linuxName}`, { headers: { Range: "bytes=-8" } });
+    expect(linuxSuffix.status).toBe(206);
+    expect(linuxSuffix.headers.get("content-range")).toBe("bytes 10-17/18");
+    expect(await linuxSuffix.text()).toBe("artifact");
+    const linuxHeadRange = await fetch(`${base}/downloads/${linuxName}`, { method: "HEAD", headers: { Range: "bytes=0-4" } });
+    expect(linuxHeadRange.status).toBe(206);
+    expect(linuxHeadRange.headers.get("content-length")).toBe("5");
+    const linuxInvalid = await fetch(`${base}/downloads/${linuxName}`, { headers: { Range: "bytes=99-120" } });
+    expect(linuxInvalid.status).toBe(416);
+    expect(linuxInvalid.headers.get("content-range")).toBe("bytes */18");
+    const linuxStaleIfRange = await fetch(`${base}/downloads/${linuxName}`, {
+      headers: { Range: "bytes=0-4", "If-Range": "\"stale\"" },
+    });
+    expect(linuxStaleIfRange.status).toBe(200);
+    expect(await linuxStaleIfRange.text()).toBe("Linux CLI artifact");
     expect((await fetch(`${base}/downloads/${linuxWithoutChecksum}`)).status).toBe(404);
     // Rolling back to a legacy single-package release must not advertise a compatibility APK.
     const legacyMetadata = { version: "0.1.62", versionCode: 63, sha256: "3".repeat(64) };

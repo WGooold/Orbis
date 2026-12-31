@@ -2629,7 +2629,7 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
 
     // ── Invariant 1: PathEpoch isolation against tail-chunk NACKs, stale 1200B retransmit, E2EE rescue ACK, & Wi-Fi->5G switch ──
     let fakeNow = 50_000;
-    let tunnelMtuCap = 1_050;
+    const tunnelMtuCap = 1_050;
     let fallbackCount = 0;
     let mtuClampCount = 0;
     const wireMediaSizes: number[] = [];

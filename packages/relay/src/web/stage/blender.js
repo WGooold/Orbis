@@ -1,4 +1,4 @@
-import { paint, surface, images, url, mono, sans, tr } from './draw.js'
+import { paint, surface, images, url, mono, tr } from './draw.js'
 import { metal } from './metal.js'
 
 const mesh = surface(400, 360),

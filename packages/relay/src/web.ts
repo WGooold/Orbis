@@ -82,6 +82,8 @@ const assets = {
   [bundledWechatGroupQrPath]: ["promo/weixinqrcode.png", "image/png"],
 } as const;
 export const downloadNames = [
+  "OrbisHost-0.1.38-windows-x64-setup.exe", "OrbisHost-0.1.38-windows-x64.zip",
+  "OrbisHost-0.1.38-macos-arm64.dmg", "OrbisHost-0.1.38-macos-x64.dmg",
   "OrbisHost-0.1.37-windows-x64-setup.exe", "OrbisHost-0.1.37-windows-x64.zip",
   "OrbisHost-0.1.37-macos-arm64.dmg", "OrbisHost-0.1.37-macos-x64.dmg",
   "OrbisHost-0.1.36-windows-x64-setup.exe", "OrbisHost-0.1.36-windows-x64.zip",
@@ -186,6 +188,24 @@ async function readIosReleaseMetadata(directory?: string): Promise<z.infer<typeo
   }
 }
 
+function parseByteRange(header: string, size: number): { start: number; end: number } | "invalid" | undefined {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header);
+  if (!match) return undefined;
+  const [, startText, endText] = match;
+  if (!startText && !endText) return "invalid";
+  if (!startText) {
+    const suffix = Number(endText);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0 || size === 0) return "invalid";
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(startText);
+  if (!Number.isSafeInteger(start) || start >= size) return "invalid";
+  if (!endText) return { start, end: size - 1 };
+  const end = Number(endText);
+  if (!Number.isSafeInteger(end) || end < start) return "invalid";
+  return { start, end: Math.min(end, size - 1) };
+}
+
 /** Only explicitly listed web assets and release artifacts can be served. */
 export async function createWebHandler(downloadsDir?: string, androidDir?: string): Promise<(request: IncomingMessage, response: ServerResponse, path: string) => Promise<boolean>> {
   const contents = new Map(await Promise.all(Object.entries(assets).map(async ([path, [file, type]]) => [path, { data: await readFile(new URL(`./web/${file}`, import.meta.url)), type }] as const)));
@@ -254,9 +274,26 @@ export async function createWebHandler(downloadsDir?: string, androidDir?: strin
       response.setHeader("x-content-type-options", "nosniff");
       response.setHeader("x-checksum-sha256", release.sha256);
       if (checksum) { response.end(request.method === "HEAD" ? undefined : `${release.sha256}  ${release.name}\n`); return true; }
-      response.setHeader("content-length", release.bytes);
+      const etag = `"${release.sha256}"`;
+      response.setHeader("etag", etag);
+      response.setHeader("accept-ranges", "bytes");
+      const ifRange = request.headers["if-range"];
+      const rangeAllowed = !ifRange || ifRange === etag;
+      const rangeHeader = rangeAllowed && typeof request.headers.range === "string" ? request.headers.range.trim() : undefined;
+      const range = rangeHeader?.startsWith("bytes=") ? parseByteRange(rangeHeader, release.bytes) : undefined;
+      if (range === "invalid") {
+        response.writeHead(416, { "content-range": `bytes */${release.bytes}` }).end();
+        return true;
+      }
+      if (range) {
+        response.statusCode = 206;
+        response.setHeader("content-range", `bytes ${range.start}-${range.end}/${release.bytes}`);
+        response.setHeader("content-length", range.end - range.start + 1);
+      } else {
+        response.setHeader("content-length", release.bytes);
+      }
       if (request.method === "HEAD") response.end();
-      else await pipeline(createReadStream(join(downloadsDir, name)), response).catch(() => response.destroy());
+      else await pipeline(createReadStream(join(downloadsDir, name), range), response).catch(() => response.destroy());
       return true;
     }
     const asset = contents.get(wechatGroupQr ? bundledWechatGroupQrPath : path);

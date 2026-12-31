@@ -68,15 +68,18 @@ export default tseslint.config(
     },
   },
   {
-    files: ["packages/relay/src/web/*.js"],
+    files: ["packages/relay/src/web/**/*.js"],
     languageOptions: { globals: {
       document: "readonly", window: "readonly", location: "readonly", navigator: "readonly", fetch: "readonly",
-      URL: "readonly", AbortController: "readonly", setTimeout: "readonly", clearTimeout: "readonly", setInterval: "readonly",
-      clearInterval: "readonly", FormData: "readonly",
+      URL: "readonly", URLSearchParams: "readonly", AbortController: "readonly", setTimeout: "readonly",
+      clearTimeout: "readonly", setInterval: "readonly", clearInterval: "readonly", FormData: "readonly",
+      ResizeObserver: "readonly", IntersectionObserver: "readonly", MutationObserver: "readonly",
+      matchMedia: "readonly", performance: "readonly", requestAnimationFrame: "readonly",
+      cancelAnimationFrame: "readonly", innerHeight: "readonly", Image: "readonly", Path2D: "readonly",
     } },
   },
   {
-    files: ["scripts/**/*.mjs", "ios/Orbis/Tests/Fixtures/*.mjs"],
+    files: ["scripts/**/*.mjs", "ios/Orbis/Tests/Fixtures/*.mjs", "packages/host/src/*.fixture.mjs"],
     languageOptions: {
       globals: {
         Buffer: "readonly",

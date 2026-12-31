@@ -3470,10 +3470,6 @@ if (args[0] === "new-conversation") {
       // 2. R3 P1-02: Update disk to NEW_BODY_PAYLOAD, then simulate transient EBUSY on transcriptReader.readAndProject.
       // Neither read: oldOut.read nor read: null may serve stale cached OLD_ / BODY_PAYLOAD!
       await writeFile(transcriptA, makeTranscriptWithFirstRow("\uFEFFNEW_BODY_PAYLOAD"), "utf8");
-      const activeMap = (runtime as unknown as {
-        // Access private session entry via public behavior or prototype spy on AgyDesktopTranscriptReader
-      });
-      void activeMap;
       const origReadAndProject = AgyDesktopTranscriptReader.prototype.readAndProject;
       let failSyncWithEbusy = true;
       const spySync = vi

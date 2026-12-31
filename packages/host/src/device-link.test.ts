@@ -1238,7 +1238,6 @@ describe("DeviceLink", () => {
 
     it("ADR-0151：单路径中继 markPeerAbsent 与 LAN 摘除到已缺席中继时解耦会话驻留与实时可达性，且仅验签通过的入站帧恢复可达", () => {
       const psk = randomKey();
-      const wrongPsk = randomKey();
       const h = harness({ pskRoot: psk });
       try {
         h.handshake("relay");

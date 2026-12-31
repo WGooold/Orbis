@@ -2,7 +2,6 @@
 // only the visible half ring contributes to each bevel and side wall.
 import { paint, surface, clamp, mono } from './draw.js'
 const { sin, cos, PI, pow, exp } = Math
-const tau = 2 * PI
 const grain = surface(128, 128, 1)
 const gc = grain.getContext('2d'),
   noise = gc.createImageData(128, 128)

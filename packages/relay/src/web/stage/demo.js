@@ -628,7 +628,8 @@ screen.addEventListener('click', (e) => {
       command('close')
       return
     }
-    mod.has(key) ? mod.delete(key) : mod.add(key)
+    if (mod.has(key)) mod.delete(key)
+    else mod.add(key)
     if (app === 2 && ['←', '→'].includes(key)) states[2].time = clamp(states[2].time + (key === '←' ? -1 : 1) / 192)
   }
   if (op === 'key' && app === 2) {

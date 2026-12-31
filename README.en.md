@@ -70,7 +70,7 @@ See the [website](https://orbising.com/) for upcoming integrations.
 | Computer | macOS (Apple Silicon / Intel) | [Get Orbis Host](https://orbising.com/#download) as a DMG for your chip. |
 | Server | Linux CLI (Ubuntu 22.04+, x64 / ARM64) | [Check for CLI preview archives](https://orbising.com/#download). Extract the archive and run `./orbis`; no desktop or separate Node.js install is required. |
 | Computer | Linux GUI | No desktop package is available yet. |
-| Phone | Android | [Download the Orbis App APK](https://orbising.com/downloads/orbis.apk). |
+| Phone | Android | [Download the Orbis App APK](https://downloads.orbising.com/downloads/orbis.apk). |
 | Phone | iOS | [Join the iOS TestFlight beta](https://testflight.apple.com/join/9zGP1NZX) and install the Orbis App through TestFlight. |
 
 Orbis is currently in preview. Check the website for current downloads and availability, or visit [GitHub Releases](https://github.com/WGooold/Orbis/releases) for earlier versions.
@@ -97,7 +97,7 @@ The Relay counts homepage visits, download categories and bytes, registration an
 Share your experience, suggest improvements, or discuss a problem with other users. Scan the code below in WeChat to join the **Orbis community group**.
 
 <p align="center">
-  <img src="https://orbising.com/downloads/wechat-group.png" width="360" alt="Orbis WeChat community QR code, valid for 7 days after generation">
+  <img src="https://downloads.orbising.com/downloads/wechat-group.png" width="360" alt="Orbis WeChat community QR code, valid for 7 days after generation">
 </p>
 
 The QR code is valid for **7 days after generation**; reopen the QR-code page in WeChat to refresh it. If it has expired, request a fresh code through [GitHub Issues](https://github.com/WGooold/Orbis/issues). When reporting a problem, include your device OS, Orbis version, and steps to reproduce it.

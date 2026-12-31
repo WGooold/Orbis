@@ -31,7 +31,8 @@ const proxy = createServer(socket => {
 proxy.listen(0, loopback);
 await once(proxy, "listening");
 const events = [];
-let generation = 1, offer, link, started, firstEcho = false, nominated = false;
+const links = [];
+let generation = 1, offer, started, firstEcho = false, nominated = false;
 const record = event => {
   if (!events.includes(event)) {
     events.push(event);
@@ -72,7 +73,7 @@ const endpoints = await Promise.all([1, 2].map(async gen => {
             record("nominate");
             // A fresh authenticated ping echo, not just two UDP datagrams, proves
             // the retained KCP streams carry application frames both ways.
-            setTimeout(() => link.probeNow(), 100);
+            setTimeout(() => links[0].probeNow(), 100);
           }
         }
         endpoint.phone = src;
@@ -104,7 +105,7 @@ DeviceLink.prototype.sendOn = function (path, payload, ...args) {
     if (msg.type === "host.p2p.offer") {
       assert(!offer);
       offer = msg;
-      link = this;
+      links.push(this);
     }
     assert.equal(msg.sessionId, offer.sessionId);
     const gen = msg.candidateGeneration;
@@ -122,7 +123,7 @@ DeviceLink.prototype.handle = function (path, env, ...args) {
   if (accepted && path === "p2p" && env.hdr.k === "ping") {
     if (generation === 1) firstEcho = true;
     else if (nominated && !events.includes("recovered")) {
-      assert.equal(this, link);
+      assert.equal(this, links[0]);
       assert.equal(this.active, "p2p");
       record("recovered");
       console.log(JSON.stringify({ events, elapsed: Date.now() - started, sessionId: offer.sessionId, conv: offer.conv }));
@@ -133,7 +134,7 @@ DeviceLink.prototype.handle = function (path, env, ...args) {
 const host = await HostService.create({ relayUrl: relay.url, credential: "host-cred", stateDir: dir,
   openClaw: false, opencodeConnection: false, lan: false, reconnect: false, probeIntervalMs: 0,
   log: line => { if (process.env.ORBIS_TRACE_ROAMING) console.error(line); },
-  onPathChange: (_, change) => { if (change.to === "p2p") setTimeout(() => link.probeNow(), 300); },
+  onPathChange: (_, change) => { if (change.to === "p2p") setTimeout(() => links[0].probeNow(), 300); },
   sessionP2pUdpOptions: {
     ipv4Interfaces: () => ({ en0: [{ address: `192.168.${generation}.4`, family: "IPv4", internal: false, netmask: "255.255.255.0" }] }),
     mapIpv4BindAddress: () => loopback, includeLoopbackCandidates: true,

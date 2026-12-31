@@ -461,7 +461,7 @@ export class StageController {
    * ADR-0151 §2.2: Enforces `mode == "desktop" <=> virtualDisplay == nil && stageActive == false`
    * through the serialized Helper lifecycle queue before starting any physical Desktop Mode stream.
    */
-  async ensureDesktopModeForStart(_deviceId?: string): Promise<void> {
+  async ensureDesktopModeForStart(): Promise<void> {
     const gen = this.#bumpGeneration();
     await this.#enqueueLifecycle(async () => {
       if (this.#crashRecoveryPromise) {
