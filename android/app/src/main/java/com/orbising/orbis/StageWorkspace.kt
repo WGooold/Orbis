@@ -1159,7 +1159,11 @@ private fun StageWorkspaceContent(
     // Zero-reflow local keyboard avoidance offset (never changes remote viewportPoints).
     // Subtract the Stage bed's own bottom inset (navigationBars + bottomBarReserve) so we don't
     // double-count it against WindowInsets.ime and push the remote frame up above the modifier bar.
-    val navBarBottomPx = if (!isLandscape) WindowInsets.navigationBars.getBottom(density).toFloat() else 0f
+    val navBarBottomPx = if (!isLandscape || isInMultiWindow) {
+        WindowInsets.navigationBars.getBottom(density).toFloat()
+    } else {
+        0f
+    }
     val bottomBarReservePx = with(density) { bottomBarReserve.toPx() }
     val effectiveImeOverlapPx = (imeBottomPx - navBarBottomPx - bottomBarReservePx).coerceAtLeast(0f)
     val keyRowHeightPx = if (imeOpen) with(density) { 47.dp.toPx() } else 0f
@@ -1737,6 +1741,15 @@ private fun StageWorkspaceContent(
                                 .padding(start = 3.dp, end = 3.dp, top = 2.dp, bottom = bottomBarReserve)
                         } else {
                             Modifier
+                                .then(
+                                    if (isInMultiWindow) {
+                                        Modifier
+                                            .statusBarsPadding()
+                                            .navigationBarsPadding()
+                                    } else {
+                                        Modifier
+                                    },
+                                )
                                 .displayCutoutPadding()
                                 .padding(start = 3.dp, top = 3.dp, bottom = 3.dp, end = rightRailReserve + 3.dp)
                         },

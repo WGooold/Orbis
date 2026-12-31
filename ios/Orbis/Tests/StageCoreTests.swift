@@ -1676,7 +1676,10 @@ struct StageCoreTests {
         #expect(duoInnerLandHalfDeck.chromeMode == .tabletopDeck)
         #expect(duoInnerLandHalfDeck.primaryOverlayFrame.height < 360)
 
-        // Flat large-format landscape without vertical system bar (e.g. iPad Pro 11 Landscape 1210x834) uses floating vertical rail + supports Half-Screen Deck
+        // Flat large-format landscape without vertical system bar (e.g. iPad Pro 11 Landscape 1210x834
+        // and iPad Air 11 Landscape 1180x820) uses floating vertical rail, supports Half-Screen Deck,
+        // and clears BOTH top status/window bar AND full bottom safe-area bar so staged Mac windows
+        // never clip top-left traffic-light close controls or bottom toolbars.
         let ipadProLand = resolveStageAdaptiveLayout(
             containerSize: CGSize(width: 1210, height: 834),
             safeInsets: StageSafeEdgeInsets(top: 24, leading: 0, bottom: 20, trailing: 0)
@@ -1684,6 +1687,29 @@ struct StageCoreTests {
         #expect(ipadProLand.isLargeFormat)
         #expect(ipadProLand.canToggleHalfScreenDeck)
         #expect(ipadProLand.chromeMode == .verticalRail(.trailing))
+        #expect(ipadProLand.canvasTopPadPt == 26)
+        #expect(ipadProLand.canvasBottomPadPt == 22)
+        #expect(ipadProLand.railTopInsetPt == 26)
+        #expect(ipadProLand.railBottomInsetPt == 22)
+
+        let ipadAir26Land = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 1180, height: 820),
+            safeInsets: StageSafeEdgeInsets(top: 32, leading: 0, bottom: 25, trailing: 0)
+        )
+        #expect(ipadAir26Land.chromeMode == .verticalRail(.trailing))
+        #expect(ipadAir26Land.canvasTopPadPt == 34)
+        #expect(ipadAir26Land.canvasBottomPadPt == 27)
+        #expect(ipadAir26Land.railBottomInsetPt == 27)
+
+        // Compact phone landscape (including 956x440 Pro Max where width >= 920 but minSide < 560 and top == 0)
+        // and iPhone Duo inner landscape (with dedicated hardware vertical toolbar) keep compact 8pt bottom tuck.
+        let proMaxPhoneLand = resolveStageAdaptiveLayout(
+            containerSize: CGSize(width: 956, height: 440),
+            safeInsets: StageSafeEdgeInsets(top: 0, leading: 62, bottom: 21, trailing: 62)
+        )
+        #expect(proMaxPhoneLand.canvasTopPadPt == 2)
+        #expect(proMaxPhoneLand.canvasBottomPadPt == 8)
+        #expect(duoInnerLand.canvasBottomPadPt == 8)
 
         // 7. iPad Pro 13" Portrait (1024x1366): centered bottom bar, capped 860pt launcher height, 6-col grid
         let ipadProPort = resolveStageAdaptiveLayout(

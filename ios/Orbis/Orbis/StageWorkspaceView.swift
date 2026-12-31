@@ -470,7 +470,7 @@ struct StageWorkspaceView: View {
                         case .bottomBar:
                             return effSafe.bottom + 54
                         case .verticalRail, .systemVerticalToolbar:
-                            return min(effSafe.bottom, 8) + 3
+                            return layout.canvasBottomPadPt
                         }
                     }()
                     let bedCorner: CGFloat = (isRailChrome || isSystemVerticalToolbar || isTabletopMode) ? 10 : 12
@@ -526,12 +526,8 @@ struct StageWorkspaceView: View {
                         }
                         return effSafe.trailing > 0 ? effSafe.trailing + 2 : 2
                     }()
-                    let canvasTopPad: CGFloat = effSafe.top > 0
-                        ? effSafe.top + ((isRailChrome || isSystemVerticalToolbar) ? 2 : 1)
-                        : 2
-                    let canvasBottomPad: CGFloat = (isRailChrome || isSystemVerticalToolbar)
-                        ? max(2, min(effSafe.bottom, 6) + 2)
-                        : 2
+                    let canvasTopPad = layout.canvasTopPadPt
+                    let canvasBottomPad = layout.canvasBottomPadPt
 
                     ZStack {
                         p.base

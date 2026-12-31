@@ -2013,6 +2013,8 @@ struct StageAdaptiveLayoutMetrics: Equatable, Sendable {
     let railTopInsetPt: CGFloat
     let railBottomInsetPt: CGFloat
     let availableRailHeightPt: CGFloat
+    let canvasTopPadPt: CGFloat
+    let canvasBottomPadPt: CGFloat
     let compactBottomBar: Bool
     let bottomBarMaxWidthPt: CGFloat?
     let showBottomBarPointerToggle: Bool
@@ -2131,11 +2133,37 @@ func resolveStageAdaptiveLayout(
         chromeMode = .bottomBar
     }
 
+    let isRailOrSysToolbar: Bool = {
+        switch chromeMode {
+        case .verticalRail, .systemVerticalToolbar:
+            return true
+        case .bottomBar, .tabletopDeck:
+            return false
+        }
+    }()
+    // Large-format flat tablets / iPad windows (`minSide >= 560 || effTop >= 18` without Duo's
+    // dedicated hardware vertical toolbar edge) keep persistent top & bottom system safe-area bars
+    // in landscape, so both the 1:1 Stage canvas and the floating vertical rail must clear the full
+    // `effBottom` safe inset instead of compact-phone 6..8pt Home-Indicator tucking.
+    let preservesBottomSafeAreaInRail = (minSide >= 560 || effTop >= 18) && systemVerticalBarEdge == nil
+    let canvasTopPadPt: CGFloat = effTop > 0
+        ? effTop + (isRailOrSysToolbar ? 2 : 1)
+        : 2
+    let canvasBottomPadPt: CGFloat = {
+        guard isRailOrSysToolbar else { return 2 }
+        if preservesBottomSafeAreaInRail {
+            return effBottom > 0 ? effBottom + 2 : 2
+        }
+        return max(2, min(effBottom, 6) + 2)
+    }()
+
     let usableHeight = max(120, h - effTop - effBottom)
     var railTuckedInSafeGutter = false
     var railTopInset: CGFloat = max(4, effTop + 2)
-    var railBottomInset: CGFloat = max(4, min(effBottom, 8) + 2)
-    var availableRailHeight = max(120, usableHeight - 12)
+    var railBottomInset: CGFloat = preservesBottomSafeAreaInRail
+        ? max(4, effBottom + 2)
+        : max(4, min(effBottom, 8) + 2)
+    var availableRailHeight = max(120, h - railTopInset - railBottomInset)
 
     if case .verticalRail(let railEdge) = chromeMode {
         let gutterWidth = (railEdge == .leading) ? effLeading : effTrailing
@@ -2248,6 +2276,8 @@ func resolveStageAdaptiveLayout(
         railTopInsetPt: railTopInset,
         railBottomInsetPt: railBottomInset,
         availableRailHeightPt: availableRailHeight,
+        canvasTopPadPt: canvasTopPadPt,
+        canvasBottomPadPt: canvasBottomPadPt,
         compactBottomBar: compactBottomBar,
         bottomBarMaxWidthPt: bottomBarMaxWidth,
         showBottomBarPointerToggle: showBottomBarPointerToggle,
