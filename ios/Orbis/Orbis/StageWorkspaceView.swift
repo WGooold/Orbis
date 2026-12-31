@@ -263,6 +263,7 @@ struct StageWorkspaceView: View {
     @State private var mouseCapsuleDragBase: CGSize = .zero
     @State private var radialDwellTask: Task<Void, Never>? = nil
     @State private var radialDwellLatched = false
+    @State private var radialDwellAnchorPt: CGPoint = .zero
     @State private var localActionToast: String? = nil
     @State private var localActionToastTask: Task<Void, Never>? = nil
     @State private var hostingWindowBox = StageHostingWindowWeakBox()
@@ -457,7 +458,13 @@ struct StageWorkspaceView: View {
                 showLocalStageToast(L10n.tr(button == .middle ? "已发送中键" : "已发送右键"))
             } else {
                 OrbisHaptics.selectionChanged()
-                desktop.openStageMouseCapsule(arming: button, latching: false)
+                let wasLatched = desktop.mouseSwitchState.isLatched(button)
+                let armed = desktop.armStageOneShotMouseButton(button)
+                if wasLatched {
+                    showLocalStageToast(L10n.tr("已解除鼠键锁定"))
+                } else if armed != nil {
+                    showLocalStageToast(L10n.tr(button == .middle ? "点画面任意处触发中键" : "点画面任意处触发右键"))
+                }
             }
         }
     }
@@ -1204,7 +1211,7 @@ struct StageWorkspaceView: View {
                                     }
                                     desktop.openNewStageWindow(
                                         bundleId: group.bundleId,
-                                        appId: group.bundleId ?? group.appKey,
+                                        appId: group.appId ?? group.bundleId,
                                         appName: group.appName,
                                         pid: group.pid > 0 ? group.pid : nil
                                     )
@@ -2133,6 +2140,7 @@ struct StageWorkspaceView: View {
                 radialEverEngaged = initialHit.action != nil || !initialHit.inDeadZone
                 radialHit = initialHit
                 radialFanOpen = true
+                radialDwellAnchorPt = fingerPt
                 scheduleRadialLatchDwell(for: initialHit.action)
                 if initialHit.action == .pasteFromPhone {
                     OrbisHaptics.commit()
@@ -2152,12 +2160,18 @@ struct StageWorkspaceView: View {
                     radialEverEngaged = true
                 }
                 if nextHit.action != radialHit.action {
+                    radialDwellAnchorPt = fingerPt
                     scheduleRadialLatchDwell(for: nextHit.action)
                     if nextHit.action == .pasteFromPhone {
                         OrbisHaptics.commit()
                     } else {
                         OrbisHaptics.selectionChanged()
                     }
+                } else if !radialDwellLatched,
+                          nextHit.action?.mouseSwitchButton != nil,
+                          hypot(fingerPt.x - radialDwellAnchorPt.x, fingerPt.y - radialDwellAnchorPt.y) >= stageRadialLatchStillSlopPt {
+                    radialDwellAnchorPt = fingerPt
+                    scheduleRadialLatchDwell(for: nextHit.action)
                 }
                 radialHit = nextHit
             },
@@ -7434,7 +7448,7 @@ private struct StageCapsuleMicroswitchKey: View {
                     guard !snap.isLatched(button) else { return }
 
                     momentaryTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(110))
+                        try? await Task.sleep(for: .milliseconds(stageCapsuleMomentaryHoldMs))
                         guard !Task.isCancelled, !wheelScrub.isScrubbing else { return }
                         if pendingDoubleTapLatch {
                             pendingDoubleTapLatch = false
@@ -7449,7 +7463,7 @@ private struct StageCapsuleMicroswitchKey: View {
                         desktop.setMouseButtonMomentary(button, source: .capsule, pressed: true)
                     }
                     latchTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(360))
+                        try? await Task.sleep(for: .milliseconds(stageCapsuleLatchHoldMs))
                         guard !Task.isCancelled, !wheelScrub.isScrubbing, !handledDoubleTapAtBegan else { return }
                         let cur = desktop.mouseSwitchState
                         let concurrent = sawConcurrentCanvasStroke
@@ -7532,7 +7546,7 @@ private struct StageCapsuleMicroswitchKey: View {
                     if hadMomentary {
                         desktop.setMouseButtonMomentary(button, source: .capsule, pressed: false)
                     }
-                    if !cancelled && durationSec < 0.28 {
+                    if !cancelled && durationSec < stageCapsuleShortTapMaxSec {
                         if wasLatchedAtDown {
                             OrbisHaptics.selectionChanged()
                             desktop.setMouseButtonLatched(button, locked: false, source: .capsule, openCapsule: true)

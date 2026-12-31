@@ -2734,10 +2734,16 @@ HWND tryResolveOrWakeRunningAppWindowWin(
 
     const auto procMap = snapshotInteractiveProcessesWin();
     std::string canonicalLowerPath = normalizeExePathKeyWin(targetSpec);
+    const bool isIsolatedLnkTarget =
+        canonicalLowerPath.size() >= 4 &&
+        canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".lnk";
+    if (isIsolatedLnkTarget && req.pid <= 4) {
+        return nullptr;
+    }
     const bool nonExeTargetSpec =
+        isIsolatedLnkTarget ||
         (canonicalLowerPath.size() >= 4 &&
-         (canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".lnk" ||
-          canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".url")) ||
+         canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".url") ||
         canonicalLowerPath.rfind("shell:", 0) == 0 ||
         canonicalLowerPath.find("://") != std::string::npos ||
         isUriTarget;
@@ -4029,23 +4035,24 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
     HWND wokenOpenAppTarget = nullptr;
     HWND preWakePhysicalFg = nullptr;
     if (req.action == "open_app" || req.action == "new_window") {
-        std::string targetSpec = !req.bundleId.empty()
+        std::string identitySpec = !req.bundleId.empty()
             ? req.bundleId
             : (!req.appId.empty() ? req.appId : req.appName);
-        if (targetSpec.empty() && req.pid > 0) {
+        if (identitySpec.empty() && req.pid > 0) {
             std::string pApp;
             std::string pExe;
             if (extractProcessAppNameAndPath(req.pid, pApp, pExe) && !pExe.empty()) {
-                targetSpec = pExe;
+                identitySpec = pExe;
             }
         }
-        if (targetSpec.empty()) {
+        const std::string launchSpec = !req.appId.empty() ? req.appId : identitySpec;
+        if (identitySpec.empty() && launchSpec.empty()) {
             resp.ok = false;
             resp.error = "missing_app_target";
             return resp;
         }
-        if (req.action == "open_app" || isOrbisHostGuiExeWin(targetSpec, req.appName)) {
-            wokenOpenAppTarget = tryResolveOrWakeRunningAppWindowWin(req, targetSpec, preWakePhysicalFg);
+        if (req.action == "open_app" || isOrbisHostGuiExeWin(identitySpec, req.appName)) {
+            wokenOpenAppTarget = tryResolveOrWakeRunningAppWindowWin(req, identitySpec, preWakePhysicalFg);
         }
         if (!wokenOpenAppTarget) {
             const uint64_t nowMs = stageMonotonicMs();
@@ -4063,9 +4070,10 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
                 st.primaryIsModalDialog = false;
                 st.lastRemoteInteractionMs.store(nowMs, std::memory_order_relaxed);
                 st.lastRemoteLaunchMs = nowMs;
-                st.pendingLaunchSpec = targetSpec;
-                st.pendingLaunchStemLower = normalizeAppStemLower(!req.appName.empty() ? req.appName : targetSpec);
-                st.pendingLaunchExeStemLower = normalizeAppStemLower(targetSpec);
+                st.pendingLaunchSpec = identitySpec;
+                st.pendingLaunchStemLower =
+                    normalizeAppStemLower(!req.appName.empty() ? req.appName : identitySpec);
+                st.pendingLaunchExeStemLower = normalizeAppStemLower(identitySpec);
                 st.pendingLaunchPid = req.pid;
                 curDispId = st.display.displayId;
                 obsDisp = st.display;
@@ -4082,7 +4090,7 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
             }
             bool launched = false;
             if (launchFn) {
-                launched = launchFn(stageUtf8ToWide(targetSpec), false);
+                launched = launchFn(stageUtf8ToWide(launchSpec), false);
             }
             if (!launched) {
                 resp.ok = false;
@@ -4092,7 +4100,7 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
             resp.ok = true;
             resp.backend = "win_idd_virtual_display";
             resp.appName = req.appName;
-            resp.bundleId = targetSpec;
+            resp.bundleId = identitySpec;
             resp.displayId = curDispId;
             return resp;
         }

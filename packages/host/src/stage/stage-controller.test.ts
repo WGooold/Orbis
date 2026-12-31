@@ -1128,6 +1128,192 @@ describe("StageController", () => {
       appName: "SteamVR",
     });
     expect(steamVrRes).toMatchObject({ ok: true, action: "open_app", windowId: "win-steamvr-monitor", pid: 9200 });
+
+    // Authoritative Native Helper `focus_changed` during `open_app` (both decoupled `.lnk` `appId` + `.exe`
+    // `bundleId` AND legacy `.lnk` `bundleId` where `chrome.exe` reports `appName: "chrome"`) resolves
+    // immediately without waiting 22s and without emitting a redundant second `focus` IPC call, while
+    // ignoring repeat `focus_changed` for the already-active `preLaunchActiveWindowId`.
+    const chromeLnk =
+      "C:\\Users\\demo\\AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\Google Chrome.lnk";
+    const chromeExe = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+    let chromeFocusRpcCount = 0;
+    helper.launcherWindows = [];
+    helper.onStageWindowAction = async (params) => {
+      if (params.action === "focus") {
+        chromeFocusRpcCount += 1;
+        return fallbackActionResult(params);
+      }
+      if (params.action === "open_app" && params.appId === chromeLnk) {
+        // First emit a repeat `focus_changed` for the already-active window (`win-steamvr-monitor`),
+        // then emit the authoritative Helper adoption for `chrome.exe` (`28314078`) BEFORE `open_app` RPC returns!
+        helper.emitStageEvent({
+          eventKind: "focus_changed",
+          windowId: "win-steamvr-monitor",
+          pid: 9200,
+          appName: "vrmonitor",
+          bundleId: "D:\\Steam\\steamapps\\common\\SteamVR\\bin\\win64\\vrmonitor.exe",
+        });
+        helper.emitStageEvent({
+          eventKind: "focus_changed",
+          windowId: "28314078",
+          pid: 23304,
+          appName: "chrome",
+          bundleId: chromeExe,
+          originalFrame: { x: 160, y: 120, width: 1280, height: 840 },
+          shownArea: { x: 2560, y: 0, width: 682, height: 1477 },
+        });
+        return openAppResult(params);
+      }
+      return fallbackActionResult(params);
+    };
+
+    const chromeOpenRes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-chrome-lnk",
+      sessionId,
+      action: "open_app",
+      bundleId: chromeLnk,
+      appId: chromeLnk,
+      appName: "Google Chrome",
+    });
+    expect(chromeOpenRes).toMatchObject({
+      ok: true,
+      action: "open_app",
+      windowId: "28314078",
+      pid: 23304,
+    });
+    expect(chromeFocusRpcCount).toBe(0);
+    expect(controller.ledger.get("28314078")).toMatchObject({
+      windowId: "28314078",
+      pid: 23304,
+      appName: "chrome",
+      bundleId: chromeExe,
+      originalFrame: { x: 160, y: 120, width: 1280, height: 840 },
+    });
+
+    // Superseding a slow App A launch (`Unity.exe`) with App B (`Notepad.exe`): if App A's late window
+    // lands on Stage first with an explicitly conflicting concrete `.exe` identity, App B ignores App A's
+    // late event and still resolves to App B's real window (`win-notepad-after-unity`).
+    helper.onStageWindowAction = async (params) => {
+      if (params.action === "open_app" && params.bundleId?.endsWith("\\Notepad.exe")) {
+        setTimeout(() => {
+          helper.emitStageEvent({
+            eventKind: "focus_changed",
+            windowId: "win-late-unity-a",
+            pid: 6055,
+            appName: "Unity",
+            bundleId: "D:\\Unity\\Hub\\Editor\\2022.3.62f1\\Editor\\Unity.exe",
+          });
+        }, 10);
+        setTimeout(() => {
+          helper.emitStageEvent({
+            eventKind: "focus_changed",
+            windowId: "win-notepad-after-unity",
+            pid: 7199,
+            appName: "Notepad",
+            bundleId: "C:\\Windows\\System32\\Notepad.exe",
+          });
+        }, 30);
+        return openAppResult(params);
+      }
+      return fallbackActionResult(params);
+    };
+    const appBAfterLateAppARes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-notepad-after-slow-unity",
+      sessionId,
+      action: "open_app",
+      bundleId: "C:\\Windows\\System32\\Notepad.exe",
+      appId: "C:\\Windows\\System32\\Notepad.exe",
+      appName: "Notepad",
+    });
+    expect(appBAfterLateAppARes).toMatchObject({
+      ok: true,
+      action: "open_app",
+      windowId: "win-notepad-after-unity",
+      pid: 7199,
+    });
+
+    // Isolated browser `.lnk` shortcuts (`Chrome (Incognito).lnk`, `Firefox.lnk` with private flags)
+    // whose `bundleId` remained `.lnk` must launch a new private window rather than focusing an
+    // already-open regular Chrome / Firefox window by display name or install folder.
+    let incognitoLaunchCount = 0;
+    let privateFirefoxLaunchCount = 0;
+    helper.launcherWindows = [
+      {
+        windowId: "win-chrome-regular",
+        pid: 23304,
+        appName: "chrome",
+        bundleId: chromeExe,
+        title: "New Tab - Google Chrome",
+        bounds: { x: 100, y: 100, width: 1200, height: 800 },
+        isFocused: true,
+        isMinimized: false,
+      },
+      {
+        windowId: "win-firefox-regular",
+        pid: 24400,
+        appName: "firefox",
+        bundleId: "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+        title: "Mozilla Firefox",
+        bounds: { x: 120, y: 120, width: 1200, height: 800 },
+        isFocused: false,
+        isMinimized: false,
+      },
+    ];
+    helper.onStageWindowAction = async (params) => {
+      if (params.action === "open_app" && params.appId?.endsWith("Chrome (Incognito).lnk")) {
+        incognitoLaunchCount += 1;
+        setTimeout(() => {
+          helper.emitStageEvent({
+            eventKind: "focus_changed",
+            windowId: "win-chrome-incognito",
+            pid: 23304,
+            appName: "chrome",
+            bundleId: chromeExe,
+          });
+        }, 10);
+        return openAppResult(params);
+      }
+      if (params.action === "open_app" && params.appId?.endsWith("Firefox.lnk")) {
+        privateFirefoxLaunchCount += 1;
+        setTimeout(() => {
+          helper.emitStageEvent({
+            eventKind: "focus_changed",
+            windowId: "win-firefox-private",
+            pid: 24400,
+            appName: "firefox",
+            bundleId: "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+          });
+        }, 10);
+        return openAppResult(params);
+      }
+      return fallbackActionResult(params);
+    };
+
+    const incognitoRes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-chrome-incognito-lnk",
+      sessionId,
+      action: "open_app",
+      bundleId: "C:\\Users\\demo\\Desktop\\Chrome (Incognito).lnk",
+      appId: "C:\\Users\\demo\\Desktop\\Chrome (Incognito).lnk",
+      appName: "Chrome (Incognito)",
+    });
+    expect(incognitoLaunchCount).toBe(1);
+    expect(incognitoRes).toMatchObject({ ok: true, action: "open_app", windowId: "win-chrome-incognito" });
+
+    const privateFirefoxRes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-firefox-private-lnk",
+      sessionId,
+      action: "open_app",
+      bundleId: "C:\\Users\\demo\\Desktop\\Firefox.lnk",
+      appId: "C:\\Users\\demo\\Desktop\\Firefox.lnk",
+      appName: "Firefox",
+    });
+    expect(privateFirefoxLaunchCount).toBe(1);
+    expect(privateFirefoxRes).toMatchObject({ ok: true, action: "open_app", windowId: "win-firefox-private" });
   });
 
   it("restores frame before closing a staged window, recovers ledger on stop/disconnect/startup, and keeps text.commit non-cancelling", async () => {

@@ -1585,17 +1585,20 @@ int runSelfTestStageWin() {
 
                     if (hasIdd) {
                         int launchCalls = 0;
+                        std::wstring lastLaunchedSpec;
                         StageHostBridge wakeBridge{};
-                        wakeBridge.launchInteractiveTarget = [&launchCalls](const std::wstring&, bool) -> bool {
+                        wakeBridge.launchInteractiveTarget = [&launchCalls, &lastLaunchedSpec](const std::wstring& spec, bool) -> bool {
                             ++launchCalls;
+                            lastLaunchedSpec = spec;
                             return true;
                         };
                         StageCoordinatorWin::instance().attachBridge(wakeBridge);
 
+                        const std::string dummyLnkLaunchSpec = dummyUtf8Path + ".lnk";
                         StageWindowActionRequest openReq{};
                         openReq.action = "open_app";
                         openReq.bundleId = dummyUtf8Path;
-                        openReq.appId = dummyUtf8Path;
+                        openReq.appId = dummyLnkLaunchSpec;
                         openReq.appName = "Orbis Hung Tray Dummy";
                         openReq.viewportPoints = StageViewport{390.0, 844.0, 3.0};
                         const auto openRes = StageCoordinatorWin::instance().windowAction(openReq);
@@ -1643,14 +1646,20 @@ int runSelfTestStageWin() {
                         StageWindowActionRequest newWinReq{};
                         newWinReq.action = "new_window";
                         newWinReq.bundleId = dummyUtf8Path;
+                        newWinReq.appId = dummyLnkLaunchSpec;
                         newWinReq.appName = "Orbis Hung Tray Dummy";
                         const auto newWinRes = StageCoordinatorWin::instance().windowAction(newWinReq);
-                        if (!newWinRes.ok || launchCalls != 1) {
+                        if (!newWinRes.ok ||
+                            launchCalls != 1 ||
+                            stageWideToUtf8(lastLaunchedSpec) != dummyLnkLaunchSpec ||
+                            newWinRes.bundleId != dummyUtf8Path) {
                             std::fprintf(
                                 stderr,
-                                "[self-test-stage-win] FAIL #13e: new_window did not invoke launchInteractiveTarget (ok=%d launchCalls=%d err='%s')\n",
+                                "[self-test-stage-win] FAIL #13e: new_window did not preserve appId launchSpec while binding canonical bundleId (ok=%d launchCalls=%d spec='%s' bundle='%s' err='%s')\n",
                                 newWinRes.ok ? 1 : 0,
                                 launchCalls,
+                                stageWideToUtf8(lastLaunchedSpec).c_str(),
+                                newWinRes.bundleId.c_str(),
                                 newWinRes.error.c_str());
                             TerminateProcess(pi.hProcess, 1);
                             WaitForSingleObject(pi.hProcess, 500);
@@ -1690,6 +1699,18 @@ int runSelfTestStageWin() {
                 DeleteFileW(dummyExe.c_str());
             }
         }
+    }
+
+    std::string lnkSelfTestErr;
+    if (!verifyShortcutIdentityResolutionSelfTestWin(lnkSelfTestErr)) {
+        std::fprintf(
+            stderr,
+            "[self-test-stage-win] FAIL #13f: shortcut identity resolution check failed: %s\n",
+            lnkSelfTestErr.c_str());
+        StageCoordinatorWin::instance().shutdown();
+        StageCoordinatorWin::instance().attachBridge(StageHostBridge{});
+        fx.stop();
+        return 1;
     }
 
     std::fprintf(

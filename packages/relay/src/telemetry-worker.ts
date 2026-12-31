@@ -3,7 +3,11 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
-import type { McpTelemetryReport, UsageGranularity } from "./telemetry.js";
+import type {
+  McpTelemetryReport,
+  RuntimeDeviceTelemetryWorkerItem,
+  UsageGranularity,
+} from "./telemetry.js";
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -29,7 +33,11 @@ db.exec(`
     first_active_at INTEGER,
     last_active_at INTEGER,
     first_paired_at INTEGER,
-    retention_offsets TEXT NOT NULL DEFAULT '[]'
+    retention_offsets TEXT NOT NULL DEFAULT '[]',
+    total_stage_sessions INTEGER NOT NULL DEFAULT 0,
+    total_stage_connected_ms INTEGER NOT NULL DEFAULT 0,
+    total_p2p_session_successes INTEGER NOT NULL DEFAULT 0,
+    total_p2p_desktop_successes INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS host_profiles (host_hash TEXT PRIMARY KEY, first_registered_at INTEGER NOT NULL) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS period_totals (
@@ -82,7 +90,31 @@ db.exec(`
     mcp_download_bytes INTEGER NOT NULL DEFAULT 0,
     mcp_tunnels_peak INTEGER NOT NULL DEFAULT 0,
     mcp_streams_peak INTEGER NOT NULL DEFAULT 0,
+    stage_active_users INTEGER NOT NULL DEFAULT 0,
+    stage_sessions INTEGER NOT NULL DEFAULT 0,
+    stage_connected_ms INTEGER NOT NULL DEFAULT 0,
+    p2p_active_users INTEGER NOT NULL DEFAULT 0,
+    p2p_session_successes INTEGER NOT NULL DEFAULT 0,
+    p2p_desktop_successes INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (granularity, bucket_start)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS stage_device_periods (
+    granularity TEXT NOT NULL,
+    bucket_start INTEGER NOT NULL,
+    device_hash TEXT NOT NULL,
+    PRIMARY KEY (granularity, bucket_start, device_hash)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS p2p_device_periods (
+    granularity TEXT NOT NULL,
+    bucket_start INTEGER NOT NULL,
+    device_hash TEXT NOT NULL,
+    PRIMARY KEY (granularity, bucket_start, device_hash)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS runtime_telemetry_reports (
+    host_hash TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (host_hash, report_id)
   ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS mcp_host_profiles (
     host_hash TEXT PRIMARY KEY,
@@ -115,6 +147,10 @@ db.exec(`
     upload_peak_bytes INTEGER NOT NULL DEFAULT 0,
     download_peak_bytes INTEGER NOT NULL DEFAULT 0,
     combined_peak_bytes INTEGER NOT NULL DEFAULT 0,
+    stage_sessions INTEGER NOT NULL DEFAULT 0,
+    stage_connected_ms INTEGER NOT NULL DEFAULT 0,
+    p2p_session_successes INTEGER NOT NULL DEFAULT 0,
+    p2p_desktop_successes INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (granularity, bucket_start, user_id)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS user_periods_user_time ON user_periods(user_id, granularity, bucket_start);
@@ -127,10 +163,17 @@ db.exec(`
   ) WITHOUT ROWID;
   INSERT OR IGNORE INTO telemetry_meta(key, value) VALUES ('coverage_started_at', CAST(strftime('%s','now') AS TEXT));
 `);
-const existingPeriodColumns = new Set(
-  (db.prepare("PRAGMA table_info(period_totals)").all() as Array<{ name: string }>).map(col => col.name),
-);
-for (const column of [
+const ensureIntColumns = (table: "period_totals" | "user_periods" | "user_profiles", columns: readonly string[]): void => {
+  const existing = new Set(
+    (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(col => col.name),
+  );
+  for (const column of columns) {
+    if (!existing.has(column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+    }
+  }
+};
+ensureIntColumns("period_totals", [
   "mcp_active_hosts",
   "mcp_new_hosts",
   "mcp_sessions",
@@ -140,11 +183,25 @@ for (const column of [
   "mcp_download_bytes",
   "mcp_tunnels_peak",
   "mcp_streams_peak",
-]) {
-  if (!existingPeriodColumns.has(column)) {
-    db.exec(`ALTER TABLE period_totals ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
-  }
-}
+  "stage_active_users",
+  "stage_sessions",
+  "stage_connected_ms",
+  "p2p_active_users",
+  "p2p_session_successes",
+  "p2p_desktop_successes",
+]);
+ensureIntColumns("user_periods", [
+  "stage_sessions",
+  "stage_connected_ms",
+  "p2p_session_successes",
+  "p2p_desktop_successes",
+]);
+ensureIntColumns("user_profiles", [
+  "total_stage_sessions",
+  "total_stage_connected_ms",
+  "total_p2p_session_successes",
+  "total_p2p_desktop_successes",
+]);
 
 const now = (): number => Date.now();
 const dateStart = (at: number): number => {
@@ -189,6 +246,16 @@ const insertMcpHostPeriod = db.prepare("INSERT OR IGNORE INTO mcp_host_periods(g
 const updateTotalMcpActive = db.prepare("UPDATE period_totals SET mcp_active_hosts=mcp_active_hosts+1,mcp_new_hosts=mcp_new_hosts+? WHERE granularity=? AND bucket_start=?");
 const updateTotalMcpCounters = db.prepare("UPDATE period_totals SET mcp_sessions=mcp_sessions+?,mcp_connected_ms=mcp_connected_ms+?,mcp_streams=mcp_streams+?,mcp_upload_bytes=mcp_upload_bytes+?,mcp_download_bytes=mcp_download_bytes+? WHERE granularity=? AND bucket_start=?");
 const updateTotalMcpPeaks = db.prepare("UPDATE period_totals SET mcp_tunnels_peak=MAX(mcp_tunnels_peak,?),mcp_streams_peak=MAX(mcp_streams_peak,?) WHERE granularity=? AND bucket_start=?");
+const selectDeviceOptOut = db.prepare("SELECT 1 FROM device_telemetry_opt_out WHERE device_id=?");
+const selectDeviceConsentEnabledAt = db.prepare("SELECT enabled_at FROM device_telemetry_consent WHERE device_id=?");
+const insertRuntimeReport = db.prepare("INSERT OR IGNORE INTO runtime_telemetry_reports(host_hash,report_id,received_at) VALUES (?,?,?)");
+const insertStageDevicePeriod = db.prepare("INSERT OR IGNORE INTO stage_device_periods(granularity,bucket_start,device_hash) VALUES (?,?,?)");
+const updateTotalStageActive = db.prepare("UPDATE period_totals SET stage_active_users=stage_active_users+1 WHERE granularity=? AND bucket_start=?");
+const insertP2pDevicePeriod = db.prepare("INSERT OR IGNORE INTO p2p_device_periods(granularity,bucket_start,device_hash) VALUES (?,?,?)");
+const updateTotalP2pActive = db.prepare("UPDATE period_totals SET p2p_active_users=p2p_active_users+1 WHERE granularity=? AND bucket_start=?");
+const updateTotalStageP2pCounters = db.prepare("UPDATE period_totals SET stage_sessions=stage_sessions+?,stage_connected_ms=stage_connected_ms+?,p2p_session_successes=p2p_session_successes+?,p2p_desktop_successes=p2p_desktop_successes+? WHERE granularity=? AND bucket_start=?");
+const updateUserStageP2pCounters = db.prepare("UPDATE user_periods SET stage_sessions=stage_sessions+?,stage_connected_ms=stage_connected_ms+?,p2p_session_successes=p2p_session_successes+?,p2p_desktop_successes=p2p_desktop_successes+? WHERE granularity=? AND bucket_start=? AND user_id=?");
+const updateProfileStageP2pTotals = db.prepare("UPDATE user_profiles SET total_stage_sessions=total_stage_sessions+?,total_stage_connected_ms=total_stage_connected_ms+?,total_p2p_session_successes=total_p2p_session_successes+?,total_p2p_desktop_successes=total_p2p_desktop_successes+? WHERE user_id=?");
 const histKey = (bytes: number): string => String(bytes === 0 ? 0 : Math.ceil(Math.log2(bytes) * 16) + 1);
 const ensureRows = (userId: string, at: number): Array<{ granularity: UsageGranularity; start: number }> => {
   const rows = granularities.map(granularity => ({ granularity, start: bucketStart(granularity, at) }));
@@ -394,6 +461,153 @@ function recordMcpRemoteReport(report: McpTelemetryReport, at: number): void {
   );
 }
 
+function markStageDeviceActive(deviceHash: string, at: number): void {
+  if (!deviceHash) return;
+  for (const granularity of granularities) {
+    const start = bucketStart(granularity, at);
+    insertTotal.run(granularity, start);
+    if (insertStageDevicePeriod.run(granularity, start, deviceHash).changes > 0) {
+      updateTotalStageActive.run(granularity, start);
+    }
+  }
+}
+
+function markP2pDeviceActive(deviceHash: string, at: number): void {
+  if (!deviceHash) return;
+  for (const granularity of granularities) {
+    const start = bucketStart(granularity, at);
+    insertTotal.run(granularity, start);
+    if (insertP2pDevicePeriod.run(granularity, start, deviceHash).changes > 0) {
+      updateTotalP2pActive.run(granularity, start);
+    }
+  }
+}
+
+function addStageP2pBucketDelta(
+  userId: string | null,
+  at: number,
+  stageSessions: number,
+  stageConnectedMs: number,
+  p2pSessionSuccesses: number,
+  p2pDesktopSuccesses: number,
+): void {
+  const rows = userId === null
+    ? granularities.map(granularity => ({ granularity, start: bucketStart(granularity, at) }))
+    : ensureRows(userId, at);
+  for (const { granularity, start } of rows) {
+    insertTotal.run(granularity, start);
+    updateTotalStageP2pCounters.run(
+      stageSessions,
+      stageConnectedMs,
+      p2pSessionSuccesses,
+      p2pDesktopSuccesses,
+      granularity,
+      start,
+    );
+    if (userId !== null) {
+      updateUserStageP2pCounters.run(
+        stageSessions,
+        stageConnectedMs,
+        p2pSessionSuccesses,
+        p2pDesktopSuccesses,
+        granularity,
+        start,
+        userId,
+      );
+    }
+  }
+}
+
+function recordRuntimeDeviceReports(
+  items: readonly RuntimeDeviceTelemetryWorkerItem[],
+  at: number,
+  hostHash?: string,
+  reportId?: string,
+): void {
+  if (hostHash && reportId) {
+    const dedup = insertRuntimeReport.run(hostHash, reportId, at);
+    if (dedup.changes === 0) return;
+  }
+  const minAllowedAt = Math.max(0, at - 14 * DAY);
+  const maxAllowedAt = at + 5 * 60_000;
+  for (const item of items) {
+    const deviceHash = typeof item.deviceHash === "string" ? item.deviceHash : "";
+    if (!deviceHash) continue;
+    const stageSessions = Math.max(0, Math.floor(Number(item.stageSessions) || 0));
+    const stageConnectedMs = Math.max(0, Math.floor(Number(item.stageConnectedMs) || 0));
+    const p2pSession = Math.max(0, Math.floor(Number(item.p2pSessionSuccesses) || 0));
+    const p2pDesktop = Math.max(0, Math.floor(Number(item.p2pDesktopSuccesses) || 0));
+    if (stageSessions === 0 && stageConnectedMs === 0 && p2pSession === 0 && p2pDesktop === 0) {
+      continue;
+    }
+    const rawEventAt = typeof item.occurredAt === "number" && Number.isFinite(item.occurredAt)
+      ? Math.floor(item.occurredAt)
+      : at;
+    const eventAt = Math.min(maxAllowedAt, Math.max(minAllowedAt, rawEventAt));
+    const rawUserId = item.consented && typeof item.deviceId === "string" && item.deviceId.length > 0
+      ? item.deviceId
+      : null;
+    const baseUserId = rawUserId && selectDeviceOptOut.get(rawUserId) === undefined ? rawUserId : null;
+    const consentRow = baseUserId !== null
+      ? (selectDeviceConsentEnabledAt.get(baseUserId) as { enabled_at: number | null } | undefined)
+      : undefined;
+    const consentEnabledAt = typeof consentRow?.enabled_at === "number" ? consentRow.enabled_at : 0;
+
+    let consentedStageMsTotal = 0;
+    if (stageConnectedMs > 0) {
+      let cursor = Math.max(0, eventAt - stageConnectedMs);
+      while (cursor < eventAt) {
+        const end = Math.min(eventAt, Math.floor(cursor / HOUR) * HOUR + HOUR);
+        const sliceMs = end - cursor;
+        markStageDeviceActive(deviceHash, cursor);
+        addStageP2pBucketDelta(null, cursor, 0, sliceMs, 0, 0);
+        if (baseUserId !== null && end > consentEnabledAt) {
+          const userStart = Math.max(cursor, consentEnabledAt);
+          const userSliceMs = end - userStart;
+          if (userSliceMs > 0) {
+            markActive(baseUserId, userStart);
+            for (const { granularity, start } of ensureRows(baseUserId, userStart)) {
+              updateUserStageP2pCounters.run(0, userSliceMs, 0, 0, granularity, start, baseUserId);
+            }
+            consentedStageMsTotal += userSliceMs;
+          }
+        }
+        cursor = end;
+      }
+    }
+    if (stageSessions > 0) {
+      markStageDeviceActive(deviceHash, eventAt);
+    }
+    if (p2pSession > 0 || p2pDesktop > 0) {
+      markP2pDeviceActive(deviceHash, eventAt);
+    }
+    const eventConsentedUserId = baseUserId !== null && eventAt >= consentEnabledAt ? baseUserId : null;
+    if (stageSessions > 0 || p2pSession > 0 || p2pDesktop > 0) {
+      if (eventConsentedUserId !== null) markActive(eventConsentedUserId, eventAt);
+      addStageP2pBucketDelta(eventConsentedUserId, eventAt, stageSessions, 0, p2pSession, p2pDesktop);
+    }
+    if (baseUserId !== null) {
+      const userStageSessions = eventConsentedUserId !== null ? stageSessions : 0;
+      const userP2pSession = eventConsentedUserId !== null ? p2pSession : 0;
+      const userP2pDesktop = eventConsentedUserId !== null ? p2pDesktop : 0;
+      if (
+        userStageSessions > 0 ||
+        consentedStageMsTotal > 0 ||
+        userP2pSession > 0 ||
+        userP2pDesktop > 0
+      ) {
+        updateProfileStageP2pTotals.run(
+          userStageSessions,
+          consentedStageMsTotal,
+          userP2pSession,
+          userP2pDesktop,
+          baseUserId,
+        );
+      }
+    }
+  }
+}
+
 function recordResource(sample: Record<string, unknown>): void {
   const at = Number(sample.sampledAt);
   const mcpTunnels = Math.max(0, Math.floor(Number(sample.connectedMcpTunnels ?? 0) || 0));
@@ -441,6 +655,17 @@ function serialize(row: Record<string, any>, granularity: UsageGranularity, isTo
       combined: rateSummary(String(row.combined_rate_histogram ?? "{}"), count, combinedPeak, Number(row.upload_bytes ?? 0) + Number(row.download_bytes ?? 0)),
     },
     pairedDevices: Number(row.paired_devices ?? 0),
+    stage: {
+      ...(isTotal ? { activeUsers: Number(row.stage_active_users ?? 0) } : {}),
+      sessions: Number(row.stage_sessions ?? 0),
+      connectedSeconds: Math.floor(Number(row.stage_connected_ms ?? 0) / 1000),
+    },
+    p2p: {
+      ...(isTotal ? { activeUsers: Number(row.p2p_active_users ?? 0) } : {}),
+      successes: Number(row.p2p_session_successes ?? 0) + Number(row.p2p_desktop_successes ?? 0),
+      sessionSuccesses: Number(row.p2p_session_successes ?? 0),
+      desktopSuccesses: Number(row.p2p_desktop_successes ?? 0),
+    },
   };
   if (!isTotal) return common;
   const samples = Number(row.resource_samples ?? 0);
@@ -473,15 +698,49 @@ function serialize(row: Record<string, any>, granularity: UsageGranularity, isTo
 function snapshot(granularity: UsageGranularity, deviceId?: string): Record<string, unknown> {
   const timestamp = now();
   const limit: Record<UsageGranularity, number> = { hour: 168, day: 90, week: 104, fortnight: 52, month: 36 };
-  const aggregateRows = db.prepare("SELECT * FROM period_totals WHERE granularity=? ORDER BY bucket_start DESC LIMIT ?").all(granularity, limit[granularity]) as Array<Record<string, any>>;
   const currentStart = bucketStart(granularity, timestamp);
   insertTotal.run(granularity, currentStart);
-  const userRows = deviceId
-    ? db.prepare("SELECT * FROM user_periods WHERE granularity=? AND user_id=? ORDER BY bucket_start DESC LIMIT ?").all(granularity, deviceId, limit[granularity]) as Array<Record<string, any>>
-    : db.prepare("SELECT * FROM user_periods WHERE granularity=? AND bucket_start=? ORDER BY user_id").all(granularity, currentStart) as Array<Record<string, any>>;
+  const aggregateRows = db.prepare("SELECT * FROM period_totals WHERE granularity=? ORDER BY bucket_start DESC LIMIT ?").all(granularity, limit[granularity]) as Array<Record<string, any>>;
   const coverage = db.prepare("SELECT value FROM telemetry_meta WHERE key='coverage_started_at'").get() as { value: string };
   const cohorts = db.prepare("SELECT cohort_date,cohort_users,day1_retained,day7_retained,day30_retained FROM daily_cohorts ORDER BY cohort_date DESC LIMIT 30").all() as Array<Record<string, any>>;
-  const users = userRows.map(row => ({ deviceId: row.user_id, ...serialize(row, granularity, false) }));
+  const users = deviceId
+    ? (db.prepare("SELECT * FROM user_periods WHERE granularity=? AND user_id=? ORDER BY bucket_start DESC LIMIT ?").all(granularity, deviceId, limit[granularity]) as Array<Record<string, any>>)
+        .map(row => ({ deviceId: row.user_id, ...serialize(row, granularity, false) }))
+    : (db.prepare(`
+        SELECT
+          p.user_id AS profile_user_id,
+          p.first_active_at,
+          p.last_active_at,
+          p.total_stage_sessions,
+          p.total_stage_connected_ms,
+          p.total_p2p_session_successes,
+          p.total_p2p_desktop_successes,
+          u.*
+        FROM user_profiles p
+        LEFT JOIN user_periods u
+          ON u.user_id = p.user_id AND u.granularity = ? AND u.bucket_start = ?
+        WHERE p.user_id NOT IN (SELECT device_id FROM device_telemetry_opt_out)
+        ORDER BY p.user_id
+      `).all(granularity, currentStart) as Array<Record<string, any>>).map(row => {
+        const periodRow = row.bucket_start !== null && row.bucket_start !== undefined
+          ? row
+          : { bucket_start: currentStart };
+        const totalP2pSession = Number(row.total_p2p_session_successes ?? 0);
+        const totalP2pDesktop = Number(row.total_p2p_desktop_successes ?? 0);
+        return {
+          deviceId: String(row.profile_user_id),
+          ...serialize(periodRow, granularity, false),
+          totals: {
+            firstActiveAt: row.first_active_at ?? null,
+            lastActiveAt: row.last_active_at ?? null,
+            stageSessions: Number(row.total_stage_sessions ?? 0),
+            stageConnectedSeconds: Math.floor(Number(row.total_stage_connected_ms ?? 0) / 1000),
+            p2pSuccesses: totalP2pSession + totalP2pDesktop,
+            p2pSessionSuccesses: totalP2pSession,
+            p2pDesktopSuccesses: totalP2pDesktop,
+          },
+        };
+      });
   const cohortRows = cohorts.map(row => ({ date: row.cohort_date, users: row.cohort_users, day1Retained: row.day1_retained, day7Retained: row.day7_retained, day30Retained: row.day30_retained }));
   return {
     featureId: "X12", generatedAt: timestamp, timezone: "UTC", granularity,
@@ -504,7 +763,10 @@ function prune(at: number): void {
     db.prepare("DELETE FROM period_totals WHERE granularity=? AND bucket_start<?").run(granularity, cutoff);
     db.prepare("DELETE FROM user_periods WHERE granularity=? AND bucket_start<?").run(granularity, cutoff);
     db.prepare("DELETE FROM mcp_host_periods WHERE granularity=? AND bucket_start<?").run(granularity, cutoff);
+    db.prepare("DELETE FROM stage_device_periods WHERE granularity=? AND bucket_start<?").run(granularity, cutoff);
+    db.prepare("DELETE FROM p2p_device_periods WHERE granularity=? AND bucket_start<?").run(granularity, cutoff);
   }
+  db.prepare("DELETE FROM runtime_telemetry_reports WHERE received_at<?").run(at - 7 * DAY);
   const cohortCutoff = new Date(at - COHORT_RETENTION).toISOString().slice(0, 10);
   db.prepare("DELETE FROM daily_cohorts WHERE cohort_date<?").run(cohortCutoff);
   const profileCutoff = at - 5 * 366 * DAY;
@@ -645,6 +907,17 @@ port.on("message", (message: Record<string, any>) => {
           }
           break;
         }
+        case "runtime-device-report": {
+          if (Array.isArray(message.items)) {
+            recordRuntimeDeviceReports(
+              message.items as RuntimeDeviceTelemetryWorkerItem[],
+              at,
+              typeof message.hostHash === "string" ? message.hostHash : undefined,
+              typeof message.reportId === "string" ? message.reportId : undefined,
+            );
+          }
+          break;
+        }
         case "snapshot": {
           // Close only completed per-second samples. Current second traffic totals
           // are already durable and will be sampled when the next second arrives.
@@ -681,6 +954,13 @@ port.on("message", (message: Record<string, any>) => {
     }
     if (message.type === "close") { db.close(); port.close(); }
   } catch (error) {
-    if (id) port.postMessage({ id, ok: false, error: error instanceof Error ? error.message : "telemetry_error" });
+    if (id) {
+      port.postMessage({ id, ok: false, error: error instanceof Error ? error.message : "telemetry_error" });
+    } else {
+      console.warn(JSON.stringify({
+        event: "relay.telemetry.write_failed",
+        type: String(message?.type ?? "unknown"),
+      }));
+    }
   }
 });

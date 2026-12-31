@@ -441,8 +441,98 @@ struct StageSwitchingTarget: Equatable, Sendable {
     let bundleId: String?
     let appName: String
     let windowId: String?
+    let originWindowId: String?
     let pid: Int?
     let iconPngBase64: String?
+
+    init(
+        appId: String?,
+        bundleId: String?,
+        appName: String,
+        windowId: String?,
+        originWindowId: String? = nil,
+        pid: Int?,
+        iconPngBase64: String?
+    ) {
+        self.appId = appId
+        self.bundleId = bundleId
+        self.appName = appName
+        self.windowId = windowId
+        self.originWindowId = originWindowId
+        self.pid = pid
+        self.iconPngBase64 = iconPngBase64
+    }
+}
+
+private func normalizeConcreteStageBundleIdentity(_ raw: String?) -> String? {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !trimmed.isEmpty else {
+        return nil
+    }
+    let norm = trimmed.replacingOccurrences(of: "\\", with: "/").lowercased()
+    if norm.hasSuffix(".lnk") || norm.hasSuffix(".url") || norm.contains("://") {
+        return nil
+    }
+    if norm == "ms-settings:" || norm.hasPrefix("shell:appsfolder/") || norm.hasSuffix(".exe") || norm.hasSuffix(".app") {
+        return norm
+    }
+    if !norm.contains("/") && !norm.contains(":") && norm.contains(".") {
+        return norm
+    }
+    return nil
+}
+
+private func hasExplicitStageBundleConflict(targetBundleId: String?, activeBundleId: String?) -> Bool {
+    guard let targetSpec = normalizeConcreteStageBundleIdentity(targetBundleId),
+          let activeSpec = normalizeConcreteStageBundleIdentity(activeBundleId) else {
+        return false
+    }
+    if targetSpec == activeSpec {
+        return false
+    }
+    if targetSpec.hasPrefix("shell:appsfolder/"), activeSpec.contains("/windowsapps/") {
+        let aumid = String(targetSpec.dropFirst("shell:appsfolder/".count))
+        if let bang = aumid.firstIndex(of: "!"),
+           let us = aumid[..<bang].lastIndex(of: "_") {
+            let pkgName = String(aumid[..<us])
+            if activeSpec.contains("/windowsapps/\(pkgName)_") {
+                return false
+            }
+        }
+    }
+    if targetSpec.hasSuffix(".exe"), activeSpec.hasSuffix(".exe") {
+        func installRoot(_ path: String) -> String? {
+            guard let slash = path.lastIndex(of: "/") else { return nil }
+            var dir = String(path[...slash])
+            if dir.hasSuffix("/bin/"), dir.count > 6 {
+                dir = String(dir.dropLast(4))
+            }
+            if dir.count <= 4 || dir.contains(":/windows/") || dir.hasSuffix("/windowsapps/") ||
+                dir.hasSuffix(":/program files/") || dir.hasSuffix(":/program files (x86)/") || dir.hasSuffix(":/users/") {
+                return nil
+            }
+            return dir
+        }
+        if let tDir = installRoot(targetSpec), tDir == installRoot(activeSpec) {
+            return false
+        }
+    }
+    return true
+}
+
+func shouldConfirmStageSwitch(
+    target: StageSwitchingTarget,
+    activeWindowId: String?,
+    activeBundleId: String? = nil
+) -> Bool {
+    guard let wid = activeWindowId, !wid.isEmpty else { return false }
+    if let expectedWindowId = target.windowId, !expectedWindowId.isEmpty {
+        return wid == expectedWindowId
+    }
+    if wid == target.originWindowId {
+        return false
+    }
+    return !hasExplicitStageBundleConflict(targetBundleId: target.bundleId, activeBundleId: activeBundleId)
 }
 
 // MARK: - Wire Builders
@@ -898,6 +988,7 @@ func computeStageImePanY(
 struct StageLauncherWindowGroup: Identifiable, Equatable, Sendable {
     var id: String { appKey }
     let appKey: String
+    var appId: String? = nil
     let appName: String
     let bundleId: String?
     let pid: Int
@@ -1256,6 +1347,7 @@ func groupStageLauncherWindows(_ windows: [StageLauncherWindow]) -> [StageLaunch
         let icon = list.compactMap(\.iconPngBase64).first
         return StageLauncherWindowGroup(
             appKey: key,
+            appId: first.bundleId,
             appName: first.appName,
             bundleId: first.bundleId,
             pid: first.pid,
@@ -1402,7 +1494,11 @@ let stageRadialInnerMaxPt: CGFloat = 122
 let stageRadialOuterMinPt: CGFloat = 126
 let stageRadialOuterMaxPt: CGFloat = 174
 let stageRadialOuterConeHalfDeg: CGFloat = 35
-let stageRadialLatchDwellSec: TimeInterval = 0.35
+let stageRadialLatchDwellSec: TimeInterval = 0.75
+let stageRadialLatchStillSlopPt: CGFloat = 5
+let stageCapsuleMomentaryHoldMs: Int = 220
+let stageCapsuleShortTapMaxSec: TimeInterval = 0.36
+let stageCapsuleLatchHoldMs: Int = 600
 
 enum RemoteDesktopMouseButton: String, Equatable, Hashable, Sendable, CaseIterable {
     case left

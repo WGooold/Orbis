@@ -7942,6 +7942,7 @@ internal class RemoteDesktopController(
                         bundleId = bundleId,
                         appName = appName.orEmpty(),
                         windowId = windowId,
+                        originWindowId = current.hostState?.stage?.activeWindowId,
                         iconPngBase64 = lookupIcon,
                         startedAtMs = clockMs(),
                     ),
@@ -9544,6 +9545,41 @@ internal class RemoteDesktopController(
             )
         }
         applyMouseSwitchState(next, sendWireEvents = true, displayId = displayId)
+    }
+
+    fun armStageOneShotMouseButton(
+        button: RemoteDesktopMouseButton,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ): RemoteDesktopMouseButton? {
+        val current = mutableUi.value
+        if (!current.controlEnabled) return null
+        val prev = current.mouseSwitchState
+        if (prev.isLatched(button)) {
+            val unlatched = prev.withLatched(button, locked = false)
+            val shouldClose = !unlatched.wheelLocked &&
+                unlatched.latched.isEmpty() &&
+                unlatched.momentary.isEmpty() &&
+                unlatched.canvasHeld.isEmpty()
+            val next = unlatched.copy(
+                capsuleVisible = if (shouldClose) false else unlatched.capsuleVisible,
+                armedOneShot = null,
+            )
+            applyMouseSwitchState(next, sendWireEvents = true, displayId = displayId)
+            return null
+        }
+        val nextArmed = if (prev.armedOneShot == button) null else button
+        val shouldClose = nextArmed == null &&
+            !prev.wheelLocked &&
+            prev.latched.isEmpty() &&
+            prev.momentary.isEmpty() &&
+            prev.canvasHeld.isEmpty()
+        val next = prev.copy(
+            capsuleVisible = if (shouldClose) false else prev.capsuleVisible,
+            armedOneShot = nextArmed,
+            wheelLocked = if (nextArmed != null) false else prev.wheelLocked,
+        )
+        applyMouseSwitchState(next, sendWireEvents = true, displayId = displayId)
+        return nextArmed
     }
 
     fun toggleStageMouseCapsule(displayId: String? = mutableUi.value.activeDisplay?.id) {
@@ -11247,14 +11283,17 @@ internal class RemoteDesktopController(
                         reconciledNextWindowId = nextStageTargetWindowId
                     }
                     val activeSwitching = current.stageSwitchingTarget
-                    if (activeSwitching != null && parsedStage != null) {
-                        val matchesWindow = activeSwitching.windowId != null && parsedStage.activeWindowId == activeSwitching.windowId
-                        val matchesBundle = !activeSwitching.bundleId.isNullOrBlank() && parsedStage.activeBundleId == activeSwitching.bundleId
-                        val matchesApp = activeSwitching.appName.isNotBlank() &&
-                            parsedStage.activeAppName?.equals(activeSwitching.appName, ignoreCase = true) == true
-                        if (matchesWindow || matchesBundle || matchesApp) {
-                            matchedSwitchInState = true
-                        }
+                    if (
+                        activeSwitching != null &&
+                        parsedStage != null &&
+                        parsedStage.mode == RemoteDesktopStageMode.Stage &&
+                        shouldConfirmStageSwitch(
+                            activeSwitching,
+                            parsedStage.activeWindowId,
+                            parsedStage.activeBundleId,
+                        )
+                    ) {
+                        matchedSwitchInState = true
                     }
                     val privacyCoverLockedByPending =
                         pendingPrivacyCoverReqId != null && nowWallMs < pendingPrivacyCoverDeadlineMs
@@ -11709,12 +11748,21 @@ internal class RemoteDesktopController(
                         }
                         StageWindowActionKind.Focus,
                         StageWindowActionKind.OpenApp,
-                        StageWindowActionKind.NewWindow,
                         -> {
                             if (isLatestAction || mutableUi.value.stageSwitchingTarget != null) {
                                 mutableUi.update { current ->
                                     current.copy(
                                         stageTargetWindowId = res.windowId ?: current.stageTargetWindowId,
+                                    )
+                                }
+                                markStageSwitchConfirmed()
+                            }
+                        }
+                        StageWindowActionKind.NewWindow -> {
+                            if (!res.windowId.isNullOrEmpty() && (isLatestAction || mutableUi.value.stageSwitchingTarget != null)) {
+                                mutableUi.update { current ->
+                                    current.copy(
+                                        stageTargetWindowId = res.windowId,
                                     )
                                 }
                                 markStageSwitchConfirmed()
@@ -11903,12 +11951,7 @@ internal class RemoteDesktopController(
                                 )
                             }
                             val switching = current.stageSwitchingTarget
-                            if (switching != null && (
-                                    (switching.windowId != null && ev.windowId == switching.windowId) ||
-                                        (!switching.bundleId.isNullOrBlank() && ev.bundleId == switching.bundleId) ||
-                                        (switching.appName.isNotBlank() && ev.appName?.equals(switching.appName, ignoreCase = true) == true)
-                                    )
-                            ) {
+                            if (switching != null && shouldConfirmStageSwitch(switching, ev.windowId, ev.bundleId)) {
                                 matchedSwitch = true
                             }
                             current.copy(

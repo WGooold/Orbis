@@ -438,6 +438,7 @@ bool msixAumidMatchesExePathWin(
     const std::string& targetSpec,
     const std::string& lowerNormalizedExePath,
     uint32_t candidatePid = 0);
+bool verifyShortcutIdentityResolutionSelfTestWin(std::string& outErr);
 
 bool extractProcessAppNameAndPath(uint32_t pid, std::string& outAppName, std::string& outExePath);
 bool resolveEffectiveWindowProcess(HWND hwnd, uint32_t& outPid, std::string& outAppName, std::string& outExePath);

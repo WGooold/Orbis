@@ -71,6 +71,8 @@ export interface SessionP2pManagerOptions {
   isRelayPeerOnline?: (deviceId: string) => boolean;
   /** Optional current Relay URL for Tier-1 non-3478 dual-port STUN discovery (`34780/34781`). */
   getRelayUrl?: () => string | undefined;
+  /** Invoked at most once per SessionP2P entry when KCP + E2EE `HS1` handshake succeeds over UDP. */
+  onPunchSucceeded?: (deviceId: string, sessionId: string) => void;
   /** Optional overrides forwarded to underlying `RemoteDesktopUdpTransport` (for local tests / NAT Matrix Lab). */
   udpOptions?: Omit<
     RemoteDesktopUdpTransportOptions,
@@ -631,6 +633,7 @@ export class SessionP2pManager {
         this.#options.log?.(
           `SessionP2P KCP handshake established for ${entry.deviceId} (${entry.sessionId})`,
         );
+        this.#options.onPunchSucceeded?.(entry.deviceId, entry.sessionId);
       } else if (envelope.hdr.from !== entry.deviceId) {
         this.#destroyEntry(entry.deviceId, entry, true);
         return;
