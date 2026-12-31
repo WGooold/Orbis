@@ -91,6 +91,12 @@ def load_and_validate(
                     d_name = brand.get(d_key)
                     if d_name and not (drawable_dir / f"{d_name}.xml").is_file():
                         raise ValueError(f"Missing Android drawable for {brand_id!r}: {d_name}.xml")
+            ios_assets_dir = repo_root / "ios/Orbis/Orbis/Assets.xcassets"
+            if ios_assets_dir.is_dir():
+                for a_key in ("iosAsset", "iosDarkAsset"):
+                    a_name = brand.get(a_key)
+                    if a_name and not (ios_assets_dir / f"{a_name}.imageset").is_dir():
+                        raise ValueError(f"Missing iOS imageset for {brand_id!r}: {a_name}.imageset")
 
     agent_keys = list(agents.keys())
     wire_kinds = orders["wireAgentKinds"]
@@ -154,8 +160,8 @@ def load_and_validate(
     all_la = live_activity["agentKinds"]
     if len(set(v1_la)) != len(v1_la) or not set(v1_la).issubset(set(wire_kinds)):
         raise ValueError("Invalid liveActivity.v1WireAgentKinds")
-    if all_la[: len(v1_la)] != v1_la or len(set(all_la)) != len(all_la) or not set(all_la).issubset(set(wire_kinds)):
-        raise ValueError("liveActivity.agentKinds must extend v1WireAgentKinds with valid agent kinds")
+    if all_la[: len(v1_la)] != v1_la or len(set(all_la)) != len(all_la) or set(all_la) != set(wire_kinds):
+        raise ValueError("liveActivity.agentKinds must extend v1WireAgentKinds to cover all wireAgentKinds")
 
     ext_targets: dict[str, dict[str, Any]] = ext["targets"]
     wire_ext = ext["wireOrder"]

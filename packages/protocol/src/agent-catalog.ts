@@ -61,7 +61,7 @@ export const DIAL_PIN_RELEASE_HINTS = {"enable": "松手启用", "confirmDisable
 export const DEFAULT_RUNTIME_CLOSE_EFFECT = "关闭可能中断电脑端的工作；不能确认所有后台任务都会停止。";
 
 export const LIVE_ACTIVITY_V1_WIRE_KINDS = ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop"] as const satisfies readonly CatalogAgentKind[];
-export const LIVE_ACTIVITY_EXTENDED_KINDS = ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode"] as const satisfies readonly CatalogAgentKind[];
+export const LIVE_ACTIVITY_EXTENDED_KINDS = ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode", "kimiCode", "kimiCodeDesktop", "agy", "agyDesktop", "hermes", "openclaw", "geminiWeb"] as const satisfies readonly CatalogAgentKind[];
 
 export const ALL_AGENT_EXTENSION_TARGETS = ["pi", "claude", "codex", "dsh", "opencode", "kimiCode", "hermes", "agy", "openclaw"] as const;
 export const MANAGED_AGENT_EXTENSION_TARGETS = ["pi", "claude", "codex", "dsh", "opencode", "kimiCode", "hermes", "agy"] as const;

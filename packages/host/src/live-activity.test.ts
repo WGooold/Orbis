@@ -79,23 +79,39 @@ describe("Host Live Activity summary", () => {
     expect(JSON.parse(declaration![1]!)).toEqual([...LIVE_ACTIVITY_AGENT_KINDS]);
   });
 
-  it.each([["openclaw", "codex"], ["hermes", "opencode"], ["hermes", "claude"], ["kimiCode", "pi"]] as const)("excludes %s rather than losing or skewing the %s activity", async (excluded, included) => {
+  it("excludes unknown future agent kinds rather than losing or skewing a supported activity", async () => {
     const h = setup();
     h.publisher.setConnected(true);
-    h.write(key("excluded", excluded), execution("waiting_local_interaction"));
+    h.write(key("excluded", "futureAgent" as AgentKind), execution("waiting_local_interaction"));
     await h.flush();
     expect(h.sent).toEqual([]);
-    h.write(key("existing", included), execution("running"));
+    h.write(key("existing", "agy"), execution("running"));
     await h.flush();
     expect(h.sent).toHaveLength(1);
-    expect(h.sent[0]?.contentState).toMatchObject({ phase: "running", agentKind: included === "opencode" ? null : included, runningCount: 1, pendingCount: 0 });
+    expect(h.sent[0]?.contentState).toMatchObject({
+      phase: "running",
+      agentKind: null,
+      focusKey: liveActivityFocusKey(key("existing", "agy")),
+      runningCount: 1,
+      pendingCount: 0,
+    });
     await h.publisher.close();
   });
 
-  // LA-COMPAT-01: an OpenCode-only batch still has an identity, count, and terminal update.
-  it("publishes OpenCode activity with the released v1 generic kind", async () => {
+  // LA-COMPAT-01: extended Agent kinds beyond the frozen v1 wire subset still publish
+  // identity, counts, and terminal updates with the released v1 generic kind (null).
+  it.each([
+    "opencode",
+    "kimiCode",
+    "kimiCodeDesktop",
+    "agy",
+    "agyDesktop",
+    "hermes",
+    "openclaw",
+    "geminiWeb",
+  ] as const)("publishes %s activity with the released v1 generic kind", async (extendedKind) => {
     const h = setup(); h.publisher.setConnected(true);
-    const agent = key("open", "opencode");
+    const agent = key("open", extendedKind);
     h.write(agent, execution("waiting_local_interaction", "turn", Date.now(), ["approval"]));
     await h.flush();
     expect(h.sent[0]?.contentState).toMatchObject({ phase: "attention", agentKind: null,

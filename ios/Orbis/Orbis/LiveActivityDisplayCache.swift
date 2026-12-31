@@ -13,6 +13,7 @@ struct LiveActivityDisplayCache: Codable, Equatable, Sendable {
     struct Title: Codable, Equatable, Sendable {
         let focusKey: String
         let text: String
+        var agentKind: String? = nil
     }
     struct Host: Codable, Equatable, Sendable {
         let source: NotificationSource
@@ -50,12 +51,18 @@ struct LiveActivityDisplayCache: Codable, Equatable, Sendable {
 
     mutating func merge(_ titles: [Title], hostId: String, pairingRef: String) {
         guard var host = hosts[hostId], host.pairingRef == pairingRef else { return }
+        let previousKinds = Dictionary(host.titles.compactMap { item in
+            item.agentKind.map { (item.focusKey, $0) }
+        }, uniquingKeysWith: { first, _ in first })
         var seen: Set<String> = []
         var merged: [Title] = []
         for title in titles + host.titles {
             guard OrbisLiveActivityState.isDigest(title.focusKey), seen.insert(title.focusKey).inserted,
                   let text = Self.cleanTitle(title.text) else { continue }
-            merged.append(Title(focusKey: title.focusKey, text: text))
+            let kind = (title.agentKind ?? previousKinds[title.focusKey]).flatMap {
+                OrbisLiveActivityState.agentKinds.contains($0) ? $0 : nil
+            }
+            merged.append(Title(focusKey: title.focusKey, text: text, agentKind: kind))
             if merged.count == 64 { break }
         }
         host.titles = merged
@@ -69,15 +76,16 @@ struct LiveActivityDisplayCache: Codable, Equatable, Sendable {
             let matches = attributes.pairingRef.map { $0 == host.pairingRef } ?? (attributes.pairingKey == host.source.pairingKey)
             return matches ? host : nil
         }
+        let matched = state.focusKey.flatMap { key in host?.titles.first { $0.focusKey == key } }
         let title = state.focusKey.flatMap { key -> String? in
-            if let text = host?.titles.first(where: { $0.focusKey == key })?.text { return text }
+            if let text = matched?.text { return text }
             if attributes.pairingRef == nil, candidate == nil || host != nil,
                key == attributes.initialFocusKey, let legacyTitle = attributes.initialTitle { return Self.cleanTitle(legacyTitle) }
             return nil
         }
         return OrbisLiveActivityPresentation(state: state, isStale: isStale,
             language: host == nil ? attributes.language ?? fallbackLanguage : language,
-            title: title, hostId: attributes.hostId,
+            title: title, fallbackAgentKind: matched?.agentKind, hostId: attributes.hostId,
             source: host?.source ?? (candidate == nil ? attributes.source : nil), badge: host?.badge,
             surfaceStyle: surfaceStyle ?? attributes.surfaceStyle ?? .defaults)
     }

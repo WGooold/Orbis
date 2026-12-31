@@ -31,7 +31,7 @@ enum AgentCatalog {
     static let viewOnlyCloseKinds: Set<String> = ["codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop", "geminiWeb"]
     static let ownsComputerWindowKinds: Set<String> = ["codexDesktop", "dshDesktop", "kimiCodeDesktop", "agyDesktop"]
     static let liveActivityV1WireAgentKinds: Set<String> = ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop"]
-    static let liveActivityAgentKinds: Set<String> = ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode"]
+    static let liveActivityAgentKinds: Set<String> = ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode", "kimiCode", "kimiCodeDesktop", "agy", "agyDesktop", "hermes", "openclaw", "geminiWeb"]
 
     static let piBrand = BrandSpec(id: "pi", title: "Pi", shortTitle: "Pi", lightHex: 0x8C3870, darkHex: 0xF0A9D3, iosAsset: "AgentPi", iosDarkAsset: nil, iosOriginal: true)
     static let codexBrand = BrandSpec(id: "codex", title: "Codex", shortTitle: "Codex", lightHex: 0x00655D, darkHex: 0x77D6C7, iosAsset: "AgentCodex", iosDarkAsset: nil, iosOriginal: false)

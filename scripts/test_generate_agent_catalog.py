@@ -72,6 +72,14 @@ class GenerateAgentCatalogTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "draftFamilyOrder"):
                 MOD.load_and_validate(Path(tmp3.name), l10n_path=None, repo_root=None)
 
+        raw4 = json.loads(MOD.SOURCE.read_text(encoding="utf-8"))
+        raw4["liveActivity"]["agentKinds"].pop()
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as tmp4:
+            json.dump(raw4, tmp4)
+            tmp4.flush()
+            with self.assertRaisesRegex(ValueError, "cover all wireAgentKinds"):
+                MOD.load_and_validate(Path(tmp4.name), l10n_path=None, repo_root=None)
+
     def test_rejects_missing_dial_or_close_effect_localizations(self) -> None:
         raw = json.loads(MOD.SOURCE.read_text(encoding="utf-8"))
         raw["dial"]["pinReleaseHints"]["confirmDisable"] = "未登记的松手文案"

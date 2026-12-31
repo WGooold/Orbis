@@ -659,7 +659,14 @@
       "claude",
       "dsh",
       "dshDesktop",
-      "opencode"
+      "opencode",
+      "kimiCode",
+      "kimiCodeDesktop",
+      "agy",
+      "agyDesktop",
+      "hermes",
+      "openclaw",
+      "geminiWeb"
     ]
   },
   "extensionTargets": {

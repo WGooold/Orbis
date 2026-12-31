@@ -320,11 +320,13 @@ final class LiveActivityCoordinator: ObservableObject {
                 guard let session = runtime.sessionId, !session.isEmpty, let kind = connection.agentKind(runtime),
                       LiveActivityProjection.supports(kind) else { return nil }
                 let execution = connection.agentState.snapshots[runtime.runtimeId]?.domains["execution"]
+                let sessionTitle = runtime.sessionName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedTitle = (sessionTitle?.isEmpty == false ? sessionTitle : nil) ?? runtime.name
                 return LiveActivityRuntimeFact(sessionId: session, agentKind: kind, phase: runtime.status,
                     pendingCount: min(64, connection.interactions[runtime.runtimeId]?.count ?? 0),
                     startedAt: execution?.value["turn"]["startedAt"].integer,
                     backgroundAgents: LiveActivityProjection.hasBackgroundAgents(runtime.backgroundTasks),
-                    title: runtime.sessionName ?? runtime.name, turnId: runtime.executionTurnId, runtimeId: runtime.runtimeId)
+                    title: resolvedTitle, turnId: runtime.executionTurnId, runtimeId: runtime.runtimeId)
             }
             let hasActivity = activities[hostId] != nil
             let projected = await Task.detached(priority: .utility) {
@@ -332,7 +334,9 @@ final class LiveActivityCoordinator: ObservableObject {
                 let titles = keyed.sorted { lhs, rhs in
                     if lhs.0.isActive != rhs.0.isActive { return lhs.0.isActive }
                     return lhs.1 < rhs.1
-                }.compactMap { fact, key in fact.title.map { LiveActivityDisplayCache.Title(focusKey: key, text: $0) } }
+                }.compactMap { fact, key in
+                    fact.title.map { LiveActivityDisplayCache.Title(focusKey: key, text: $0, agentKind: fact.agentKind) }
+                }
                 let seed = hasActivity ? nil : LiveActivityProjection.seed(hostId: hostId, facts: facts, complete: complete,
                     now: Int64(Date().timeIntervalSince1970 * 1000))
                 return (keyed, titles, seed)

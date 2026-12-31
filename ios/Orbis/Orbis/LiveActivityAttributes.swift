@@ -104,18 +104,22 @@ struct OrbisLiveActivityPresentation {
     let state: OrbisLiveActivityState
     let language: String
     let title: String?
+    let resolvedAgentKind: String?
     let source: NotificationSource
     let badge: String?
     let status: Status
     let surfaceStyle: OrbisSystemSurfaceStyle
 
     init(state: OrbisLiveActivityState, isStale: Bool, language: String, title: String? = nil,
+         fallbackAgentKind: String? = nil,
          hostId: String = "", source: NotificationSource? = nil, badge: String? = nil,
          surfaceStyle: OrbisSystemSurfaceStyle = .defaults) {
         self.state = state; self.language = language; self.badge = badge
         self.surfaceStyle = surfaceStyle
         self.source = source ?? .fallback(hostId: hostId, language: language)
         self.title = state.isValid ? title : nil
+        let validFallback = fallbackAgentKind.flatMap { OrbisLiveActivityState.agentKinds.contains($0) ? $0 : nil }
+        self.resolvedAgentKind = state.isValid ? (state.agentKind ?? validFallback) : nil
         if !state.isValid || state.phase == "stale" || isStale && state.phase != "ended" { status = .stale }
         else if state.phase == "ended" {
             switch state.outcome {
@@ -131,7 +135,7 @@ struct OrbisLiveActivityPresentation {
     var isAggregate: Bool {
         state.sessionCount.map { $0 > 1 } ?? (state.runningCount > 1 || state.runningCount > 0 && state.pendingCount > 0)
     }
-    var agent: AgentIdentity? { state.isValid ? AgentIdentity(kind: state.agentKind) : nil }
+    var agent: AgentIdentity? { AgentIdentity(kind: resolvedAgentKind) }
     var compactAgent: AgentIdentity? { !isAggregate && (status == .running || status == .attention) ? agent : nil }
     var details: String? { title ?? agent?.title ?? startedText }
 

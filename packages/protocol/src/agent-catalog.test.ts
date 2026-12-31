@@ -87,7 +87,23 @@ describe("unified cross-platform agent catalog (ADR-0106)", () => {
     expect(Object.keys(AGENT_BRANDS)).toHaveLength(10);
     expect(DIAL_PROVIDER_GROUPS).toEqual(["codex", "claude", "dsh", "pi", "agy"]);
     expect(LIVE_ACTIVITY_V1_WIRE_AGENT_KINDS).toEqual(["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop"]);
-    expect(LIVE_ACTIVITY_AGENT_KINDS).toEqual(["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode"]);
+    expect(LIVE_ACTIVITY_AGENT_KINDS).toEqual([
+      "pi",
+      "codex",
+      "codexDesktop",
+      "claude",
+      "dsh",
+      "dshDesktop",
+      "opencode",
+      "kimiCode",
+      "kimiCodeDesktop",
+      "agy",
+      "agyDesktop",
+      "hermes",
+      "openclaw",
+      "geminiWeb",
+    ]);
+    expect(new Set(LIVE_ACTIVITY_AGENT_KINDS)).toEqual(new Set(WIRE_AGENT_KINDS));
     expect(AgentExtensionTargetSchema.options).toEqual(ALL_AGENT_EXTENSION_TARGETS);
     expect(ManagedExtensionTargetSchema.options).toEqual(MANAGED_AGENT_EXTENSION_TARGETS);
     expect(UI_MANAGED_EXTENSION_TARGETS).toEqual([

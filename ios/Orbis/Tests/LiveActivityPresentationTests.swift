@@ -53,7 +53,7 @@ final class LiveActivityPresentationTests: XCTestCase {
     // Invalid/out-of-date content does not claim a running task. An APNs end
     // keeps its result even if surfaced with an old system staleness flag.
     func testStaleAndTerminalHaveSeparateSemanticsAndSymbols() {
-        var unsupported = state(); unsupported.agentKind = "hermes"
+        var unsupported = state(); unsupported.agentKind = "futureUnknownAgent"
         var wrongCounts = state("attention", running: 2048, pending: 1, sessions: 2048)
         for p in [presentation(state(), stale: true), presentation(unsupported), presentation(wrongCounts), presentation(state("stale"))] {
             XCTAssertEqual(p.status, .stale)
@@ -97,6 +97,26 @@ final class LiveActivityPresentationTests: XCTestCase {
 
         let legacy = OrbisLiveActivityAttributes(hostId: "host", pairingKey: oldKey, initialFocusKey: focus, initialTitle: "Legacy title")
         XCTAssertEqual(show(legacy, state()).title, "First task")
+
+        // Extended agents send agentKind = nil on the v1 APNs wire for backward
+        // compatibility; local display cache resolves the exact brand identity per focusKey.
+        var cacheWithKinds = LiveActivityDisplayCache()
+        cacheWithKinds.reconcile([.init(hostId: "host", name: "Workstation", pairingKey: oldKey, pairingRef: reference)], language: "zh-Hans")
+        cacheWithKinds.merge([
+            .init(focusKey: focus, text: "Antigravity task", agentKind: "agy"),
+            .init(focusKey: otherFocus, text: "Gemini task", agentKind: "geminiWeb"),
+        ], hostId: "host", pairingRef: reference)
+        let genericWireState = OrbisLiveActivityState(phase: "running", runningCount: 1, pendingCount: 0,
+            focusKey: focus, agentKind: nil, startedAt: 1_000, updatedAt: 139_000)
+        let agyPresentation = cacheWithKinds.presentation(attributes: attrs, state: genericWireState, isStale: false, fallbackLanguage: "zh-Hans")
+        XCTAssertEqual(agyPresentation.title, "Antigravity task")
+        XCTAssertEqual(agyPresentation.agent?.title, "Antigravity CLI")
+        XCTAssertEqual(agyPresentation.agent?.assetName(dark: false), "AgentAgy")
+        XCTAssertEqual(agyPresentation.compactAgent?.assetName(dark: true), "AgentAgy")
+        let crossHostPresentation = cacheWithKinds.presentation(attributes: .init(hostId: "different-host", pairingRef: reference),
+            state: genericWireState, isStale: false, fallbackLanguage: "zh-Hans")
+        XCTAssertNil(crossHostPresentation.agent)
+
         cache.reconcile([.init(hostId: "host", name: "Same host, new pairing", pairingKey: "2", pairingRef: otherFocus)], language: "en")
         cache.merge([.init(focusKey: focus, text: "Late old write")], hostId: "host", pairingRef: reference)
         XCTAssertNil(show(attrs, state()).title)

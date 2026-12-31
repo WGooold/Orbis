@@ -20,7 +20,7 @@ internal object AgentCatalog {
     val viewOnlyCloseKinds: Set<String> = setOf("codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop", "geminiWeb")
     val ownsComputerWindowKinds: Set<String> = setOf("codexDesktop", "dshDesktop", "kimiCodeDesktop", "agyDesktop")
     val liveActivityV1WireAgentKinds: Set<String> = setOf("pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop")
-    val liveActivityAgentKinds: Set<String> = setOf("pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode")
+    val liveActivityAgentKinds: Set<String> = setOf("pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode", "kimiCode", "kimiCodeDesktop", "agy", "agyDesktop", "hermes", "openclaw", "geminiWeb")
 
     val managedExtensionTargets: List<ExtensionTargetSpec> = listOf(
         ExtensionTargetSpec("claude", "Claude Code", "Claude", "claude"),

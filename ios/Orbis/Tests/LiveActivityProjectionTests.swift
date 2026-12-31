@@ -18,15 +18,17 @@ final class LiveActivityProjectionTests: XCTestCase {
         }
     }
 
-    // LIVE-ACTIVITY-02: Kimi/Pi, Hermes/OpenCode and Claude/Hermes are the
-    // original confirmed mixed-session reproductions. Unsupported phases and
-    // pending counts from an excluded Agent must not block or skew the seed.
-    func testUnsupportedAgentsCannotWinFocusOrContributeToCounts() throws {
-        for (excluded, supported) in [("kimiCode", "pi"), ("hermes", "opencode"), ("hermes", "claude"), ("openclaw", "pi")] {
+    // LIVE-ACTIVITY-02: Every catalog wire Agent kind participates in Live Activity,
+    // while unknown future Agent kinds cannot block or skew the seed.
+    func testAllCatalogAgentsSupportedAndUnknownAgentsExcluded() throws {
+        XCTAssertEqual(OrbisLiveActivityState.agentKinds, Set(AgentCatalog.wireAgentKinds))
+        for supported in AgentCatalog.wireAgentKinds {
+            XCTAssertTrue(LiveActivityProjection.supports(supported), supported)
+            XCTAssertNotNil(AgentIdentity(kind: supported), supported)
             let focus = LiveActivityProjection.focusKey(hostId: "host", agentKind: supported, sessionId: "supported")
             for phase in ["running", "waiting_local_interaction", "unknown"] {
                 let active = try XCTUnwrap(LiveActivityProjection.seed(hostId: "host", facts: [
-                    fact("excluded", kind: excluded, phase: phase, pending: phase == "waiting_local_interaction" ? 2 : 0),
+                    fact("excluded", kind: "futureUnknownAgent", phase: phase, pending: phase == "waiting_local_interaction" ? 2 : 0),
                     fact("supported", kind: supported)
                 ], complete: true, now: 5_000))
                 XCTAssertTrue(active.isValid)
@@ -35,8 +37,8 @@ final class LiveActivityProjectionTests: XCTestCase {
                 XCTAssertEqual(active.agentKind, supported)
                 XCTAssertEqual(active.focusKey, focus)
             }
-            XCTAssertNil(LiveActivityProjection.seed(hostId: "host", facts: [fact(kind: excluded)], complete: true, now: 5_000))
         }
+        XCTAssertNil(LiveActivityProjection.seed(hostId: "host", facts: [fact(kind: "futureUnknownAgent")], complete: true, now: 5_000))
     }
 
     // Waiting sessions are not counted twice; requests and sessions are
