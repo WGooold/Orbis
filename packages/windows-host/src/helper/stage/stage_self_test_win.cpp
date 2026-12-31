@@ -1209,6 +1209,85 @@ int runSelfTestStageWin() {
 
     const auto launcherSnap = queryStageLauncherWin("", false, {});
     {
+        wchar_t winDir[MAX_PATH]{};
+        wchar_t sysDir[MAX_PATH]{};
+        GetWindowsDirectoryW(winDir, MAX_PATH);
+        GetSystemDirectoryW(sysDir, MAX_PATH);
+        const std::wstring explorerExe = std::wstring(winDir) + L"\\explorer.exe";
+        const std::wstring cmdExe = std::wstring(sysDir) + L"\\cmd.exe";
+        if (!isWindowsGuiExecutablePathWin(explorerExe) ||
+            isWindowsGuiExecutablePathWin(cmdExe)) {
+            std::fprintf(stderr, "[self-test-stage-win] FAIL #12a: PE GUI/CUI subsystem classifier mismatch\n");
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
+        if (!msixAumidMatchesExePathWin(
+                "shell:AppsFolder\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+                "c:\\program files\\windowsapps\\microsoft.windowsnotepad_11.2609.11.0_x64__8wekyb3d8bbwe\\notepad\\notepad.exe") ||
+            !msixAumidMatchesExePathWin(
+                "ms-settings:",
+                "c:\\windows\\immersivecontrolpanel\\systemsettings.exe") ||
+            msixAumidMatchesExePathWin(
+                "shell:AppsFolder\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+                "c:\\program files\\windowsapps\\microsoft.paint_11.2609.441.0_x64__8wekyb3d8bbwe\\paintapp\\mspaint.exe") ||
+            msixAumidMatchesExePathWin(
+                "shell:AppsFolder\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+                "c:\\program files\\windowsapps\\microsoft.windowsnotepad_11.2609.11.0_x64__wrongpub\\notepad.exe")) {
+            std::fprintf(stderr, "[self-test-stage-win] FAIL #12b: MSIX AUMID to WindowsApps exe matcher failed\n");
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
+        if (launcherSnap.apps.empty() || launcherSnap.apps.size() > 256) {
+            std::fprintf(
+                stderr,
+                "[self-test-stage-win] FAIL #12c: launcher apps count out of bounds (%zu)\n",
+                launcherSnap.apps.size());
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
+        for (const auto& a : launcherSnap.apps) {
+            const std::string lowerId = stageToLowerAscii(a.appId);
+            const std::string lowerName = stageToLowerAscii(a.appName);
+            const size_t idUtf16Len = stageUtf8ToWide(a.appId).size();
+            const size_t nameUtf16Len = stageUtf8ToWide(a.appName).size();
+            if (idUtf16Len == 0 ||
+                idUtf16Len > 256 ||
+                nameUtf16Len == 0 ||
+                nameUtf16Len > 256 ||
+                lowerId.rfind("http://", 0) == 0 ||
+                lowerId.rfind("https://", 0) == 0 ||
+                lowerName.rfind("ms-resource:", 0) == 0 ||
+                (!a.appName.empty() && a.appName[0] == '@')) {
+                std::fprintf(
+                    stderr,
+                    "[self-test-stage-win] FAIL #12d: invalid launcher app leaked (name='%s' id='%s' u16=%zu/%zu)\n",
+                    a.appName.c_str(),
+                    a.appId.c_str(),
+                    nameUtf16Len,
+                    idUtf16Len);
+                StageCoordinatorWin::instance().shutdown();
+                fx.stop();
+                return 1;
+            }
+        }
+        // Verify Pinyin & English search filtering works across the full pre-truncation catalog!
+        const auto searchNotepad = queryStageLauncherWin("notepad", false, {});
+        const auto searchSettings = queryStageLauncherWin("settings", false, {});
+        if (searchNotepad.apps.empty() || searchSettings.apps.empty()) {
+            std::fprintf(
+                stderr,
+                "[self-test-stage-win] FAIL #12e: launcher query search missed well-known system apps (notepad=%zu settings=%zu)\n",
+                searchNotepad.apps.size(),
+                searchSettings.apps.size());
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
+    }
+    {
         std::string t, s, b;
         const std::string sampleXml =
             "<toast><visual><binding template=\"ToastGeneric\">"

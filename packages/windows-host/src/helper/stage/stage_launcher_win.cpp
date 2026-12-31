@@ -3,11 +3,13 @@
 #include <dwmapi.h>
 #include <gdiplus.h>
 #include <objbase.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
 #include <userenv.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <cmath>
@@ -39,41 +41,211 @@ const CLSID kClsidJpegEncoder = {
 const GUID kEncoderQualityGuid = {
     0x1d5be4b5, 0xfa4a, 0x452d, {0x9c, 0xdd, 0x5d, 0xb3, 0x51, 0x05, 0xe7, 0xeb}};
 
-// Resolves the interactive logged-in user's profile root (e.g. C:\Users\Alice) even when the
-// helper worker runs as NT AUTHORITY\SYSTEM via OrbisDesktopService!
-std::wstring resolveInteractiveUserProfileDir() {
-    HWND shellWnd = GetShellWindow();
-    DWORD shellPid = 0;
-    if (shellWnd && GetWindowThreadProcessId(shellWnd, &shellPid) && shellPid != 0) {
-        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellPid);
-        if (hProc) {
-            HANDLE hTok = nullptr;
-            if (OpenProcessToken(hProc, TOKEN_QUERY, &hTok) && hTok) {
-                if (HMODULE uenv = LoadLibraryW(L"userenv.dll")) {
-                    using GetProfFn = BOOL(WINAPI*)(HANDLE, LPWSTR, LPDWORD);
-                    if (auto fn = reinterpret_cast<GetProfFn>(
-                            reinterpret_cast<void*>(GetProcAddress(uenv, "GetUserProfileDirectoryW")))) {
-                        wchar_t buf[MAX_PATH]{};
-                        DWORD len = MAX_PATH;
-                        if (fn(hTok, buf, &len) && buf[0] != L'\0') {
-                            CloseHandle(hTok);
-                            CloseHandle(hProc);
-                            FreeLibrary(uenv);
-                            return std::wstring(buf);
-                        }
-                    }
-                    FreeLibrary(uenv);
-                }
-                CloseHandle(hTok);
-            }
-            CloseHandle(hProc);
+// Known Folder GUIDs for redirected Desktop & Start Menu Programs resolution
+const GUID kKnownFolderDesktop = {
+    0xb4bfcc3a, 0xdb2c, 0x424c, {0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41}};
+const GUID kKnownFolderPrograms = {
+    0xa77f5d77, 0x2e2b, 0x44c3, {0xa6, 0xa2, 0xab, 0xa6, 0x01, 0x05, 0x4a, 0x51}};
+
+constexpr size_t kMaxStaticCatalogItems = 2048;
+constexpr size_t kMaxEmittedProtocolApps = 256;
+
+struct InteractiveUserIdentity {
+    std::wstring profileDir;
+    std::wstring userSid;
+    HANDLE impersonationToken = nullptr;
+
+    ~InteractiveUserIdentity() {
+        if (impersonationToken) {
+            CloseHandle(impersonationToken);
         }
     }
-    wchar_t envBuf[MAX_PATH]{};
-    if (GetEnvironmentVariableW(L"USERPROFILE", envBuf, MAX_PATH) > 0 && envBuf[0] != L'\0') {
-        return std::wstring(envBuf);
+};
+
+struct ScopedThreadImpersonation {
+    bool active = false;
+
+    explicit ScopedThreadImpersonation(HANDLE hImpToken) {
+        if (hImpToken) {
+            active = (ImpersonateLoggedOnUser(hImpToken) != FALSE);
+        }
     }
-    return {};
+
+    ~ScopedThreadImpersonation() {
+        if (active) {
+            RevertToSelf();
+        }
+    }
+};
+
+void populateIdentityFromToken(HANDLE hTok, InteractiveUserIdentity& out) {
+    if (!hTok) return;
+
+    if (out.profileDir.empty()) {
+        if (HMODULE uenv = LoadLibraryW(L"userenv.dll")) {
+            using GetProfFn = BOOL(WINAPI*)(HANDLE, LPWSTR, LPDWORD);
+            auto fn = reinterpret_cast<GetProfFn>(
+                reinterpret_cast<void*>(GetProcAddress(uenv, "GetUserProfileDirectoryW")));
+            if (fn) {
+                wchar_t buf[MAX_PATH]{};
+                DWORD len = MAX_PATH;
+                if (fn(hTok, buf, &len) && buf[0] != L'\0') {
+                    out.profileDir = buf;
+                }
+            }
+            FreeLibrary(uenv);
+        }
+    }
+
+    if (out.userSid.empty()) {
+        DWORD needed = 0;
+        GetTokenInformation(hTok, TokenUser, nullptr, 0, &needed);
+        if (needed > 0 && needed <= 4096) {
+            std::vector<uint8_t> buf(needed);
+            auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+            if (GetTokenInformation(hTok, TokenUser, tu, needed, &needed) && tu->User.Sid) {
+                LPWSTR sidStr = nullptr;
+                if (ConvertSidToStringSidW(tu->User.Sid, &sidStr) && sidStr) {
+                    out.userSid = sidStr;
+                    LocalFree(sidStr);
+                }
+            }
+        }
+    }
+
+    if (!out.impersonationToken) {
+        HANDLE hImp = nullptr;
+        if (DuplicateTokenEx(
+                hTok,
+                MAXIMUM_ALLOWED,
+                nullptr,
+                SecurityImpersonation,
+                TokenImpersonation,
+                &hImp) &&
+            hImp) {
+            out.impersonationToken = hImp;
+        }
+    }
+}
+
+// Resolves the interactive logged-in user's profile root, string SID, and impersonation token
+// even when the helper worker runs as NT AUTHORITY\SYSTEM via OrbisDesktopService.
+void resolveInteractiveUserIdentity(InteractiveUserIdentity& out) {
+    const uint32_t sessId = resolveInteractiveUserSessionIdWin();
+    HANDLE wtsTok = nullptr;
+    if (sessId != 0 && sessId != 0xFFFFFFFFu && WTSQueryUserToken(sessId, &wtsTok) && wtsTok) {
+        populateIdentityFromToken(wtsTok, out);
+        CloseHandle(wtsTok);
+    }
+
+    if (out.profileDir.empty() || out.userSid.empty()) {
+        HWND shellWnd = GetShellWindow();
+        DWORD shellPid = 0;
+        if (shellWnd && GetWindowThreadProcessId(shellWnd, &shellPid) && shellPid != 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellPid);
+            if (hProc) {
+                HANDLE hTok = nullptr;
+                if (!OpenProcessToken(hProc, TOKEN_QUERY | TOKEN_DUPLICATE, &hTok)) {
+                    OpenProcessToken(hProc, TOKEN_QUERY, &hTok);
+                }
+                if (hTok) {
+                    populateIdentityFromToken(hTok, out);
+                    CloseHandle(hTok);
+                }
+                CloseHandle(hProc);
+            }
+        }
+    }
+
+    if (out.userSid.empty()) {
+        HANDLE selfTok = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &selfTok) && selfTok) {
+            populateIdentityFromToken(selfTok, out);
+            CloseHandle(selfTok);
+        }
+    }
+
+    if (out.profileDir.empty()) {
+        wchar_t envBuf[MAX_PATH]{};
+        if (GetEnvironmentVariableW(L"USERPROFILE", envBuf, MAX_PATH) > 0 && envBuf[0] != L'\0') {
+            out.profileDir = envBuf;
+        }
+    }
+}
+
+std::wstring resolveInteractiveKnownFolder(
+    const GUID& folderId,
+    HANDLE hImpersonationToken,
+    const std::wstring& fallbackPath) {
+    PWSTR rawPath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(folderId, KF_FLAG_DEFAULT, hImpersonationToken, &rawPath)) &&
+        rawPath && rawPath[0] != L'\0') {
+        std::wstring res(rawPath);
+        CoTaskMemFree(rawPath);
+        return res;
+    }
+    if (rawPath) {
+        CoTaskMemFree(rawPath);
+    }
+    return fallbackPath;
+}
+
+std::string trimAsciiWhitespace(const std::string& s) {
+    size_t b = 0;
+    size_t e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    return s.substr(b, e - b);
+}
+
+std::wstring trimWideWhitespaceAndQuotes(const std::wstring& s) {
+    size_t b = 0;
+    size_t e = s.size();
+    while (b < e && (s[b] == L' ' || s[b] == L'\t' || s[b] == L'\r' || s[b] == L'\n' || s[b] == L'"')) ++b;
+    while (e > b && (s[e - 1] == L' ' || s[e - 1] == L'\t' || s[e - 1] == L'\r' || s[e - 1] == L'\n' || s[e - 1] == L'"')) --e;
+    return s.substr(b, e - b);
+}
+
+std::string normalizeWinPathSeparatorsLower(std::string s) {
+    s = stageToLowerAscii(std::move(s));
+    for (char& ch : s) {
+        if (ch == '/') ch = '\\';
+    }
+    return s;
+}
+
+std::string ensureTrailingBackslashLower(std::string normLowerDir) {
+    while (!normLowerDir.empty() && (normLowerDir.back() == '\\' || normLowerDir.back() == '/')) {
+        normLowerDir.pop_back();
+    }
+    if (!normLowerDir.empty()) {
+        normLowerDir.push_back('\\');
+    }
+    return normLowerDir;
+}
+
+std::string compactIdentityToken(const std::string& s) {
+    const std::string lower = stageToLowerAscii(s);
+    std::string out;
+    out.reserve(lower.size());
+    for (unsigned char ch : lower) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch >= 0x80) {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    return out;
+}
+
+bool fileExistsNotDirectoryWin(const std::wstring& path) {
+    if (path.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+bool dirExistsWin(const std::wstring& path) {
+    if (path.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 std::string encodeGdipBitmapToBase64(Gdiplus::Bitmap& bmp, bool asPng, ULONG jpegQuality = 72) {
@@ -111,10 +283,32 @@ std::string encodeGdipBitmapToBase64(Gdiplus::Bitmap& bmp, bool asPng, ULONG jpe
     return b64;
 }
 
-// Thread-safe LRU cache for 96x96 transparent PNG app icons keyed by normalized path
+std::string encodeScaledPng96Base64(Gdiplus::Bitmap& srcBmp) {
+    const UINT srcW = srcBmp.GetWidth();
+    const UINT srcH = srcBmp.GetHeight();
+    if (srcW == 0 || srcH == 0) return {};
+    if (srcW == 96 && srcH == 96) {
+        return encodeGdipBitmapToBase64(srcBmp, true);
+    }
+    const double scale = std::min(96.0 / static_cast<double>(srcW), 96.0 / static_cast<double>(srcH));
+    const int dstW = std::clamp(static_cast<int>(std::lround(srcW * scale)), 1, 96);
+    const int dstH = std::clamp(static_cast<int>(std::lround(srcH * scale)), 1, 96);
+    const int dstX = (96 - dstW) / 2;
+    const int dstY = (96 - dstH) / 2;
+
+    Gdiplus::Bitmap scaled(96, 96, PixelFormat32bppARGB);
+    Gdiplus::Graphics g(&scaled);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    g.Clear(Gdiplus::Color(0, 0, 0, 0));
+    g.DrawImage(&srcBmp, dstX, dstY, dstW, dstH);
+    return encodeGdipBitmapToBase64(scaled, true);
+}
+
+// Thread-safe cache for 96x96 transparent PNG app icons keyed by normalized path
 std::string extractCachedIconPngBase64(const std::wstring& filePath) {
     if (filePath.empty()) return {};
-    const std::string key = stageToLowerAscii(stageWideToUtf8(filePath));
+    const std::string key = normalizeWinPathSeparatorsLower(stageWideToUtf8(filePath));
 
     static std::mutex sIconMu;
     static std::unordered_map<std::string, std::string> sIconCache;
@@ -127,7 +321,15 @@ std::string extractCachedIconPngBase64(const std::wstring& filePath) {
 
     std::string pngB64;
 
-    // Preferred high-DPI alpha-preserving path: IShellItemImageFactory (96x96 SIIGBF_ICONONLY)
+    if (filePath.size() >= 5 &&
+        _wcsicmp(filePath.c_str() + filePath.size() - 4, L".png") == 0 &&
+        fileExistsNotDirectoryWin(filePath)) {
+        Gdiplus::Bitmap pngBmp(filePath.c_str());
+        if (pngBmp.GetLastStatus() == Gdiplus::Ok && pngBmp.GetWidth() > 0 && pngBmp.GetHeight() > 0) {
+            pngB64 = encodeScaledPng96Base64(pngBmp);
+        }
+    }
+
     using CreateItemFn = HRESULT(WINAPI*)(PCWSTR, IBindCtx*, REFIID, void**);
     static const CreateItemFn sCreateItem = []() -> CreateItemFn {
         HMODULE sh = LoadLibraryW(L"shell32.dll");
@@ -136,12 +338,11 @@ std::string extractCachedIconPngBase64(const std::wstring& filePath) {
                   : nullptr;
     }();
 
-    // IID_IShellItemImageFactory: {bcc18b79-ba16-442f-80c4-8a59c30c463b}
     static const GUID kIidShellItemImageFactory = {
         0xbcc18b79, 0xba16, 0x442f, {0x80, 0xc4, 0x8a, 0x59, 0xc3, 0x0c, 0x46, 0x3b}};
 
     HBITMAP hBmp = nullptr;
-    if (sCreateItem) {
+    if (pngB64.empty() && sCreateItem) {
         IShellItemImageFactory* factory = nullptr;
         if (SUCCEEDED(sCreateItem(filePath.c_str(), nullptr, kIidShellItemImageFactory, reinterpret_cast<void**>(&factory))) &&
             factory) {
@@ -159,7 +360,7 @@ std::string extractCachedIconPngBase64(const std::wstring& filePath) {
             BITMAPINFO bmi{};
             bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
             bmi.bmiHeader.biWidth = bm.bmWidth;
-            bmi.bmiHeader.biHeight = -bm.bmHeight; // top-down
+            bmi.bmiHeader.biHeight = -bm.bmHeight;
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
@@ -172,16 +373,7 @@ std::string extractCachedIconPngBase64(const std::wstring& filePath) {
                     bm.bmWidth * 4,
                     PixelFormat32bppARGB,
                     pixels.data());
-                if (bm.bmWidth == 96 && bm.bmHeight == 96) {
-                    pngB64 = encodeGdipBitmapToBase64(srcBmp, true);
-                } else {
-                    Gdiplus::Bitmap scaled(96, 96, PixelFormat32bppARGB);
-                    Gdiplus::Graphics g(&scaled);
-                    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-                    g.Clear(Gdiplus::Color(0, 0, 0, 0));
-                    g.DrawImage(&srcBmp, 0, 0, 96, 96);
-                    pngB64 = encodeGdipBitmapToBase64(scaled, true);
-                }
+                pngB64 = encodeScaledPng96Base64(srcBmp);
             }
             if (screenDc) ReleaseDC(nullptr, screenDc);
         }
@@ -192,19 +384,14 @@ std::string extractCachedIconPngBase64(const std::wstring& filePath) {
         SHFILEINFOW sfi{};
         if (SHGetFileInfoW(filePath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
             Gdiplus::Bitmap iconBmp(sfi.hIcon);
-            Gdiplus::Bitmap scaled(96, 96, PixelFormat32bppARGB);
-            Gdiplus::Graphics g(&scaled);
-            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            g.Clear(Gdiplus::Color(0, 0, 0, 0));
-            g.DrawImage(&iconBmp, 0, 0, 96, 96);
-            pngB64 = encodeGdipBitmapToBase64(scaled, true);
+            pngB64 = encodeScaledPng96Base64(iconBmp);
             DestroyIcon(sfi.hIcon);
         }
     }
 
     if (!pngB64.empty()) {
         std::lock_guard<std::mutex> lock(sIconMu);
-        if (sIconCache.size() > 256) sIconCache.clear();
+        if (sIconCache.size() > 512) sIconCache.clear();
         sIconCache[key] = pngB64;
     }
     return pngB64;
@@ -218,7 +405,6 @@ std::string captureWindowThumbnailJpegBase64(HWND hwnd) {
     const int srcH = rc.bottom - rc.top;
     if (srcW < 32 || srcH < 32) return {};
 
-    // Crop out Windows 10/11 invisible DWM resize borders so thumbnails sit 100% flush in rounded cards.
     int cropX = 0;
     int cropY = 0;
     int cropW = srcW;
@@ -277,217 +463,11 @@ std::string cleanStemName(const std::string& pathOrName) {
     const size_t dot = base.find_last_of('.');
     if (dot != std::string::npos && dot > 0) {
         const std::string ext = stageToLowerAscii(base.substr(dot));
-        if (ext == ".exe" || ext == ".lnk" || ext == ".url") {
+        if (ext == ".exe" || ext == ".lnk" || ext == ".url" || ext == ".ico" || ext == ".png") {
             base = base.substr(0, dot);
         }
     }
     return base;
-}
-
-struct ShortcutEntry {
-    std::wstring lnkPath;
-    std::string displayName;
-    std::wstring resolvedTarget;
-    int dockIndex = -1;
-};
-
-void replacePrefixCaseInsensitive(std::wstring& str, const std::wstring& prefix, const std::wstring& replacement) {
-    if (prefix.empty() || str.size() < prefix.size()) return;
-    if (_wcsnicmp(str.c_str(), prefix.c_str(), prefix.size()) == 0) {
-        str = replacement + str.substr(prefix.size());
-    }
-}
-
-std::wstring rewriteSystemProfileToInteractiveUser(std::wstring raw, const std::wstring& userProfile) {
-    if (raw.empty() || userProfile.empty()) return raw;
-    replacePrefixCaseInsensitive(raw, L"%LOCALAPPDATA%", userProfile + L"\\AppData\\Local");
-    replacePrefixCaseInsensitive(raw, L"%APPDATA%", userProfile + L"\\AppData\\Roaming");
-    replacePrefixCaseInsensitive(raw, L"%USERPROFILE%", userProfile);
-
-    wchar_t sysDir[MAX_PATH]{};
-    if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
-        const std::wstring sysProf = std::wstring(sysDir) + L"\\config\\systemprofile";
-        replacePrefixCaseInsensitive(raw, sysProf, userProfile);
-    }
-    wchar_t winDir[MAX_PATH]{};
-    if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
-        const std::wstring sysProf64 = std::wstring(winDir) + L"\\System32\\config\\systemprofile";
-        const std::wstring sysProf32 = std::wstring(winDir) + L"\\SysWOW64\\config\\systemprofile";
-        replacePrefixCaseInsensitive(raw, sysProf64, userProfile);
-        replacePrefixCaseInsensitive(raw, sysProf32, userProfile);
-    }
-    return raw;
-}
-
-bool isNonAppShortcutLabel(const std::string& dispName) {
-    const std::string l = stageToLowerAscii(dispName);
-    if (l.empty()) return true;
-    if (l == "orbis host" || l == "orbishost" || l == "tailscale" || l == "run") return true;
-    if (l.find("uninstall") != std::string::npos || dispName.find("卸载") != std::string::npos) return true;
-    if (l.rfind("documentation", 0) == 0 || l.rfind("sample ", 0) == 0 || l.rfind("tools for ", 0) == 0) return true;
-    if (l.rfind("report a problem", 0) == 0) return true;
-    if (l.find("release notes") != std::string::npos ||
-        l.find("manuals") != std::string::npos ||
-        l.find("revision history") != std::string::npos ||
-        l.find(" example scripts") != std::string::npos ||
-        (l.size() >= 4 && l.substr(l.size() - 4) == " faq")) {
-        return true;
-    }
-    return false;
-}
-
-bool resolveShortcutTargetPath(
-    const std::wstring& lnkPath,
-    const std::string& dispName,
-    bool isPinnedDock,
-    const std::wstring& userProfile,
-    std::wstring& outResolvedTarget) {
-    outResolvedTarget.clear();
-    const std::string lowerDisp = stageToLowerAscii(dispName);
-    if (lowerDisp == "file explorer" || dispName == "文件资源管理器") {
-        wchar_t winDir[MAX_PATH]{};
-        if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
-            outResolvedTarget = std::wstring(winDir) + L"\\explorer.exe";
-            return true;
-        }
-    }
-
-    IShellLinkW* psl = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&psl))) || !psl) {
-        return true;
-    }
-    std::wstring target;
-    std::wstring args;
-    IPersistFile* ppf = nullptr;
-    if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&ppf))) && ppf) {
-        if (SUCCEEDED(ppf->Load(lnkPath.c_str(), STGM_READ))) {
-            wchar_t pathBuf[MAX_PATH]{};
-            if (SUCCEEDED(psl->GetPath(pathBuf, MAX_PATH, nullptr, SLGP_RAWPATH)) && pathBuf[0] != L'\0') {
-                std::wstring pre = rewriteSystemProfileToInteractiveUser(pathBuf, userProfile);
-                wchar_t expanded[MAX_PATH]{};
-                if (ExpandEnvironmentStringsW(pre.c_str(), expanded, MAX_PATH) > 0 && expanded[0] != L'\0') {
-                    target = rewriteSystemProfileToInteractiveUser(expanded, userProfile);
-                } else {
-                    target = std::move(pre);
-                }
-            }
-            wchar_t argBuf[MAX_PATH]{};
-            if (SUCCEEDED(psl->GetArguments(argBuf, MAX_PATH)) && argBuf[0] != L'\0') {
-                args = argBuf;
-                while (!args.empty() && (args.front() == L' ' || args.front() == L'\t')) args.erase(args.begin());
-            }
-        }
-        ppf->Release();
-    }
-    psl->Release();
-
-    if (target.empty()) {
-        // UWP / Shell IDList shortcut without filesystem path: allow if pinned or standard name
-        return true;
-    }
-
-    const DWORD attrs = GetFileAttributesW(target.c_str());
-    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        return false; // Folder shortcut (e.g. "Inno Setup Example Scripts")
-    }
-
-    const std::string targetUtf8 = stageWideToUtf8(target);
-    const size_t dot = targetUtf8.find_last_of('.');
-    const std::string ext = (dot != std::string::npos) ? stageToLowerAscii(targetUtf8.substr(dot)) : "";
-    if (ext == ".url" || ext == ".chm" || ext == ".htm" || ext == ".html" ||
-        ext == ".txt" || ext == ".pdf" || ext == ".md" || ext == ".msc") {
-        return false;
-    }
-
-    const std::string stem = stageToLowerAscii(cleanStemName(targetUtf8));
-    if (stem == "orbishost" || stem == "orbis-desktop-helper" || stem == "tailscale-ipn" ||
-        stem == "hh" || stem == "msiexec" || stem == "mmc") {
-        return false;
-    }
-
-    // Never let wrapper shortcuts with arguments (e.g. "Windows Software Development Kit.lnk" -> "explorer.exe <dir>")
-    // claim the canonical `explorer.exe` / `cmd.exe` / `powershell.exe` executable key!
-    if (!args.empty() &&
-        (stem == "explorer" || stem == "cmd" || stem == "powershell" || stem == "pwsh" || stem == "rundll32")) {
-        if (!isPinnedDock && stem == "explorer") {
-            return false;
-        }
-        outResolvedTarget.clear(); // Launch via .lnk so its arguments stay intact without hijacking canonical exe
-        return true;
-    }
-
-    outResolvedTarget = std::move(target);
-    return true;
-}
-
-void collectShortcutsInDir(
-    const std::wstring& dir,
-    bool isPinnedDock,
-    int maxDepth,
-    const std::wstring& userProfile,
-    std::vector<ShortcutEntry>& out) {
-    if (dir.empty() || maxDepth < 0 || out.size() >= 140) return;
-    WIN32_FIND_DATAW fd{};
-    HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return;
-
-    int dockCounter = 0;
-    do {
-        if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
-        const std::wstring full = dir + L"\\" + fd.cFileName;
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            if (!isPinnedDock && maxDepth > 0) {
-                collectShortcutsInDir(full, false, maxDepth - 1, userProfile, out);
-            }
-            continue;
-        }
-        const std::wstring fname(fd.cFileName);
-        if (fname.size() < 5) continue;
-        const std::wstring ext = fname.substr(fname.size() - 4);
-        if (_wcsicmp(ext.c_str(), L".lnk") != 0) continue;
-
-        const std::string dispName = cleanStemName(stageWideToUtf8(fname));
-        if (!isPinnedDock && isNonAppShortcutLabel(dispName)) {
-            continue;
-        }
-
-        std::wstring resolved;
-        if (!resolveShortcutTargetPath(full, dispName, isPinnedDock, userProfile, resolved)) {
-            continue;
-        }
-
-        ShortcutEntry entry{};
-        entry.lnkPath = full;
-        entry.displayName = dispName;
-        entry.resolvedTarget = std::move(resolved);
-        entry.dockIndex = isPinnedDock ? dockCounter++ : -1;
-        out.push_back(std::move(entry));
-        if (out.size() >= 140) break;
-    } while (FindNextFileW(hFind, &fd));
-
-    FindClose(hFind);
-}
-
-bool matchesLauncherQuery(
-    const std::string& lowerQuery,
-    const std::string& title,
-    const std::string& appName,
-    const std::string& pyFull,
-    const std::string& pyInit) {
-    if (lowerQuery.empty()) return true;
-    if (stageToLowerAscii(title).find(lowerQuery) != std::string::npos) return true;
-    if (stageToLowerAscii(appName).find(lowerQuery) != std::string::npos) return true;
-    if (!pyFull.empty() && pyFull.find(lowerQuery) != std::string::npos) return true;
-    if (!pyInit.empty() && pyInit.find(lowerQuery) != std::string::npos) return true;
-    return false;
-}
-
-std::string normalizeWinPathSeparatorsLower(std::string s) {
-    s = stageToLowerAscii(std::move(s));
-    for (char& ch : s) {
-        if (ch == '/') ch = '\\';
-    }
-    return s;
 }
 
 std::string selfHelperInstallDirLower() {
@@ -517,6 +497,1447 @@ std::string windowsRootDirLower() {
 std::string parentDirectoryLower(const std::string& normLowerPath) {
     const size_t slash = normLowerPath.find_last_of('\\');
     return (slash != std::string::npos) ? normLowerPath.substr(0, slash + 1) : std::string{};
+}
+
+void replacePrefixCaseInsensitive(std::wstring& str, const std::wstring& prefix, const std::wstring& replacement) {
+    if (prefix.empty() || str.size() < prefix.size()) return;
+    if (_wcsnicmp(str.c_str(), prefix.c_str(), prefix.size()) == 0) {
+        str = replacement + str.substr(prefix.size());
+    }
+}
+
+std::wstring rewriteSystemProfileToInteractiveUser(std::wstring raw, const std::wstring& userProfile) {
+    if (raw.empty() || userProfile.empty()) return raw;
+    replacePrefixCaseInsensitive(raw, L"%LOCALAPPDATA%", userProfile + L"\\AppData\\Local");
+    replacePrefixCaseInsensitive(raw, L"%APPDATA%", userProfile + L"\\AppData\\Roaming");
+    replacePrefixCaseInsensitive(raw, L"%USERPROFILE%", userProfile);
+
+    wchar_t sysDir[MAX_PATH]{};
+    if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
+        const std::wstring sysProf = std::wstring(sysDir) + L"\\config\\systemprofile";
+        replacePrefixCaseInsensitive(raw, sysProf, userProfile);
+    }
+    wchar_t winDir[MAX_PATH]{};
+    if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+        const std::wstring sysProf64 = std::wstring(winDir) + L"\\System32\\config\\systemprofile";
+        const std::wstring sysProf32 = std::wstring(winDir) + L"\\SysWOW64\\config\\systemprofile";
+        replacePrefixCaseInsensitive(raw, sysProf64, userProfile);
+        replacePrefixCaseInsensitive(raw, sysProf32, userProfile);
+    }
+    return raw;
+}
+
+std::wstring expandInteractiveUserPath(const std::wstring& raw, const std::wstring& userProfile) {
+    std::wstring trimmed = trimWideWhitespaceAndQuotes(raw);
+    if (trimmed.empty()) return {};
+    std::wstring pre = rewriteSystemProfileToInteractiveUser(std::move(trimmed), userProfile);
+    wchar_t expanded[1024]{};
+    const DWORD n = ExpandEnvironmentStringsW(pre.c_str(), expanded, 1023);
+    if (n > 0 && n < 1024 && expanded[0] != L'\0') {
+        return rewriteSystemProfileToInteractiveUser(std::wstring(expanded), userProfile);
+    }
+    return pre;
+}
+
+bool isNonAppShortcutLabel(const std::string& dispName) {
+    const std::string l = trimAsciiWhitespace(stageToLowerAscii(dispName));
+    if (l.empty()) return true;
+    if (l == "orbis host" || l == "orbishost" || l == "tailscale" || l == "run" || l == "website") {
+        return true;
+    }
+    if (l.find("uninstall") != std::string::npos || dispName.find("卸载") != std::string::npos) {
+        return true;
+    }
+    if (l.rfind("documentation", 0) == 0 ||
+        l.rfind("sample ", 0) == 0 ||
+        l.rfind("tools for ", 0) == 0 ||
+        l.rfind("install additional tools", 0) == 0 ||
+        l.rfind("report a problem", 0) == 0) {
+        return true;
+    }
+    if (l.find("release notes") != std::string::npos ||
+        l.find("manuals") != std::string::npos ||
+        l.find("module docs") != std::string::npos ||
+        l.find("revision history") != std::string::npos ||
+        l.find(" example scripts") != std::string::npos ||
+        (l.size() >= 4 && l.substr(l.size() - 4) == " faq")) {
+        return true;
+    }
+    return false;
+}
+
+bool isInstallerOrHelperExeStem(const std::string& lowerStem) {
+    if (lowerStem.empty()) return true;
+    if (lowerStem == "orbishost" ||
+        lowerStem == "orbis-desktop-helper" ||
+        lowerStem == "tailscale" ||
+        lowerStem == "tailscale-ipn" ||
+        lowerStem == "tailscaled" ||
+        lowerStem == "hh" ||
+        lowerStem == "msiexec" ||
+        lowerStem == "mmc" ||
+        lowerStem == "rundll32" ||
+        lowerStem == "regsvr32" ||
+        lowerStem == "wscript" ||
+        lowerStem == "cscript" ||
+        lowerStem == "squirrel" ||
+        lowerStem == "createdump" ||
+        lowerStem == "winsdksetup" ||
+        lowerStem == "officeclicktorun" ||
+        lowerStem == "onedrivesetup" ||
+        lowerStem == "onedrivefilelauncher") {
+        return true;
+    }
+    if (lowerStem.rfind("unins", 0) == 0 ||
+        lowerStem.rfind("setup", 0) == 0 ||
+        lowerStem.rfind("install", 0) == 0 ||
+        lowerStem.rfind("update", 0) == 0 ||
+        lowerStem.rfind("upgrader", 0) == 0 ||
+        lowerStem.rfind("vcredist", 0) == 0 ||
+        lowerStem.rfind("vc_redist", 0) == 0 ||
+        lowerStem.rfind("elevate", 0) == 0) {
+        return true;
+    }
+    if (lowerStem.find("uninstall") != std::string::npos ||
+        lowerStem.find("crashpad") != std::string::npos ||
+        lowerStem.find("crashhandler") != std::string::npos ||
+        lowerStem.find("crashreporter") != std::string::npos ||
+        lowerStem.find("crashsender") != std::string::npos ||
+        lowerStem.find("bugreporter") != std::string::npos ||
+        lowerStem.find("licensing.client") != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
+bool isSharedHostRunnerExeStem(const std::string& lowerStem) {
+    return lowerStem == "explorer" ||
+        lowerStem == "cmd" ||
+        lowerStem == "powershell" ||
+        lowerStem == "pwsh" ||
+        lowerStem == "rundll32" ||
+        lowerStem == "wscript" ||
+        lowerStem == "cscript" ||
+        lowerStem == "mshta" ||
+        lowerStem == "chrome" ||
+        lowerStem == "chrome_proxy" ||
+        lowerStem == "msedge" ||
+        lowerStem == "msedge_proxy" ||
+        lowerStem == "brave" ||
+        lowerStem == "brave_proxy" ||
+        lowerStem == "vivaldi" ||
+        lowerStem == "vivaldi_proxy" ||
+        lowerStem == "firefox" ||
+        lowerStem == "javaw" ||
+        lowerStem == "java" ||
+        lowerStem == "pythonw" ||
+        lowerStem == "python" ||
+        lowerStem == "appvlp";
+}
+
+bool isBroadSharedContainerDirLower(const std::string& dirLowerWithSlash) {
+    if (dirLowerWithSlash.size() <= 4) return true;
+    const std::string& winRoot = windowsRootDirLower();
+    if (!winRoot.empty() && dirLowerWithSlash.rfind(winRoot, 0) == 0) {
+        if (dirLowerWithSlash.find("\\immersivecontrolpanel\\") == std::string::npos) {
+            return true;
+        }
+    }
+    if (dirLowerWithSlash == "c:\\program files\\" ||
+        dirLowerWithSlash == "c:\\program files (x86)\\" ||
+        dirLowerWithSlash == "d:\\program files\\" ||
+        dirLowerWithSlash == "d:\\program files (x86)\\" ||
+        dirLowerWithSlash == "c:\\program files\\windowsapps\\" ||
+        dirLowerWithSlash.find("\\appdata\\local\\microsoft\\windowsapps\\") != std::string::npos) {
+        return true;
+    }
+    const size_t firstSlash = dirLowerWithSlash.find('\\');
+    if (firstSlash != std::string::npos && firstSlash + 1 < dirLowerWithSlash.size()) {
+        const std::string rest = dirLowerWithSlash.substr(firstSlash + 1);
+        if (rest == "program files\\" || rest == "program files (x86)\\" || rest == "users\\") {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string deriveSpecificInstallDirLower(const std::wstring& exePath) {
+    if (exePath.empty()) return {};
+    std::string norm = normalizeWinPathSeparatorsLower(stageWideToUtf8(exePath));
+    std::string dir = parentDirectoryLower(norm);
+    if (dir.size() > 6 && dir.substr(dir.size() - 5) == "\\bin\\") {
+        const std::string parent = parentDirectoryLower(dir.substr(0, dir.size() - 1));
+        if (!isBroadSharedContainerDirLower(parent)) {
+            dir = parent;
+        }
+    }
+    return isBroadSharedContainerDirLower(dir) ? std::string{} : dir;
+}
+
+std::string stripLauncherSuffixCompact(std::string lowerStem, bool* outWasLauncher = nullptr) {
+    if (outWasLauncher) *outWasLauncher = false;
+    static const char* const kSuffixes[] = {
+        "-launcher", "_launcher", "launcher", "-app", "_app"
+    };
+    for (const char* suf : kSuffixes) {
+        const size_t slen = std::strlen(suf);
+        if (lowerStem.size() > slen + 2 &&
+            lowerStem.substr(lowerStem.size() - slen) == suf) {
+            lowerStem.resize(lowerStem.size() - slen);
+            if (outWasLauncher) *outWasLauncher = true;
+            break;
+        }
+    }
+    return compactIdentityToken(lowerStem);
+}
+
+struct StaticAppEntry {
+    std::string appId;
+    std::string displayName;
+    std::wstring iconSource;
+    std::string matchExeLower;
+    std::string matchInstallDirLower;
+    std::string extraSearchTermsLower;
+    std::string searchKeywordsLower;
+    std::string pinyinFull;
+    std::string pinyinInitials;
+    int dockIndex = -1;
+};
+
+struct StaticCatalogBuilder {
+    std::vector<StaticAppEntry> entries;
+    std::unordered_map<std::string, size_t> indexByAppIdLower;
+    std::unordered_map<std::string, size_t> indexByExeLower;
+    std::unordered_map<std::string, size_t> indexByDisplayCompact;
+    std::set<std::string> seenMsixPkgNamesLower;
+
+    void add(StaticAppEntry entry, bool deduplicateByDisplay) {
+        if (entries.size() >= kMaxStaticCatalogItems) return;
+        entry.displayName = trimAsciiWhitespace(entry.displayName);
+        if (entry.appId.empty() || entry.displayName.empty()) {
+            return;
+        }
+        // Protocol Zod schema measures JS UTF-16 code units (`z.string().min(1).max(256)`).
+        if (stageUtf8ToWide(entry.appId).size() > 256 ||
+            stageUtf8ToWide(entry.displayName).size() > 256) {
+            return;
+        }
+
+        const std::string lowerId = normalizeWinPathSeparatorsLower(entry.appId);
+        if (auto existingIt = indexByAppIdLower.find(lowerId); existingIt != indexByAppIdLower.end()) {
+            auto& existing = entries[existingIt->second];
+            if (existing.matchInstallDirLower.empty() && !entry.matchInstallDirLower.empty()) {
+                existing.matchInstallDirLower = entry.matchInstallDirLower;
+            }
+            if (existing.matchExeLower.empty() && !entry.matchExeLower.empty()) {
+                existing.matchExeLower = entry.matchExeLower;
+                indexByExeLower.emplace(existing.matchExeLower, existingIt->second);
+            }
+            if (existing.iconSource.empty() && !entry.iconSource.empty()) {
+                existing.iconSource = entry.iconSource;
+            }
+            if (!entry.extraSearchTermsLower.empty() &&
+                existing.searchKeywordsLower.find(entry.extraSearchTermsLower) == std::string::npos) {
+                existing.searchKeywordsLower += " " + entry.extraSearchTermsLower;
+            }
+            return;
+        }
+
+        if (!entry.matchExeLower.empty()) {
+            if (auto exeIt = indexByExeLower.find(entry.matchExeLower); exeIt != indexByExeLower.end()) {
+                auto& existing = entries[exeIt->second];
+                if (existing.matchInstallDirLower.empty() && !entry.matchInstallDirLower.empty()) {
+                    existing.matchInstallDirLower = entry.matchInstallDirLower;
+                }
+                return;
+            }
+        }
+
+        const std::string dispCompact = compactIdentityToken(entry.displayName);
+        if (deduplicateByDisplay && !dispCompact.empty() &&
+            indexByDisplayCompact.find(dispCompact) != indexByDisplayCompact.end()) {
+            return;
+        }
+
+        computeStagePinyin(entry.displayName, entry.pinyinFull, entry.pinyinInitials);
+        const std::string exeStem = !entry.matchExeLower.empty()
+            ? stageToLowerAscii(cleanStemName(entry.matchExeLower))
+            : stageToLowerAscii(cleanStemName(entry.appId));
+        entry.searchKeywordsLower = stageToLowerAscii(entry.displayName);
+        if (!exeStem.empty() && entry.searchKeywordsLower.find(exeStem) == std::string::npos) {
+            entry.searchKeywordsLower += " " + exeStem;
+        }
+        if (!entry.extraSearchTermsLower.empty() &&
+            entry.searchKeywordsLower.find(entry.extraSearchTermsLower) == std::string::npos) {
+            entry.searchKeywordsLower += " " + entry.extraSearchTermsLower;
+        }
+
+        const size_t newIdx = entries.size();
+        indexByAppIdLower[lowerId] = newIdx;
+        if (!entry.matchExeLower.empty()) {
+            indexByExeLower[entry.matchExeLower] = newIdx;
+        }
+        if (!dispCompact.empty()) {
+            indexByDisplayCompact.emplace(dispCompact, newIdx);
+        }
+        entries.push_back(std::move(entry));
+    }
+};
+
+std::string disambiguateShortcutDisplayName(
+    const std::wstring& dirPath,
+    const std::string& rawStemName) {
+    const size_t slash = dirPath.find_last_of(L"\\/");
+    if (slash == std::wstring::npos || slash + 1 >= dirPath.size()) {
+        return rawStemName;
+    }
+    const std::string parentName = trimAsciiWhitespace(stageWideToUtf8(dirPath.substr(slash + 1)));
+    const std::string lowerParent = stageToLowerAscii(parentName);
+    if (lowerParent.empty() ||
+        lowerParent == "programs" ||
+        lowerParent == "desktop" ||
+        lowerParent == "startup" ||
+        lowerParent == "accessories" ||
+        lowerParent == "system tools" ||
+        lowerParent == "administrative tools" ||
+        lowerParent == "accessibility") {
+        return rawStemName;
+    }
+    const std::string lowerStem = stageToLowerAscii(rawStemName);
+    if (!lowerStem.empty() &&
+        parentName.size() > rawStemName.size() + 1 &&
+        parentName.size() <= 64 &&
+        lowerParent.rfind(lowerStem + " ", 0) == 0) {
+        return parentName;
+    }
+    return rawStemName;
+}
+
+bool resolveShortcutTargetPath(
+    const std::wstring& lnkPath,
+    const std::string& dispName,
+    bool isPinnedDock,
+    const std::wstring& userProfile,
+    std::wstring& outLaunchTarget,
+    std::wstring& outMatchExe) {
+    outLaunchTarget.clear();
+    outMatchExe.clear();
+    const std::string lowerDisp = stageToLowerAscii(dispName);
+    if (lowerDisp == "file explorer" || dispName == "文件资源管理器") {
+        wchar_t winDir[MAX_PATH]{};
+        if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+            outLaunchTarget = std::wstring(winDir) + L"\\explorer.exe";
+            outMatchExe = outLaunchTarget;
+            return true;
+        }
+    }
+
+    IShellLinkW* psl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&psl))) || !psl) {
+        return true;
+    }
+    std::wstring target;
+    std::wstring args;
+    IPersistFile* ppf = nullptr;
+    if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&ppf))) && ppf) {
+        if (SUCCEEDED(ppf->Load(lnkPath.c_str(), STGM_READ))) {
+            wchar_t pathBuf[MAX_PATH]{};
+            if (SUCCEEDED(psl->GetPath(pathBuf, MAX_PATH, nullptr, SLGP_RAWPATH)) && pathBuf[0] != L'\0') {
+                target = expandInteractiveUserPath(pathBuf, userProfile);
+            }
+            wchar_t argBuf[1024]{};
+            if (SUCCEEDED(psl->GetArguments(argBuf, 1023)) && argBuf[0] != L'\0') {
+                args = argBuf;
+                while (!args.empty() && (args.front() == L' ' || args.front() == L'\t')) {
+                    args.erase(args.begin());
+                }
+            }
+        }
+        ppf->Release();
+    }
+    psl->Release();
+
+    if (target.empty()) {
+        return true;
+    }
+
+    const DWORD attrs = GetFileAttributesW(target.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+
+    const std::string targetUtf8 = stageWideToUtf8(target);
+    const size_t dot = targetUtf8.find_last_of('.');
+    const std::string ext = (dot != std::string::npos) ? stageToLowerAscii(targetUtf8.substr(dot)) : "";
+    if (ext == ".url" || ext == ".chm" || ext == ".htm" || ext == ".html" ||
+        ext == ".txt" || ext == ".pdf" || ext == ".md" || ext == ".msc" ||
+        ext == ".zip" || ext == ".apk" || ext == ".step" || ext == ".stl" || ext == ".dxf") {
+        return false;
+    }
+
+    const std::string stem = stageToLowerAscii(cleanStemName(targetUtf8));
+    if (isInstallerOrHelperExeStem(stem)) {
+        return false;
+    }
+
+    if (!args.empty()) {
+        if (!isPinnedDock && stem == "explorer") {
+            return false;
+        }
+        // Preserve `.lnk` as the launch target whenever arguments exist (e.g. Chrome/Edge PWAs,
+        // `pythonw.exe idle.pyw`, `AppVLP.exe ...`, or VS developer shells) so launch arguments
+        // and custom shortcut icons stay intact; only bind `outMatchExe` when the target is a
+        // dedicated single-app binary rather than a shared host runner.
+        outLaunchTarget.clear();
+        if (!isSharedHostRunnerExeStem(stem)) {
+            outMatchExe = std::move(target);
+        }
+        return true;
+    }
+
+    outLaunchTarget = target;
+    outMatchExe = std::move(target);
+    return true;
+}
+
+bool parseAppProtocolUrlShortcut(
+    const std::wstring& urlFilePath,
+    const std::wstring& userProfile,
+    std::string& outProtocolUrl,
+    std::wstring& outIconSource) {
+    outProtocolUrl.clear();
+    outIconSource = urlFilePath;
+
+    wchar_t urlBuf[512]{};
+    const DWORD urlLen = GetPrivateProfileStringW(L"InternetShortcut", L"URL", L"", urlBuf, 511, urlFilePath.c_str());
+    if (urlLen == 0 || urlBuf[0] == L'\0') return false;
+
+    const std::string urlUtf8 = trimAsciiWhitespace(stageWideToUtf8(std::wstring(urlBuf, urlLen)));
+    const std::string lowerUrl = stageToLowerAscii(urlUtf8);
+    const size_t colon = lowerUrl.find("://");
+    if (colon == std::string::npos || colon == 0) return false;
+
+    const std::string scheme = lowerUrl.substr(0, colon);
+    if (scheme == "http" || scheme == "https" || scheme == "ftp" ||
+        scheme == "file" || scheme == "mailto" || scheme == "javascript" || scheme == "about") {
+        return false;
+    }
+    for (char ch : urlUtf8) {
+        if (static_cast<unsigned char>(ch) <= 0x20 || ch == '"' || ch == '&' || ch == '|' || ch == '%') {
+            return false;
+        }
+    }
+
+    wchar_t iconBuf[MAX_PATH]{};
+    const DWORD iconLen = GetPrivateProfileStringW(L"InternetShortcut", L"IconFile", L"", iconBuf, MAX_PATH - 1, urlFilePath.c_str());
+    if (iconLen > 0 && iconBuf[0] != L'\0') {
+        const std::wstring expandedIcon = expandInteractiveUserPath(std::wstring(iconBuf, iconLen), userProfile);
+        if (fileExistsNotDirectoryWin(expandedIcon)) {
+            outIconSource = expandedIcon;
+        }
+    }
+
+    outProtocolUrl = urlUtf8;
+    return true;
+}
+
+void collectShortcutsInDir(
+    const std::wstring& dir,
+    bool isPinnedDock,
+    bool isDesktopDir,
+    int maxDepth,
+    const std::wstring& userProfile,
+    int& dockCounter,
+    StaticCatalogBuilder& builder) {
+    if (dir.empty() || maxDepth < 0 || builder.entries.size() >= kMaxStaticCatalogItems) return;
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+
+    do {
+        if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
+        const std::wstring full = dir + L"\\" + fd.cFileName;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (isDesktopDir && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                continue;
+            }
+            if (!isPinnedDock && maxDepth > 0) {
+                collectShortcutsInDir(full, false, isDesktopDir, maxDepth - 1, userProfile, dockCounter, builder);
+            }
+            continue;
+        }
+
+        const std::wstring fname(fd.cFileName);
+        if (fname.size() < 5) continue;
+        const std::wstring ext = fname.substr(fname.size() - 4);
+
+        if (_wcsicmp(ext.c_str(), L".lnk") == 0) {
+            std::string dispName = cleanStemName(stageWideToUtf8(fname));
+            if (!isPinnedDock && !isDesktopDir) {
+                dispName = disambiguateShortcutDisplayName(dir, dispName);
+            }
+            if (!isPinnedDock && isNonAppShortcutLabel(dispName)) {
+                continue;
+            }
+
+            std::wstring launchTarget;
+            std::wstring matchExe;
+            if (!resolveShortcutTargetPath(full, dispName, isPinnedDock, userProfile, launchTarget, matchExe)) {
+                continue;
+            }
+
+            StaticAppEntry entry{};
+            entry.displayName = std::move(dispName);
+            entry.appId = !launchTarget.empty() ? stageWideToUtf8(launchTarget) : stageWideToUtf8(full);
+            entry.iconSource = !launchTarget.empty() ? launchTarget : full;
+            if (!matchExe.empty()) {
+                entry.matchExeLower = normalizeWinPathSeparatorsLower(stageWideToUtf8(matchExe));
+                entry.matchInstallDirLower = deriveSpecificInstallDirLower(matchExe);
+            }
+            entry.dockIndex = isPinnedDock ? dockCounter++ : -1;
+            builder.add(std::move(entry), !isPinnedDock);
+        } else if (!isPinnedDock && _wcsicmp(ext.c_str(), L".url") == 0) {
+            const std::string dispName = cleanStemName(stageWideToUtf8(fname));
+            if (isNonAppShortcutLabel(dispName)) continue;
+
+            std::string protoUrl;
+            std::wstring iconSrc;
+            if (!parseAppProtocolUrlShortcut(full, userProfile, protoUrl, iconSrc)) {
+                continue;
+            }
+
+            StaticAppEntry entry{};
+            entry.displayName = dispName;
+            entry.appId = std::move(protoUrl);
+            entry.iconSource = std::move(iconSrc);
+            entry.dockIndex = -1;
+            builder.add(std::move(entry), true);
+        }
+    } while (FindNextFileW(hFind, &fd) && builder.entries.size() < kMaxStaticCatalogItems);
+
+    FindClose(hFind);
+}
+
+std::wstring readRegStringValue(HKEY hKey, const wchar_t* valueName) {
+    DWORD type = 0;
+    DWORD cb = 0;
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, nullptr, &cb) != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        cb < sizeof(wchar_t) ||
+        cb > 8192) {
+        return {};
+    }
+    std::wstring buf(cb / sizeof(wchar_t) + 1, L'\0');
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &cb) != ERROR_SUCCESS) {
+        return {};
+    }
+    const size_t nul = buf.find(L'\0');
+    if (nul != std::wstring::npos) buf.resize(nul);
+    return buf;
+}
+
+bool readRegDwordValue(HKEY hKey, const wchar_t* valueName, DWORD& outVal) {
+    DWORD type = 0;
+    DWORD cb = sizeof(DWORD);
+    DWORD val = 0;
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(&val), &cb) == ERROR_SUCCESS &&
+        type == REG_DWORD) {
+        outVal = val;
+        return true;
+    }
+    return false;
+}
+
+std::wstring invokeShLoadIndirectString(const std::wstring& indirectSpec) {
+    using FnLoadIndirect = HRESULT(WINAPI*)(PCWSTR, PWSTR, UINT, PVOID*);
+    static const FnLoadIndirect sFn = []() -> FnLoadIndirect {
+        HMODULE mod = LoadLibraryW(L"shlwapi.dll");
+        return mod ? reinterpret_cast<FnLoadIndirect>(
+                         reinterpret_cast<void*>(GetProcAddress(mod, "SHLoadIndirectString")))
+                   : nullptr;
+    }();
+    if (!sFn || indirectSpec.empty()) return {};
+    wchar_t outBuf[512]{};
+    if (SUCCEEDED(sFn(indirectSpec.c_str(), outBuf, 511, nullptr)) && outBuf[0] != L'\0') {
+        return std::wstring(outBuf);
+    }
+    return {};
+}
+
+std::string resolveMsixResourceDisplayName(
+    const std::wstring& rawValue,
+    const std::wstring& pkgFullName,
+    const std::wstring& pkgName,
+    const std::wstring& pkgRootDir,
+    HANDLE hImpersonationToken) {
+    const std::wstring trimmed = trimWideWhitespaceAndQuotes(rawValue);
+    if (trimmed.empty()) return {};
+
+    if (trimmed[0] == L'@') {
+        std::wstring resolved;
+        {
+            ScopedThreadImpersonation imp(hImpersonationToken);
+            resolved = invokeShLoadIndirectString(trimmed);
+        }
+        if (resolved.empty()) {
+            const size_t q = trimmed.find(L'?');
+            const std::wstring priPath = pkgRootDir + L"\\resources.pri";
+            if (q != std::wstring::npos && fileExistsNotDirectoryWin(priPath)) {
+                resolved = invokeShLoadIndirectString(L"@{" + priPath + trimmed.substr(q));
+            }
+        }
+        return trimAsciiWhitespace(stageWideToUtf8(resolved));
+    }
+
+    if (_wcsnicmp(trimmed.c_str(), L"ms-resource:", 12) != 0) {
+        return trimAsciiWhitespace(stageWideToUtf8(trimmed));
+    }
+
+    std::wstring tail = trimmed.substr(12);
+    while (!tail.empty() && tail.front() == L'/') tail.erase(tail.begin());
+    if (tail.empty()) return {};
+
+    std::vector<std::wstring> resourceUris;
+    if (_wcsnicmp(tail.c_str(), (pkgName + L"/").c_str(), pkgName.size() + 1) == 0) {
+        resourceUris.push_back(L"ms-resource://" + tail);
+    } else {
+        if (_wcsnicmp(tail.c_str(), L"resources/", 10) != 0) {
+            resourceUris.push_back(L"ms-resource://" + pkgName + L"/Resources/" + tail);
+        }
+        resourceUris.push_back(L"ms-resource://" + pkgName + L"/" + tail);
+    }
+
+    {
+        ScopedThreadImpersonation imp(hImpersonationToken);
+        for (const auto& uri : resourceUris) {
+            const std::wstring res = invokeShLoadIndirectString(L"@{" + pkgFullName + L"?" + uri + L"}");
+            if (!res.empty()) {
+                return trimAsciiWhitespace(stageWideToUtf8(res));
+            }
+        }
+    }
+
+    const std::wstring priPath = pkgRootDir + L"\\resources.pri";
+    if (fileExistsNotDirectoryWin(priPath)) {
+        for (const auto& uri : resourceUris) {
+            const std::wstring res = invokeShLoadIndirectString(L"@{" + priPath + L"?" + uri + L"}");
+            if (!res.empty()) {
+                return trimAsciiWhitespace(stageWideToUtf8(res));
+            }
+        }
+    }
+    return {};
+}
+
+bool isNonUserMsixPackageName(const std::string& lowerPkgName) {
+    if (lowerPkgName.empty()) return true;
+    static const char* const kSkipSubstrings[] = {
+        "winappruntime",
+        "vclibs",
+        "net.native",
+        "microsoft.ui.xaml",
+        "languageexperiencepack",
+        "videoextension",
+        "imageextension",
+        "webmediaextensions",
+        "desktopappinstaller",
+        "winget.source",
+        "widgetsplatformruntime",
+        "client.webexperience",
+        "startexperiencesapp",
+        "applicationcompatibilityenhancements",
+        "bingsearch",
+        "crossdevice",
+        "ink.handwriting",
+        "storepurchaseapp",
+        "xbox.tcui",
+        "xboxidentityprovider",
+        "xboxspeechtotextoverlay",
+        "xboxgameoverlay",
+        "narratorquickstart",
+        "aad.brokerplugin",
+        "accountscontrol",
+        "lockapp",
+        "cloudexperiencehost",
+        "contentdeliverymanager",
+        "parentalcontrols",
+        "peopleexperiencehost",
+        "printdialog",
+        "xgpuarbeject",
+    };
+    for (const char* sub : kSkipSubstrings) {
+        if (lowerPkgName.find(sub) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string extractXmlAttrInTag(const std::string& tagText, const char* attrName) {
+    const std::string needle = std::string(attrName) + "=\"";
+    size_t pos = 0;
+    while ((pos = tagText.find(needle, pos)) != std::string::npos) {
+        if (pos == 0 || tagText[pos - 1] == ' ' || tagText[pos - 1] == '\t' ||
+            tagText[pos - 1] == '\r' || tagText[pos - 1] == '\n') {
+            const size_t valStart = pos + needle.size();
+            const size_t valEnd = tagText.find('"', valStart);
+            if (valEnd != std::string::npos) {
+                return tagText.substr(valStart, valEnd - valStart);
+            }
+        }
+        pos += needle.size();
+    }
+    return {};
+}
+
+std::wstring resolveMsixLogoAssetPng(const std::wstring& pkgRootDir, const std::string& relLogoUtf8) {
+    if (pkgRootDir.empty() || relLogoUtf8.empty()) return {};
+    std::wstring rel = stageUtf8ToWide(relLogoUtf8);
+    for (wchar_t& wc : rel) {
+        if (wc == L'/') wc = L'\\';
+    }
+    while (!rel.empty() && rel.front() == L'\\') rel.erase(rel.begin());
+
+    const std::wstring full = pkgRootDir + L"\\" + rel;
+    const size_t dot = full.find_last_of(L'.');
+    const size_t slash = full.find_last_of(L'\\');
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) {
+        return fileExistsNotDirectoryWin(full) ? full : std::wstring{};
+    }
+
+    const std::wstring stemPath = full.substr(0, dot);
+    const std::wstring ext = full.substr(dot);
+    static const wchar_t* const kQualifiers[] = {
+        L".targetsize-96_altform-unplated",
+        L".targetsize-96_altform-lightunplated",
+        L".targetsize-96",
+        L".targetsize-256_altform-unplated",
+        L".targetsize-256_altform-lightunplated",
+        L".targetsize-256",
+        L".scale-400",
+        L".scale-200",
+        L".targetsize-80_altform-unplated",
+        L".targetsize-72_altform-unplated",
+        L".targetsize-64_altform-unplated",
+        L".targetsize-48_altform-unplated",
+        L".targetsize-48",
+        L".scale-150",
+        L".scale-125",
+        L".scale-100",
+        L"",
+    };
+    for (const wchar_t* q : kQualifiers) {
+        const std::wstring cand = stemPath + q + ext;
+        if (fileExistsNotDirectoryWin(cand)) {
+            return cand;
+        }
+    }
+    return {};
+}
+
+bool readUtf8FileBounded(const std::wstring& path, size_t maxBytes, std::string& outContent) {
+    outContent.clear();
+    HANDLE hf = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(hf, &sz) || sz.QuadPart <= 0 || static_cast<size_t>(sz.QuadPart) > maxBytes) {
+        CloseHandle(hf);
+        return false;
+    }
+    outContent.resize(static_cast<size_t>(sz.QuadPart));
+    DWORD readBytes = 0;
+    const BOOL ok = ReadFile(hf, outContent.data(), static_cast<DWORD>(outContent.size()), &readBytes, nullptr);
+    CloseHandle(hf);
+    if (!ok || readBytes == 0) {
+        outContent.clear();
+        return false;
+    }
+    outContent.resize(readBytes);
+    return true;
+}
+
+std::string extraEnglishSearchTermsForWellKnownMsix(const std::string& lowerPkgName) {
+    if (lowerPkgName == "microsoft.windowsterminal") return "windows terminal wt";
+    if (lowerPkgName == "microsoft.windowscalculator") return "calculator calc";
+    if (lowerPkgName == "microsoft.paint") return "paint mspaint";
+    if (lowerPkgName == "windows.immersivecontrolpanel") return "settings";
+    if (lowerPkgName == "microsoft.windowsnotepad") return "notepad";
+    if (lowerPkgName == "microsoft.screensketch") return "snipping tool snip";
+    return {};
+}
+
+void collectMsixAppsForInteractiveUser(
+    const InteractiveUserIdentity& ident,
+    StaticCatalogBuilder& builder) {
+    const std::wstring subKeyPath = !ident.userSid.empty()
+        ? (ident.userSid + L"\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages")
+        : L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+    HKEY rootHive = !ident.userSid.empty() ? HKEY_USERS : HKEY_CURRENT_USER;
+
+    HKEY hPackages = nullptr;
+    if (RegOpenKeyExW(rootHive, subKeyPath.c_str(), 0, KEY_READ, &hPackages) != ERROR_SUCCESS || !hPackages) {
+        return;
+    }
+
+    for (DWORD idx = 0; idx < 1024 && builder.entries.size() < kMaxStaticCatalogItems; ++idx) {
+        wchar_t pkgFullBuf[260]{};
+        DWORD pkgFullLen = 259;
+        if (RegEnumKeyExW(hPackages, idx, pkgFullBuf, &pkgFullLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+            break;
+        }
+        const std::wstring pkgFullW(pkgFullBuf, pkgFullLen);
+        const std::string pkgFullUtf8 = stageWideToUtf8(pkgFullW);
+        const size_t firstUs = pkgFullUtf8.find('_');
+        const size_t lastUs = pkgFullUtf8.rfind('_');
+        if (firstUs == std::string::npos || lastUs == std::string::npos || firstUs == 0 || lastUs <= firstUs + 1) {
+            continue;
+        }
+        const std::string pkgName = pkgFullUtf8.substr(0, firstUs);
+        const std::string pubId = pkgFullUtf8.substr(lastUs + 1);
+        const std::string lowerPkgName = stageToLowerAscii(pkgName);
+        if (isNonUserMsixPackageName(lowerPkgName)) {
+            continue;
+        }
+
+        HKEY hPkg = nullptr;
+        if (RegOpenKeyExW(hPackages, pkgFullW.c_str(), 0, KEY_READ, &hPkg) != ERROR_SUCCESS || !hPkg) {
+            continue;
+        }
+        const std::wstring pkgRootDir = trimWideWhitespaceAndQuotes(readRegStringValue(hPkg, L"PackageRootFolder"));
+        const std::wstring manifestPath = pkgRootDir.empty() ? std::wstring{} : (pkgRootDir + L"\\AppxManifest.xml");
+        std::string xml;
+        if (manifestPath.empty() || !readUtf8FileBounded(manifestPath, 524288, xml)) {
+            RegCloseKey(hPkg);
+            continue;
+        }
+        if (xml.find("<Framework>true</Framework>") != std::string::npos ||
+            xml.find("<ResourcePackage>true</ResourcePackage>") != std::string::npos) {
+            RegCloseKey(hPkg);
+            continue;
+        }
+
+        // Count launchable non-hidden `<Application>` entries in this package so multi-app MSIX
+        // packages (such as Mail + Calendar sharing `HxOutlook.exe`) never collide on `matchExeLower`.
+        struct ParsedMsixApp {
+            std::string appIdAttr;
+            std::string exeAttr;
+            std::string veTag;
+        };
+        std::vector<ParsedMsixApp> visibleApps;
+        size_t searchPos = 0;
+        while (searchPos < xml.size()) {
+            const size_t appOpen = xml.find("<Application", searchPos);
+            if (appOpen == std::string::npos) break;
+            const char afterTag = (appOpen + 12 < xml.size()) ? xml[appOpen + 12] : '\0';
+            if (afterTag != ' ' && afterTag != '\t' && afterTag != '\r' && afterTag != '\n' && afterTag != '>') {
+                searchPos = appOpen + 12;
+                continue;
+            }
+            const size_t appTagEnd = xml.find('>', appOpen + 12);
+            const size_t appClose = xml.find("</Application>", appOpen + 12);
+            if (appTagEnd == std::string::npos || appClose == std::string::npos || appTagEnd > appClose) {
+                break;
+            }
+            searchPos = appClose + 14;
+
+            const std::string appOpenTag = xml.substr(appOpen, appTagEnd - appOpen + 1);
+            const std::string appBody = xml.substr(appTagEnd + 1, appClose - appTagEnd - 1);
+            const std::string appIdAttr = extractXmlAttrInTag(appOpenTag, "Id");
+            if (appIdAttr.empty()) continue;
+
+            size_t veOpen = appBody.find(":VisualElements");
+            if (veOpen != std::string::npos) {
+                while (veOpen > 0 && appBody[veOpen - 1] != '<') --veOpen;
+            } else {
+                veOpen = appBody.find("<VisualElements");
+            }
+            if (veOpen == std::string::npos) continue;
+            const size_t veEnd = appBody.find('>', veOpen);
+            if (veEnd == std::string::npos) continue;
+            std::string veTag = appBody.substr(veOpen, veEnd - veOpen + 1);
+
+            if (stageToLowerAscii(extractXmlAttrInTag(veTag, "AppListEntry")) == "none") {
+                continue;
+            }
+            visibleApps.push_back(ParsedMsixApp{
+                appIdAttr,
+                extractXmlAttrInTag(appOpenTag, "Executable"),
+                std::move(veTag),
+            });
+        }
+
+        const std::wstring pkgNameW = stageUtf8ToWide(pkgName);
+        const std::string pkgFamilyName = pkgName + "_" + pubId;
+        const std::string pkgRootDirLower = ensureTrailingBackslashLower(
+            normalizeWinPathSeparatorsLower(stageWideToUtf8(pkgRootDir)));
+        const bool multiAppPackage = (visibleApps.size() > 1);
+
+        for (const auto& parsed : visibleApps) {
+            std::string displayName;
+            const std::wstring capKeyPath = stageUtf8ToWide(parsed.appIdAttr) + L"\\Capabilities";
+            HKEY hCap = nullptr;
+            if (RegOpenKeyExW(hPkg, capKeyPath.c_str(), 0, KEY_READ, &hCap) == ERROR_SUCCESS && hCap) {
+                const std::wstring capName = readRegStringValue(hCap, L"ApplicationName");
+                RegCloseKey(hCap);
+                displayName = resolveMsixResourceDisplayName(
+                    capName, pkgFullW, pkgNameW, pkgRootDir, ident.impersonationToken);
+            }
+            if (displayName.empty()) {
+                const std::string veDisp = extractXmlAttrInTag(parsed.veTag, "DisplayName");
+                displayName = resolveMsixResourceDisplayName(
+                    stageUtf8ToWide(veDisp), pkgFullW, pkgNameW, pkgRootDir, ident.impersonationToken);
+            }
+            if (displayName.empty() ||
+                stageToLowerAscii(displayName).rfind("ms-resource:", 0) == 0 ||
+                displayName[0] == '@' ||
+                isNonAppShortcutLabel(displayName)) {
+                continue;
+            }
+
+            std::string logoRel = extractXmlAttrInTag(parsed.veTag, "Square44x44Logo");
+            if (logoRel.empty()) logoRel = extractXmlAttrInTag(parsed.veTag, "Square150x150Logo");
+            if (logoRel.empty()) logoRel = extractXmlAttrInTag(parsed.veTag, "Logo");
+
+            std::wstring exeFullW;
+            if (!parsed.exeAttr.empty()) {
+                std::wstring relExeW = stageUtf8ToWide(parsed.exeAttr);
+                for (wchar_t& wc : relExeW) {
+                    if (wc == L'/') wc = L'\\';
+                }
+                const std::wstring candExe = pkgRootDir + L"\\" + relExeW;
+                if (fileExistsNotDirectoryWin(candExe)) {
+                    exeFullW = candExe;
+                }
+            }
+
+            std::wstring iconSource = resolveMsixLogoAssetPng(pkgRootDir, logoRel);
+            if (iconSource.empty() && !exeFullW.empty()) {
+                iconSource = exeFullW;
+            }
+
+            StaticAppEntry entry{};
+            entry.displayName = std::move(displayName);
+            entry.extraSearchTermsLower = extraEnglishSearchTermsForWellKnownMsix(lowerPkgName);
+            if (lowerPkgName == "windows.immersivecontrolpanel") {
+                entry.appId = "ms-settings:";
+                if (exeFullW.empty()) {
+                    const std::wstring sysSettings = pkgRootDir + L"\\SystemSettings.exe";
+                    if (fileExistsNotDirectoryWin(sysSettings)) exeFullW = sysSettings;
+                }
+            } else {
+                entry.appId = "shell:AppsFolder\\" + pkgFamilyName + "!" + parsed.appIdAttr;
+            }
+            entry.iconSource = !iconSource.empty() ? std::move(iconSource) : stageUtf8ToWide(entry.appId);
+            if (!multiAppPackage && !exeFullW.empty()) {
+                entry.matchExeLower = normalizeWinPathSeparatorsLower(stageWideToUtf8(exeFullW));
+            }
+            if (!multiAppPackage && !isBroadSharedContainerDirLower(pkgRootDirLower)) {
+                entry.matchInstallDirLower = pkgRootDirLower;
+            }
+            builder.seenMsixPkgNamesLower.insert(lowerPkgName);
+            builder.add(std::move(entry), true);
+        }
+
+        RegCloseKey(hPkg);
+    }
+
+    RegCloseKey(hPackages);
+}
+
+std::wstring stripIconResourceIndex(const std::wstring& rawIconSpec, const std::wstring& userProfile) {
+    std::wstring s = trimWideWhitespaceAndQuotes(rawIconSpec);
+    if (s.empty()) return {};
+    const size_t comma = s.find_last_of(L',');
+    if (comma != std::wstring::npos && comma > 3) {
+        bool numericTail = true;
+        for (size_t i = comma + 1; i < s.size(); ++i) {
+            const wchar_t c = s[i];
+            if (c != L'-' && c != L' ' && (c < L'0' || c > L'9')) {
+                numericTail = false;
+                break;
+            }
+        }
+        if (numericTail) {
+            s = trimWideWhitespaceAndQuotes(s.substr(0, comma));
+        }
+    }
+    return expandInteractiveUserPath(s, userProfile);
+}
+
+bool isNonAppUninstallDisplayName(const std::string& dispName) {
+    if (isNonAppShortcutLabel(dispName)) return true;
+    const std::string l = stageToLowerAscii(dispName);
+    if (l.find("redistributable") != std::string::npos ||
+        l.find("software development kit") != std::string::npos ||
+        l.find("windows sdk") != std::string::npos ||
+        l.find("cuda toolkit") != std::string::npos ||
+        l.find("physx") != std::string::npos ||
+        l.find("frameviewsdk") != std::string::npos ||
+        l.find("frameview sdk") != std::string::npos ||
+        l.find("update health tools") != std::string::npos ||
+        l.find("compatibility fix") != std::string::npos ||
+        l.find(" runtime") != std::string::npos ||
+        l.find(" driver") != std::string::npos ||
+        dispName.find("驱动程序") != std::string::npos ||
+        dispName.find("生成工具") != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
+void collectAppPathsByInstallDir(
+    HKEY rootHive,
+    const std::wstring& subKeyPath,
+    const std::wstring& userProfile,
+    std::unordered_map<std::string, std::vector<std::wstring>>& outGuiExesByDirLower) {
+    HKEY hAppPaths = nullptr;
+    if (RegOpenKeyExW(rootHive, subKeyPath.c_str(), 0, KEY_READ, &hAppPaths) != ERROR_SUCCESS || !hAppPaths) {
+        return;
+    }
+    for (DWORD idx = 0; idx < 512; ++idx) {
+        wchar_t subBuf[260]{};
+        DWORD subLen = 259;
+        if (RegEnumKeyExW(hAppPaths, idx, subBuf, &subLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+            break;
+        }
+        HKEY hItem = nullptr;
+        if (RegOpenKeyExW(hAppPaths, subBuf, 0, KEY_READ, &hItem) != ERROR_SUCCESS || !hItem) {
+            continue;
+        }
+        const std::wstring defVal = expandInteractiveUserPath(readRegStringValue(hItem, nullptr), userProfile);
+        RegCloseKey(hItem);
+        if (defVal.size() < 5 || _wcsicmp(defVal.c_str() + defVal.size() - 4, L".exe") != 0) {
+            continue;
+        }
+        const std::string utf8Path = stageWideToUtf8(defVal);
+        const std::string stem = stageToLowerAscii(cleanStemName(utf8Path));
+        if (isInstallerOrHelperExeStem(stem)) continue;
+        if (!isWindowsGuiExecutablePathWin(defVal)) continue;
+
+        const std::string dirLower = deriveSpecificInstallDirLower(defVal);
+        if (!dirLower.empty()) {
+            auto& vec = outGuiExesByDirLower[dirLower];
+            bool dup = false;
+            for (const auto& existing : vec) {
+                if (_wcsicmp(existing.c_str(), defVal.c_str()) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                vec.push_back(defVal);
+            }
+        }
+    }
+    RegCloseKey(hAppPaths);
+}
+
+std::wstring pickBestGuiExeInInstallDir(
+    const std::wstring& installDirRaw,
+    const std::string& displayName,
+    bool requireExplicitNameMatch,
+    const std::unordered_map<std::string, std::vector<std::wstring>>& appPathsByDirLower) {
+    std::wstring dir = trimWideWhitespaceAndQuotes(installDirRaw);
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
+        dir.pop_back();
+    }
+    if (dir.empty() || !dirExistsWin(dir)) return {};
+
+    const std::string dirLower = ensureTrailingBackslashLower(
+        normalizeWinPathSeparatorsLower(stageWideToUtf8(dir)));
+    if (isBroadSharedContainerDirLower(dirLower)) return {};
+    const std::string& selfDir = selfHelperInstallDirLower();
+    if (!selfDir.empty() && dirLower.rfind(selfDir, 0) == 0) return {};
+    if (dirLower.find("\\package cache\\") != std::string::npos ||
+        dirLower.find("\\installer2\\") != std::string::npos ||
+        dirLower.find("\\lib\\") != std::string::npos) {
+        return {};
+    }
+
+    const size_t slash = dir.find_last_of(L"\\/");
+    const std::string folderCompact = (slash != std::wstring::npos)
+        ? compactIdentityToken(stageWideToUtf8(dir.substr(slash + 1)))
+        : std::string{};
+    const std::string dispCompact = compactIdentityToken(displayName);
+
+    struct ExeCandidate {
+        std::wstring path;
+        std::string lowerStem;
+        bool topLevel = true;
+        bool fromAppPaths = false;
+    };
+    std::vector<ExeCandidate> guiExes;
+    std::set<std::string> seenLowerPaths;
+
+    if (auto apIt = appPathsByDirLower.find(dirLower); apIt != appPathsByDirLower.end()) {
+        for (const auto& apExe : apIt->second) {
+            const std::string apUtf8 = stageWideToUtf8(apExe);
+            const std::string apKey = normalizeWinPathSeparatorsLower(apUtf8);
+            if (!seenLowerPaths.insert(apKey).second) continue;
+            const std::string stem = stageToLowerAscii(cleanStemName(apUtf8));
+            guiExes.push_back(ExeCandidate{apExe, stem, true, true});
+        }
+    }
+
+    const auto scanFlatDir = [&guiExes, &seenLowerPaths](const std::wstring& scanDir, bool isTop) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE hf = FindFirstFileW((scanDir + L"\\*.exe").c_str(), &fd);
+        if (hf == INVALID_HANDLE_VALUE) return;
+        int inspected = 0;
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+            if (++inspected > 32) break;
+            const std::wstring full = scanDir + L"\\" + fd.cFileName;
+            const std::string fullUtf8 = stageWideToUtf8(full);
+            const std::string fullKey = normalizeWinPathSeparatorsLower(fullUtf8);
+            if (seenLowerPaths.find(fullKey) != seenLowerPaths.end()) continue;
+            const std::string stem = stageToLowerAscii(cleanStemName(stageWideToUtf8(fd.cFileName)));
+            if (isInstallerOrHelperExeStem(stem)) continue;
+            if (!isWindowsGuiExecutablePathWin(full)) continue;
+            seenLowerPaths.insert(fullKey);
+            guiExes.push_back(ExeCandidate{full, stem, isTop, false});
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    };
+
+    scanFlatDir(dir, true);
+    if (dirExistsWin(dir + L"\\bin")) {
+        scanFlatDir(dir + L"\\bin", false);
+    }
+    if (guiExes.empty()) return {};
+
+    int bestScore = 0;
+    const ExeCandidate* bestCand = nullptr;
+    const bool singleGuiExe = (guiExes.size() == 1);
+
+    for (const auto& cand : guiExes) {
+        bool isLauncherStub = false;
+        const std::string stemCompact = compactIdentityToken(cand.lowerStem);
+        const std::string baseCompact = stripLauncherSuffixCompact(cand.lowerStem, &isLauncherStub);
+
+        int score = cand.topLevel ? 10 : 0;
+        if (cand.fromAppPaths) score += 15;
+        if (singleGuiExe) score += 20;
+
+        if (!dispCompact.empty() && !baseCompact.empty() && baseCompact == dispCompact) {
+            score += 100 + (isLauncherStub ? 8 : 0);
+        } else if (!dispCompact.empty() && !stemCompact.empty() && stemCompact == dispCompact) {
+            score += 95;
+        } else if (!folderCompact.empty() && !baseCompact.empty() && baseCompact == folderCompact) {
+            score += 75 + (isLauncherStub ? 5 : 0);
+        } else if (!dispCompact.empty() && baseCompact.size() >= 3 &&
+                   (dispCompact.rfind(baseCompact, 0) == 0 || baseCompact.rfind(dispCompact, 0) == 0)) {
+            score += 55;
+        }
+
+        if (score > bestScore) {
+            bestScore = score;
+            bestCand = &cand;
+        }
+    }
+
+    const int minRequiredScore = requireExplicitNameMatch ? 55 : 20;
+    return (bestCand && bestScore >= minRequiredScore) ? bestCand->path : std::wstring{};
+}
+
+void collectRegistryUninstallAppsFromKey(
+    HKEY rootHive,
+    const std::wstring& uninstallSubKey,
+    REGSAM wow64Flags,
+    const std::wstring& userProfile,
+    const std::unordered_map<std::string, std::vector<std::wstring>>& appPathsByDirLower,
+    StaticCatalogBuilder& builder) {
+    HKEY hUninst = nullptr;
+    if (RegOpenKeyExW(rootHive, uninstallSubKey.c_str(), 0, KEY_READ | wow64Flags, &hUninst) != ERROR_SUCCESS || !hUninst) {
+        return;
+    }
+
+    for (DWORD idx = 0; idx < 1500 && builder.entries.size() < kMaxStaticCatalogItems; ++idx) {
+        wchar_t keyNameBuf[260]{};
+        DWORD keyNameLen = 259;
+        if (RegEnumKeyExW(hUninst, idx, keyNameBuf, &keyNameLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+            break;
+        }
+        HKEY hApp = nullptr;
+        if (RegOpenKeyExW(hUninst, keyNameBuf, 0, KEY_READ | wow64Flags, &hApp) != ERROR_SUCCESS || !hApp) {
+            continue;
+        }
+
+        DWORD sysComp = 0;
+        const bool isSysComp = readRegDwordValue(hApp, L"SystemComponent", sysComp) && sysComp != 0;
+        const std::wstring parentKey = readRegStringValue(hApp, L"ParentKeyName");
+        const std::wstring releaseType = readRegStringValue(hApp, L"ReleaseType");
+        const std::string displayName = trimAsciiWhitespace(stageWideToUtf8(readRegStringValue(hApp, L"DisplayName")));
+        const std::wstring installLoc = expandInteractiveUserPath(readRegStringValue(hApp, L"InstallLocation"), userProfile);
+        const std::wstring iconPath = stripIconResourceIndex(readRegStringValue(hApp, L"DisplayIcon"), userProfile);
+        RegCloseKey(hApp);
+
+        if (isSysComp || !parentKey.empty() || !releaseType.empty() || displayName.empty()) {
+            continue;
+        }
+        if (isNonAppUninstallDisplayName(displayName)) {
+            continue;
+        }
+
+        const std::string subKeyUtf8 = stageWideToUtf8(std::wstring(keyNameBuf, keyNameLen));
+        if (subKeyUtf8.rfind("Steam App ", 0) == 0 && subKeyUtf8.size() > 10) {
+            const std::string steamId = trimAsciiWhitespace(subKeyUtf8.substr(10));
+            bool allDigits = !steamId.empty();
+            for (char c : steamId) {
+                if (c < '0' || c > '9') {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (allDigits) {
+                StaticAppEntry entry{};
+                entry.displayName = displayName;
+                entry.appId = "steam://rungameid/" + steamId;
+                if (!iconPath.empty() && fileExistsNotDirectoryWin(iconPath)) {
+                    entry.iconSource = iconPath;
+                }
+                if (!installLoc.empty()) {
+                    const std::string locLower = ensureTrailingBackslashLower(
+                        normalizeWinPathSeparatorsLower(stageWideToUtf8(installLoc)));
+                    if (!isBroadSharedContainerDirLower(locLower)) {
+                        entry.matchInstallDirLower = locLower;
+                    }
+                }
+                builder.add(std::move(entry), true);
+                continue;
+            }
+        }
+
+        std::wstring resolvedGuiExe;
+        if (iconPath.size() >= 5 &&
+            _wcsicmp(iconPath.c_str() + iconPath.size() - 4, L".exe") == 0 &&
+            fileExistsNotDirectoryWin(iconPath)) {
+            const std::string iconStem = stageToLowerAscii(cleanStemName(stageWideToUtf8(iconPath)));
+            if (!isInstallerOrHelperExeStem(iconStem) && isWindowsGuiExecutablePathWin(iconPath)) {
+                resolvedGuiExe = iconPath;
+            }
+        }
+
+        if (resolvedGuiExe.empty() && !installLoc.empty()) {
+            resolvedGuiExe = pickBestGuiExeInInstallDir(installLoc, displayName, false, appPathsByDirLower);
+        }
+
+        if (resolvedGuiExe.empty() && !iconPath.empty()) {
+            const size_t slash = iconPath.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) {
+                const std::wstring iconParent = iconPath.substr(0, slash);
+                resolvedGuiExe = pickBestGuiExeInInstallDir(iconParent, displayName, true, appPathsByDirLower);
+            }
+        }
+
+        if (resolvedGuiExe.empty()) {
+            continue;
+        }
+
+        StaticAppEntry entry{};
+        entry.displayName = displayName;
+        entry.appId = stageWideToUtf8(resolvedGuiExe);
+        entry.iconSource = (!iconPath.empty() &&
+                            iconPath.size() >= 5 &&
+                            _wcsicmp(iconPath.c_str() + iconPath.size() - 4, L".ico") == 0 &&
+                            fileExistsNotDirectoryWin(iconPath))
+            ? iconPath
+            : resolvedGuiExe;
+        entry.matchExeLower = normalizeWinPathSeparatorsLower(entry.appId);
+        if (!installLoc.empty() && dirExistsWin(installLoc)) {
+            const std::string locLower = ensureTrailingBackslashLower(
+                normalizeWinPathSeparatorsLower(stageWideToUtf8(installLoc)));
+            if (!isBroadSharedContainerDirLower(locLower)) {
+                entry.matchInstallDirLower = locLower;
+            }
+        }
+        if (entry.matchInstallDirLower.empty()) {
+            entry.matchInstallDirLower = deriveSpecificInstallDirLower(resolvedGuiExe);
+        }
+        builder.add(std::move(entry), true);
+    }
+
+    RegCloseKey(hUninst);
+}
+
+std::vector<StaticAppEntry> getCachedStaticAppCatalog() {
+    InteractiveUserIdentity ident;
+    resolveInteractiveUserIdentity(ident);
+    const std::string cacheOwnerKey =
+        normalizeWinPathSeparatorsLower(stageWideToUtf8(ident.profileDir)) + "|" +
+        stageToLowerAscii(stageWideToUtf8(ident.userSid));
+    const uint64_t nowMs = GetTickCount64();
+
+    static std::mutex sCatMu;
+    static std::string sCachedOwner;
+    static uint64_t sCachedAtMs = 0;
+    static std::vector<StaticAppEntry> sCachedEntries;
+    {
+        std::lock_guard<std::mutex> lock(sCatMu);
+        if (!sCachedEntries.empty() &&
+            sCachedOwner == cacheOwnerKey &&
+            nowMs >= sCachedAtMs &&
+            (nowMs - sCachedAtMs) < 15000) {
+            return sCachedEntries;
+        }
+    }
+
+    StaticCatalogBuilder builder;
+    int dockCounter = 0;
+
+    // 1. Taskbar Pinned shortcuts (Dock equivalents)
+    if (!ident.profileDir.empty()) {
+        const std::wstring pinnedDir =
+            ident.profileDir + L"\\AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar";
+        collectShortcutsInDir(pinnedDir, true, false, 0, ident.profileDir, dockCounter, builder);
+
+        // 2. User Start Menu + User Desktop shortcuts (supporting OneDrive / KnownFolder redirection)
+        const std::wstring userStartDir = resolveInteractiveKnownFolder(
+            kKnownFolderPrograms,
+            ident.impersonationToken,
+            ident.profileDir + L"\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs");
+        collectShortcutsInDir(userStartDir, false, false, 4, ident.profileDir, dockCounter, builder);
+
+        const std::wstring userDesktopDir = resolveInteractiveKnownFolder(
+            kKnownFolderDesktop,
+            ident.impersonationToken,
+            ident.profileDir + L"\\Desktop");
+        collectShortcutsInDir(userDesktopDir, false, true, 1, ident.profileDir, dockCounter, builder);
+    }
+
+    // 3. Common Start Menu + Public Desktop shortcuts
+    wchar_t commonPrograms[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_PROGRAMS, nullptr, 0, commonPrograms)) &&
+        commonPrograms[0] != L'\0') {
+        collectShortcutsInDir(commonPrograms, false, false, 4, ident.profileDir, dockCounter, builder);
+    }
+    wchar_t commonDesktop[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_DESKTOPDIRECTORY, nullptr, 0, commonDesktop)) &&
+        commonDesktop[0] != L'\0') {
+        collectShortcutsInDir(commonDesktop, false, true, 1, ident.profileDir, dockCounter, builder);
+    }
+
+    // 4. Registered MSIX / Modern Windows Apps (per-user AppModel Repository + AppxManifest.xml)
+    collectMsixAppsForInteractiveUser(ident, builder);
+
+    // 5. Fallback built-in everyday system tools ONLY when the MSIX package was absent (e.g. LTSC)
+    if (!ident.profileDir.empty()) {
+        wchar_t sysDir[MAX_PATH]{};
+        GetSystemDirectoryW(sysDir, MAX_PATH);
+        wchar_t winDir[MAX_PATH]{};
+        GetWindowsDirectoryW(winDir, MAX_PATH);
+        struct BuiltInCandidate {
+            const char* msixPkgLower;
+            std::string displayName;
+            std::wstring launchTarget;
+            std::wstring probeFile;
+        };
+        const std::vector<BuiltInCandidate> builtIns = {
+            {"microsoft.windowsterminal", "Windows Terminal", ident.profileDir + L"\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe", ident.profileDir + L"\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe"},
+            {"microsoft.windowscalculator", "Calculator", std::wstring(sysDir) + L"\\calc.exe", std::wstring(sysDir) + L"\\calc.exe"},
+            {"microsoft.paint", "Paint", ident.profileDir + L"\\AppData\\Local\\Microsoft\\WindowsApps\\mspaint.exe", ident.profileDir + L"\\AppData\\Local\\Microsoft\\WindowsApps\\mspaint.exe"},
+            {"windows.immersivecontrolpanel", "Settings", L"ms-settings:", std::wstring(winDir) + L"\\ImmersiveControlPanel\\SystemSettings.exe"},
+        };
+        for (const auto& bi : builtIns) {
+            if (builder.seenMsixPkgNamesLower.find(bi.msixPkgLower) != builder.seenMsixPkgNamesLower.end()) {
+                continue;
+            }
+            if (fileExistsNotDirectoryWin(bi.probeFile)) {
+                StaticAppEntry se{};
+                se.displayName = bi.displayName;
+                se.appId = stageWideToUtf8(bi.launchTarget);
+                se.iconSource = bi.probeFile;
+                se.matchExeLower = normalizeWinPathSeparatorsLower(stageWideToUtf8(bi.probeFile));
+                se.dockIndex = -1;
+                builder.add(std::move(se), true);
+            }
+        }
+    }
+
+    // 6. Registry Uninstall + App Paths GUI desktop applications
+    std::unordered_map<std::string, std::vector<std::wstring>> appPathsByDirLower;
+    collectAppPathsByInstallDir(
+        HKEY_LOCAL_MACHINE,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths",
+        ident.profileDir,
+        appPathsByDirLower);
+    if (!ident.userSid.empty()) {
+        collectAppPathsByInstallDir(
+            HKEY_USERS,
+            ident.userSid + L"\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths",
+            ident.profileDir,
+            appPathsByDirLower);
+    } else {
+        collectAppPathsByInstallDir(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths",
+            ident.profileDir,
+            appPathsByDirLower);
+    }
+
+    collectRegistryUninstallAppsFromKey(
+        HKEY_LOCAL_MACHINE,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        KEY_WOW64_64KEY,
+        ident.profileDir,
+        appPathsByDirLower,
+        builder);
+    collectRegistryUninstallAppsFromKey(
+        HKEY_LOCAL_MACHINE,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        KEY_WOW64_32KEY,
+        ident.profileDir,
+        appPathsByDirLower,
+        builder);
+    if (!ident.userSid.empty()) {
+        collectRegistryUninstallAppsFromKey(
+            HKEY_USERS,
+            ident.userSid + L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+            0,
+            ident.profileDir,
+            appPathsByDirLower,
+            builder);
+    } else {
+        collectRegistryUninstallAppsFromKey(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+            0,
+            ident.profileDir,
+            appPathsByDirLower,
+            builder);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(sCatMu);
+        sCachedOwner = cacheOwnerKey;
+        sCachedAtMs = GetTickCount64();
+        sCachedEntries = builder.entries;
+    }
+    return builder.entries;
+}
+
+bool matchesLauncherQuery(
+    const std::string& lowerQuery,
+    const std::string& title,
+    const std::string& appName,
+    const std::string& pyFull,
+    const std::string& pyInit) {
+    if (lowerQuery.empty()) return true;
+    if (stageToLowerAscii(title).find(lowerQuery) != std::string::npos) return true;
+    if (stageToLowerAscii(appName).find(lowerQuery) != std::string::npos) return true;
+    if (!pyFull.empty() && pyFull.find(lowerQuery) != std::string::npos) return true;
+    if (!pyInit.empty() && pyInit.find(lowerQuery) != std::string::npos) return true;
+    return false;
 }
 
 bool isBackgroundNoiseWindowClass(const wchar_t* clsName) {
@@ -581,6 +2002,8 @@ bool isUnindexedBackgroundSystemOrHelperExe(
         lowerStem.find("crashpad") != std::string::npos ||
         lowerStem.find("crashhandler") != std::string::npos ||
         lowerStem.find("licensing.client") != std::string::npos ||
+        lowerStem == "onedrive.sync.service" ||
+        lowerStem == "tabtip" ||
         lowerStem == "orbis-kvm" ||
         lowerStem == "gemini-approve" ||
         lowerStem == "gemini-approvew" ||
@@ -592,7 +2015,177 @@ bool isUnindexedBackgroundSystemOrHelperExe(
     return false;
 }
 
+bool staticEntryMatchesLauncherSiblingExe(
+    const StaticAppEntry& sc,
+    const std::string& runningExeKeyLower,
+    const std::string& runningAppStemLower) {
+    if (sc.matchInstallDirLower.empty() ||
+        runningExeKeyLower.rfind(sc.matchInstallDirLower, 0) != 0) {
+        return false;
+    }
+    // Protocol entries without a concrete exe (e.g. `steam://rungameid/*` with `InstallLocation`)
+    // match any live window running out of their dedicated game/tool install directory.
+    if (sc.matchExeLower.empty()) {
+        return sc.appId.find("://") != std::string::npos;
+    }
+    const std::string scStem = stageToLowerAscii(cleanStemName(sc.matchExeLower));
+    bool scWasLauncher = false;
+    const std::string scBase = stripLauncherSuffixCompact(scStem, &scWasLauncher);
+    const std::string runBase = stripLauncherSuffixCompact(runningAppStemLower);
+    if (!scBase.empty() && scBase == runBase) {
+        return true;
+    }
+    if (scWasLauncher && scBase.size() >= 4 && runBase.rfind(scBase, 0) == 0) {
+        return true;
+    }
+    return false;
+}
+
 } // namespace
+
+bool isWindowsGuiExecutablePathWin(const std::wstring& exePath) {
+    if (exePath.empty()) return false;
+    HANDLE hf = CreateFileW(
+        exePath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+
+    uint8_t buf[4096]{};
+    DWORD bytesRead = 0;
+    const BOOL ok = ReadFile(hf, buf, sizeof(buf), &bytesRead, nullptr);
+    CloseHandle(hf);
+    if (!ok || bytesRead < 0x100) return false;
+
+    uint16_t mz = 0;
+    std::memcpy(&mz, buf, sizeof(mz));
+    if (mz != 0x5A4D) return false;
+
+    uint32_t peOffset = 0;
+    std::memcpy(&peOffset, buf + 0x3C, sizeof(peOffset));
+    if (peOffset > bytesRead || bytesRead - peOffset < 0x5E) return false;
+
+    uint32_t peSig = 0;
+    std::memcpy(&peSig, buf + peOffset, sizeof(peSig));
+    if (peSig != 0x00004550u) return false;
+
+    uint16_t optMagic = 0;
+    std::memcpy(&optMagic, buf + peOffset + 0x18, sizeof(optMagic));
+    if (optMagic != 0x010Bu && optMagic != 0x020Bu) return false;
+
+    uint16_t subsystem = 0;
+    std::memcpy(&subsystem, buf + peOffset + 0x5C, sizeof(subsystem));
+    return subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI;
+}
+
+std::string queryProcessAppUserModelIdWin(uint32_t pid) {
+    if (pid <= 4) return {};
+    using FnGetAumid = LONG(WINAPI*)(HANDLE, UINT32*, PWSTR);
+    static const FnGetAumid sGetAumid = []() -> FnGetAumid {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return k32 ? reinterpret_cast<FnGetAumid>(
+                         reinterpret_cast<void*>(GetProcAddress(k32, "GetApplicationUserModelId")))
+                   : nullptr;
+    }();
+    if (!sGetAumid) return {};
+
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return {};
+    wchar_t buf[260]{};
+    UINT32 len = 259;
+    const LONG rc = sGetAumid(hp, &len, buf);
+    CloseHandle(hp);
+    if (rc != ERROR_SUCCESS || buf[0] == L'\0') {
+        return {};
+    }
+    const std::string raw = trimAsciiWhitespace(stageWideToUtf8(std::wstring(buf)));
+    const size_t bang = raw.find('!');
+    const size_t us = (bang != std::string::npos) ? raw.rfind('_', bang) : std::string::npos;
+    if (bang == std::string::npos || bang < 3 || bang + 1 >= raw.size() ||
+        us == std::string::npos || us == 0) {
+        return {};
+    }
+    return raw;
+}
+
+std::string queryProcessAppUserModelIdLowerWin(uint32_t pid) {
+    return stageToLowerAscii(queryProcessAppUserModelIdWin(pid));
+}
+
+std::string resolveCanonicalProcessBundleIdWin(
+    uint32_t pid,
+    const std::string& fallbackExePath) {
+    const std::string rawAumid = queryProcessAppUserModelIdWin(pid);
+    if (rawAumid.empty()) {
+        return fallbackExePath;
+    }
+    const std::string lowerAumid = stageToLowerAscii(rawAumid);
+    if (lowerAumid.rfind("windows.immersivecontrolpanel_", 0) == 0) {
+        return "ms-settings:";
+    }
+    const std::string candidateSpec = "shell:AppsFolder\\" + rawAumid;
+    const std::string lowerSpec = normalizeWinPathSeparatorsLower(candidateSpec);
+    for (const auto& sc : getCachedStaticAppCatalog()) {
+        if (normalizeWinPathSeparatorsLower(sc.appId) == lowerSpec) {
+            return sc.appId;
+        }
+    }
+    return candidateSpec;
+}
+
+bool msixAumidMatchesExePathWin(
+    const std::string& targetSpec,
+    const std::string& lowerNormalizedExePath,
+    uint32_t candidatePid) {
+    if (targetSpec.empty()) return false;
+    const std::string lowerSpec = normalizeWinPathSeparatorsLower(targetSpec);
+    if (lowerSpec == "ms-settings:") {
+        return lowerNormalizedExePath.find("\\immersivecontrolpanel\\systemsettings.exe") != std::string::npos;
+    }
+    const std::string prefix = "shell:appsfolder\\";
+    if (lowerSpec.rfind(prefix, 0) != 0) return false;
+
+    const std::string aumid = lowerSpec.substr(prefix.size());
+    const size_t bang = aumid.find('!');
+    if (bang == std::string::npos || bang < 3) return false;
+
+    // When a live process PID is available, compare the full kernel AUMID (`<Family>!<AppId>`)
+    // so multi-app MSIX packages (e.g. Mail vs Calendar) never cross-match.
+    if (candidatePid > 4) {
+        const std::string procAumid = queryProcessAppUserModelIdLowerWin(candidatePid);
+        if (!procAumid.empty()) {
+            return procAumid == aumid;
+        }
+    }
+
+    if (lowerNormalizedExePath.empty()) return false;
+    const std::string family = aumid.substr(0, bang);
+    const size_t us = family.rfind('_');
+    if (us == std::string::npos || us == 0 || us + 1 >= family.size()) return false;
+
+    const std::string pkgName = family.substr(0, us);
+    const std::string pubId = family.substr(us + 1);
+    if (pkgName == "windows.immersivecontrolpanel") {
+        return lowerNormalizedExePath.find("\\immersivecontrolpanel\\") != std::string::npos;
+    }
+
+    const std::string winAppsMarker = "\\windowsapps\\" + pkgName + "_";
+    const size_t pkgStart = lowerNormalizedExePath.find(winAppsMarker);
+    if (pkgStart == std::string::npos) return false;
+
+    const size_t dirStart = pkgStart + std::strlen("\\windowsapps\\");
+    const size_t nextSlash = lowerNormalizedExePath.find('\\', dirStart);
+    if (nextSlash == std::string::npos) return false;
+
+    const std::string pkgFullDir = lowerNormalizedExePath.substr(dirStart, nextSlash - dirStart);
+    const std::string expectedPubTail = "_" + pubId;
+    return pkgFullDir.size() > expectedPubTail.size() &&
+        pkgFullDir.substr(pkgFullDir.size() - expectedPubTail.size()) == expectedPubTail;
+}
 
 uint32_t resolveInteractiveUserSessionIdWin() {
     HWND shellWnd = GetShellWindow();
@@ -624,7 +2217,6 @@ bool isProtectedFromStageQuitWin(
     const std::string lowerStem = stageToLowerAscii(
         !appName.empty() ? cleanStemName(appName) : cleanStemName(exePath));
 
-    // Allow `--self-test-stage` temporary hung-tray dummy process even when spawned from self dir / temp
     if (lowerStem.rfind("orbis-stage-hung-dummy", 0) == 0) {
         return false;
     }
@@ -807,7 +2399,6 @@ bool isStandardStageCandidateWindow(HWND hwnd, bool allowMinimized) {
     }
 
     if (_wcsicmp(clsName, L"ApplicationFrameWindow") == 0) {
-        // Filter empty suspended UWP frame hosts that have no hosted CoreWindow / child content
         if (GetWindow(hwnd, GW_CHILD) == nullptr || GetWindowTextLengthW(hwnd) == 0) {
             return false;
         }
@@ -848,7 +2439,7 @@ bool isStageModalOrOwnedDialogWindow(
 
     wchar_t clsName[128]{};
     GetClassNameW(hwnd, clsName, 127);
-    if (_wcsicmp(clsName, L"#32768") == 0 || // Win32 popup menu
+    if (_wcsicmp(clsName, L"#32768") == 0 ||
         _wcsicmp(clsName, L"#32769") == 0 ||
         _wcsicmp(clsName, L"#32771") == 0 ||
         _wcsicmp(clsName, L"#32772") == 0 ||
@@ -911,9 +2502,6 @@ bool isStageModalOrOwnedDialogWindow(
         (primaryHwnd && IsWindow(primaryHwnd) && !IsWindowEnabled(primaryHwnd)) ||
         (secondaryHwnd && IsWindow(secondaryHwnd) && !IsWindowEnabled(secondaryHwnd));
 
-    // Owned top-level activatable non-toolwindow popups (`ownedByStaged`, >= 160x96) include Electron/NTQQ,
-    // WeChat, Feishu, WebView2, and Qt frameless modal/sub-windows (`frame: false` without WS_SYSMENU).
-    // Menus, tooltips, dropdowns, and autocomplete popups carry WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE and are already excluded.
     return ownerDisabled || isCommonDialog || ownedByStaged;
 }
 
@@ -923,7 +2511,7 @@ StageLauncherListResult queryStageLauncherWin(
     const std::vector<std::string>& knownIconAppIds) {
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     StageLauncherListResult out{};
-    const std::string lowerQ = stageToLowerAscii(query);
+    const std::string lowerQ = trimAsciiWhitespace(stageToLowerAscii(query));
 
     std::set<std::string> exactKnownIcons;
     for (const auto& id : knownIconAppIds) {
@@ -936,8 +2524,6 @@ StageLauncherListResult queryStageLauncherWin(
     const DWORD selfPid = GetCurrentProcessId();
     const uint32_t interactiveSess = resolveInteractiveUserSessionIdWin();
 
-    // 0. Snapshot interactive-session processes (`< 0.6ms`) so apps that closed their windows to
-    // the Windows System Tray or background (`windowCount == 0`) are accurately recognized and killable.
     struct SessionProcNode {
         uint32_t pid = 0;
         uint32_t parentPid = 0;
@@ -982,9 +2568,6 @@ StageLauncherListResult queryStageLauncherWin(
         CloseHandle(hSnap);
     }
 
-    // Collapse child sub-helpers (e.g. `QQEX.exe` / `crashpad_handler.exe` under `QQ.exe`,
-    // `GeminiAppLauncher.exe` under `Gemini.exe`, `Unity.Licensing.Client.exe` under `Unity Hub.exe`)
-    // into their parent root application directory so background lists never show duplicate helper processes.
     for (auto& [pid, node] : procByPid) {
         const std::string nodeDir = parentDirectoryLower(node.lowerPath);
         uint32_t curParent = node.parentPid;
@@ -1074,7 +2657,6 @@ StageLauncherListResult queryStageLauncherWin(
         },
         reinterpret_cast<LPARAM>(&ectx));
 
-    // Also inspect message-only tray callback windows (`HWND_MESSAGE` children) in `< 0.1ms`.
     for (HWND msgWnd = FindWindowExW(HWND_MESSAGE, nullptr, nullptr, nullptr);
          msgWnd != nullptr;
          msgWnd = FindWindowExW(HWND_MESSAGE, msgWnd, nullptr, nullptr)) {
@@ -1088,10 +2670,17 @@ StageLauncherListResult queryStageLauncherWin(
         }
     }
 
+    const std::vector<StaticAppEntry> staticCatalog = getCachedStaticAppCatalog();
+    std::unordered_map<std::string, const StaticAppEntry*> staticByLowerId;
+    staticByLowerId.reserve(staticCatalog.size());
+    for (const auto& sc : staticCatalog) {
+        staticByLowerId.emplace(normalizeWinPathSeparatorsLower(sc.appId), &sc);
+    }
+
     struct RunningAppAgg {
         std::string appId;
         std::string appName;
-        std::wstring exeWide;
+        std::wstring iconWide;
         uint32_t pid = 0;
         int windowCount = 0;
     };
@@ -1113,14 +2702,27 @@ StageLauncherListResult queryStageLauncherWin(
         if (title.empty() && appName.empty()) continue;
         if (appName.empty()) appName = title;
 
-        const std::string canonicalId = !exePath.empty() ? exePath : (appName + "#" + std::to_string(pid));
+        const std::string fallbackId = !exePath.empty() ? exePath : (appName + "#" + std::to_string(pid));
+        const std::string canonicalId = resolveCanonicalProcessBundleIdWin(pid, fallbackId);
         const std::string lowerKey = normalizeWinPathSeparatorsLower(canonicalId);
+        const bool isMsixCanonical =
+            lowerKey.rfind("shell:appsfolder\\", 0) == 0 || lowerKey == "ms-settings:";
+
+        std::wstring resolvedIconWide = stageUtf8ToWide(exePath);
+        if (isMsixCanonical) {
+            if (auto scIt = staticByLowerId.find(lowerKey); scIt != staticByLowerId.end()) {
+                appName = scIt->second->displayName;
+                if (!scIt->second->iconSource.empty()) {
+                    resolvedIconWide = scIt->second->iconSource;
+                }
+            }
+        }
 
         auto& agg = runningByKey[lowerKey];
         if (agg.appId.empty()) {
             agg.appId = canonicalId;
             agg.appName = appName;
-            agg.exeWide = stageUtf8ToWide(exePath);
+            agg.iconWide = std::move(resolvedIconWide);
             agg.pid = pid;
         }
         agg.windowCount += 1;
@@ -1158,9 +2760,9 @@ StageLauncherListResult queryStageLauncherWin(
         w.pinyinFull = pyFull;
         w.pinyinInitials = pyInit;
 
-        if (!exePath.empty() &&
+        if (!agg.iconWide.empty() &&
             exactKnownIcons.find(w.bundleId) == exactKnownIcons.end()) {
-            w.iconPngBase64 = extractCachedIconPngBase64(agg.exeWide);
+            w.iconPngBase64 = extractCachedIconPngBase64(agg.iconWide);
         }
         if (includeThumbnails && !w.isMinimized && thumbCaptured < 16) {
             w.thumbnailJpegBase64 = captureWindowThumbnailJpegBase64(hwnd);
@@ -1170,53 +2772,6 @@ StageLauncherListResult queryStageLauncherWin(
         out.windows.push_back(std::move(w));
     }
 
-    // Collect Taskbar Pinned apps (Dock equivalents) + Start Menu shortcuts
-    const std::wstring userProfile = resolveInteractiveUserProfileDir();
-    std::vector<ShortcutEntry> shortcuts;
-    if (!userProfile.empty()) {
-        const std::wstring pinnedDir =
-            userProfile + L"\\AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar";
-        collectShortcutsInDir(pinnedDir, true, 0, userProfile, shortcuts);
-        const std::wstring userStartDir =
-            userProfile + L"\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs";
-        collectShortcutsInDir(userStartDir, false, 2, userProfile, shortcuts);
-    }
-    wchar_t commonPrograms[MAX_PATH]{};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_PROGRAMS, nullptr, 0, commonPrograms)) && commonPrograms[0] != L'\0') {
-        collectShortcutsInDir(commonPrograms, false, 2, userProfile, shortcuts);
-    }
-
-    // Add built-in Windows 11 MSIX / System everyday apps (registered in shell:AppsFolder rather than Start Menu .lnk)
-    if (!userProfile.empty()) {
-        wchar_t sysDir[MAX_PATH]{};
-        GetSystemDirectoryW(sysDir, MAX_PATH);
-        wchar_t winDir[MAX_PATH]{};
-        GetWindowsDirectoryW(winDir, MAX_PATH);
-        struct BuiltInCandidate {
-            std::string displayName;
-            std::wstring launchTarget;
-            std::wstring probeFile;
-        };
-        const std::vector<BuiltInCandidate> builtIns = {
-            {"Windows Terminal", userProfile + L"\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe", userProfile + L"\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe"},
-            {"Calculator", std::wstring(sysDir) + L"\\calc.exe", std::wstring(sysDir) + L"\\calc.exe"},
-            {"Paint", userProfile + L"\\AppData\\Local\\Microsoft\\WindowsApps\\mspaint.exe", userProfile + L"\\AppData\\Local\\Microsoft\\WindowsApps\\mspaint.exe"},
-            {"Settings", L"ms-settings:", std::wstring(winDir) + L"\\ImmersiveControlPanel\\SystemSettings.exe"},
-        };
-        for (const auto& bi : builtIns) {
-            if (GetFileAttributesW(bi.probeFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                ShortcutEntry se{};
-                se.lnkPath = bi.probeFile;
-                se.displayName = bi.displayName;
-                se.resolvedTarget = bi.launchTarget;
-                se.dockIndex = -1;
-                shortcuts.push_back(std::move(se));
-            }
-        }
-    }
-
-    // Overlay windowless background-running interactive processes (`windowCount == 0`) onto `bgProcByPath` / `bgProcByStem`
-    // so Taskbar/Start-Menu apps closed to tray AND portable tray/hidden-window apps are surfaced with `isRunning = true`.
     struct BgRunningCandidate {
         std::string appId;
         std::string appName;
@@ -1225,10 +2780,14 @@ StageLauncherListResult queryStageLauncherWin(
         bool hasGuiOrTray = false;
     };
     std::unordered_map<std::string, BgRunningCandidate> bgProcByPath;
-    std::unordered_map<std::string, BgRunningCandidate> bgProcByStem;
     for (const auto& [pid, node] : procByPid) {
         if (node.subHelperOfParent || node.lowerPath.empty()) continue;
-        if (runningByKey.find(node.lowerPath) != runningByKey.end()) continue;
+        const std::string bgCanonicalId = resolveCanonicalProcessBundleIdWin(pid, node.exePath);
+        const std::string bgLowerKey = normalizeWinPathSeparatorsLower(bgCanonicalId);
+        if (runningByKey.find(bgLowerKey) != runningByKey.end() ||
+            runningByKey.find(node.lowerPath) != runningByKey.end()) {
+            continue;
+        }
 
         const auto guiIt = ectx.bgGuiByPid.find(pid);
         const bool hasGuiOrTray =
@@ -1241,94 +2800,141 @@ StageLauncherListResult queryStageLauncherWin(
         }
 
         BgRunningCandidate cand{};
-        cand.appId = node.exePath;
+        cand.appId = bgCanonicalId;
         cand.appName = std::move(displayAppName);
         cand.exeWide = stageUtf8ToWide(node.exePath);
         cand.pid = pid;
         cand.hasGuiOrTray = hasGuiOrTray;
 
-        auto existingPath = bgProcByPath.find(node.lowerPath);
+        auto existingPath = bgProcByPath.find(bgLowerKey);
         if (existingPath == bgProcByPath.end() || (!existingPath->second.hasGuiOrTray && hasGuiOrTray)) {
-            bgProcByPath[node.lowerPath] = cand;
+            bgProcByPath[bgLowerKey] = std::move(cand);
         }
-        if (!node.lowerStem.empty()) {
-            auto existingStem = bgProcByStem.find(node.lowerStem);
-            if (existingStem == bgProcByStem.end() || (!existingStem->second.hasGuiOrTray && hasGuiOrTray)) {
-                bgProcByStem[node.lowerStem] = std::move(cand);
+    }
+
+    // Two-pass running-process binding:
+    // Pass 1 binds exact `.exe` paths across the entire catalog first so disjoint versions
+    // (such as `Unity 2022` vs `Unity 6000`) or multi-app suites (`Office16\Word` vs `Excel`)
+    // can NEVER have their running process stolen by another entry's fallback matcher.
+    std::set<std::string> allStaticExactExes;
+    for (const auto& sc : staticCatalog) {
+        if (!sc.matchExeLower.empty()) {
+            allStaticExactExes.insert(sc.matchExeLower);
+        }
+    }
+
+    struct ResolvedStaticState {
+        bool isRunning = false;
+        uint32_t pid = 0;
+        int windowCount = 0;
+        std::string matchedRunKey;
+    };
+    std::vector<ResolvedStaticState> resolvedStates(staticCatalog.size());
+    std::set<std::string> emittedAppKeys;
+    std::set<std::string> claimedRunningKeys;
+
+    // Pass 1: Exact path match (`appId` or `matchExeLower`)
+    for (size_t i = 0; i < staticCatalog.size(); ++i) {
+        const auto& sc = staticCatalog[i];
+        const std::string lowerKey = normalizeWinPathSeparatorsLower(sc.appId);
+        const std::string scStem = stageToLowerAscii(cleanStemName(
+            !sc.matchExeLower.empty() ? sc.matchExeLower : sc.appId));
+
+        auto runIt = runningByKey.find(lowerKey);
+        if (runIt == runningByKey.end() && !sc.matchExeLower.empty()) {
+            runIt = runningByKey.find(sc.matchExeLower);
+        }
+        if (runIt != runningByKey.end()) {
+            resolvedStates[i] = {true, runIt->second.pid, runIt->second.windowCount, runIt->first};
+            claimedRunningKeys.insert(runIt->first);
+            continue;
+        }
+
+        if (scStem != "explorer" && scStem != "cmd" && scStem != "powershell" && scStem != "systemsettings") {
+            auto bgIt = bgProcByPath.find(lowerKey);
+            if (bgIt == bgProcByPath.end() && !sc.matchExeLower.empty()) {
+                bgIt = bgProcByPath.find(sc.matchExeLower);
+            }
+            if (bgIt != bgProcByPath.end()) {
+                resolvedStates[i] = {true, bgIt->second.pid, 0, bgIt->first};
+                claimedRunningKeys.insert(bgIt->first);
             }
         }
     }
 
-    std::set<std::string> emittedAppKeys;
+    // Pass 2:MSI/MSIX AUMID & same-directory launcher-stub fallback against unclaimed processes only
+    for (size_t i = 0; i < staticCatalog.size(); ++i) {
+        if (resolvedStates[i].isRunning) continue;
+        const auto& sc = staticCatalog[i];
+        const std::string scStem = stageToLowerAscii(cleanStemName(
+            !sc.matchExeLower.empty() ? sc.matchExeLower : sc.appId));
 
-    // 1. Pinned Taskbar items & Start Menu shortcuts matched against running processes (windowed OR background/tray)
-    for (const auto& sc : shortcuts) {
-        const bool isUriTarget = (!sc.resolvedTarget.empty() && sc.resolvedTarget.find(L':') != std::wstring::npos && sc.resolvedTarget.find(L'\\') == std::wstring::npos);
-        const std::wstring iconSource = (!sc.resolvedTarget.empty() && !isUriTarget) ? sc.resolvedTarget : sc.lnkPath;
-        const std::string appId = !sc.resolvedTarget.empty()
-            ? stageWideToUtf8(sc.resolvedTarget)
-            : stageWideToUtf8(sc.lnkPath);
-        const std::string lowerKey = normalizeWinPathSeparatorsLower(appId);
+        for (const auto& [rKey, rVal] : runningByKey) {
+            if (claimedRunningKeys.find(rKey) != claimedRunningKeys.end()) continue;
+            if (allStaticExactExes.find(rKey) != allStaticExactExes.end()) continue;
+            const std::string rStem = stageToLowerAscii(rVal.appName);
+            if (msixAumidMatchesExePathWin(sc.appId, rKey, rVal.pid) ||
+                staticEntryMatchesLauncherSiblingExe(sc, rKey, rStem)) {
+                resolvedStates[i] = {true, rVal.pid, rVal.windowCount, rKey};
+                claimedRunningKeys.insert(rKey);
+                break;
+            }
+        }
+
+        if (!resolvedStates[i].isRunning &&
+            scStem != "explorer" &&
+            scStem != "cmd" &&
+            scStem != "powershell" &&
+            scStem != "systemsettings") {
+            for (const auto& [bKey, bVal] : bgProcByPath) {
+                if (claimedRunningKeys.find(bKey) != claimedRunningKeys.end()) continue;
+                if (allStaticExactExes.find(bKey) != allStaticExactExes.end()) continue;
+                const std::string bStem = stageToLowerAscii(cleanStemName(bVal.appId));
+                if (msixAumidMatchesExePathWin(sc.appId, bKey, bVal.pid) ||
+                    staticEntryMatchesLauncherSiblingExe(sc, bKey, bStem)) {
+                    resolvedStates[i] = {true, bVal.pid, 0, bKey};
+                    claimedRunningKeys.insert(bKey);
+                    break;
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < staticCatalog.size(); ++i) {
+        const auto& sc = staticCatalog[i];
+        const auto& st = resolvedStates[i];
+        const std::string lowerKey = normalizeWinPathSeparatorsLower(sc.appId);
         if (emittedAppKeys.find(lowerKey) != emittedAppKeys.end()) continue;
 
-        std::string pyFull, pyInit;
-        computeStagePinyin(sc.displayName, pyFull, pyInit);
-        if (!matchesLauncherQuery(lowerQ, sc.displayName, sc.displayName, pyFull, pyInit)) {
+        emittedAppKeys.insert(lowerKey);
+        if (!sc.matchExeLower.empty()) {
+            emittedAppKeys.insert(sc.matchExeLower);
+        }
+        if (!st.matchedRunKey.empty()) {
+            emittedAppKeys.insert(st.matchedRunKey);
+        }
+
+        if (!matchesLauncherQuery(lowerQ, sc.searchKeywordsLower, sc.displayName, sc.pinyinFull, sc.pinyinInitials)) {
             continue;
         }
 
         StageLauncherAppInfo app{};
-        app.appId = appId;
-        app.bundleId = appId;
+        app.appId = sc.appId;
+        app.bundleId = sc.appId;
         app.appName = sc.displayName;
         app.dockIndex = sc.dockIndex;
-        app.pinyinFull = pyFull;
-        app.pinyinInitials = pyInit;
-
-        const std::string scStem = stageToLowerAscii(cleanStemName(appId));
-        if (auto runIt = runningByKey.find(lowerKey); runIt != runningByKey.end()) {
-            app.isRunning = true;
-            app.pid = runIt->second.pid;
-            app.windowCount = runIt->second.windowCount;
-        } else {
-            // Secondary match by stem name among windowed apps (e.g., Squirrel stub `Gemini.exe` vs `app-1.29.3\Gemini.exe`)
-            for (const auto& [rKey, rVal] : runningByKey) {
-                if (!scStem.empty() && stageToLowerAscii(rVal.appName) == scStem) {
-                    app.isRunning = true;
-                    app.pid = rVal.pid;
-                    app.windowCount = rVal.windowCount;
-                    emittedAppKeys.insert(rKey);
-                    break;
-                }
-            }
-            // Match windowless background/tray processes (`windowCount == 0`)
-            if (!app.isRunning && scStem != "explorer" && scStem != "cmd" && scStem != "powershell" && scStem != "systemsettings") {
-                if (auto bgIt = bgProcByPath.find(lowerKey); bgIt != bgProcByPath.end()) {
-                    app.isRunning = true;
-                    app.pid = bgIt->second.pid;
-                    app.windowCount = 0;
-                    emittedAppKeys.insert(bgIt->first);
-                } else if (!scStem.empty()) {
-                    if (auto bgStemIt = bgProcByStem.find(scStem); bgStemIt != bgProcByStem.end()) {
-                        app.isRunning = true;
-                        app.pid = bgStemIt->second.pid;
-                        app.windowCount = 0;
-                        emittedAppKeys.insert(normalizeWinPathSeparatorsLower(bgStemIt->second.appId));
-                    }
-                }
-            }
+        app.isRunning = st.isRunning;
+        app.pid = st.pid;
+        app.windowCount = st.windowCount;
+        app.pinyinFull = sc.pinyinFull;
+        app.pinyinInitials = sc.pinyinInitials;
+        if (!sc.iconSource.empty()) {
+            app.iconPngBase64 = stageWideToUtf8(sc.iconSource);
         }
-
-        if (exactKnownIcons.find(appId) == exactKnownIcons.end()) {
-            app.iconPngBase64 = extractCachedIconPngBase64(iconSource);
-        }
-
-        emittedAppKeys.insert(lowerKey);
         out.apps.push_back(std::move(app));
-        if (out.apps.size() >= 160) break;
     }
 
-    // 2. Append any running windowed apps that didn't have a Start Menu / Taskbar .lnk
+    // 2. Append any running windowed apps not covered by the static catalog (e.g. unpacked portable .exe)
     for (const auto& [lowerKey, rVal] : runningByKey) {
         if (emittedAppKeys.find(lowerKey) != emittedAppKeys.end()) continue;
         std::string pyFull, pyInit;
@@ -1347,13 +2953,11 @@ StageLauncherListResult queryStageLauncherWin(
         app.dockIndex = -1;
         app.pinyinFull = pyFull;
         app.pinyinInitials = pyInit;
-        if (exactKnownIcons.find(rVal.appId) == exactKnownIcons.end() &&
-            !rVal.exeWide.empty()) {
-            app.iconPngBase64 = extractCachedIconPngBase64(rVal.exeWide);
+        if (!rVal.iconWide.empty()) {
+            app.iconPngBase64 = stageWideToUtf8(rVal.iconWide);
         }
         emittedAppKeys.insert(lowerKey);
         out.apps.push_back(std::move(app));
-        if (out.apps.size() >= 200) break;
     }
 
     // 3. Append unindexed / portable background tray & close-to-background GUI apps (`windowCount == 0`)
@@ -1379,24 +2983,36 @@ StageLauncherListResult queryStageLauncherWin(
         app.dockIndex = -1;
         app.pinyinFull = pyFull;
         app.pinyinInitials = pyInit;
-        if (exactKnownIcons.find(bgVal.appId) == exactKnownIcons.end() &&
-            !bgVal.exeWide.empty()) {
-            app.iconPngBase64 = extractCachedIconPngBase64(bgVal.exeWide);
+        if (!bgVal.exeWide.empty()) {
+            app.iconPngBase64 = stageWideToUtf8(bgVal.exeWide);
         }
         emittedAppKeys.insert(lowerKey);
         out.apps.push_back(std::move(app));
-        if (out.apps.size() >= 220) break;
     }
 
-    // Sort apps: Pinned Dock items first (by dockIndex), then running apps, then alphabetical
     std::sort(out.apps.begin(), out.apps.end(), [](const StageLauncherAppInfo& a, const StageLauncherAppInfo& b) {
         const bool aPinned = a.dockIndex >= 0;
         const bool bPinned = b.dockIndex >= 0;
         if (aPinned != bPinned) return aPinned;
         if (aPinned && a.dockIndex != b.dockIndex) return a.dockIndex < b.dockIndex;
         if (a.isRunning != b.isRunning) return a.isRunning;
+        const std::string la = stageToLowerAscii(a.appName);
+        const std::string lb = stageToLowerAscii(b.appName);
+        if (la != lb) return la < lb;
         return a.appName < b.appName;
     });
+
+    if (out.apps.size() > kMaxEmittedProtocolApps) {
+        out.apps.resize(kMaxEmittedProtocolApps);
+    }
+
+    for (auto& app : out.apps) {
+        const std::string deferredIconPath = std::move(app.iconPngBase64);
+        app.iconPngBase64.clear();
+        if (!deferredIconPath.empty() && exactKnownIcons.find(app.appId) == exactKnownIcons.end()) {
+            app.iconPngBase64 = extractCachedIconPngBase64(stageUtf8ToWide(deferredIconPath));
+        }
+    }
 
     if (SUCCEEDED(comHr)) CoUninitialize();
     return out;

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -73,6 +74,7 @@ struct CoordinatorState {
     std::atomic<uint64_t> lastRemoteInteractionMs{0};
     uint64_t lastRemoteLaunchMs = 0;
     uint64_t suppressObserverAdoptUntilMs = 0;
+    std::string pendingLaunchSpec;
     std::string pendingLaunchStemLower;
     std::string pendingLaunchExeStemLower;
     uint32_t pendingLaunchPid = 0;
@@ -1993,6 +1995,7 @@ PendingTeardownWork detachTeardownStateLocked(CoordinatorState& st) {
     st.lastRemoteLaunchMs = 0;
     st.suppressObserverAdoptUntilMs = 0;
     st.sessionMinLogicalWidth = 0;
+    st.pendingLaunchSpec.clear();
     st.pendingLaunchStemLower.clear();
     st.pendingLaunchExeStemLower.clear();
     st.pendingLaunchPid = 0;
@@ -2062,6 +2065,7 @@ bool promoteSecondaryOrClearPrimaryUnderLifecycleLock() {
         std::string nextApp;
         std::string nextBundle;
         resolveEffectiveWindowProcess(secToPromote, nextPid, nextApp, nextBundle);
+        nextBundle = resolveCanonicalProcessBundleIdWin(nextPid, nextBundle);
         std::lock_guard<std::mutex> lock(st.mu);
         st.primaryHwnd = secToPromote;
         st.primaryPid = nextPid;
@@ -2425,6 +2429,47 @@ HWND pollLiveCandidateWindowForPidsWin(const std::set<uint32_t>& pids, uint64_t 
 }
 
 // Wakes an already-running interactive app (including close-to-tray apps such as Electron/NTQQ,
+bool isBroadExeContainerDirLowerWin(const std::string& dir) {
+    if (dir.size() <= 4) return true;
+    if (dir.find(":\\windows\\") != std::string::npos ||
+        dir.find("\\windowsapps\\") != std::string::npos) {
+        return true;
+    }
+    const size_t firstSlash = dir.find('\\');
+    if (firstSlash != std::string::npos && firstSlash + 1 < dir.size()) {
+        const std::string rest = dir.substr(firstSlash + 1);
+        if (rest == "program files\\" || rest == "program files (x86)\\" || rest == "users\\") {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string deriveSpecificExeInstallDirLowerWin(const std::string& normLowerExePath) {
+    const size_t slash = normLowerExePath.find_last_of('\\');
+    if (slash == std::string::npos || slash <= 2) return {};
+    std::string dir = normLowerExePath.substr(0, slash + 1);
+    if (dir.size() > 6 && dir.substr(dir.size() - 5) == "\\bin\\") {
+        const std::string candidateParent = dir.substr(0, dir.size() - 4);
+        if (!isBroadExeContainerDirLowerWin(candidateParent)) {
+            dir = candidateParent;
+        }
+    }
+    return isBroadExeContainerDirLowerWin(dir) ? std::string{} : dir;
+}
+
+std::string stripLauncherStemBaseCompactWin(std::string lowerStem) {
+    static const char* const kSuf[] = {"-launcher", "_launcher", "launcher", "-app", "_app"};
+    for (const char* s : kSuf) {
+        const size_t len = std::strlen(s);
+        if (lowerStem.size() > len + 2 && lowerStem.substr(lowerStem.size() - len) == s) {
+            lowerStem.resize(lowerStem.size() - len);
+            break;
+        }
+    }
+    return compactStemKey(lowerStem);
+}
+
 // Tauri/GPUI `tray-icon`, Qt, WeChat, and WinForms tray apps) in-place WITHOUT spawning a new `.exe`
 // instance, preventing multi-account duplicate login spawns when `open_app` is requested.
 HWND tryResolveOrWakeRunningAppWindowWin(
@@ -2437,14 +2482,20 @@ HWND tryResolveOrWakeRunningAppWindowWin(
         targetSpec.find(':') != std::string::npos &&
         targetSpec.find('\\') == std::string::npos &&
         targetSpec.find('/') == std::string::npos;
-    if (isUriTarget) {
+    if (isUriTarget && req.pid <= 4) {
         return nullptr;
     }
 
     const auto procMap = snapshotInteractiveProcessesWin();
     std::string canonicalLowerPath = normalizeExePathKeyWin(targetSpec);
-    if (canonicalLowerPath.size() >= 4 &&
-        canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".lnk") {
+    const bool nonExeTargetSpec =
+        (canonicalLowerPath.size() >= 4 &&
+         (canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".lnk" ||
+          canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".url")) ||
+        canonicalLowerPath.rfind("shell:", 0) == 0 ||
+        canonicalLowerPath.find("://") != std::string::npos ||
+        isUriTarget;
+    if (nonExeTargetSpec) {
         canonicalLowerPath.clear();
     }
     if (req.pid > 4) {
@@ -2458,7 +2509,9 @@ HWND tryResolveOrWakeRunningAppWindowWin(
     const std::string targetStemLower = normalizeAppStemLower(
         !canonicalLowerPath.empty() ? canonicalLowerPath : (!req.appName.empty() ? req.appName : targetSpec));
     const std::string targetCompactStem = compactStemKey(targetStemLower);
-    if (isMultiInstanceShellLauncherStemWin(targetCompactStem)) {
+    const std::string appNameCompactStem = compactStemKey(normalizeAppStemLower(req.appName));
+    if (isMultiInstanceShellLauncherStemWin(targetCompactStem) ||
+        isMultiInstanceShellLauncherStemWin(appNameCompactStem)) {
         return nullptr;
     }
 
@@ -2477,13 +2530,43 @@ HWND tryResolveOrWakeRunningAppWindowWin(
             }
         }
     }
-    if (matchingPids.empty() && !targetCompactStem.empty()) {
-        std::string matchedLowerPath;
+    if (matchingPids.empty() && canonicalLowerPath.empty()) {
         for (const auto& [pid, rec] : procMap) {
             if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
-            if (compactStemKey(rec.lowerStem) == targetCompactStem && !rec.lowerPath.empty()) {
-                matchedLowerPath = rec.lowerPath;
-                break;
+            if (msixAumidMatchesExePathWin(targetSpec, rec.lowerPath, rec.pid)) {
+                matchingPids.insert(pid);
+            }
+        }
+    }
+    if (matchingPids.empty() && (!targetCompactStem.empty() || !appNameCompactStem.empty())) {
+        // When `targetSpec` is a concrete `.exe` (e.g. `D:\Blender\blender-launcher.exe` or
+        // `D:\Unity\Hub\Editor\2022.3.62f1\Editor\Unity.exe`), confine launcher/stub stem fallback
+        // strictly to the same install directory subtree so another version (`6000.7.1f1`) or
+        // unrelated sibling app (`Office16\WINWORD.EXE` vs `EXCEL.EXE`) is never cross-matched.
+        const std::string requiredDirPrefix = !canonicalLowerPath.empty()
+            ? deriveSpecificExeInstallDirLowerWin(canonicalLowerPath)
+            : std::string{};
+        const bool allowStemFallback = canonicalLowerPath.empty() || !requiredDirPrefix.empty();
+        const std::string targetLauncherBase = stripLauncherStemBaseCompactWin(targetStemLower);
+
+        std::string matchedLowerPath;
+        if (allowStemFallback) {
+            for (const auto& [pid, rec] : procMap) {
+                if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
+                if (!requiredDirPrefix.empty() && rec.lowerPath.rfind(requiredDirPrefix, 0) != 0) {
+                    continue;
+                }
+                const std::string recCompact = compactStemKey(rec.lowerStem);
+                const std::string recBase = stripLauncherStemBaseCompactWin(rec.lowerStem);
+                const bool stemMatch = !canonicalLowerPath.empty()
+                    ? (!recBase.empty() && !targetLauncherBase.empty() && recBase == targetLauncherBase)
+                    : (!recCompact.empty() &&
+                       (recCompact == targetCompactStem ||
+                        (!appNameCompactStem.empty() && recCompact == appNameCompactStem)));
+                if (stemMatch && !rec.lowerPath.empty()) {
+                    matchedLowerPath = rec.lowerPath;
+                    break;
+                }
             }
         }
         if (!matchedLowerPath.empty()) {
@@ -2978,6 +3061,7 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
     if (candidate && IsWindow(candidate)) {
         candReqLogicalW = queryWindowRequiredMinLogicalWidth(candidate, vp);
         resolveEffectiveWindowProcess(candidate, candPid, candAppName, candBundleId);
+        candBundleId = resolveCanonicalProcessBundleIdWin(candPid, candBundleId);
     }
 
     std::optional<SavedWinPlacementRecord> savedRec;
@@ -3272,8 +3356,28 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
             return resp;
         }
 
+        const std::string origResolvedSpec = resolvedExePath;
+        const std::string origLowerSpec = normalizeExePathKeyWin(origResolvedSpec);
+        std::string targetMsixSpec;
+        if (origLowerSpec.rfind("shell:appsfolder\\", 0) == 0 || origLowerSpec == "ms-settings:") {
+            targetMsixSpec = origResolvedSpec;
+        } else if (targetPid > 4) {
+            const std::string pidBundle = resolveCanonicalProcessBundleIdWin(targetPid, "");
+            if (!pidBundle.empty()) {
+                targetMsixSpec = pidBundle;
+            }
+        }
+
         const auto procMap = snapshotInteractiveProcessesWin();
         std::string canonicalLowerPath = normalizeExePathKeyWin(resolvedExePath);
+        if (!targetMsixSpec.empty() ||
+            (canonicalLowerPath.size() >= 4 &&
+             (canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".lnk" ||
+              canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".url")) ||
+            canonicalLowerPath.rfind("shell:", 0) == 0 ||
+            canonicalLowerPath.find("://") != std::string::npos) {
+            canonicalLowerPath.clear();
+        }
         if (targetPid > 0) {
             if (auto it = procMap.find(targetPid); it != procMap.end()) {
                 if (isProtectedFromStageQuitWin(it->second.pid, it->second.exePath, it->second.appName)) {
@@ -3281,10 +3385,11 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
                     resp.error = "protected_system_app";
                     return resp;
                 }
-                if (canonicalLowerPath.empty() || canonicalLowerPath.size() < 4 ||
-                    canonicalLowerPath.substr(canonicalLowerPath.size() - 4) == ".lnk") {
+                if (targetMsixSpec.empty()) {
                     canonicalLowerPath = it->second.lowerPath;
                     resolvedExePath = it->second.exePath;
+                } else {
+                    resolvedExePath = targetMsixSpec;
                 }
                 if (resolvedAppName.empty()) {
                     resolvedAppName = it->second.appName;
@@ -3293,25 +3398,61 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         }
 
         const std::string targetStemLower = normalizeAppStemLower(
-            !resolvedExePath.empty() ? resolvedExePath : resolvedAppName);
+            !canonicalLowerPath.empty() ? canonicalLowerPath : (!resolvedAppName.empty() ? resolvedAppName : origResolvedSpec));
         const std::string targetCompactStem = compactStemKey(targetStemLower);
+        const std::string targetLauncherBase = stripLauncherStemBaseCompactWin(targetStemLower);
+        const std::string appNameCompactStem = compactStemKey(normalizeAppStemLower(resolvedAppName));
+        const std::string requiredQuitDirPrefix = !canonicalLowerPath.empty()
+            ? deriveSpecificExeInstallDirLowerWin(canonicalLowerPath)
+            : std::string{};
 
         std::set<uint32_t> killPids;
         if (targetPid > 4 && isWinProcessAlive(targetPid)) {
-            killPids.insert(targetPid);
+            if (targetMsixSpec.empty() || msixAumidMatchesExePathWin(targetMsixSpec, "", targetPid)) {
+                killPids.insert(targetPid);
+            }
         }
         for (const auto& [pid, rec] : procMap) {
             if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
-            if (!canonicalLowerPath.empty() && rec.lowerPath == canonicalLowerPath) {
+            if (!targetMsixSpec.empty()) {
+                if (msixAumidMatchesExePathWin(targetMsixSpec, rec.lowerPath, rec.pid)) {
+                    killPids.insert(pid);
+                    if (targetPid == 0) targetPid = pid;
+                }
+            } else if (!canonicalLowerPath.empty() && rec.lowerPath == canonicalLowerPath) {
                 killPids.insert(pid);
                 if (targetPid == 0) targetPid = pid;
-            } else if (killPids.empty() && !targetCompactStem.empty() &&
-                       compactStemKey(rec.lowerStem) == targetCompactStem) {
-                killPids.insert(pid);
-                if (targetPid == 0) targetPid = pid;
-                if (canonicalLowerPath.empty()) {
-                    canonicalLowerPath = rec.lowerPath;
-                    resolvedExePath = rec.exePath;
+            }
+        }
+        if (killPids.empty() && targetMsixSpec.empty()) {
+            const bool allowQuitStemFallback = canonicalLowerPath.empty() || !requiredQuitDirPrefix.empty();
+            if (allowQuitStemFallback) {
+                for (const auto& [pid, rec] : procMap) {
+                    if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
+                    if (!requiredQuitDirPrefix.empty() && rec.lowerPath.rfind(requiredQuitDirPrefix, 0) != 0) {
+                        continue;
+                    }
+                    const std::string recCompact = compactStemKey(rec.lowerStem);
+                    const std::string recBase = stripLauncherStemBaseCompactWin(rec.lowerStem);
+                    const bool stemMatch = !canonicalLowerPath.empty()
+                        ? (!recBase.empty() && !targetLauncherBase.empty() && recBase == targetLauncherBase)
+                        : ((!targetCompactStem.empty() && recCompact == targetCompactStem) ||
+                           (!appNameCompactStem.empty() && recCompact == appNameCompactStem));
+                    if (stemMatch) {
+                        killPids.insert(pid);
+                        if (targetPid == 0) targetPid = pid;
+                        canonicalLowerPath = rec.lowerPath;
+                        resolvedExePath = rec.exePath;
+                        break;
+                    }
+                }
+                if (!canonicalLowerPath.empty()) {
+                    for (const auto& [pid, rec] : procMap) {
+                        if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
+                        if (rec.lowerPath == canonicalLowerPath) {
+                            killPids.insert(pid);
+                        }
+                    }
                 }
             }
         }
@@ -3549,6 +3690,12 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         if (!wokenOpenAppTarget) {
             const uint64_t nowMs = stageMonotonicMs();
             std::string curDispId;
+            StageDisplaySnapshot obsDisp{};
+            StageRect obsShown{};
+            HWND obsPrim = nullptr;
+            uint32_t obsPrimPid = 0;
+            HWND obsSec = nullptr;
+            uint32_t obsSecPid = 0;
             std::function<bool(const std::wstring&, bool)> launchFn;
             {
                 std::lock_guard<std::mutex> lock(st.mu);
@@ -3556,11 +3703,22 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
                 st.primaryIsModalDialog = false;
                 st.lastRemoteInteractionMs.store(nowMs, std::memory_order_relaxed);
                 st.lastRemoteLaunchMs = nowMs;
+                st.pendingLaunchSpec = targetSpec;
                 st.pendingLaunchStemLower = normalizeAppStemLower(!req.appName.empty() ? req.appName : targetSpec);
                 st.pendingLaunchExeStemLower = normalizeAppStemLower(targetSpec);
                 st.pendingLaunchPid = req.pid;
                 curDispId = st.display.displayId;
+                obsDisp = st.display;
+                obsShown = st.physShownArea.valid() ? st.physShownArea : st.display.physicalWorkRect();
+                obsPrim = st.primaryHwnd;
+                obsPrimPid = st.primaryPid;
+                obsSec = st.secondaryHwnd;
+                obsSecPid = st.secondaryPid;
                 launchFn = st.bridge.launchInteractiveTarget;
+            }
+            if (needEnsureDisplay) {
+                StageObserverManagerWin::instance().startObserving(
+                    obsPrim, obsPrimPid, obsSec, obsSecPid, obsDisp, obsShown);
             }
             bool launched = false;
             if (launchFn) {
@@ -3623,6 +3781,7 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
     std::string appName;
     std::string bundleId;
     resolveEffectiveWindowProcess(target, pid, appName, bundleId);
+    bundleId = resolveCanonicalProcessBundleIdWin(pid, bundleId);
 
     SavedWinPlacementRecord savedRec{};
     std::vector<SavedWinPlacementRecord> evicted;
@@ -4134,6 +4293,7 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
     uint64_t lastRemote = 0;
     uint64_t lastLaunchMs = 0;
     uint64_t suppressUntilMs = 0;
+    std::string pendingLaunchSpec;
     std::string pendingLaunchStem;
     std::string pendingLaunchExeStem;
     uint32_t pendingLaunchPid = 0;
@@ -4162,6 +4322,7 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
         lastRemote = st.lastRemoteInteractionMs.load(std::memory_order_relaxed);
         lastLaunchMs = st.lastRemoteLaunchMs;
         suppressUntilMs = st.suppressObserverAdoptUntilMs;
+        pendingLaunchSpec = st.pendingLaunchSpec;
         pendingLaunchStem = st.pendingLaunchStemLower;
         pendingLaunchExeStem = st.pendingLaunchExeStemLower;
         pendingLaunchPid = st.pendingLaunchPid;
@@ -4374,13 +4535,44 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
     };
 
     const std::string candExeStem = normalizeAppStemLower(candExe);
+    const std::string candExeLower = normalizeExePathKeyWin(candExe);
+    const std::string pendingSpecLower = normalizeExePathKeyWin(pendingLaunchSpec);
+    const bool pendingIsConcreteExe =
+        pendingSpecLower.size() >= 7 &&
+        pendingSpecLower.substr(pendingSpecLower.size() - 4) == ".exe" &&
+        ((pendingSpecLower[1] == ':' && pendingSpecLower[2] == '\\') ||
+         pendingSpecLower.rfind("\\\\", 0) == 0);
+    const bool pendingIsExecAlias =
+        pendingIsConcreteExe &&
+        pendingSpecLower.find("\\appdata\\local\\microsoft\\windowsapps\\") != std::string::npos;
+    const std::string pendingExeDirPrefix =
+        (pendingIsConcreteExe && !pendingIsExecAlias)
+            ? deriveSpecificExeInstallDirLowerWin(pendingSpecLower)
+            : std::string{};
+    bool msixExplicitAumidMismatch = false;
+    if (pendingSpecLower.rfind("shell:appsfolder\\", 0) == 0 && candPid > 4) {
+        const std::string expectedAumid = pendingSpecLower.substr(std::strlen("shell:appsfolder\\"));
+        const std::string actualAumid = queryProcessAppUserModelIdLowerWin(candPid);
+        if (!actualAumid.empty() && actualAumid != expectedAumid) {
+            msixExplicitAumidMismatch = true;
+        }
+    }
+    const bool allowPendingStemAlias =
+        !msixExplicitAumidMismatch &&
+        (!pendingIsConcreteExe ||
+         pendingIsExecAlias ||
+         candExeLower == pendingSpecLower ||
+         (!pendingExeDirPrefix.empty() && candExeLower.rfind(pendingExeDirPrefix, 0) == 0));
+
     const bool matchesPendingLaunch =
         sinceLaunchMs <= 8000 &&
         ((pendingLaunchPid > 0 && candPid == pendingLaunchPid) ||
-         stemMatchesAlias(pendingLaunchStem, candStem) ||
-         stemMatchesAlias(pendingLaunchStem, candExeStem) ||
-         stemMatchesAlias(pendingLaunchExeStem, candStem) ||
-         stemMatchesAlias(pendingLaunchExeStem, candExeStem));
+         (!pendingLaunchSpec.empty() && msixAumidMatchesExePathWin(pendingLaunchSpec, candExeLower, candPid)) ||
+         (allowPendingStemAlias &&
+          (stemMatchesAlias(pendingLaunchStem, candStem) ||
+           stemMatchesAlias(pendingLaunchStem, candExeStem) ||
+           stemMatchesAlias(pendingLaunchExeStem, candStem) ||
+           stemMatchesAlias(pendingLaunchExeStem, candExeStem))));
 
     if (onEvictCooldown && !matchesPendingLaunch) {
         return false;
@@ -4527,8 +4719,9 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
         st.lastActivePaneHwnd = candHwnd;
         st.primaryPid = candPid;
         st.primaryAppName = candApp;
-        st.primaryBundleId = candExe;
+        st.primaryBundleId = resolveCanonicalProcessBundleIdWin(candPid, candExe);
         st.lastRemoteLaunchMs = 0;
+        st.pendingLaunchSpec.clear();
         st.pendingLaunchStemLower.clear();
         st.pendingLaunchExeStemLower.clear();
         st.pendingLaunchPid = 0;

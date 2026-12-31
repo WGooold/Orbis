@@ -117,24 +117,208 @@ function normalizeIdentityPathKey(value: string | undefined): string | undefined
   return lower ? lower.replaceAll("/", "\\") : undefined;
 }
 
-function matchesAppIdentity(
-  candidate: { pid?: number | undefined; bundleId?: string | undefined; appName?: string | undefined },
-  query: { pid?: number | undefined; bundleId?: string | undefined; appId?: string | undefined; appName?: string | undefined },
-): boolean {
-  if (query.pid !== undefined && candidate.pid !== undefined && candidate.pid === query.pid) {
-    return true;
+function isConcreteWindowsExePath(normLowerPath: string | undefined): normLowerPath is string {
+  if (!normLowerPath || !normLowerPath.endsWith(".exe")) return false;
+  return /^[a-z]:\\/.test(normLowerPath) || normLowerPath.startsWith("\\\\");
+}
+
+function extractWindowsExeStem(normLowerPath: string): string {
+  const slash = normLowerPath.lastIndexOf("\\");
+  const base = slash >= 0 ? normLowerPath.slice(slash + 1) : normLowerPath;
+  return base.endsWith(".exe") ? base.slice(0, -4) : base;
+}
+
+function stripWindowsLauncherSuffix(lowerStem: string): { base: string; wasLauncher: boolean } {
+  for (const suf of ["-launcher", "_launcher", "launcher", "-app", "_app"]) {
+    if (lowerStem.length > suf.length + 2 && lowerStem.endsWith(suf)) {
+      return { base: lowerStem.slice(0, -suf.length), wasLauncher: true };
+    }
   }
+  return { base: lowerStem, wasLauncher: false };
+}
+
+function isBroadWindowsContainerDir(dir: string): boolean {
+  return (
+    /^[a-z]:\\$/.test(dir) ||
+    /^[a-z]:\\windows\\/.test(dir) ||
+    /^[a-z]:\\(?:program files(?: \(x86\))?|users)\\$/.test(dir) ||
+    dir.endsWith("\\windowsapps\\")
+  );
+}
+
+function deriveSpecificWindowsInstallDir(normLowerExe: string): string | undefined {
+  const slash = normLowerExe.lastIndexOf("\\");
+  if (slash <= 2) return undefined;
+  let dir = normLowerExe.slice(0, slash + 1);
+  if (dir.length > 6 && dir.endsWith("\\bin\\")) {
+    const candidateParent = dir.slice(0, -4);
+    if (!isBroadWindowsContainerDir(candidateParent)) {
+      dir = candidateParent;
+    }
+  }
+  return isBroadWindowsContainerDir(dir) ? undefined : dir;
+}
+
+function msixSpecMatchesWindowsExePath(
+  normLowerSpec: string | undefined,
+  normLowerCandExe: string | undefined,
+  candApp: string | undefined,
+  queryApp: string | undefined,
+  hasConflictingPid: boolean,
+): boolean {
+  if (!normLowerSpec || !normLowerCandExe) return false;
+  if (normLowerSpec === "ms-settings:") {
+    return normLowerCandExe.includes("\\immersivecontrolpanel\\systemsettings.exe");
+  }
+  const prefix = "shell:appsfolder\\";
+  if (!normLowerSpec.startsWith(prefix) || normLowerCandExe.startsWith(prefix)) return false;
+  const aumid = normLowerSpec.slice(prefix.length);
+  const bang = aumid.indexOf("!");
+  if (bang < 3 || bang + 1 >= aumid.length) return false;
+  const family = aumid.slice(0, bang);
+  const appSubId = aumid.slice(bang + 1);
+  const us = family.lastIndexOf("_");
+  if (us <= 0 || us + 1 >= family.length) return false;
+  const pkgName = family.slice(0, us);
+  const pubId = family.slice(us + 1);
+  if (pkgName === "windows.immersivecontrolpanel") {
+    return normLowerCandExe.includes("\\immersivecontrolpanel\\");
+  }
+  const marker = `\\windowsapps\\${pkgName}_`;
+  const idx = normLowerCandExe.indexOf(marker);
+  if (idx < 0) return false;
+  const dirStart = idx + "\\windowsapps\\".length;
+  const nextSlash = normLowerCandExe.indexOf("\\", dirStart);
+  if (nextSlash < 0) return false;
+  const pkgFullDir = normLowerCandExe.slice(dirStart, nextSlash);
+  if (!pkgFullDir.endsWith(`_${pubId}`)) return false;
+
+  const exeStem = extractWindowsExeStem(normLowerCandExe);
+  const isSingleOrMatchingExeEntry =
+    appSubId === "app" ||
+    appSubId === pkgName ||
+    exeStem === appSubId ||
+    appSubId.endsWith(`.${exeStem}`) ||
+    pkgName.endsWith(`.${exeStem}`);
+  if (isSingleOrMatchingExeEntry) {
+    return !hasConflictingPid;
+  }
+
+  // Multi-entry MSIX package sharing a host binary (e.g. Mail + Calendar sharing `HxOutlook.exe`):
+  // never match across conflicting PIDs or distinct localized/entry names.
+  if (hasConflictingPid) return false;
+  const lastDot = appSubId.lastIndexOf(".");
+  const subAppLeaf = lastDot >= 0 ? appSubId.slice(lastDot + 1) : appSubId;
+  return Boolean(
+    candApp &&
+      ((queryApp !== undefined && candApp === queryApp) ||
+        (subAppLeaf.length > 0 && candApp === subAppLeaf)),
+  );
+}
+
+function isShortcutOrProtocolWindowsTarget(normLowerSpec: string | undefined): boolean {
+  if (!normLowerSpec) return false;
+  return (
+    normLowerSpec.endsWith(".lnk") ||
+    normLowerSpec.endsWith(".url") ||
+    normLowerSpec.includes("://") ||
+    normLowerSpec.includes(":\\\\")
+  );
+}
+
+function extractPrimaryShortcutLabel(normLowerAppName: string | undefined): string | undefined {
+  if (!normLowerAppName) return undefined;
+  const paren = normLowerAppName.indexOf("(");
+  const base = (paren > 0 ? normLowerAppName.slice(0, paren) : normLowerAppName).trim();
+  return base.length >= 3 ? base : undefined;
+}
+
+function matchesAppIdentity(
+  candidate: {
+    pid?: number | undefined;
+    bundleId?: string | undefined;
+    appName?: string | undefined;
+    title?: string | undefined;
+  },
+  query: { pid?: number | undefined; bundleId?: string | undefined; appId?: string | undefined; appName?: string | undefined },
+  options?: { allowShortcutTitleMatch?: boolean | undefined },
+): boolean {
   const candBundle = normalizeIdentityPathKey(candidate.bundleId);
   const queryBundle = normalizeIdentityPathKey(query.bundleId);
   const queryAppId = normalizeIdentityPathKey(query.appId);
+  const candApp = normalizeLower(candidate.appName);
+  const queryApp = normalizeLower(query.appName);
+  const msixPrefix = "shell:appsfolder\\";
+  if (candBundle?.startsWith(msixPrefix)) {
+    const queryMsix = queryBundle?.startsWith(msixPrefix)
+      ? queryBundle
+      : queryAppId?.startsWith(msixPrefix)
+        ? queryAppId
+        : undefined;
+    if (queryMsix) {
+      return candBundle === queryMsix;
+    }
+  }
+  const hasConflictingPid =
+    query.pid !== undefined &&
+    candidate.pid !== undefined &&
+    query.pid > 0 &&
+    candidate.pid > 0 &&
+    candidate.pid !== query.pid;
+  if (query.pid !== undefined && candidate.pid !== undefined && candidate.pid === query.pid) {
+    return true;
+  }
   if (candBundle && (candBundle === queryBundle || candBundle === queryAppId)) {
     return true;
   }
-  const candApp = normalizeLower(candidate.appName);
-  const queryApp = normalizeLower(query.appName);
+  if (
+    msixSpecMatchesWindowsExePath(queryBundle, candBundle, candApp, queryApp, hasConflictingPid) ||
+    msixSpecMatchesWindowsExePath(queryAppId, candBundle, candApp, queryApp, hasConflictingPid)
+  ) {
+    return true;
+  }
+  const queryExe = isConcreteWindowsExePath(queryBundle)
+    ? queryBundle
+    : isConcreteWindowsExePath(queryAppId)
+      ? queryAppId
+      : undefined;
+  if (queryExe && isConcreteWindowsExePath(candBundle)) {
+    const qDir = deriveSpecificWindowsInstallDir(queryExe);
+    if (!qDir || !candBundle.startsWith(qDir)) {
+      return false;
+    }
+    const qStem = stripWindowsLauncherSuffix(extractWindowsExeStem(queryExe));
+    const cStem = stripWindowsLauncherSuffix(extractWindowsExeStem(candBundle));
+    if (qStem.base.length > 0 && qStem.base === cStem.base) {
+      return true;
+    }
+    if (qStem.wasLauncher && qStem.base.length >= 4 && cStem.base.startsWith(qStem.base)) {
+      return true;
+    }
+    return false;
+  }
   const rawQueryAppId = normalizeLower(query.appId);
   if (candApp && (candApp === queryApp || candApp === rawQueryAppId)) {
     return true;
+  }
+  if (isShortcutOrProtocolWindowsTarget(queryBundle) || isShortcutOrProtocolWindowsTarget(queryAppId)) {
+    const primaryLabel = extractPrimaryShortcutLabel(queryApp);
+    if (primaryLabel) {
+      if (candBundle && candBundle.includes(`\\${primaryLabel}\\`)) {
+        return true;
+      }
+      if (options?.allowShortcutTitleMatch) {
+        const candTitle = normalizeLower(candidate.title);
+        if (
+          candTitle &&
+          (candTitle === primaryLabel ||
+            candTitle.startsWith(`${primaryLabel} `) ||
+            candTitle.startsWith(`${primaryLabel} -`))
+        ) {
+          return true;
+        }
+      }
+    }
   }
   return false;
 }
@@ -1383,6 +1567,7 @@ export class StageController {
     }
 
     // Step 2: No existing standard window found -> launch the app and wait boundedly (up to 8s, cancellable).
+    const preLaunchWindowIds = new Set(this.#windowCache.keys());
     try {
       const launchVp = this.#viewportPoints ? { ...this.#viewportPoints } : undefined;
       const launchRes = await this.#helper.stageWindowAction!({
@@ -1441,7 +1626,7 @@ export class StageController {
         ...(request.appId !== undefined ? { appId: request.appId } : {}),
         ...(launchRes.appName !== undefined ? { appName: launchRes.appName } : request.appName !== undefined ? { appName: request.appName } : {}),
       };
-      const appeared = await this.#waitForAppWindow(matchQuery, gen);
+      const appeared = await this.#waitForAppWindow(matchQuery, gen, preLaunchWindowIds);
       if (gen !== this.#stageGeneration) {
         return this.#actionError(request, "superseded");
       }
@@ -2017,7 +2202,13 @@ export class StageController {
     }
     const matching = candidates.filter((win) => matchesAppIdentity(win, query));
     if (matching.length === 0) return undefined;
+    const exactPidMatch =
+      query.pid !== undefined
+        ? (matching.find((win) => win.pid === query.pid && !win.isMinimized) ??
+          matching.find((win) => win.pid === query.pid))
+        : undefined;
     return (
+      exactPidMatch ??
       matching.find((win) => win.isFocused && !win.isMinimized) ??
       matching.find((win) => !win.isMinimized) ??
       matching[0]
@@ -2027,6 +2218,7 @@ export class StageController {
   #waitForAppWindow(
     query: { pid?: number | undefined; bundleId?: string | undefined; appId?: string | undefined; appName?: string | undefined },
     gen: number,
+    preLaunchWindowIds: ReadonlySet<string>,
   ): Promise<PendingWindowMatch | undefined> {
     return new Promise<PendingWindowMatch | undefined>((resolve) => {
       if (gen !== this.#stageGeneration) {
@@ -2049,7 +2241,10 @@ export class StageController {
       };
 
       const waiter: PendingWindowWaiter = {
-        matches: (candidate) => matchesAppIdentity(candidate, query),
+        matches: (candidate) =>
+          matchesAppIdentity(candidate, query, {
+            allowShortcutTitleMatch: !preLaunchWindowIds.has(candidate.windowId),
+          }),
         resolve: finish,
       };
       this.#pendingWaiters.add(waiter);
@@ -2080,7 +2275,11 @@ export class StageController {
               return;
             }
             this.#updateWindowCache(listed.windows);
-            const found = listed.windows.find((w) => matchesAppIdentity(w, query));
+            const found = listed.windows.find((w) =>
+              matchesAppIdentity(w, query, {
+                allowShortcutTitleMatch: !preLaunchWindowIds.has(w.windowId),
+              }),
+            );
             if (found) {
               finish({
                 windowId: found.windowId,

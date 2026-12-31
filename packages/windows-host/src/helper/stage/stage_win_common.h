@@ -425,6 +425,16 @@ bool isProtectedFromStageQuitWin(
     uint32_t pid,
     const std::string& exePath,
     const std::string& appName);
+bool isWindowsGuiExecutablePathWin(const std::wstring& exePath);
+std::string queryProcessAppUserModelIdWin(uint32_t pid);
+std::string queryProcessAppUserModelIdLowerWin(uint32_t pid);
+std::string resolveCanonicalProcessBundleIdWin(
+    uint32_t pid,
+    const std::string& fallbackExePath);
+bool msixAumidMatchesExePathWin(
+    const std::string& targetSpec,
+    const std::string& lowerNormalizedExePath,
+    uint32_t candidatePid = 0);
 
 bool extractProcessAppNameAndPath(uint32_t pid, std::string& outAppName, std::string& outExePath);
 bool resolveEffectiveWindowProcess(HWND hwnd, uint32_t& outPid, std::string& outAppName, std::string& outExePath);

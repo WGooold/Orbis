@@ -770,6 +770,308 @@ describe("StageController", () => {
       refreshRate: 120,
       nativeTouch: true,
     });
+
+    // Case F: Windows MSIX `shell:AppsFolder\<Family>!<AppId>`, `ms-settings:`, and `*-launcher.exe` stubs
+    // reconcile immediately when the spawned process reports its real WindowsApps / sibling `.exe`, while
+    // disjoint multi-version installations (e.g. Unity 2022 vs running Unity 6000) never cross-hijack.
+    let unity2022LaunchCount = 0;
+    helper.launcherWindows = [
+      {
+        windowId: "win-unity-6000",
+        pid: 6001,
+        appName: "Unity",
+        bundleId: "D:\\Unity\\Hub\\Editor\\6000.7.1f1\\Editor\\Unity.exe",
+        title: "MyVRProject - Unity 6000",
+        bounds: { x: 100, y: 100, width: 1280, height: 800 },
+        isFocused: false,
+        isMinimized: false,
+      },
+    ];
+    helper.onStageWindowAction = async (params) => {
+      if (params.action === "open_app" && params.appId?.includes("2022.3.62f1")) {
+        unity2022LaunchCount += 1;
+        setTimeout(() => {
+          helper.emitStageEvent({
+            eventKind: "focus_changed",
+            windowId: "win-unity-2022",
+            pid: 2022,
+            appName: "Unity",
+            bundleId: "D:\\Unity\\Hub\\Editor\\2022.3.62f1\\Editor\\Unity.exe",
+            originalFrame: { x: 120, y: 120, width: 1200, height: 760 },
+          });
+        }, 10);
+        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+      }
+      if (params.action === "open_app" && params.appId?.startsWith("shell:AppsFolder\\Microsoft.WindowsNotepad_")) {
+        setTimeout(() => {
+          helper.emitStageEvent({
+            eventKind: "focus_changed",
+            windowId: "win-msix-notepad",
+            pid: 7100,
+            appName: "Notepad",
+            bundleId: "C:\\Program Files\\WindowsApps\\Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe\\Notepad\\Notepad.exe",
+            originalFrame: { x: 200, y: 200, width: 900, height: 640 },
+          });
+        }, 10);
+        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+      }
+      if (params.action === "open_app" && params.appId === "D:\\Blender\\blender-launcher.exe") {
+        setTimeout(() => {
+          helper.emitStageEvent({
+            eventKind: "focus_changed",
+            windowId: "win-blender-main",
+            pid: 8200,
+            appName: "blender",
+            bundleId: "D:\\Blender\\blender.exe",
+            originalFrame: { x: 80, y: 80, width: 1440, height: 900 },
+          });
+        }, 10);
+        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+      }
+      return { ok: true, action: params.action, windowId: params.windowId, pid: params.pid };
+    };
+
+    const unity2022Res = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-unity-2022",
+      sessionId,
+      action: "open_app",
+      bundleId: "D:\\Unity\\Hub\\Editor\\2022.3.62f1\\Editor\\Unity.exe",
+      appId: "D:\\Unity\\Hub\\Editor\\2022.3.62f1\\Editor\\Unity.exe",
+      appName: "Unity",
+    });
+    expect(unity2022LaunchCount).toBe(1);
+    expect(unity2022Res).toMatchObject({ ok: true, action: "open_app", windowId: "win-unity-2022", pid: 2022 });
+
+    const notepadRes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-msix-notepad",
+      sessionId,
+      action: "open_app",
+      bundleId: "shell:AppsFolder\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+      appId: "shell:AppsFolder\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+      appName: "记事本",
+    });
+    expect(notepadRes).toMatchObject({ ok: true, action: "open_app", windowId: "win-msix-notepad", pid: 7100 });
+
+    const blenderRes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-blender-stub",
+      sessionId,
+      action: "open_app",
+      bundleId: "D:\\Blender\\blender-launcher.exe",
+      appId: "D:\\Blender\\blender-launcher.exe",
+      appName: "Blender 4.3",
+    });
+    expect(blenderRes).toMatchObject({ ok: true, action: "open_app", windowId: "win-blender-main", pid: 8200 });
+
+    // `.lnk` with arguments (e.g. IDLE 3.12 while IDLE 3.11 is ALREADY open!), `bin\` multi-version
+    // apps (IntelliJ IDEA 2025.1 vs running 2024.3), multi-app MSIX packages (`邮件` vs `日历` sharing
+    // `HxOutlook.exe`), and `steam://rungameid/*` (`SteamVR` -> `vrmonitor.exe`).
+    let idea2025Launches = 0;
+    let calendarLaunches = 0;
+    helper.launcherWindows = [
+      {
+        windowId: "win-idle-311-existing",
+        pid: 9011,
+        appName: "pythonw",
+        bundleId: "C:\\Users\\demo\\AppData\\Local\\Programs\\Python\\Python311\\pythonw.exe",
+        title: "IDLE Shell 3.11.9",
+        bounds: { x: 100, y: 100, width: 800, height: 600 },
+        isFocused: false,
+        isMinimized: false,
+      },
+      {
+        windowId: "win-idea-2024",
+        pid: 9301,
+        appName: "idea64",
+        bundleId: "C:\\Program Files\\JetBrains\\IntelliJ IDEA 2024.3\\bin\\idea64.exe",
+        title: "orbis - IntelliJ IDEA 2024.3",
+        bounds: { x: 120, y: 120, width: 1400, height: 900 },
+        isFocused: false,
+        isMinimized: false,
+      },
+      {
+        windowId: "win-msix-mail",
+        pid: 9401,
+        appName: "邮件",
+        bundleId: "C:\\Program Files\\WindowsApps\\microsoft.windowscommunicationsapps_16005.14326_x64__8wekyb3d8bbwe\\HxOutlook.exe",
+        title: "收件箱 - 邮件",
+        bounds: { x: 160, y: 160, width: 1100, height: 760 },
+        isFocused: true,
+        isMinimized: false,
+      },
+    ];
+    helper.onStageWindowAction = async (params) => {
+      if (params.action === "open_app" && params.appId?.endsWith("IDLE (Python 3.12 64-bit).lnk")) {
+        // Spawn IDLE 3.12 AFTER the initial recheck interval so pre-existing IDLE 3.11 is tested first!
+        setTimeout(() => {
+          helper.launcherWindows = [
+            ...helper.launcherWindows,
+            {
+              windowId: "win-python-idle-312",
+              pid: 9100,
+              appName: "pythonw",
+              bundleId: "C:\\Users\\demo\\AppData\\Local\\Programs\\Python\\Python312\\pythonw.exe",
+              title: "IDLE Shell 3.12.10",
+              bounds: { x: 140, y: 140, width: 860, height: 620 },
+              isFocused: true,
+              isMinimized: false,
+            },
+          ];
+        }, 65);
+        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+      }
+      if (params.action === "open_app" && params.appId?.includes("IntelliJ IDEA 2025.1")) {
+        idea2025Launches += 1;
+        setTimeout(() => {
+          helper.emitStageEvent({
+            eventKind: "focus_changed",
+            windowId: "win-idea-2025",
+            pid: 9302,
+            appName: "idea64",
+            bundleId: "C:\\Program Files\\JetBrains\\IntelliJ IDEA 2025.1\\bin\\idea64.exe",
+            originalFrame: { x: 130, y: 130, width: 1400, height: 900 },
+          });
+        }, 10);
+        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+      }
+      if (params.action === "open_app" && params.appId?.endsWith("!microsoft.windowslive.calendar")) {
+        calendarLaunches += 1;
+        const calWin: StageLauncherWindow = {
+          windowId: "win-msix-calendar",
+          pid: 9402,
+          appName: "日历",
+          bundleId: "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+          title: "日历",
+          bounds: { x: 180, y: 180, width: 1100, height: 760 },
+          isFocused: false,
+          isMinimized: false,
+        };
+        helper.launcherWindows = [...helper.launcherWindows, calWin];
+        setTimeout(() => {
+          helper.emitStageEvent({
+            eventKind: "focus_changed",
+            windowId: "win-msix-calendar",
+            pid: 9402,
+            appName: "日历",
+            bundleId: calWin.bundleId,
+            originalFrame: calWin.bounds,
+          });
+        }, 10);
+        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+      }
+      if (params.action === "quit_app" && params.appId?.endsWith("!microsoft.windowslive.calendar")) {
+        return {
+          ok: true,
+          action: "quit_app",
+          pid: 9402,
+          appName: "日历",
+          bundleId: "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+        };
+      }
+      if (params.action === "open_app" && params.appId === "steam://rungameid/250820") {
+        setTimeout(() => {
+          helper.emitStageEvent({
+            eventKind: "focus_changed",
+            windowId: "win-steamvr-monitor",
+            pid: 9200,
+            appName: "vrmonitor",
+            bundleId: "D:\\Steam\\steamapps\\common\\SteamVR\\bin\\win64\\vrmonitor.exe",
+            originalFrame: { x: 300, y: 300, width: 420, height: 220 },
+          });
+        }, 10);
+        return { ok: true, action: "open_app", bundleId: params.bundleId, appName: params.appName };
+      }
+      return { ok: true, action: params.action, windowId: params.windowId, pid: params.pid };
+    };
+
+    const idleRes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-idle-lnk",
+      sessionId,
+      action: "open_app",
+      bundleId: "C:\\Users\\demo\\Start Menu\\Programs\\Python 3.12\\IDLE (Python 3.12 64-bit).lnk",
+      appId: "C:\\Users\\demo\\Start Menu\\Programs\\Python 3.12\\IDLE (Python 3.12 64-bit).lnk",
+      appName: "IDLE (Python 3.12 64-bit)",
+    });
+    expect(idleRes).toMatchObject({ ok: true, action: "open_app", windowId: "win-python-idle-312", pid: 9100 });
+
+    const idea2025Res = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-idea-2025",
+      sessionId,
+      action: "open_app",
+      bundleId: "C:\\Program Files\\JetBrains\\IntelliJ IDEA 2025.1\\bin\\idea64.exe",
+      appId: "C:\\Program Files\\JetBrains\\IntelliJ IDEA 2025.1\\bin\\idea64.exe",
+      appName: "IntelliJ IDEA 2025.1",
+    });
+    expect(idea2025Launches).toBe(1);
+    expect(idea2025Res).toMatchObject({ ok: true, action: "open_app", windowId: "win-idea-2025", pid: 9302 });
+
+    // Multi-app MSIX: Mail is running & focused, opening Calendar launches Calendar instead of focusing Mail
+    const calOpenRes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-msix-calendar",
+      sessionId,
+      action: "open_app",
+      bundleId: "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+      appId: "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+      appName: "日历",
+    });
+    expect(calendarLaunches).toBe(1);
+    expect(calOpenRes).toMatchObject({ ok: true, action: "open_app", windowId: "win-msix-calendar", pid: 9402 });
+
+    // Stage Mail first so BOTH Mail and Calendar exist in Ledger, then focus Calendar by PID while Mail is focused,
+    // and finally quit Calendar -> Mail's Ledger entry MUST remain untouched!
+    await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-focus-msix-mail",
+      sessionId,
+      action: "open_app",
+      pid: 9401,
+      bundleId: "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.mail",
+      appId: "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.mail",
+      appName: "邮件",
+    });
+    const calRefocusByPid = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-refocus-msix-cal-by-pid",
+      sessionId,
+      action: "open_app",
+      pid: 9402,
+      bundleId: "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+      appId: "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+      appName: "日历",
+    });
+    expect(calRefocusByPid).toMatchObject({ ok: true, action: "open_app", windowId: "win-msix-calendar", pid: 9402 });
+    expect(controller.ledger.get("win-msix-mail")).toBeDefined();
+    expect(controller.ledger.get("win-msix-calendar")).toBeDefined();
+
+    const quitCalRes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-quit-msix-calendar",
+      sessionId,
+      action: "quit_app",
+      pid: 9402,
+      bundleId: "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+      appId: "shell:AppsFolder\\microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+      appName: "日历",
+    });
+    expect(quitCalRes.ok).toBe(true);
+    expect(controller.ledger.get("win-msix-calendar")).toBeUndefined();
+    expect(controller.ledger.get("win-msix-mail")).toBeDefined();
+
+    const steamVrRes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-steamvr-url",
+      sessionId,
+      action: "open_app",
+      bundleId: "steam://rungameid/250820",
+      appId: "steam://rungameid/250820",
+      appName: "SteamVR",
+    });
+    expect(steamVrRes).toMatchObject({ ok: true, action: "open_app", windowId: "win-steamvr-monitor", pid: 9200 });
   });
 
   it("restores frame before closing a staged window, recovers ledger on stop/disconnect/startup, and keeps text.commit non-cancelling", async () => {
