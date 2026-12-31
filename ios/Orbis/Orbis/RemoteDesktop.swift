@@ -10263,9 +10263,7 @@ final class RemoteDesktopController: ObservableObject {
                 let justEnteredStage = prevStageMode != .stage
                 confirmStageSwitchIfMatching(
                     windowId: nextStage.activeWindowId,
-                    pid: nextStage.activePid,
-                    bundleId: nextStage.activeBundleId,
-                    appName: nextStage.activeAppName
+                    bundleId: nextStage.activeBundleId
                 )
                 if justEnteredStage && hasReceivedFrame && !stageFrameMatchesExpectedGeometry(shownArea: nextStage.shownArea) {
                     if !stageLayoutSettling {
@@ -11107,18 +11105,13 @@ final class RemoteDesktopController: ObservableObject {
         tryScheduleStageRevealOnMatchingFrame()
     }
 
-    private func confirmStageSwitchIfMatching(
-        windowId: String?,
-        pid: Int?,
-        bundleId: String?,
-        appName: String?
-    ) {
+    private func confirmStageSwitchIfMatching(windowId: String?, bundleId: String?) {
         guard let target = stageSwitchingTarget else { return }
-        let matchedWindow = target.windowId != nil && target.windowId == windowId
-        let matchedBundle = target.bundleId != nil && target.bundleId == bundleId
-        let matchedPid = target.pid != nil && target.pid == pid
-        let matchedName = !target.appName.isEmpty && target.appName == appName
-        if matchedWindow || matchedBundle || matchedPid || matchedName {
+        if shouldConfirmStageSwitch(
+            target: target,
+            activeWindowId: windowId,
+            activeBundleId: bundleId
+        ) {
             markStageSwitchConfirmed()
         } else {
             tryScheduleStageRevealOnMatchingFrame()
@@ -11143,12 +11136,14 @@ final class RemoteDesktopController: ObservableObject {
     func focusStageWindow(_ window: StageLauncherWindow) -> Bool {
         guard supportsDesktopStage, let sessionId = activeSessionId else { return false }
         flushPendingStageViewportIfNeeded()
+        let originWid = stageState?.activeWindowId
         lastStageTargetWindowId = window.windowId
         let target = StageSwitchingTarget(
             appId: window.bundleId ?? window.canonicalAppKey,
             bundleId: window.bundleId,
             appName: window.appName.isEmpty ? window.title : window.appName,
             windowId: window.windowId,
+            originWindowId: originWid,
             pid: window.pid,
             iconPngBase64: window.iconPngBase64
                 ?? hostIconStore.lookup(appId: window.bundleId, bundleId: window.bundleId)
@@ -11182,6 +11177,7 @@ final class RemoteDesktopController: ObservableObject {
             bundleId: app.bundleId,
             appName: app.appName,
             windowId: nil,
+            originWindowId: stageState?.activeWindowId,
             pid: app.pid,
             iconPngBase64: app.iconPngBase64
                 ?? hostIconStore.lookup(appId: app.appId, bundleId: app.bundleId)
@@ -11215,6 +11211,7 @@ final class RemoteDesktopController: ObservableObject {
                 bundleId: bundleId,
                 appName: appName,
                 windowId: nil,
+                originWindowId: stageState?.activeWindowId,
                 pid: pid,
                 iconPngBase64: hostIconStore.lookup(appId: appId ?? bundleId, bundleId: bundleId)
             ))
@@ -11551,8 +11548,12 @@ final class RemoteDesktopController: ObservableObject {
         }
         if result.ok {
             switch result.action {
-            case .focus, .openApp, .newWindow:
+            case .focus, .openApp:
                 if isLatestAction || stageSwitchingTarget != nil {
+                    markStageSwitchConfirmed()
+                }
+            case .newWindow:
+                if let winId = result.windowId, !winId.isEmpty, (isLatestAction || stageSwitchingTarget != nil) {
                     markStageSwitchConfirmed()
                 }
             case .close:
@@ -11718,9 +11719,7 @@ final class RemoteDesktopController: ObservableObject {
             stageTextResetToken &+= 1
             confirmStageSwitchIfMatching(
                 windowId: event.windowId,
-                pid: event.pid,
-                bundleId: event.bundleId,
-                appName: event.appName
+                bundleId: event.bundleId
             )
         case .layoutUpdated:
             if event.shownArea != nil || event.hasActiveDocumentPath {

@@ -87,11 +87,20 @@ interface RecentStageWindow {
 
 interface PendingWindowMatch {
   windowId: string;
-  pid?: number;
-  appName?: string;
-  bundleId?: string;
-  originalFrame?: RemoteDesktopStageRect;
-  wasMinimized?: boolean;
+  pid?: number | undefined;
+  appName?: string | undefined;
+  bundleId?: string | undefined;
+  activeDocumentPath?: string | null | undefined;
+  secondaryWindowId?: string | null | undefined;
+  secondaryPid?: number | undefined;
+  secondaryAppName?: string | undefined;
+  splitRatio?: number | undefined;
+  shownArea?: RemoteDesktopStageRect | undefined;
+  originalFrame?: RemoteDesktopStageRect | undefined;
+  wasMinimized?: boolean | undefined;
+  wasFullScreen?: boolean | undefined;
+  restoredWindowIds?: string[] | undefined;
+  adoptedByHelperEvent?: boolean | undefined;
 }
 
 interface PendingWindowWaiter {
@@ -324,14 +333,17 @@ function matchesAppIdentity(
   if (queryMacId && isConcreteMacAppIdentity(candBundle)) {
     return candBundle === queryMacId;
   }
+  const queryIsIsolatedWindowsLnk =
+    Boolean(queryBundle?.endsWith(".lnk")) ||
+    (queryBundle === undefined && Boolean(queryAppId?.endsWith(".lnk")));
   const rawQueryAppId = normalizeLower(query.appId);
-  if (candApp && (candApp === queryApp || candApp === rawQueryAppId)) {
+  if (!queryIsIsolatedWindowsLnk && candApp && (candApp === queryApp || candApp === rawQueryAppId)) {
     return true;
   }
   if (isShortcutOrProtocolWindowsTarget(queryBundle) || isShortcutOrProtocolWindowsTarget(queryAppId)) {
     const primaryLabel = extractPrimaryShortcutLabel(queryApp);
     if (primaryLabel) {
-      if (candBundle && candBundle.includes(`\\${primaryLabel}\\`)) {
+      if (!queryIsIsolatedWindowsLnk && candBundle && candBundle.includes(`\\${primaryLabel}\\`)) {
         return true;
       }
       if (options?.allowShortcutTitleMatch) {
@@ -348,6 +360,35 @@ function matchesAppIdentity(
     }
   }
   return false;
+}
+
+function isConcreteRuntimeIdentitySpec(normLowerSpec: string | undefined): boolean {
+  if (!normLowerSpec) return false;
+  if (normLowerSpec.startsWith("shell:appsfolder\\") || normLowerSpec === "ms-settings:") {
+    return true;
+  }
+  return isConcreteWindowsExePath(normLowerSpec) || isConcreteMacAppIdentity(normLowerSpec);
+}
+
+function helperAdoptedEventMatchesOpenApp(
+  candidate: PendingWindowMatch,
+  query: { pid?: number | undefined; bundleId?: string | undefined; appId?: string | undefined; appName?: string | undefined },
+  preLaunchWindowIds: ReadonlySet<string>,
+  preLaunchActiveWindowId: string | null,
+): boolean {
+  const options = { allowShortcutTitleMatch: !preLaunchWindowIds.has(candidate.windowId) };
+  if (matchesAppIdentity(candidate, query, options)) {
+    return true;
+  }
+  if (candidate.windowId === preLaunchActiveWindowId) {
+    return false;
+  }
+  const candBundle = normalizeIdentityPathKey(candidate.bundleId);
+  const queryPrimarySpec = normalizeIdentityPathKey(query.bundleId ?? query.appId);
+  if (isConcreteRuntimeIdentitySpec(candBundle) && isConcreteRuntimeIdentitySpec(queryPrimarySpec)) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -1103,17 +1144,16 @@ export class StageController {
    * Event-driven handler for native `stage.event` packets pushed by Helper (`AXObserver` + `NSWorkspace`).
    */
   handleHelperStageEvent(event: DesktopHelperStageEvent): void {
-    if (event.eventKind === "focus_changed" && event.windowId !== undefined && this.#pendingWaiters.size > 0) {
-      this.#notifyPendingWaiters({
-        windowId: event.windowId,
-        ...(event.pid !== undefined ? { pid: event.pid } : {}),
-        ...(event.appName !== undefined ? { appName: event.appName } : {}),
-        ...(event.bundleId !== undefined ? { bundleId: event.bundleId } : {}),
-      });
-    }
+    const helperAdoptedMatch =
+      event.eventKind === "focus_changed" && event.windowId !== undefined
+        ? this.#toHelperAdoptedMatch(event)
+        : undefined;
 
     const owner = this.#owner;
     if (!owner) {
+      if (helperAdoptedMatch && this.#pendingWaiters.size > 0) {
+        this.#notifyPendingWaiters(helperAdoptedMatch);
+      }
       return;
     }
 
@@ -1136,6 +1176,9 @@ export class StageController {
     }
 
     if (this.#mode !== "stage") {
+      if (helperAdoptedMatch && this.#pendingWaiters.size > 0) {
+        this.#notifyPendingWaiters(helperAdoptedMatch);
+      }
       return;
     }
 
@@ -1225,12 +1268,6 @@ export class StageController {
       }
       if (event.windowId !== undefined) {
         const prevWindowId = this.#activeWindowId;
-        this.#notifyPendingWaiters({
-          windowId: event.windowId,
-          ...(event.pid !== undefined ? { pid: event.pid } : {}),
-          ...(event.appName !== undefined ? { appName: event.appName } : {}),
-          ...(event.bundleId !== undefined ? { bundleId: event.bundleId } : {}),
-        });
         this.#activeWindowId = event.windowId;
         if (event.pid !== undefined) this.#activePid = event.pid;
         if (event.appName !== undefined) this.#activeAppName = event.appName;
@@ -1284,6 +1321,9 @@ export class StageController {
         ...(event.shownArea !== undefined ? { shownArea: event.shownArea } : {}),
       });
       this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
+      if (helperAdoptedMatch && this.#pendingWaiters.size > 0) {
+        this.#notifyPendingWaiters(helperAdoptedMatch);
+      }
       return;
     }
 
@@ -1593,18 +1633,43 @@ export class StageController {
       if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
     }
 
-    // Step 2: No existing standard window found -> launch the app and wait boundedly (up to 8s, cancellable).
+    // Step 2: No existing standard window found -> launch the app and wait boundedly (cancellable).
+    const preLaunchActiveWindowId = this.#activeWindowId;
     const preLaunchWindowIds = new Set(this.#windowCache.keys());
+    let earlyAdoptedMatch: PendingWindowMatch | undefined;
+    const earlyWaiter: PendingWindowWaiter = {
+      matches: (candidate) =>
+        Boolean(
+          candidate.adoptedByHelperEvent &&
+            helperAdoptedEventMatchesOpenApp(
+              candidate,
+              request,
+              preLaunchWindowIds,
+              preLaunchActiveWindowId,
+            ),
+        ),
+      resolve: (match) => {
+        if (match && !earlyAdoptedMatch) {
+          earlyAdoptedMatch = match;
+        }
+      },
+    };
+    this.#pendingWaiters.add(earlyWaiter);
     try {
       const launchVp = this.#viewportPoints ? { ...this.#viewportPoints } : undefined;
-      const launchRes = await this.#helper.stageWindowAction!({
-        action: "open_app",
-        ...(request.pid !== undefined ? { pid: request.pid } : {}),
-        ...(request.bundleId !== undefined ? { bundleId: request.bundleId } : {}),
-        ...(request.appId !== undefined ? { appId: request.appId } : {}),
-        ...(request.appName !== undefined ? { appName: request.appName } : {}),
-        ...(launchVp !== undefined ? { viewportPoints: launchVp } : {}),
-      });
+      let launchRes: Awaited<ReturnType<NonNullable<DesktopHelperDriver["stageWindowAction"]>>>;
+      try {
+        launchRes = await this.#helper.stageWindowAction!({
+          action: "open_app",
+          ...(request.pid !== undefined ? { pid: request.pid } : {}),
+          ...(request.bundleId !== undefined ? { bundleId: request.bundleId } : {}),
+          ...(request.appId !== undefined ? { appId: request.appId } : {}),
+          ...(request.appName !== undefined ? { appName: request.appName } : {}),
+          ...(launchVp !== undefined ? { viewportPoints: launchVp } : {}),
+        });
+      } finally {
+        this.#pendingWaiters.delete(earlyWaiter);
+      }
       if (gen !== this.#stageGeneration) {
         return this.#actionError(request, "superseded");
       }
@@ -1653,7 +1718,9 @@ export class StageController {
         ...(request.appId !== undefined ? { appId: request.appId } : {}),
         ...(launchRes.appName !== undefined ? { appName: launchRes.appName } : request.appName !== undefined ? { appName: request.appName } : {}),
       };
-      const appeared = await this.#waitForAppWindow(matchQuery, gen, preLaunchWindowIds);
+      const appeared =
+        earlyAdoptedMatch ??
+        (await this.#waitForAppWindow(matchQuery, gen, preLaunchWindowIds, preLaunchActiveWindowId));
       if (gen !== this.#stageGeneration) {
         return this.#actionError(request, "superseded");
       }
@@ -1669,17 +1736,65 @@ export class StageController {
           ...(appeared.bundleId !== undefined ? { bundleId: appeared.bundleId } : {}),
           originalFrame: appeared.originalFrame,
           ...(appeared.wasMinimized !== undefined ? { wasMinimized: appeared.wasMinimized } : {}),
+          ...(appeared.wasFullScreen !== undefined ? { wasFullScreen: appeared.wasFullScreen } : {}),
         });
         if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
       }
 
+      // Authoritative Helper `focus_changed`: Native Helper already staged and focused `windowId`
+      // on the virtual display — commit state directly without a redundant second `focus` IPC call.
+      if (appeared.adoptedByHelperEvent) {
+        const alreadyAppliedForSession =
+          this.#mode === "stage" &&
+          this.#owner?.deviceId === deviceId &&
+          this.#owner.sessionId === request.sessionId &&
+          this.#activeWindowId === appeared.windowId;
+        if (!alreadyAppliedForSession) {
+          await this.#applyFocusedWindowResult(deviceId, request.sessionId, {
+            windowId: appeared.windowId,
+            pid: appeared.pid ?? launchRes.pid ?? request.pid,
+            appName: appeared.appName ?? launchRes.appName ?? request.appName,
+            bundleId: appeared.bundleId ?? launchRes.bundleId ?? request.bundleId,
+            activeDocumentPath: appeared.activeDocumentPath,
+            backend: launchRes.backend,
+            secondaryWindowId: appeared.secondaryWindowId,
+            secondaryPid: appeared.secondaryPid,
+            secondaryAppName: appeared.secondaryAppName,
+            splitRatio: appeared.splitRatio,
+            dpiScalePercent: launchRes.dpiScalePercent,
+            refreshRate: launchRes.refreshRate,
+            nativeTouch: launchRes.nativeTouch,
+            displayId: launchRes.displayId,
+            shownArea: appeared.shownArea ?? launchRes.shownArea,
+            originalFrame: appeared.originalFrame,
+            wasMinimized: appeared.wasMinimized,
+            wasFullScreen: appeared.wasFullScreen,
+            restoredWindowIds: appeared.restoredWindowIds,
+          }, gen);
+        } else if (launchRes.displayId !== undefined && this.#virtualDisplayId === undefined) {
+          this.#virtualDisplayId = launchRes.displayId;
+        }
+        await this.#reconcileViewportIfChangedDuringOpenApp(deviceId, request.sessionId, launchVp, gen);
+        if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
+        return {
+          type: "host.desktop.stage.window.action.result",
+          requestId: request.requestId,
+          sessionId: request.sessionId,
+          ok: true,
+          action: "open_app",
+          ...(this.#activeWindowId ? { windowId: this.#activeWindowId } : {}),
+          ...(this.#activePid !== undefined ? { pid: this.#activePid } : {}),
+        };
+      }
+
+      const focusVp = this.#viewportPoints ? { ...this.#viewportPoints } : undefined;
       const focusRes = await this.#helper.stageWindowAction!({
         action: "focus",
         windowId: appeared.windowId,
         ...(appeared.pid !== undefined ? { pid: appeared.pid } : {}),
         ...(appeared.bundleId !== undefined ? { bundleId: appeared.bundleId } : {}),
         ...(appeared.appName !== undefined ? { appName: appeared.appName } : {}),
-        ...(this.#viewportPoints !== undefined ? { viewportPoints: this.#viewportPoints } : {}),
+        ...(focusVp !== undefined ? { viewportPoints: focusVp } : {}),
       });
       if (gen !== this.#stageGeneration) {
         return this.#actionError(request, "superseded");
@@ -1700,6 +1815,7 @@ export class StageController {
         wasFullScreen: focusRes.wasFullScreen,
         restoredWindowIds: focusRes.restoredWindowIds,
       }, gen);
+      await this.#reconcileViewportIfChangedDuringOpenApp(deviceId, request.sessionId, focusVp, gen);
       if (gen !== this.#stageGeneration) return this.#actionError(request, "superseded");
       return {
         type: "host.desktop.stage.window.action.result",
@@ -2246,6 +2362,7 @@ export class StageController {
     query: { pid?: number | undefined; bundleId?: string | undefined; appId?: string | undefined; appName?: string | undefined },
     gen: number,
     preLaunchWindowIds: ReadonlySet<string>,
+    preLaunchActiveWindowId: string | null,
   ): Promise<PendingWindowMatch | undefined> {
     return new Promise<PendingWindowMatch | undefined>((resolve) => {
       if (gen !== this.#stageGeneration) {
@@ -2269,9 +2386,16 @@ export class StageController {
 
       const waiter: PendingWindowWaiter = {
         matches: (candidate) =>
-          matchesAppIdentity(candidate, query, {
-            allowShortcutTitleMatch: !preLaunchWindowIds.has(candidate.windowId),
-          }),
+          candidate.adoptedByHelperEvent
+            ? helperAdoptedEventMatchesOpenApp(
+                candidate,
+                query,
+                preLaunchWindowIds,
+                preLaunchActiveWindowId,
+              )
+            : matchesAppIdentity(candidate, query, {
+                allowShortcutTitleMatch: !preLaunchWindowIds.has(candidate.windowId),
+              }),
         resolve: finish,
       };
       this.#pendingWaiters.add(waiter);
@@ -2478,6 +2602,27 @@ export class StageController {
       waiter.resolve(undefined);
     }
     this.#pendingWaiters.clear();
+  }
+
+  #toHelperAdoptedMatch(event: DesktopHelperStageEvent): PendingWindowMatch | undefined {
+    if (event.windowId === undefined) return undefined;
+    return {
+      windowId: event.windowId,
+      adoptedByHelperEvent: true,
+      ...(event.pid !== undefined ? { pid: event.pid } : {}),
+      ...(event.appName !== undefined ? { appName: event.appName } : {}),
+      ...(event.bundleId !== undefined ? { bundleId: event.bundleId } : {}),
+      ...(event.activeDocumentPath !== undefined ? { activeDocumentPath: event.activeDocumentPath } : {}),
+      ...(event.secondaryWindowId !== undefined ? { secondaryWindowId: event.secondaryWindowId } : {}),
+      ...(event.secondaryPid !== undefined ? { secondaryPid: event.secondaryPid } : {}),
+      ...(event.secondaryAppName !== undefined ? { secondaryAppName: event.secondaryAppName } : {}),
+      ...(event.splitRatio !== undefined ? { splitRatio: event.splitRatio } : {}),
+      ...(event.shownArea !== undefined ? { shownArea: { ...event.shownArea } } : {}),
+      ...(event.originalFrame !== undefined ? { originalFrame: { ...event.originalFrame } } : {}),
+      ...(event.wasMinimized !== undefined ? { wasMinimized: event.wasMinimized } : {}),
+      ...(event.wasFullScreen !== undefined ? { wasFullScreen: event.wasFullScreen } : {}),
+      ...(event.restoredWindowIds !== undefined ? { restoredWindowIds: [...event.restoredWindowIds] } : {}),
+    };
   }
 
   #notifyPendingWaiters(candidate: PendingWindowMatch): void {

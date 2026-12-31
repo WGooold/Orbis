@@ -1124,7 +1124,7 @@ struct StageWorkspaceView: View {
                                     }
                                     desktop.openNewStageWindow(
                                         bundleId: group.bundleId,
-                                        appId: group.bundleId ?? group.appKey,
+                                        appId: group.appId ?? group.bundleId,
                                         appName: group.appName,
                                         pid: group.pid > 0 ? group.pid : nil
                                     )

@@ -2517,10 +2517,11 @@ private fun StageWorkspaceContent(
             } else {
                 null
             },
-            onNewWindowForApp = { bundleId, appId, appName ->
+            onNewWindowForApp = { pid, bundleId, appId, appName ->
                 launcherPresentation = StageLauncherPresentation.Hidden
                 controller?.performStageWindowAction(
                     action = StageWindowActionKind.NewWindow,
+                    pid = pid,
                     bundleId = bundleId,
                     appId = appId,
                     appName = appName,

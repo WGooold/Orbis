@@ -7735,6 +7735,7 @@ internal class RemoteDesktopController(
                         bundleId = bundleId,
                         appName = appName.orEmpty(),
                         windowId = windowId,
+                        originWindowId = current.hostState?.stage?.activeWindowId,
                         iconPngBase64 = lookupIcon,
                         startedAtMs = clockMs(),
                     ),
@@ -11038,14 +11039,17 @@ internal class RemoteDesktopController(
                         reconciledNextWindowId = nextStageTargetWindowId
                     }
                     val activeSwitching = current.stageSwitchingTarget
-                    if (activeSwitching != null && parsedStage != null) {
-                        val matchesWindow = activeSwitching.windowId != null && parsedStage.activeWindowId == activeSwitching.windowId
-                        val matchesBundle = !activeSwitching.bundleId.isNullOrBlank() && parsedStage.activeBundleId == activeSwitching.bundleId
-                        val matchesApp = activeSwitching.appName.isNotBlank() &&
-                            parsedStage.activeAppName?.equals(activeSwitching.appName, ignoreCase = true) == true
-                        if (matchesWindow || matchesBundle || matchesApp) {
-                            matchedSwitchInState = true
-                        }
+                    if (
+                        activeSwitching != null &&
+                        parsedStage != null &&
+                        parsedStage.mode == RemoteDesktopStageMode.Stage &&
+                        shouldConfirmStageSwitch(
+                            activeSwitching,
+                            parsedStage.activeWindowId,
+                            parsedStage.activeBundleId,
+                        )
+                    ) {
+                        matchedSwitchInState = true
                     }
                     val privacyCoverLockedByPending =
                         pendingPrivacyCoverReqId != null && nowWallMs < pendingPrivacyCoverDeadlineMs
@@ -11498,12 +11502,21 @@ internal class RemoteDesktopController(
                         }
                         StageWindowActionKind.Focus,
                         StageWindowActionKind.OpenApp,
-                        StageWindowActionKind.NewWindow,
                         -> {
                             if (isLatestAction || mutableUi.value.stageSwitchingTarget != null) {
                                 mutableUi.update { current ->
                                     current.copy(
                                         stageTargetWindowId = res.windowId ?: current.stageTargetWindowId,
+                                    )
+                                }
+                                markStageSwitchConfirmed()
+                            }
+                        }
+                        StageWindowActionKind.NewWindow -> {
+                            if (!res.windowId.isNullOrEmpty() && (isLatestAction || mutableUi.value.stageSwitchingTarget != null)) {
+                                mutableUi.update { current ->
+                                    current.copy(
+                                        stageTargetWindowId = res.windowId,
                                     )
                                 }
                                 markStageSwitchConfirmed()
@@ -11692,12 +11705,7 @@ internal class RemoteDesktopController(
                                 )
                             }
                             val switching = current.stageSwitchingTarget
-                            if (switching != null && (
-                                    (switching.windowId != null && ev.windowId == switching.windowId) ||
-                                        (!switching.bundleId.isNullOrBlank() && ev.bundleId == switching.bundleId) ||
-                                        (switching.appName.isNotBlank() && ev.appName?.equals(switching.appName, ignoreCase = true) == true)
-                                    )
-                            ) {
+                            if (switching != null && shouldConfirmStageSwitch(switching, ev.windowId, ev.bundleId)) {
                                 matchedSwitch = true
                             }
                             current.copy(

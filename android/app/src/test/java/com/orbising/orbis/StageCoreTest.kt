@@ -3580,4 +3580,67 @@ class StageCoreTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun stageSwitchingCurtainConfirmsOnPostSwitchWindowTransitionsWithoutStringGuessing() {
+        val chromeLnk = "C:\\Users\\demo\\TaskBar\\Google Chrome.lnk"
+        val emptyLaunch = StageSwitchingTargetUi(
+            appId = chromeLnk,
+            bundleId = chromeLnk,
+            appName = "Google Chrome",
+            windowId = null,
+            originWindowId = null,
+        )
+        assertFalse(shouldConfirmStageSwitch(emptyLaunch, null))
+        assertFalse(shouldConfirmStageSwitch(emptyLaunch, ""))
+        assertTrue(shouldConfirmStageSwitch(emptyLaunch, "28314078"))
+
+        val occupiedLaunch = StageSwitchingTargetUi(
+            appId = chromeLnk,
+            bundleId = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            appName = "Google Chrome",
+            windowId = null,
+            originWindowId = "win-prev",
+        )
+        assertFalse(shouldConfirmStageSwitch(occupiedLaunch, "win-prev"))
+        assertFalse(
+            shouldConfirmStageSwitch(
+                occupiedLaunch,
+                "win-late-unity",
+                "D:\\Unity\\Hub\\Editor\\2022.3.62f1\\Editor\\Unity.exe",
+            ),
+        )
+        assertTrue(
+            shouldConfirmStageSwitch(
+                occupiedLaunch,
+                "28314078",
+                "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            ),
+        )
+
+        val blenderLauncherTarget = StageSwitchingTargetUi(
+            appId = "D:\\Blender\\blender-launcher.exe",
+            bundleId = "D:\\Blender\\blender-launcher.exe",
+            appName = "Blender",
+            windowId = null,
+            originWindowId = "win-prev",
+        )
+        assertTrue(
+            shouldConfirmStageSwitch(
+                blenderLauncherTarget,
+                "win-blender",
+                "D:\\Blender\\blender.exe",
+            ),
+        )
+
+        val windowFocus = StageSwitchingTargetUi(
+            appId = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            bundleId = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            appName = "chrome",
+            windowId = "win-chrome-2",
+            originWindowId = "win-chrome-1",
+        )
+        assertFalse(shouldConfirmStageSwitch(windowFocus, "win-chrome-1"))
+        assertTrue(shouldConfirmStageSwitch(windowFocus, "win-chrome-2"))
+    }
 }

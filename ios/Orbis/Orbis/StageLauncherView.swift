@@ -573,6 +573,7 @@ struct StageInteractiveLauncherSheetView: View {
                             onNewWindow(
                                 StageLauncherWindowGroup(
                                     appKey: window.canonicalAppKey,
+                                    appId: window.bundleId,
                                     appName: window.appName,
                                     bundleId: window.bundleId,
                                     pid: window.pid,
@@ -663,6 +664,7 @@ struct StageInteractiveLauncherSheetView: View {
                                         onNewWindow(
                                             StageLauncherWindowGroup(
                                                 appKey: app.appId,
+                                                appId: app.appId,
                                                 appName: app.appName,
                                                 bundleId: app.bundleId,
                                                 pid: app.pid ?? 0,
@@ -808,6 +810,7 @@ struct StageInteractiveLauncherSheetView: View {
                                 onNewWindow(
                                     StageLauncherWindowGroup(
                                         appKey: app.appId,
+                                        appId: app.appId,
                                         appName: app.appName,
                                         bundleId: app.bundleId,
                                         pid: app.pid ?? 0,

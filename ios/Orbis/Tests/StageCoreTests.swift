@@ -2912,4 +2912,78 @@ struct StageCoreTests {
         try await Task.sleep(for: .milliseconds(20))
         #expect(fallbackLog.snapshot() == ["bh:down", "bh:up", "bh:post"])
     }
+
+    @Test("Stage switching curtain confirms on post-switch windowId transitions without process-name heuristics")
+    func stageSwitchingCurtainWindowTransitionConfirmation() {
+        let chromeLnk = "C:\\Users\\demo\\TaskBar\\Google Chrome.lnk"
+        // 1. App launch from empty Stage (`originWindowId == nil`) confirms as soon as any staged windowId arrives
+        let emptyLaunch = StageSwitchingTarget(
+            appId: chromeLnk,
+            bundleId: chromeLnk,
+            appName: "Google Chrome",
+            windowId: nil,
+            originWindowId: nil,
+            pid: nil,
+            iconPngBase64: nil
+        )
+        #expect(!shouldConfirmStageSwitch(target: emptyLaunch, activeWindowId: nil))
+        #expect(!shouldConfirmStageSwitch(target: emptyLaunch, activeWindowId: ""))
+        #expect(shouldConfirmStageSwitch(target: emptyLaunch, activeWindowId: "28314078"))
+
+        // 2. App launch / new_window from occupied Stage (`originWindowId == "win-prev"`) ignores stale pre-switch windowId
+        let occupiedLaunch = StageSwitchingTarget(
+            appId: chromeLnk,
+            bundleId: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            appName: "Google Chrome",
+            windowId: nil,
+            originWindowId: "win-prev",
+            pid: 23304,
+            iconPngBase64: nil
+        )
+        #expect(!shouldConfirmStageSwitch(target: occupiedLaunch, activeWindowId: "win-prev"))
+        #expect(
+            !shouldConfirmStageSwitch(
+                target: occupiedLaunch,
+                activeWindowId: "win-late-unity",
+                activeBundleId: "D:\\Unity\\Hub\\Editor\\2022.3.62f1\\Editor\\Unity.exe"
+            )
+        )
+        #expect(
+            shouldConfirmStageSwitch(
+                target: occupiedLaunch,
+                activeWindowId: "28314078",
+                activeBundleId: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+            )
+        )
+
+        let blenderLauncherTarget = StageSwitchingTarget(
+            appId: "D:\\Blender\\blender-launcher.exe",
+            bundleId: "D:\\Blender\\blender-launcher.exe",
+            appName: "Blender",
+            windowId: nil,
+            originWindowId: "win-prev",
+            pid: nil,
+            iconPngBase64: nil
+        )
+        #expect(
+            shouldConfirmStageSwitch(
+                target: blenderLauncherTarget,
+                activeWindowId: "win-blender",
+                activeBundleId: "D:\\Blender\\blender.exe"
+            )
+        )
+
+        // 3. Window-targeted focus (`windowId == "win-chrome-2"`) ignores another window of the same app (`"win-chrome-1"`)
+        let windowFocus = StageSwitchingTarget(
+            appId: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            bundleId: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            appName: "chrome",
+            windowId: "win-chrome-2",
+            originWindowId: "win-chrome-1",
+            pid: 23304,
+            iconPngBase64: nil
+        )
+        #expect(!shouldConfirmStageSwitch(target: windowFocus, activeWindowId: "win-chrome-1"))
+        #expect(shouldConfirmStageSwitch(target: windowFocus, activeWindowId: "win-chrome-2"))
+    }
 }

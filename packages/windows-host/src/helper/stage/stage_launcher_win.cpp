@@ -3,6 +3,7 @@
 #include <dwmapi.h>
 #include <gdiplus.h>
 #include <objbase.h>
+#include <propsys.h>
 #include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -46,6 +47,11 @@ const GUID kKnownFolderDesktop = {
     0xb4bfcc3a, 0xdb2c, 0x424c, {0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41}};
 const GUID kKnownFolderPrograms = {
     0xa77f5d77, 0x2e2b, 0x44c3, {0xa6, 0xa2, 0xab, 0xa6, 0x01, 0x05, 0x4a, 0x51}};
+const IID kIidPropertyStore = {
+    0x886d8eeb, 0x8cf2, 0x4446, {0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99}};
+const PROPERTYKEY kPkeyAppUserModelId = {
+    {0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+    5};
 
 constexpr size_t kMaxStaticCatalogItems = 2048;
 constexpr size_t kMaxEmittedProtocolApps = 256;
@@ -609,7 +615,7 @@ bool isInstallerOrHelperExeStem(const std::string& lowerStem) {
     return false;
 }
 
-bool isSharedHostRunnerExeStem(const std::string& lowerStem) {
+bool isGenericHostRunnerOrProxyExeStem(const std::string& lowerStem) {
     return lowerStem == "explorer" ||
         lowerStem == "cmd" ||
         lowerStem == "powershell" ||
@@ -618,20 +624,84 @@ bool isSharedHostRunnerExeStem(const std::string& lowerStem) {
         lowerStem == "wscript" ||
         lowerStem == "cscript" ||
         lowerStem == "mshta" ||
-        lowerStem == "chrome" ||
         lowerStem == "chrome_proxy" ||
-        lowerStem == "msedge" ||
         lowerStem == "msedge_proxy" ||
-        lowerStem == "brave" ||
         lowerStem == "brave_proxy" ||
-        lowerStem == "vivaldi" ||
         lowerStem == "vivaldi_proxy" ||
-        lowerStem == "firefox" ||
         lowerStem == "javaw" ||
         lowerStem == "java" ||
         lowerStem == "pythonw" ||
         lowerStem == "python" ||
         lowerStem == "appvlp";
+}
+
+bool isBrowserExeStem(const std::string& lowerStem) {
+    return lowerStem == "chrome" ||
+        lowerStem == "msedge" ||
+        lowerStem == "brave" ||
+        lowerStem == "vivaldi" ||
+        lowerStem == "firefox" ||
+        lowerStem == "opera" ||
+        lowerStem == "waterfox" ||
+        lowerStem == "librewolf" ||
+        lowerStem == "floorp" ||
+        lowerStem == "zen";
+}
+
+bool hasCmdLineSwitchTokenLower(const std::string& lowerArgs, const char* switchToken) {
+    const size_t tokLen = std::strlen(switchToken);
+    if (tokLen == 0 || lowerArgs.size() < tokLen) return false;
+    size_t pos = 0;
+    while ((pos = lowerArgs.find(switchToken, pos)) != std::string::npos) {
+        const bool okBefore =
+            pos == 0 ||
+            lowerArgs[pos - 1] == ' ' ||
+            lowerArgs[pos - 1] == '\t' ||
+            lowerArgs[pos - 1] == '"';
+        const size_t afterIdx = pos + tokLen;
+        const bool okAfter =
+            afterIdx >= lowerArgs.size() ||
+            lowerArgs[afterIdx] == ' ' ||
+            lowerArgs[afterIdx] == '\t' ||
+            lowerArgs[afterIdx] == '=' ||
+            lowerArgs[afterIdx] == '"';
+        if (okBefore && okAfter) {
+            return true;
+        }
+        pos += tokLen;
+    }
+    return false;
+}
+
+bool isBrowserIsolatedAppShortcut(
+    const std::wstring& rawArgs,
+    const std::wstring& rawShortcutAumid) {
+    const std::string lowerAumid = stageToLowerAscii(stageWideToUtf8(rawShortcutAumid));
+    if (lowerAumid.find("._crx_") != std::string::npos ||
+        lowerAumid.rfind("crx_", 0) == 0 ||
+        lowerAumid.find(".pwa.") != std::string::npos) {
+        return true;
+    }
+    const std::string lowerArgs = stageToLowerAscii(stageWideToUtf8(rawArgs));
+    if (lowerArgs.empty()) {
+        return false;
+    }
+    if (lowerArgs.find("--app=") != std::string::npos ||
+        lowerArgs.find("--app-id=") != std::string::npos ||
+        lowerArgs.find("-app=") != std::string::npos ||
+        lowerArgs.find("--user-data-dir") != std::string::npos ||
+        lowerArgs.find("--profile-directory") != std::string::npos) {
+        return true;
+    }
+    return hasCmdLineSwitchTokenLower(lowerArgs, "--kiosk") ||
+        hasCmdLineSwitchTokenLower(lowerArgs, "--incognito") ||
+        hasCmdLineSwitchTokenLower(lowerArgs, "--inprivate") ||
+        hasCmdLineSwitchTokenLower(lowerArgs, "-private-window") ||
+        hasCmdLineSwitchTokenLower(lowerArgs, "--guest") ||
+        hasCmdLineSwitchTokenLower(lowerArgs, "-profile") ||
+        hasCmdLineSwitchTokenLower(lowerArgs, "-p") ||
+        hasCmdLineSwitchTokenLower(lowerArgs, "-no-remote") ||
+        hasCmdLineSwitchTokenLower(lowerArgs, "-new-instance");
 }
 
 bool isBroadSharedContainerDirLower(const std::string& dirLowerWithSlash) {
@@ -692,6 +762,7 @@ std::string stripLauncherSuffixCompact(std::string lowerStem, bool* outWasLaunch
 
 struct StaticAppEntry {
     std::string appId;
+    std::string canonicalBundleId;
     std::string displayName;
     std::wstring iconSource;
     std::string matchExeLower;
@@ -727,6 +798,9 @@ struct StaticCatalogBuilder {
             auto& existing = entries[existingIt->second];
             if (existing.matchInstallDirLower.empty() && !entry.matchInstallDirLower.empty()) {
                 existing.matchInstallDirLower = entry.matchInstallDirLower;
+            }
+            if (existing.canonicalBundleId.empty() && !entry.canonicalBundleId.empty()) {
+                existing.canonicalBundleId = entry.canonicalBundleId;
             }
             if (existing.matchExeLower.empty() && !entry.matchExeLower.empty()) {
                 existing.matchExeLower = entry.matchExeLower;
@@ -837,6 +911,7 @@ bool resolveShortcutTargetPath(
     }
     std::wstring target;
     std::wstring args;
+    std::wstring shortcutAumid;
     IPersistFile* ppf = nullptr;
     if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&ppf))) && ppf) {
         if (SUCCEEDED(ppf->Load(lnkPath.c_str(), STGM_READ))) {
@@ -850,6 +925,18 @@ bool resolveShortcutTargetPath(
                 while (!args.empty() && (args.front() == L' ' || args.front() == L'\t')) {
                     args.erase(args.begin());
                 }
+            }
+            IPropertyStore* pps = nullptr;
+            if (SUCCEEDED(psl->QueryInterface(kIidPropertyStore, reinterpret_cast<void**>(&pps))) && pps) {
+                PROPVARIANT pv{};
+                PropVariantInit(&pv);
+                if (SUCCEEDED(pps->GetValue(kPkeyAppUserModelId, &pv))) {
+                    if ((pv.vt == VT_LPWSTR || pv.vt == VT_BSTR) && pv.pwszVal && pv.pwszVal[0] != L'\0') {
+                        shortcutAumid = trimWideWhitespaceAndQuotes(pv.pwszVal);
+                    }
+                    PropVariantClear(&pv);
+                }
+                pps->Release();
             }
         }
         ppf->Release();
@@ -886,12 +973,15 @@ bool resolveShortcutTargetPath(
         if (!isPinnedDock && stem == "explorer") {
             return false;
         }
-        // Preserve `.lnk` as the launch target whenever arguments exist (e.g. Chrome/Edge PWAs,
-        // `pythonw.exe idle.pyw`, `AppVLP.exe ...`, or VS developer shells) so launch arguments
-        // and custom shortcut icons stay intact; only bind `outMatchExe` when the target is a
-        // dedicated single-app binary rather than a shared host runner.
+        // Preserve `.lnk` in `appId` whenever arguments exist so cold launch honors shortcut
+        // flags and working directories, while binding `outMatchExe` (canonical `bundleId`) for
+        // true single-app binaries and standard browser shortcuts (excluding generic script/host
+        // runners, `*_proxy.exe` PWA stubs, and isolated `--app` / `--profile-directory` targets).
         outLaunchTarget.clear();
-        if (!isSharedHostRunnerExeStem(stem)) {
+        const bool bindTargetIdentity =
+            !isGenericHostRunnerOrProxyExeStem(stem) &&
+            (!isBrowserExeStem(stem) || !isBrowserIsolatedAppShortcut(args, shortcutAumid));
+        if (bindTargetIdentity) {
             outMatchExe = std::move(target);
         }
         return true;
@@ -993,7 +1083,8 @@ void collectShortcutsInDir(
             entry.appId = !launchTarget.empty() ? stageWideToUtf8(launchTarget) : stageWideToUtf8(full);
             entry.iconSource = !launchTarget.empty() ? launchTarget : full;
             if (!matchExe.empty()) {
-                entry.matchExeLower = normalizeWinPathSeparatorsLower(stageWideToUtf8(matchExe));
+                entry.canonicalBundleId = stageWideToUtf8(matchExe);
+                entry.matchExeLower = normalizeWinPathSeparatorsLower(entry.canonicalBundleId);
                 entry.matchInstallDirLower = deriveSpecificInstallDirLower(matchExe);
             }
             entry.dockIndex = isPinnedDock ? dockCounter++ : -1;
@@ -2947,7 +3038,7 @@ StageLauncherListResult queryStageLauncherWin(
 
         StageLauncherAppInfo app{};
         app.appId = sc.appId;
-        app.bundleId = sc.appId;
+        app.bundleId = !sc.canonicalBundleId.empty() ? sc.canonicalBundleId : sc.appId;
         app.appName = sc.displayName;
         app.dockIndex = sc.dockIndex;
         app.isRunning = st.isRunning;
@@ -3036,13 +3127,148 @@ StageLauncherListResult queryStageLauncherWin(
     for (auto& app : out.apps) {
         const std::string deferredIconPath = std::move(app.iconPngBase64);
         app.iconPngBase64.clear();
-        if (!deferredIconPath.empty() && exactKnownIcons.find(app.appId) == exactKnownIcons.end()) {
+        if (!deferredIconPath.empty() &&
+            exactKnownIcons.find(app.appId) == exactKnownIcons.end() &&
+            exactKnownIcons.find(app.bundleId) == exactKnownIcons.end()) {
             app.iconPngBase64 = extractCachedIconPngBase64(stageUtf8ToWide(deferredIconPath));
         }
     }
 
     if (SUCCEEDED(comHr)) CoUninitialize();
     return out;
+}
+
+bool verifyShortcutIdentityResolutionSelfTestWin(std::string& outErr) {
+    outErr.clear();
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    wchar_t tmpDir[MAX_PATH]{};
+    const DWORD tmpLen = GetTempPathW(MAX_PATH, tmpDir);
+    if (tmpLen == 0 || tmpLen >= MAX_PATH) {
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        outErr = "GetTempPathW failed";
+        return false;
+    }
+
+    const std::wstring baseDir =
+        std::wstring(tmpDir) + L"orbis_lnk_test_" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(baseDir.c_str(), nullptr);
+    const std::wstring fakeChromeExe = baseDir + L"\\chrome.exe";
+    const std::wstring fakePythonwExe = baseDir + L"\\pythonw.exe";
+    const std::wstring mainChromeLnk = baseDir + L"\\Google Chrome.lnk";
+    const std::wstring pwaChromeLnk = baseDir + L"\\Orbis Docs PWA.lnk";
+    const std::wstring incogChromeLnk = baseDir + L"\\Chrome Incognito.lnk";
+    const std::wstring idleLnk = baseDir + L"\\IDLE (Python 3.12).lnk";
+
+    const auto touchDummyExe = [](const std::wstring& p) -> bool {
+        HANDLE hf = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return false;
+        const char bytes[4] = {'M', 'Z', 0, 0};
+        DWORD written = 0;
+        WriteFile(hf, bytes, sizeof(bytes), &written, nullptr);
+        CloseHandle(hf);
+        return true;
+    };
+
+    const auto writeLnk = [](
+        const std::wstring& lnkPath,
+        const std::wstring& targetPath,
+        const std::wstring& args,
+        const wchar_t* aumid) -> bool {
+        IShellLinkW* psl = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&psl))) || !psl) {
+            return false;
+        }
+        psl->SetPath(targetPath.c_str());
+        psl->SetArguments(args.c_str());
+        if (aumid && aumid[0] != L'\0') {
+            IPropertyStore* pps = nullptr;
+            if (SUCCEEDED(psl->QueryInterface(kIidPropertyStore, reinterpret_cast<void**>(&pps))) && pps) {
+                PROPVARIANT pv{};
+                pv.vt = VT_LPWSTR;
+                pv.pwszVal = const_cast<LPWSTR>(aumid);
+                pps->SetValue(kPkeyAppUserModelId, pv);
+                pps->Commit();
+                pps->Release();
+            }
+        }
+        bool saved = false;
+        IPersistFile* ppf = nullptr;
+        if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&ppf))) && ppf) {
+            saved = SUCCEEDED(ppf->Save(lnkPath.c_str(), TRUE));
+            ppf->Release();
+        }
+        psl->Release();
+        return saved;
+    };
+
+    const auto cleanupAll = [&]() {
+        DeleteFileW(mainChromeLnk.c_str());
+        DeleteFileW(pwaChromeLnk.c_str());
+        DeleteFileW(incogChromeLnk.c_str());
+        DeleteFileW(idleLnk.c_str());
+        DeleteFileW(fakeChromeExe.c_str());
+        DeleteFileW(fakePythonwExe.c_str());
+        RemoveDirectoryW(baseDir.c_str());
+        if (SUCCEEDED(comHr)) CoUninitialize();
+    };
+
+    if (!touchDummyExe(fakeChromeExe) ||
+        !touchDummyExe(fakePythonwExe) ||
+        !writeLnk(mainChromeLnk, fakeChromeExe, L"--source-shortcut-location=taskbar", L"Chrome") ||
+        !writeLnk(pwaChromeLnk, fakeChromeExe, L"--profile-directory=Default --app-id=abcdef", L"Chrome._crx_abcdef") ||
+        !writeLnk(incogChromeLnk, fakeChromeExe, L"--incognito", L"Chrome") ||
+        !writeLnk(idleLnk, fakePythonwExe, L"\"C:\\Python312\\Lib\\idlelib\\idle.pyw\"", nullptr)) {
+        cleanupAll();
+        outErr = "failed to create temporary shortcut fixtures";
+        return false;
+    }
+
+    std::wstring launchTarget;
+    std::wstring matchExe;
+    if (!resolveShortcutTargetPath(mainChromeLnk, "Google Chrome", true, L"", launchTarget, matchExe) ||
+        !launchTarget.empty() ||
+        _wcsicmp(matchExe.c_str(), fakeChromeExe.c_str()) != 0) {
+        outErr = "main browser .lnk with --source-shortcut-location failed to bind canonical chrome.exe matchExe";
+        cleanupAll();
+        return false;
+    }
+
+    if (!resolveShortcutTargetPath(pwaChromeLnk, "Orbis Docs PWA", false, L"", launchTarget, matchExe) ||
+        !launchTarget.empty() ||
+        !matchExe.empty()) {
+        outErr = "PWA browser .lnk unexpectedly bound shared chrome.exe matchExe";
+        cleanupAll();
+        return false;
+    }
+
+    if (!resolveShortcutTargetPath(incogChromeLnk, "Chrome Incognito", false, L"", launchTarget, matchExe) ||
+        !launchTarget.empty() ||
+        !matchExe.empty()) {
+        outErr = "Incognito browser .lnk unexpectedly bound shared chrome.exe matchExe";
+        cleanupAll();
+        return false;
+    }
+
+    if (!isBrowserIsolatedAppShortcut(L"--inprivate", L"MSEdge") ||
+        !isBrowserIsolatedAppShortcut(L"-private-window", L"") ||
+        !isBrowserIsolatedAppShortcut(L"--guest", L"Chrome") ||
+        isBrowserIsolatedAppShortcut(L"--source-shortcut-location=start-menu", L"MSEdge")) {
+        outErr = "Browser privacy flag classification check failed";
+        cleanupAll();
+        return false;
+    }
+
+    if (!resolveShortcutTargetPath(idleLnk, "IDLE (Python 3.12)", false, L"", launchTarget, matchExe) ||
+        !launchTarget.empty() ||
+        !matchExe.empty()) {
+        outErr = "pythonw script-runner .lnk unexpectedly bound shared pythonw.exe matchExe";
+        cleanupAll();
+        return false;
+    }
+
+    cleanupAll();
+    return true;
 }
 
 } // namespace orbis_stage_win

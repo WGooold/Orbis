@@ -1045,7 +1045,7 @@ internal fun StageInteractiveLauncherOverlay(
     onSnapSecondaryWindow: ((StageLauncherWindowUi) -> Unit)? = null,
     onCloseWindow: (StageLauncherWindowUi) -> Unit,
     onQuitApp: ((windowId: String?, pid: Int?, bundleId: String?, appId: String?, appName: String) -> Unit)? = null,
-    onNewWindowForApp: (bundleId: String?, appId: String?, appName: String) -> Unit,
+    onNewWindowForApp: (pid: Int?, bundleId: String?, appId: String?, appName: String) -> Unit,
     onOpenApp: (StageLauncherAppUi) -> Unit,
     onToggleDockApp: ((StageLauncherAppUi) -> Unit)? = null,
     onResetDock: (() -> Unit)? = null,
@@ -1512,7 +1512,7 @@ internal fun StageInteractiveLauncherOverlay(
                                             previewHeight = winPreviewHeight,
                                             onSelect = { onSelectWindow(win) },
                                             onNewWindow = {
-                                                onNewWindowForApp(win.bundleId, win.bundleId, win.appName)
+                                                onNewWindowForApp(win.pid, win.bundleId, win.bundleId, win.appName)
                                             },
                                             onSnapSecondary = if (canSnapSecondary && onSnapSecondaryWindow != null) {
                                                 { onSnapSecondaryWindow(win) }
@@ -1571,7 +1571,7 @@ internal fun StageInteractiveLauncherOverlay(
                                                         editing = editingDock,
                                                         onClick = { onOpenApp(app) },
                                                         onNewWindow = if (app.isRunning) {
-                                                            { onNewWindowForApp(app.bundleId, app.appId, app.appName) }
+                                                            { onNewWindowForApp(app.pid, app.bundleId, app.appId, app.appName) }
                                                         } else {
                                                             null
                                                         },
@@ -1657,7 +1657,7 @@ internal fun StageInteractiveLauncherOverlay(
                                                 editingDock = editingDock,
                                                 onOpen = { onOpenApp(app) },
                                                 onNewWindow = if (app.isRunning) {
-                                                    { onNewWindowForApp(app.bundleId, app.appId, app.appName) }
+                                                    { onNewWindowForApp(app.pid, app.bundleId, app.appId, app.appName) }
                                                 } else {
                                                     null
                                                 },

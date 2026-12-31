@@ -262,9 +262,78 @@ internal data class StageSwitchingTargetUi(
     val bundleId: String? = null,
     val appName: String,
     val windowId: String? = null,
+    val originWindowId: String? = null,
     val iconPngBase64: String? = null,
     val startedAtMs: Long = 0L,
 )
+
+private fun normalizeConcreteStageBundleIdentity(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val norm = trimmed.replace('\\', '/').lowercase(Locale.ROOT)
+    if (norm.endsWith(".lnk") || norm.endsWith(".url") || "://" in norm) {
+        return null
+    }
+    if (norm == "ms-settings:" || norm.startsWith("shell:appsfolder/") || norm.endsWith(".exe") || norm.endsWith(".app")) {
+        return norm
+    }
+    if ('/' !in norm && ':' !in norm && '.' in norm) {
+        return norm
+    }
+    return null
+}
+
+private fun hasExplicitStageBundleConflict(targetBundleId: String?, activeBundleId: String?): Boolean {
+    val targetSpec = normalizeConcreteStageBundleIdentity(targetBundleId) ?: return false
+    val activeSpec = normalizeConcreteStageBundleIdentity(activeBundleId) ?: return false
+    if (targetSpec == activeSpec) return false
+    if (targetSpec.startsWith("shell:appsfolder/") && "/windowsapps/" in activeSpec) {
+        val aumid = targetSpec.removePrefix("shell:appsfolder/")
+        val bang = aumid.indexOf('!')
+        if (bang > 2) {
+            val family = aumid.substring(0, bang)
+            val us = family.lastIndexOf('_')
+            if (us > 0) {
+                val pkgName = family.substring(0, us)
+                if ("/windowsapps/${pkgName}_" in activeSpec) return false
+            }
+        }
+    }
+    if (targetSpec.endsWith(".exe") && activeSpec.endsWith(".exe")) {
+        fun installRoot(path: String): String? {
+            val slash = path.lastIndexOf('/')
+            if (slash <= 2) return null
+            var dir = path.substring(0, slash + 1)
+            if (dir.endsWith("/bin/") && dir.length > 6) {
+                dir = dir.dropLast(4)
+            }
+            if (dir.length <= 4 || ":/windows/" in dir || dir.endsWith("/windowsapps/") ||
+                dir.endsWith(":/program files/") || dir.endsWith(":/program files (x86)/") || dir.endsWith(":/users/")
+            ) {
+                return null
+            }
+            return dir
+        }
+        val tDir = installRoot(targetSpec)
+        if (tDir != null && tDir == installRoot(activeSpec)) return false
+    }
+    return true
+}
+
+internal fun shouldConfirmStageSwitch(
+    target: StageSwitchingTargetUi,
+    activeWindowId: String?,
+    activeBundleId: String? = null,
+): Boolean {
+    val wid = activeWindowId?.takeIf { it.isNotEmpty() } ?: return false
+    val expectedWindowId = target.windowId?.takeIf { it.isNotEmpty() }
+    if (expectedWindowId != null) {
+        return wid == expectedWindowId
+    }
+    if (wid == target.originWindowId) {
+        return false
+    }
+    return !hasExplicitStageBundleConflict(target.bundleId, activeBundleId)
+}
 
 internal data class HostDesktopStageLauncherStateMessageUi(
     val requestId: String,
