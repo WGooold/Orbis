@@ -26,7 +26,6 @@ import { ExtAcpBackend } from "./ext-acp-backend.js";
 import { ExtLoopbackBackend } from "./ext-loopback-backend.js";
 import { HostService } from "./host-service.js";
 import { HostLoopbackServer } from "./loopback-server.js";
-import { SessionConfigurationStore } from "./session-configuration-store.js";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void>> = [];
@@ -404,7 +403,7 @@ rl.on("line", (line) => {
     const stateDir = await makeTempDir("orbis-ext-loopback-state-");
     const workspaceDir = await makeTempDir("orbis-ext-loopback-cwd-");
 
-    const relayEvents: Array<{ runtimeId?: string; event?: RuntimeEvent }> = [];
+    const relayEvents: Array<{ runtimeId?: string | undefined; event?: RuntimeEvent | undefined }> = [];
     const { wss: relayServer, url: makeRelayUrl } = await startLocalWsServer();
     relayServer.on("connection", (ws) => {
       ws.on("message", (raw) => {
@@ -460,7 +459,6 @@ rl.on("line", (line) => {
         sessionsRoot: join(stateDir, "pi-sessions"),
         lanPort: 0,
         agentEnablement: new AgentEnablementController(new AgentEnablementStore(stateDir), () => {}),
-        sessionConfigurations: new SessionConfigurationStore(join(stateDir, "session-configuration.json")),
       });
       await instance.start();
       return instance;

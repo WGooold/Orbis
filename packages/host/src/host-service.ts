@@ -3911,7 +3911,9 @@ export class HostService {
       for (const ext of this.#extBackends.values()) {
         if (!this.#disabledSources.has(ext.kind) && ext instanceof ExtAcpBackend) ext.announce();
       }
-      for (let { runtimeId, event } of this.#loopback?.runtimeCapabilities() ?? []) {
+      for (const item of this.#loopback?.runtimeCapabilities() ?? []) {
+        const { runtimeId } = item;
+        let { event } = item;
         if (this.#compactStateSubscriptions.owns(deviceId, runtimeId, "capabilities")) continue;
         const extLoopback = this.#resolveActiveExtLoopback(runtimeId);
         if (!extLoopback) continue;
