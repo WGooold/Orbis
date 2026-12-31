@@ -2761,16 +2761,21 @@ HWND tryResolveOrWakeRunningAppWindowWin(
         return nullptr;
     }
 
+    const auto isWakeBlockedProtectedProc = [](uint32_t pid, const std::string& exePath, const std::string& appName) {
+        return isProtectedFromStageQuitWin(pid, exePath, appName) &&
+            !isOrbisHostGuiExeWin(exePath, appName);
+    };
+
     std::set<uint32_t> matchingPids;
     if (req.pid > 4 && procMap.find(req.pid) != procMap.end()) {
         const auto& rec = procMap.at(req.pid);
-        if (!isProtectedFromStageQuitWin(rec.pid, rec.exePath, rec.appName)) {
+        if (!isWakeBlockedProtectedProc(rec.pid, rec.exePath, rec.appName)) {
             matchingPids.insert(req.pid);
         }
     }
     if (!canonicalLowerPath.empty()) {
         for (const auto& [pid, rec] : procMap) {
-            if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
+            if (isWakeBlockedProtectedProc(pid, rec.exePath, rec.appName)) continue;
             if (rec.lowerPath == canonicalLowerPath) {
                 matchingPids.insert(pid);
             }
@@ -2778,7 +2783,7 @@ HWND tryResolveOrWakeRunningAppWindowWin(
     }
     if (matchingPids.empty() && canonicalLowerPath.empty()) {
         for (const auto& [pid, rec] : procMap) {
-            if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
+            if (isWakeBlockedProtectedProc(pid, rec.exePath, rec.appName)) continue;
             if (msixAumidMatchesExePathWin(targetSpec, rec.lowerPath, rec.pid)) {
                 matchingPids.insert(pid);
             }
@@ -2798,7 +2803,7 @@ HWND tryResolveOrWakeRunningAppWindowWin(
         std::string matchedLowerPath;
         if (allowStemFallback) {
             for (const auto& [pid, rec] : procMap) {
-                if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
+                if (isWakeBlockedProtectedProc(pid, rec.exePath, rec.appName)) continue;
                 if (!requiredDirPrefix.empty() && rec.lowerPath.rfind(requiredDirPrefix, 0) != 0) {
                     continue;
                 }
@@ -2817,7 +2822,7 @@ HWND tryResolveOrWakeRunningAppWindowWin(
         }
         if (!matchedLowerPath.empty()) {
             for (const auto& [pid, rec] : procMap) {
-                if (isProtectedFromStageQuitWin(pid, rec.exePath, rec.appName)) continue;
+                if (isWakeBlockedProtectedProc(pid, rec.exePath, rec.appName)) continue;
                 if (rec.lowerPath == matchedLowerPath) {
                     matchingPids.insert(pid);
                 }
@@ -2882,7 +2887,8 @@ HWND tryResolveOrWakeRunningAppWindowWin(
             return true;
         }
         const std::string lowerCls = stageToLowerAscii(stageWideToUtf8(clsName));
-        if (lowerCls.find("qsystemtrayicon") != std::string::npos) {
+        if (lowerCls.find("qsystemtrayicon") != std::string::npos ||
+            lowerCls.find("trayiconmessagewindow") != std::string::npos) {
             scan.qtTraySinks.push_back(hwnd);
             return true;
         }
@@ -2918,7 +2924,8 @@ HWND tryResolveOrWakeRunningAppWindowWin(
                 return TRUE;
             }
             const std::string lowerCls = stageToLowerAscii(stageWideToUtf8(clsName));
-            if (lowerCls.find("qsystemtrayicon") != std::string::npos) {
+            if (lowerCls.find("qsystemtrayicon") != std::string::npos ||
+                lowerCls.find("trayiconmessagewindow") != std::string::npos) {
                 c->qtTraySinks.push_back(hwnd);
                 return TRUE;
             }
@@ -2997,16 +3004,14 @@ HWND tryResolveOrWakeRunningAppWindowWin(
         PostMessageW(h, WM_USER + 1, 0, WM_LBUTTONUP);
         postedNonElectronTray = true;
     }
+    bool postedQtTray = false;
     for (HWND h : scan.qtTraySinks) {
         if (!IsWindow(h)) continue;
-        for (UINT msg : {static_cast<UINT>(WM_USER + 101), static_cast<UINT>(WM_APP + 101)}) {
-            for (WPARAM id = 0; id <= 2; ++id) {
-                PostMessageW(h, msg, id, WM_LBUTTONDOWN);
-                PostMessageW(h, msg, id, WM_LBUTTONUP);
-                PostMessageW(h, msg, id, 0x0400); // NIN_SELECT
-            }
-        }
-        postedNonElectronTray = true;
+        // Qt 5/6 `QWindowsTrayIcon` (`MYWM_NOTIFYICON = WM_APP + 101`, `q_uNOTIFYICONID = 0`,
+        // `NOTIFYICON_VERSION_4`: `HIWORD(lParam) == 0`, `LOWORD(lParam) == NIN_SELECT`).
+        // Post a single trigger event so toggle-style Qt tray apps never double-toggle back to hidden.
+        PostMessageW(h, WM_APP + 101, 0, 0x0400); // NIN_SELECT
+        postedQtTray = true;
     }
     for (HWND h : scan.winFormsTraySinks) {
         if (!IsWindow(h)) continue;
@@ -3037,6 +3042,19 @@ HWND tryResolveOrWakeRunningAppWindowWin(
             if (HWND woken = pollLiveCandidateWindowForPidsWin(matchingPids, 180)) {
                 return woken;
             }
+        }
+    } else if (postedQtTray) {
+        // Cold QML/Qt Quick window reconstruction (e.g. unloaded `OrbisHost.exe`) can take ~300-800ms;
+        // `pollLiveCandidateWindowForPidsWin` polls every 25ms and returns as soon as the HWND appears.
+        if (HWND woken = pollLiveCandidateWindowForPidsWin(matchingPids, 900)) {
+            return woken;
+        }
+        for (HWND h : scan.qtTraySinks) {
+            if (!IsWindow(h)) continue;
+            PostMessageW(h, WM_USER + 101, 0, WM_LBUTTONUP);
+        }
+        if (HWND woken = pollLiveCandidateWindowForPidsWin(matchingPids, 300)) {
+            return woken;
         }
     } else if (postedNonElectronTray) {
         if (HWND woken = pollLiveCandidateWindowForPidsWin(matchingPids, 350)) {
@@ -4026,7 +4044,7 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
             resp.error = "missing_app_target";
             return resp;
         }
-        if (req.action == "open_app") {
+        if (req.action == "open_app" || isOrbisHostGuiExeWin(targetSpec, req.appName)) {
             wokenOpenAppTarget = tryResolveOrWakeRunningAppWindowWin(req, targetSpec, preWakePhysicalFg);
         }
         if (!wokenOpenAppTarget) {

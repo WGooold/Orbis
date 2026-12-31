@@ -2312,7 +2312,8 @@ final class StageWindowManager: @unchecked Sendable {
     private func discoverFrontmostStandardWindow() -> StageWindowIdentity? {
         let regularApps: [pid_t: String] = runOnMainSync {
             var map: [pid_t: String] = [:]
-            for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
+            for app in NSWorkspace.shared.runningApplications
+                where app.activationPolicy == .regular && !app.isTerminated && !StageLauncher.isOrbisDesktopHelperProcess(app) {
                 map[app.processIdentifier] = app.bundleIdentifier ?? ""
             }
             return map
@@ -2359,10 +2360,9 @@ final class StageWindowManager: @unchecked Sendable {
                 continue
             }
             let candidate = StageWindowIdentity(id: winNum, pid: pid)
-            let isSelfOrLocalSimulator = bundleId == "com.orbis.host" ||
-                bundleId == "com.apple.iphonesimulator" ||
+            let isLocalSimulator = bundleId == "com.apple.iphonesimulator" ||
                 bundleId == "com.apple.dt.Devices"
-            if isSelfOrLocalSimulator {
+            if isLocalSimulator {
                 if fallbackHostCandidate == nil {
                     fallbackHostCandidate = candidate
                 }
@@ -3131,7 +3131,7 @@ final class StageWindowManager: @unchecked Sendable {
         let runningApps: [(pid: pid_t, name: String, bundleId: String)] = runOnMainSync {
             NSWorkspace.shared.runningApplications
                 .filter { app in
-                    guard !app.isTerminated else { return false }
+                    guard !app.isTerminated, !StageLauncher.isOrbisDesktopHelperProcess(app) else { return false }
                     if app.activationPolicy == .regular { return true }
                     if app.activationPolicy == .accessory {
                         return StageLauncher.isTopLevelUserAppPath(app.bundleURL?.path)
@@ -3233,7 +3233,12 @@ final class StageWindowManager: @unchecked Sendable {
 
     private func resolveAppUrl(bundleId: String?, appName: String?, pid: pid_t? = nil) -> URL? {
         if let pid, pid > 1,
-           let runningUrl = runOnMainSync({ NSRunningApplication(processIdentifier: pid)?.bundleURL }),
+           let runningUrl = runOnMainSync({
+               guard let app = NSRunningApplication(processIdentifier: pid),
+                     !app.isTerminated,
+                     !StageLauncher.isOrbisDesktopHelperProcess(app) else { return nil as URL? }
+               return app.bundleURL
+           }),
            FileManager.default.fileExists(atPath: runningUrl.path) {
             return runningUrl
         }
@@ -3243,7 +3248,9 @@ final class StageWindowManager: @unchecked Sendable {
             }
             if let runningUrl = runOnMainSync({
                 NSWorkspace.shared.runningApplications.first(where: {
-                    !$0.isTerminated && ($0.bundleIdentifier?.caseInsensitiveCompare(bid) == .orderedSame)
+                    !$0.isTerminated &&
+                        !StageLauncher.isOrbisDesktopHelperProcess($0) &&
+                        ($0.bundleIdentifier?.caseInsensitiveCompare(bid) == .orderedSame)
                 })?.bundleURL
             }), FileManager.default.fileExists(atPath: runningUrl.path) {
                 return runningUrl
@@ -3252,7 +3259,9 @@ final class StageWindowManager: @unchecked Sendable {
         if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
            let runningUrl = runOnMainSync({
                NSWorkspace.shared.runningApplications.first(where: {
-                   !$0.isTerminated && ($0.localizedName?.caseInsensitiveCompare(name) == .orderedSame)
+                   !$0.isTerminated &&
+                       !StageLauncher.isOrbisDesktopHelperProcess($0) &&
+                       ($0.localizedName?.caseInsensitiveCompare(name) == .orderedSame)
                })?.bundleURL
            }), FileManager.default.fileExists(atPath: runningUrl.path) {
             return runningUrl
@@ -3553,18 +3562,21 @@ final class StageWindowManager: @unchecked Sendable {
             candidateNames.append(cfName)
         }
 
-        let wasAlreadyRunning: Bool = runOnMainSync {
+        let existingGuiPid: pid_t? = runOnMainSync {
             if let explicitPid, explicitPid > 0,
                let app = NSRunningApplication(processIdentifier: explicitPid),
-               !app.isTerminated {
-                return true
+               !app.isTerminated,
+               !StageLauncher.isOrbisDesktopHelperProcess(app) {
+                return app.processIdentifier
             }
             if !resolvedBundleId.isEmpty {
                 return NSRunningApplication.runningApplications(withBundleIdentifier: resolvedBundleId)
-                    .contains(where: { !$0.isTerminated })
+                    .first(where: { !$0.isTerminated && !StageLauncher.isOrbisDesktopHelperProcess($0) })?
+                    .processIdentifier
             }
-            return false
+            return nil
         }
+        let wasAlreadyRunning = (existingGuiPid != nil)
 
         final class LaunchBox: @unchecked Sendable {
             let lock = NSLock()
@@ -3588,12 +3600,31 @@ final class StageWindowManager: @unchecked Sendable {
         }
         let box = LaunchBox()
         StageRuntime.shared.anchorCursorOnVirtualDisplayIfIdle()
+        if let guiPid = existingGuiPid, guiPid > 1 {
+            // Deliver PID-targeted `kAEReopenApplication` directly to the GUI process so dual-executable
+            // bundles (such as `OrbisHost.app` hosting both `Orbis Host` and `orbis-desktop-helper`)
+            // wake the exact GUI process immediately without LaunchServices ambiguity.
+            let targetDesc = NSAppleEventDescriptor(processIdentifier: guiPid)
+            let reopenEv = NSAppleEventDescriptor(
+                eventClass: AEEventClass(kCoreEventClass),
+                eventID: AEEventID(kAEReopenApplication),
+                targetDescriptor: targetDesc,
+                returnID: AEReturnID(kAutoGenerateReturnID),
+                transactionID: AETransactionID(kAnyTransactionID)
+            )
+            _ = try? reopenEv.sendEvent(options: [.noReply, .neverInteract], timeout: 0.2)
+        }
         runOnMainSync {
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = true
             NSWorkspace.shared.openApplication(at: appUrl, configuration: cfg) { app, err in
                 if err == nil, let app {
-                    box.finish(pid: app.processIdentifier, ok: true)
+                    let resolvedPid = StageLauncher.isOrbisDesktopHelperProcess(app)
+                        ? (existingGuiPid ?? 0)
+                        : app.processIdentifier
+                    box.finish(pid: resolvedPid, ok: true)
+                } else if let guiPid = existingGuiPid, guiPid > 1 {
+                    box.finish(pid: guiPid, ok: true)
                 } else {
                     box.finish(pid: 0, ok: false)
                 }
@@ -3698,8 +3729,23 @@ final class StageWindowManager: @unchecked Sendable {
             ?? StageRuntime.shared.currentTarget()?.pid
         guard let pid = targetPid, pid > 0,
               let app = NSRunningApplication(processIdentifier: pid),
-              !app.isTerminated else {
+              !app.isTerminated,
+              !StageLauncher.isOrbisDesktopHelperProcess(app) else {
             return .failure(HelperError(code: "app_not_found"))
+        }
+
+        // Single-window Orbis Host has no multi-window Cmd+N action; wake or focus its main window immediately.
+        if let bid = app.bundleIdentifier?.lowercased(), bid.hasPrefix("com.orbis.host") {
+            var openParams = params
+            openParams["bundleId"] = app.bundleIdentifier
+            openParams["pid"] = Int(pid)
+            switch handleActionOpenApp(params: openParams, stream: stream, observer: observer, writer: writer) {
+            case .success(var openRes):
+                openRes["action"] = "new_window"
+                return .success(openRes)
+            case .failure(let err):
+                return .failure(err)
+            }
         }
 
         _ = stageDismissSystemWindowOverlaysIfNeeded()
@@ -4191,6 +4237,8 @@ final class StageWindowManager: @unchecked Sendable {
         let lowerBid = bundleId.lowercased()
         // Never blindly send Cmd+N to single-window AI chat apps where Cmd+N wipes the current conversation.
         let skipBlindCmdN: Set<String> = [
+            "com.orbis.host",
+            "com.orbis.host.qa",
             "com.google.geminimacos",
             "com.openai.chat",
             "com.openai.codex",
@@ -4859,8 +4907,10 @@ func runSelfTestStage() -> Int32 {
         return 15
     }
 
-    // 12. Protected system/infra app firewall + hung-process SIGKILL escalation (`quit_app`)
-    guard StageLauncher.isProtectedFromStageQuit(bundleId: "com.orbis.host", path: "/Applications/OrbisHost.app", pid: 9999) == true,
+    // 12. Protected system/infra app firewall + Orbis Host Stage inclusion + hung-process SIGKILL escalation (`quit_app`)
+    guard StageLauncher.isSystemDaemonOrHelperBundle(bundleId: "com.orbis.host", path: "/Applications/OrbisHost.app") == false,
+          StageLauncher.isSystemDaemonOrHelperBundle(bundleId: "com.orbis.host.desktop-helper", path: nil) == true,
+          StageLauncher.isProtectedFromStageQuit(bundleId: "com.orbis.host", path: "/Applications/OrbisHost.app", pid: 9999) == true,
           StageLauncher.isProtectedFromStageQuit(bundleId: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app", pid: 9999) == true,
           StageLauncher.isProtectedFromStageQuit(bundleId: "io.tailscale.ipn.macsys", path: "/Applications/Tailscale.app", pid: 9999) == true,
           StageLauncher.isProtectedFromStageQuit(bundleId: "com.tencent.qq", path: "/Applications/QQ.app", pid: 9999) == false,

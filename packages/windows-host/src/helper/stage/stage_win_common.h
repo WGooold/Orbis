@@ -421,6 +421,9 @@ StageLauncherListResult queryStageLauncherWin(
     const std::vector<std::string>& knownIconAppIds);
 
 uint32_t resolveInteractiveUserSessionIdWin();
+bool isOrbisHostGuiExeWin(
+    const std::string& exePath,
+    const std::string& appName);
 bool isProtectedFromStageQuitWin(
     uint32_t pid,
     const std::string& exePath,

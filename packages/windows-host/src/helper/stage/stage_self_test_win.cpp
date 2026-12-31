@@ -1503,13 +1503,18 @@ int runSelfTestStageWin() {
         }
     }
 
-    // 13. Verify protected system/infra firewall + 0-window background tray app recognition + `quit_app` force-kill
+    // 13. Verify protected system/infra firewall + Orbis Host Stage inclusion + 0-window background tray app recognition + `quit_app` force-kill
     // of a `WM_CLOSE`-ignoring background process!
-    if (!isProtectedFromStageQuitWin(9999, "D:\\Orbis Host\\OrbisHost.exe", "OrbisHost") ||
+    if (!isOrbisHostGuiExeWin("D:\\Orbis Host\\OrbisHost.exe", "OrbisHost") ||
+        !isOrbisHostGuiExeWin("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Orbis Host.lnk", "Orbis Host") ||
+        !isOrbisHostGuiExeWin("", "Orbis Host") ||
+        isOrbisHostGuiExeWin("D:\\Orbis Host\\orbis-desktop-helper.exe", "orbis-desktop-helper") ||
+        isOrbisHostGuiExeWin("D:\\OrbisKVM\\orbis-kvm.exe", "orbis-kvm") ||
+        !isProtectedFromStageQuitWin(9999, "D:\\Orbis Host\\OrbisHost.exe", "OrbisHost") ||
         !isProtectedFromStageQuitWin(9999, "C:\\Windows\\explorer.exe", "explorer") ||
         !isProtectedFromStageQuitWin(9999, "C:\\Program Files\\Tailscale\\tailscale-ipn.exe", "tailscale-ipn") ||
         isProtectedFromStageQuitWin(9999, "D:\\ClashVerge\\clash-verge.exe", "clash-verge")) {
-        std::fprintf(stderr, "[self-test-stage-win] FAIL #13a: protected quit_app firewall check failed\n");
+        std::fprintf(stderr, "[self-test-stage-win] FAIL #13a: protected quit_app firewall / OrbisHost inclusion check failed\n");
         StageCoordinatorWin::instance().shutdown();
         fx.stop();
         return 1;
