@@ -202,6 +202,11 @@ export interface RemoteDesktopControlStatus {
   helperRunning: boolean;
 }
 
+export type RemoteDesktopTelemetryEvent =
+  | { type: "stage.start"; deviceId: string; sessionId: string }
+  | { type: "stage.end"; deviceId: string; sessionId: string }
+  | { type: "p2p.desktop_succeeded"; deviceId: string; sessionId: string };
+
 export interface RemoteDesktopHostTransport {
   sendMessage: (deviceId: string, message: RelayToDeviceMessage) => void;
   publishBinary: (deviceId: string, frame: Uint8Array) => boolean;
@@ -210,6 +215,7 @@ export interface RemoteDesktopHostTransport {
   getDeviceLabel?: (deviceId: string) => string | undefined;
   getRelayUrl?: () => string | undefined;
   hasDeviceFeature?: (deviceId: string, feature: string) => boolean;
+  onTelemetryEvent?: (event: RemoteDesktopTelemetryEvent) => void;
 }
 
 export interface RemoteDesktopManagerOptions extends Partial<RemoteDesktopHostTransport> {
@@ -406,6 +412,7 @@ interface ActiveDesktopSession {
   udpPublicOfferReleased: boolean;
   udpPublicOfferTimedOut: boolean;
   udpReboundAfterTimeout: boolean;
+  udpPunchRecorded: boolean;
   udpPublicOfferReleaseTimer?: ReturnType<typeof setTimeout> | undefined;
   lastUdpMoveSeq?: number | undefined;
   inFlightFrames: InFlightFrameEntry[];
@@ -822,6 +829,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
   readonly #options: RemoteDesktopManagerOptions;
   readonly #helper: DesktopHelperDriver;
   readonly #stageController: StageController;
+  #activeStageTelemetry: { deviceId: string; sessionId: string } | undefined;
   readonly #now: () => number;
   readonly #policyPath: string | undefined;
   readonly #sessions = new Map<string, ActiveDesktopSession>();
@@ -1531,6 +1539,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         error: `Active capture switched to display "${displayId}".`,
       });
     }
+    this.#syncStageTelemetry();
   }
 
   constructor(options: RemoteDesktopManagerOptions = {}) {
@@ -1551,6 +1560,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         ...(options.getDeviceLabel !== undefined ? { getDeviceLabel: options.getDeviceLabel } : {}),
         ...(options.getRelayUrl !== undefined ? { getRelayUrl: options.getRelayUrl } : {}),
         ...(options.hasDeviceFeature !== undefined ? { hasDeviceFeature: options.hasDeviceFeature } : {}),
+        ...(options.onTelemetryEvent !== undefined ? { onTelemetryEvent: options.onTelemetryEvent } : {}),
       };
     }
 
@@ -1590,6 +1600,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
         },
         onStageExitedToDesktop: (deviceId, sessionId, exitedVirtualDisplayId) => {
           void this.#restoreSessionToPhysicalDesktop(deviceId, sessionId, exitedVirtualDisplayId);
+        },
+        onStageOwnerChanged: () => {
+          this.#syncStageTelemetry();
         },
         promoteHelperForStage: async () =>
           this.#withStreamLifecycleLock(async () => {
@@ -2476,6 +2489,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       session.needsKeyframe = true;
       session.consecutivePliCount = 0;
       if (this.#sessions.get(deviceId) === session) {
+        this.#recordDesktopUdpPunchIfNeeded(session);
         void this.#reconfigureHelperForActiveSessions(true);
         this.#sendStateToDevice(deviceId, session, undefined, undefined, true);
         this.#emitStatusChange();
@@ -2794,6 +2808,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       udpPublicOfferReleased: hasPublicIpv4UdpCandidate(request.udpCandidates),
       udpPublicOfferTimedOut: false,
       udpReboundAfterTimeout: false,
+      udpPunchRecorded: false,
       inFlightFrames: [],
       lastAckedSeq: -1,
       needsKeyframe: true,
@@ -3194,6 +3209,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       // Re-sync in case early/late configures or concurrent session state shifted aggregate bounds.
       void this.#reconfigureHelperForActiveSessions(false);
     }
+    this.#recordDesktopUdpPunchIfNeeded(session);
     this.#sendStateToDevice(deviceId, session, request.requestId, stageStartFallbackStateError, true);
     const earlyFrame = !reusedExistingStream ? this.#takePendingInitialFrame() : undefined;
     if (earlyFrame && earlyFrame.decoded.keyframe && this.#now() - earlyFrame.atMs <= 1_000) {
@@ -4908,7 +4924,49 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#transport?.sendMessage(deviceId, message);
   }
 
+  #emitTelemetry(event: RemoteDesktopTelemetryEvent): void {
+    const callback = this.#transport?.onTelemetryEvent ?? this.#options.onTelemetryEvent;
+    callback?.(event);
+  }
+
+  #recordDesktopUdpPunchIfNeeded(session: ActiveDesktopSession): void {
+    if (
+      !session.udpPunchRecorded &&
+      this.#sessions.get(session.deviceId) === session &&
+      (session.transportMode === "udp_p2p" || Boolean(session.udp?.isActive))
+    ) {
+      session.udpPunchRecorded = true;
+      this.#emitTelemetry({
+        type: "p2p.desktop_succeeded",
+        deviceId: session.deviceId,
+        sessionId: session.sessionId,
+      });
+    }
+  }
+
+  #syncStageTelemetry(): void {
+    let nextStage: { deviceId: string; sessionId: string } | undefined;
+    for (const [devId, sess] of this.#sessions) {
+      if (this.#stageController.isStageActiveFor(devId, sess.sessionId)) {
+        nextStage = { deviceId: devId, sessionId: sess.sessionId };
+        break;
+      }
+    }
+    const prev = this.#activeStageTelemetry;
+    if (prev?.deviceId === nextStage?.deviceId && prev?.sessionId === nextStage?.sessionId) {
+      return;
+    }
+    this.#activeStageTelemetry = nextStage;
+    if (prev) {
+      this.#emitTelemetry({ type: "stage.end", deviceId: prev.deviceId, sessionId: prev.sessionId });
+    }
+    if (nextStage) {
+      this.#emitTelemetry({ type: "stage.start", deviceId: nextStage.deviceId, sessionId: nextStage.sessionId });
+    }
+  }
+
   #emitStatusChange(): void {
+    this.#syncStageTelemetry();
     this.#options.onStatusChange?.(this.getStatus());
   }
 

@@ -28,8 +28,39 @@ export type McpTelemetryReport = {
   streamsPeak: number;
 };
 
+export type RuntimeDeviceTelemetryInput = {
+  deviceId: string;
+  consented: boolean;
+  occurredAt?: number;
+  stageSessions: number;
+  stageConnectedMs: number;
+  p2pSessionSuccesses: number;
+  p2pDesktopSuccesses: number;
+};
+
+export type RuntimeDeviceTelemetryWorkerItem = {
+  deviceId?: string;
+  deviceHash: string;
+  consented: boolean;
+  occurredAt?: number;
+  stageSessions: number;
+  stageConnectedMs: number;
+  p2pSessionSuccesses: number;
+  p2pDesktopSuccesses: number;
+};
+
+export type RuntimeDeviceTelemetryBatchOptions = {
+  hostId?: string;
+  reportId?: string;
+  at?: number;
+};
+
 export function hashTelemetryHostId(hostId: string): string {
   return createHash("sha256").update(hostId).digest("hex");
+}
+
+export function hashTelemetryDeviceId(deviceId: string): string {
+  return createHash("sha256").update(`device:${deviceId}`).digest("hex");
 }
 
 type WorkerReply = { id: number; ok: true; value?: unknown } | { id: number; ok: false; error: string };
@@ -136,6 +167,51 @@ export class RelayTelemetry {
 
   recordMcpRemoteReport(report: McpTelemetryReport, at = Date.now()): void {
     this.#send("mcp-remote-report", { report, at });
+  }
+
+  recordRuntimeDeviceTelemetry(
+    items: readonly RuntimeDeviceTelemetryInput[],
+    atOrOptions: number | RuntimeDeviceTelemetryBatchOptions = Date.now(),
+  ): void {
+    const opts = typeof atOrOptions === "number" ? { at: atOrOptions } : atOrOptions;
+    const at = opts.at ?? Date.now();
+    const hostHash = opts.hostId ? hashTelemetryHostId(opts.hostId) : undefined;
+    const reportId = opts.reportId;
+    const normalized: RuntimeDeviceTelemetryWorkerItem[] = [];
+    for (const item of items) {
+      if (!item.deviceId) continue;
+      const stageSessions = Math.max(0, Math.floor(Number(item.stageSessions) || 0));
+      const stageConnectedMs = Math.max(0, Math.floor(Number(item.stageConnectedMs) || 0));
+      const p2pSessionSuccesses = Math.max(0, Math.floor(Number(item.p2pSessionSuccesses) || 0));
+      const p2pDesktopSuccesses = Math.max(0, Math.floor(Number(item.p2pDesktopSuccesses) || 0));
+      if (
+        stageSessions === 0 &&
+        stageConnectedMs === 0 &&
+        p2pSessionSuccesses === 0 &&
+        p2pDesktopSuccesses === 0
+      ) {
+        continue;
+      }
+      normalized.push({
+        ...(item.consented ? { deviceId: item.deviceId } : {}),
+        ...(typeof item.occurredAt === "number" && Number.isFinite(item.occurredAt)
+          ? { occurredAt: Math.floor(item.occurredAt) }
+          : {}),
+        deviceHash: hashTelemetryDeviceId(item.deviceId),
+        consented: item.consented,
+        stageSessions,
+        stageConnectedMs,
+        p2pSessionSuccesses,
+        p2pDesktopSuccesses,
+      });
+    }
+    if (normalized.length > 0) {
+      this.#send("runtime-device-report", {
+        items: normalized,
+        ...(hostHash && reportId ? { hostHash, reportId } : {}),
+        at,
+      });
+    }
   }
 
   consentedDeviceIds(): Promise<string[]> { return this.#request("consented-devices"); }

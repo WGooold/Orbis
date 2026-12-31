@@ -89,6 +89,7 @@ import {
   type ResourceRuntimeSource,
   type ResourceSharedServiceSource,
 } from "./resource-manager.js";
+import { RuntimeTelemetryReporter } from "./runtime-telemetry.js";
 
 import {
   E2eError,
@@ -514,6 +515,8 @@ export type HostServiceOptions = {
   sharedWorkspaceManager?: SharedWorkspaceManager;
   remoteDesktopManager?: RemoteDesktopManager;
   sessionP2pUdpOptions?: SessionP2pManagerOptions["udpOptions"];
+  telemetryCoalesceMs?: number;
+  telemetryCheckpointMs?: number;
   imageThumbnails?: ImageThumbnailService;
   botManager?: BotManager | BotFleetManager;
   prepareLocalAgent?: (kind: "pi" | "claude", lease: AgentLifecycleLease) => Promise<void>;
@@ -650,6 +653,7 @@ export class HostService {
   readonly #remoteDesktopManager: RemoteDesktopManager;
   readonly #ownsRemoteDesktopManager: boolean;
   readonly #sessionP2pManager: SessionP2pManager;
+  readonly #runtimeTelemetry: RuntimeTelemetryReporter;
   readonly #imageThumbnails = new ImageThumbnailService();
   readonly #thumbnailInFlight = new Map<string, number>();
   #hermes: HermesHostConnection | undefined;
@@ -1262,6 +1266,13 @@ export class HostService {
       },
       ...(options.log === undefined ? {} : { log: options.log }),
     });
+    this.#runtimeTelemetry = new RuntimeTelemetryReporter({
+      hostId: identity.hostId,
+      ...(options.relayUrl === undefined ? {} : { relayUrl: options.relayUrl }),
+      ...(options.credential === undefined ? {} : { credential: options.credential }),
+      ...(options.telemetryCoalesceMs === undefined ? {} : { coalesceMs: options.telemetryCoalesceMs }),
+      ...(options.telemetryCheckpointMs === undefined ? {} : { checkpointMs: options.telemetryCheckpointMs }),
+    });
     this.#ownsRemoteDesktopManager = options.remoteDesktopManager === undefined;
     this.#remoteDesktopManager = options.remoteDesktopManager ?? new RemoteDesktopManager({
       stateDir,
@@ -1293,6 +1304,15 @@ export class HostService {
       getDeviceLabel: (deviceId) => findActiveDeviceRecord(this.#store, deviceId)?.label,
       getRelayUrl: () => this.#options.relayUrl,
       hasDeviceFeature: (deviceId, feature) => this.#hasEffectiveDesktopFeature(deviceId, feature),
+      onTelemetryEvent: (event) => {
+        if (event.type === "stage.start") {
+          this.#runtimeTelemetry.recordStageStart(event.deviceId, event.sessionId);
+        } else if (event.type === "stage.end") {
+          this.#runtimeTelemetry.recordStageEnd(event.deviceId, event.sessionId);
+        } else if (event.type === "p2p.desktop_succeeded") {
+          this.#runtimeTelemetry.recordP2pSuccess(event.deviceId, "desktop");
+        }
+      },
     });
     this.#sessionP2pManager = new SessionP2pManager({
       resolveDevice: (deviceId) => findActiveDeviceRecord(this.#store, deviceId),
@@ -1308,6 +1328,9 @@ export class HostService {
       },
       onDeviceOffline: (deviceId) => {
         this.#links.get(deviceId)?.detach("p2p");
+      },
+      onPunchSucceeded: (deviceId) => {
+        this.#runtimeTelemetry.recordP2pSuccess(deviceId, "session");
       },
       sendSignaling: (deviceId, message) => {
         const link = this.#links.get(deviceId);
@@ -3950,6 +3973,7 @@ export class HostService {
       ...(this.#options.reconnect === undefined ? {} : { reconnect: this.#options.reconnect }),
       onStateChange: (state, disconnect) => {
         this.#liveActivities.setConnected(state === "connected");
+        this.#runtimeTelemetry.setConnected(state === "connected");
         if (state === "connected") {
           // 重连后必须把出口重新挂回去：`detach` 连出口一起摘掉，而出口只在链路**第一次**
           // 建立时挂上（见 #requireLink）。少了这一步，凡是断线前见过面的设备都会永久失去
@@ -6963,6 +6987,7 @@ export class HostService {
         this.#remoteDesktopManager.attachHostTransport(undefined);
       }
       this.#sessionP2pManager.closeAll();
+      await this.#runtimeTelemetry.close();
       if (this.#managedPolicy) await this.#managedAgents.reconcile(this.#managedPolicy, false);
       else await this.#stopManagedOpenClaw();
       await stoppedOpenCode;

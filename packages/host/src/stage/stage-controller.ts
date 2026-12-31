@@ -40,6 +40,7 @@ export interface StageControllerCallbacks {
     sessionId: string,
     exitedVirtualDisplayId: string | undefined,
   ) => void;
+  onStageOwnerChanged?: (owner: { deviceId: string; sessionId: string } | undefined) => void;
   promoteHelperForStage?: () => Promise<boolean>;
 }
 
@@ -435,6 +436,7 @@ export class StageController {
   #shownArea: RemoteDesktopStageRect | undefined;
   #privacyCoverRequested = false;
   #privacyCoverActive = false;
+  #reportedStageOwner: StageOwner | undefined;
   #stageGeneration = 0;
   #inFlightOpenAppGen: number | undefined;
   #inFlightStageTarget: StageOwner | undefined;
@@ -839,6 +841,7 @@ export class StageController {
         }
         this.#owner = { deviceId: input.deviceId, sessionId: input.sessionId };
         this.#mode = "stage";
+        this.#notifyStageOwnerIfChanged();
         this.#backend = result.backend;
         if (result.displayId !== undefined) {
           this.#virtualDisplayId = result.displayId;
@@ -2203,6 +2206,7 @@ export class StageController {
     if (gen !== this.#stageGeneration) return;
     this.#owner = { deviceId, sessionId };
     this.#mode = "stage";
+    this.#notifyStageOwnerIfChanged();
     if (result.backend && result.backend !== "desktop") {
       this.#backend = result.backend;
     } else if (this.#backend === "desktop") {
@@ -2633,9 +2637,22 @@ export class StageController {
     }
   }
 
+  #notifyStageOwnerIfChanged(): void {
+    const current = this.#mode === "stage" && this.#owner ? this.#owner : undefined;
+    const prev = this.#reportedStageOwner;
+    if (prev?.deviceId === current?.deviceId && prev?.sessionId === current?.sessionId) {
+      return;
+    }
+    this.#reportedStageOwner = current ? { ...current } : undefined;
+    this.#callbacks.onStageOwnerChanged?.(
+      this.#reportedStageOwner ? { ...this.#reportedStageOwner } : undefined,
+    );
+  }
+
   #resetStageWindowStateOnly(): void {
     this.#mode = "desktop";
     this.#backend = "desktop";
+    this.#notifyStageOwnerIfChanged();
     this.#virtualDisplayId = undefined;
     this.#activeWindowId = null;
     this.#activePid = undefined;

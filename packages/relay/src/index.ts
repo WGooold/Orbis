@@ -24,7 +24,13 @@ import { RelayAdmin } from "./admin.js";
 import { HttpError, jsonResponse, readJson, requestSource } from "./http-utils.js";
 import { createWebHandler } from "./web.js";
 import { RelayBandwidth } from "./bandwidth.js";
-import { hashTelemetryHostId, RelayTelemetry, USAGE_GRANULARITIES, type UsageGranularity } from "./telemetry.js";
+import {
+  hashTelemetryHostId,
+  RelayTelemetry,
+  USAGE_GRANULARITIES,
+  type RuntimeDeviceTelemetryInput,
+  type UsageGranularity,
+} from "./telemetry.js";
 import { BulkSendBudget, DEFAULT_BULK_BYTES_PER_SECOND } from "./bulk-send-budget.js";
 export { BulkSendBudget, DEFAULT_BULK_BYTES_PER_SECOND };
 import { APNsSender, type APNsConfig } from "./apns.js";
@@ -730,9 +736,12 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         const ids = new Set(measured.keys());
         const users = [...ids].map(deviceId => {
           const credential = credentials.get(deviceId);
+          const row = measured.get(deviceId) ?? null;
           return {
             deviceId, name: credential?.name ?? "已撤销设备", hostId: credential?.hostId ?? null,
-            online: online.has(deviceId), revoked: credential === undefined, metrics: measured.get(deviceId) ?? null,
+            online: online.has(deviceId), revoked: credential === undefined,
+            metrics: row,
+            totals: (row?.totals as Record<string, unknown> | undefined) ?? null,
           };
         });
         jsonResponse(response, 200, { ...snapshot, users, deviceHistory: [] });
@@ -948,6 +957,142 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
           tunnelsPeak: Math.max(tunnelsPeak, activeTunnels),
           streamsPeak: Math.max(streamsPeak, activeStreams),
         }, now);
+        jsonResponse(response, 200, { ok: true });
+        return;
+      }
+      if (request.method === "POST" && path === "/v1/runtime/telemetry") {
+        response.setHeader("cache-control", "no-store");
+        const authorization = request.headers.authorization;
+        const bearer = authorization?.startsWith("Bearer ") ? authorization.slice(7) : undefined;
+        if (!bearer) {
+          jsonResponse(response, 401, { error: "unauthorized" });
+          return;
+        }
+        const body = await readJson(request) as Record<string, unknown>;
+        if (
+          !body ||
+          typeof body !== "object" ||
+          Array.isArray(body) ||
+          Object.keys(body).some(key => key !== "hostId" && key !== "reportId" && key !== "devices")
+        ) {
+          jsonResponse(response, 400, { error: "invalid_request" });
+          return;
+        }
+        const hostId = body.hostId;
+        const rawReportId = body.reportId;
+        const rawDevices = body.devices;
+        if (
+          typeof hostId !== "string" ||
+          hostId.length === 0 ||
+          hostId.length > 128 ||
+          (rawReportId !== undefined &&
+            (typeof rawReportId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(rawReportId))) ||
+          !Array.isArray(rawDevices) ||
+          rawDevices.length === 0 ||
+          rawDevices.length > 64
+        ) {
+          jsonResponse(response, 400, { error: "invalid_request" });
+          return;
+        }
+        if (admin.isDisabled(hostId)) {
+          jsonResponse(response, 403, { error: "host_disabled" });
+          return;
+        }
+        const registeredHost = options.registration?.hostForCredential(bearer);
+        if (
+          registeredHost !== hostId &&
+          (registeredHost !== undefined ||
+            options.registration?.hasHost(hostId) ||
+            !hasCredential(runtimeCredentialHashes, bearer))
+        ) {
+          jsonResponse(response, 401, { error: "unauthorized" });
+          return;
+        }
+        const parseNonNegInt = (value: unknown, max: number): number | null =>
+          typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= 0 && value <= max
+            ? value
+            : null;
+        const allowedKeys = new Set([
+          "deviceId",
+          "occurredAt",
+          "stageSessions",
+          "stageConnectedMs",
+          "p2pSessionSuccesses",
+          "p2pDesktopSuccesses",
+        ]);
+        const validated: Array<{
+          deviceId: string;
+          occurredAt?: number;
+          stageSessions: number;
+          stageConnectedMs: number;
+          p2pSessionSuccesses: number;
+          p2pDesktopSuccesses: number;
+        }> = [];
+        for (const entry of rawDevices) {
+          if (
+            !entry ||
+            typeof entry !== "object" ||
+            Array.isArray(entry) ||
+            Object.keys(entry).some(key => !allowedKeys.has(key))
+          ) {
+            jsonResponse(response, 400, { error: "invalid_request" });
+            return;
+          }
+          const item = entry as Record<string, unknown>;
+          const deviceId = item.deviceId;
+          const occurredAt = item.occurredAt === undefined
+            ? undefined
+            : parseNonNegInt(item.occurredAt, 9_999_999_999_999);
+          const stageSessions = parseNonNegInt(item.stageSessions ?? 0, 100_000);
+          const stageConnectedMs = parseNonNegInt(item.stageConnectedMs ?? 0, 7 * 86_400_000);
+          const p2pSessionSuccesses = parseNonNegInt(item.p2pSessionSuccesses ?? 0, 100_000);
+          const p2pDesktopSuccesses = parseNonNegInt(item.p2pDesktopSuccesses ?? 0, 100_000);
+          if (
+            typeof deviceId !== "string" ||
+            !/^[a-zA-Z0-9_-]{1,128}$/u.test(deviceId) ||
+            (item.occurredAt !== undefined && occurredAt === null) ||
+            stageSessions === null ||
+            stageConnectedMs === null ||
+            p2pSessionSuccesses === null ||
+            p2pDesktopSuccesses === null
+          ) {
+            jsonResponse(response, 400, { error: "invalid_request" });
+            return;
+          }
+          validated.push({
+            deviceId,
+            ...(occurredAt !== undefined && occurredAt !== null ? { occurredAt } : {}),
+            stageSessions,
+            stageConnectedMs,
+            p2pSessionSuccesses,
+            p2pDesktopSuccesses,
+          });
+        }
+        const devicesById = new Map(
+          [...devicesByCredential.values()].map(device => [device.deviceId, device]),
+        );
+        const hostIsRegistered = Boolean(options.registration?.hasHost(hostId));
+        const accepted: RuntimeDeviceTelemetryInput[] = [];
+        for (const item of validated) {
+          const record = devicesById.get(item.deviceId);
+          if (!record) continue;
+          if (record.hostId !== undefined ? record.hostId !== hostId : hostIsRegistered) continue;
+          accepted.push({
+            deviceId: record.deviceId,
+            consented: isDeviceTelemetryEnabled(record.deviceId),
+            ...(item.occurredAt !== undefined ? { occurredAt: item.occurredAt } : {}),
+            stageSessions: item.stageSessions,
+            stageConnectedMs: item.stageConnectedMs,
+            p2pSessionSuccesses: item.p2pSessionSuccesses,
+            p2pDesktopSuccesses: item.p2pDesktopSuccesses,
+          });
+        }
+        if (accepted.length > 0) {
+          telemetry.recordRuntimeDeviceTelemetry(accepted, {
+            hostId,
+            ...(rawReportId !== undefined ? { reportId: rawReportId } : {}),
+          });
+        }
         jsonResponse(response, 200, { ok: true });
         return;
       }
