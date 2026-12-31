@@ -522,11 +522,202 @@ int runSelfTestStageWin() {
             fx.stop();
             return 1;
         }
+        // Simulate soft-keyboard / rotation `stage.configure` sent by StageController with `targetWindowId = activeWindowId` (`modalDlg`):
+        // MUST keep `modalDlg` on Stage without evicting it or wiping `modalParentStack`!
+        StageConfigureRequest modalResizeReq{};
+        modalResizeReq.stageMode = "stage";
+        modalResizeReq.targetWindowId = formatStageHwnd(modalDlg);
+        modalResizeReq.viewportPoints = StageViewport{393.0, 520.0, 2.0};
+        modalResizeReq.targetFps = 120;
+        const auto modalResizeRes = StageCoordinatorWin::instance().configure(modalResizeReq);
+        if (!modalResizeRes.ok || StageCoordinatorWin::instance().activePrimaryHwnd() != modalDlg) {
+            std::fprintf(stderr, "[self-test-stage-win] FAIL #10d2: viewport stage.configure evicted active owned modal file picker\n");
+            EnableWindow(fx.primaryWnd, TRUE);
+            DestroyWindow(modalDlg);
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
         EnableWindow(fx.primaryWnd, TRUE);
         DestroyWindow(modalDlg);
         StageCoordinatorWin::instance().onObserverWindowClosed(modalDlg);
         if (StageCoordinatorWin::instance().activePrimaryHwnd() != fx.primaryWnd) {
             std::fprintf(stderr, "[self-test-stage-win] FAIL #10e: Stage did not return to parent window after modal closed\n");
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
+
+        // Verify focusing / entering a window already blocked by a live Win32 owned modal dialog (`GW_ENABLEDPOPUP`)
+        // promotes directly to the blocking modal dialog and returns to the parent window once dismissed!
+        HWND preExistingModal = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            L"OrbisStageWinSelfTestClass",
+            L"保存更改 (Pre-existing Blocking Modal)",
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            200,
+            200,
+            520,
+            340,
+            fx.secondaryWnd,
+            nullptr,
+            GetModuleHandleW(nullptr),
+            &fx);
+        if (!preExistingModal) {
+            std::fprintf(stderr, "[self-test-stage-win] FAIL #10k1: failed to create pre-existing blocking modal\n");
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
+        EnableWindow(fx.secondaryWnd, FALSE);
+        StageWindowActionRequest focusBlockedReq{};
+        focusBlockedReq.action = "focus";
+        focusBlockedReq.windowId = formatStageHwnd(fx.secondaryWnd);
+        const auto focusBlockedRes = StageCoordinatorWin::instance().windowAction(focusBlockedReq);
+        if (!focusBlockedRes.ok || StageCoordinatorWin::instance().activePrimaryHwnd() != preExistingModal) {
+            std::fprintf(stderr, "[self-test-stage-win] FAIL #10k2: focusing modal-blocked window did not promote GW_ENABLEDPOPUP dialog\n");
+            EnableWindow(fx.secondaryWnd, TRUE);
+            DestroyWindow(preExistingModal);
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
+        EnableWindow(fx.secondaryWnd, TRUE);
+        DestroyWindow(preExistingModal);
+        StageCoordinatorWin::instance().onObserverWindowClosed(preExistingModal);
+        if (StageCoordinatorWin::instance().activePrimaryHwnd() != fx.secondaryWnd) {
+            std::fprintf(stderr, "[self-test-stage-win] FAIL #10k3: closing promoted blocking modal did not return to owner window\n");
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
+
+        // #10k4 & #10k5: Snap `fx.secondaryWnd` as split secondary, block it with a modal dialog, focus `fx.secondaryWnd`
+        // -> must clear duplicate `secondaryHwnd` while promoting modal, and Stage's active `restore` + `close` sequence
+        // (exact StageController `#handleCloseWindowAction` sequence) MUST return cleanly to `fx.secondaryWnd`!
+        StageWindowActionRequest refocusPrimaryFirst{};
+        refocusPrimaryFirst.action = "focus";
+        refocusPrimaryFirst.windowId = formatStageHwnd(fx.primaryWnd);
+        StageCoordinatorWin::instance().windowAction(refocusPrimaryFirst);
+
+        StageWindowActionRequest snapSecModalTest{};
+        snapSecModalTest.action = "snap_secondary";
+        snapSecModalTest.windowId = formatStageHwnd(fx.secondaryWnd);
+        snapSecModalTest.splitRatio = 0.5;
+        StageCoordinatorWin::instance().windowAction(snapSecModalTest);
+
+        HWND secBlockingModal = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            L"OrbisStageWinSelfTestClass",
+            L"另存为 (Split Secondary Blocking Modal)",
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            220,
+            220,
+            520,
+            340,
+            fx.secondaryWnd,
+            nullptr,
+            GetModuleHandleW(nullptr),
+            &fx);
+        EnableWindow(fx.secondaryWnd, FALSE);
+        StageWindowActionRequest focusSnapSecReq{};
+        focusSnapSecReq.action = "focus";
+        focusSnapSecReq.windowId = formatStageHwnd(fx.secondaryWnd);
+        const auto focusSnapSecRes = StageCoordinatorWin::instance().windowAction(focusSnapSecReq);
+        if (!focusSnapSecRes.ok ||
+            StageCoordinatorWin::instance().activePrimaryHwnd() != secBlockingModal ||
+            StageCoordinatorWin::instance().activeSecondaryHwnd() != nullptr) {
+            std::fprintf(stderr, "[self-test-stage-win] FAIL #10k4: promoting blocked secondary left duplicate secondaryHwnd\n");
+            EnableWindow(fx.secondaryWnd, TRUE);
+            if (secBlockingModal) DestroyWindow(secBlockingModal);
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
+        EnableWindow(fx.secondaryWnd, TRUE);
+        StageWindowActionRequest restoreModalBeforeClose{};
+        restoreModalBeforeClose.action = "restore";
+        restoreModalBeforeClose.windowId = formatStageHwnd(secBlockingModal);
+        StageCoordinatorWin::instance().windowAction(restoreModalBeforeClose);
+        StageWindowActionRequest closeModalAction{};
+        closeModalAction.action = "close";
+        closeModalAction.windowId = formatStageHwnd(secBlockingModal);
+        StageCoordinatorWin::instance().windowAction(closeModalAction);
+        if (secBlockingModal && IsWindow(secBlockingModal)) {
+            DestroyWindow(secBlockingModal);
+        }
+        if (StageCoordinatorWin::instance().activePrimaryHwnd() != fx.secondaryWnd ||
+            StageCoordinatorWin::instance().activeSecondaryHwnd() != nullptr) {
+            std::fprintf(stderr, "[self-test-stage-win] FAIL #10k5: active Stage restore+close on promoted modal lost parent window\n");
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
+
+        // #10k6: Same-app 3-window chain `primaryWnd (A) -> winB -> winC`, then foreground jump directly back to `A`:
+        // Both `winB` and `winC` MUST be restored back off the virtual Stage monitor immediately!
+        StageWindowActionRequest refocusPrimaryReq{};
+        refocusPrimaryReq.action = "focus";
+        refocusPrimaryReq.windowId = formatStageHwnd(fx.primaryWnd);
+        StageCoordinatorWin::instance().windowAction(refocusPrimaryReq);
+
+        HWND winB = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            L"OrbisStageWinSelfTestClass",
+            L"SameApp Window B",
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            140,
+            140,
+            620,
+            460,
+            nullptr,
+            nullptr,
+            GetModuleHandleW(nullptr),
+            &fx);
+        StageCoordinatorWin::instance().noteRemoteInteraction();
+        StageCoordinatorWin::instance().noteObserverWindowShownFast(winB);
+        SetForegroundWindow(winB);
+        StageCoordinatorWin::instance().onObserverWindowShown(winB);
+        StageCoordinatorWin::instance().onObserverForegroundChanged(winB);
+        HWND winC = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            L"OrbisStageWinSelfTestClass",
+            L"SameApp Window C",
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            180,
+            180,
+            620,
+            460,
+            nullptr,
+            nullptr,
+            GetModuleHandleW(nullptr),
+            &fx);
+        StageCoordinatorWin::instance().noteRemoteInteraction();
+        StageCoordinatorWin::instance().noteObserverWindowShownFast(winC);
+        SetForegroundWindow(winC);
+        StageCoordinatorWin::instance().onObserverWindowShown(winC);
+        StageCoordinatorWin::instance().onObserverForegroundChanged(winC);
+        if (StageCoordinatorWin::instance().activePrimaryHwnd() != winC) {
+            std::fprintf(stderr, "[self-test-stage-win] FAIL #10k6a: 3-window same-app chain did not adopt winC\n");
+            if (winB) DestroyWindow(winB);
+            if (winC) DestroyWindow(winC);
+            StageCoordinatorWin::instance().shutdown();
+            fx.stop();
+            return 1;
+        }
+        SetForegroundWindow(fx.primaryWnd);
+        StageCoordinatorWin::instance().onObserverForegroundChanged(fx.primaryWnd);
+        const HMONITOR vMonCheck = StageCoordinatorWin::instance().activeDisplay().hMonitor;
+        const HMONITOR monBAfterJump = MonitorFromWindow(winB, MONITOR_DEFAULTTONULL);
+        const HMONITOR monCAfterJump = MonitorFromWindow(winC, MONITOR_DEFAULTTONULL);
+        const bool jumpRestoredBoth =
+            StageCoordinatorWin::instance().activePrimaryHwnd() == fx.primaryWnd &&
+            monBAfterJump != vMonCheck &&
+            monCAfterJump != vMonCheck;
+        if (winB) DestroyWindow(winB);
+        if (winC) DestroyWindow(winC);
+        if (!jumpRestoredBoth) {
+            std::fprintf(stderr, "[self-test-stage-win] FAIL #10k6b: jumping C -> A left visible intermediate/child window on Stage virtual display\n");
             StageCoordinatorWin::instance().shutdown();
             fx.stop();
             return 1;

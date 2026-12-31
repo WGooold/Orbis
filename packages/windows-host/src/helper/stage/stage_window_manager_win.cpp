@@ -1842,10 +1842,165 @@ StageRect executeLayoutUnlocked(LayoutSnapshot& snap) {
     return snap.physShownArea;
 }
 
-HWND pickInitialStageWindow(const std::optional<std::string>& targetWindowId, uint32_t targetPid) {
+HWND resolveBlockingOwnedModalPopupWin(HWND baseHwnd) {
+    if (!baseHwnd || !IsWindow(baseHwnd) || IsWindowEnabled(baseHwnd)) {
+        return nullptr;
+    }
+    HWND popup = GetWindow(baseHwnd, GW_ENABLEDPOPUP);
+    if (popup && popup != baseHwnd && IsWindow(popup) && IsWindowVisible(popup) && !IsIconic(popup)) {
+        DWORD basePid = 0;
+        GetWindowThreadProcessId(baseHwnd, &basePid);
+        if (isStageModalOrOwnedDialogWindow(popup, baseHwnd, basePid, nullptr, 0)) {
+            return popup;
+        }
+    }
+    return nullptr;
+}
+
+bool isExplicitlyTargetableStageWindowWin(
+    HWND h,
+    HWND existingPrimary = nullptr,
+    uint32_t existingPrimaryPid = 0,
+    HWND existingSecondary = nullptr,
+    uint32_t existingSecondaryPid = 0) {
+    if (!h || !IsWindow(h)) return false;
+    if (h == existingPrimary && isWindowLiveVisibleOrMinimized(h)) return true;
+    if (isStandardStageCandidateWindow(h, true)) return true;
+    if (isStageModalOrOwnedDialogWindow(h, existingPrimary, existingPrimaryPid, existingSecondary, existingSecondaryPid)) {
+        return true;
+    }
+    if (HWND owner = GetWindow(h, GW_OWNER); owner && owner != h && IsWindow(owner)) {
+        DWORD ownerPid = 0;
+        GetWindowThreadProcessId(owner, &ownerPid);
+        if (isStageModalOrOwnedDialogWindow(h, owner, ownerPid, nullptr, 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void pushModalParentRecordLocked(
+    CoordinatorState& st,
+    HWND parentHwnd,
+    uint32_t parentPid,
+    const std::string& parentApp,
+    const std::string& parentBundle,
+    int prevMinLogicalW) {
+    if (!parentHwnd || !IsWindow(parentHwnd)) return;
+    recordBeforeStagedLocked(st, parentHwnd);
+    st.modalParentStack.erase(
+        std::remove_if(
+            st.modalParentStack.begin(),
+            st.modalParentStack.end(),
+            [parentHwnd](const ModalParentRecord& r) { return r.hwnd == parentHwnd; }),
+        st.modalParentStack.end());
+    if (st.modalParentStack.size() >= 16) {
+        st.modalParentStack.erase(st.modalParentStack.begin());
+    }
+    st.modalParentStack.push_back(ModalParentRecord{
+        parentHwnd,
+        parentPid,
+        parentApp,
+        parentBundle,
+        prevMinLogicalW,
+    });
+}
+
+void reconcileModalParentStackOnTargetSwitchLocked(
+    CoordinatorState& st,
+    HWND prevPrimary,
+    uint32_t prevPid,
+    const std::string& prevApp,
+    const std::string& prevBundle,
+    int prevMinLogicalW,
+    HWND nextTarget,
+    HWND promotedModalOwner,
+    uint32_t promotedOwnerPid,
+    const std::string& promotedOwnerApp,
+    const std::string& promotedOwnerBundle) {
+    if (nextTarget && nextTarget == prevPrimary && promotedModalOwner == nullptr) {
+        return;
+    }
+    if (nextTarget) {
+        auto stackIt = std::find_if(
+            st.modalParentStack.begin(),
+            st.modalParentStack.end(),
+            [nextTarget](const ModalParentRecord& r) { return r.hwnd == nextTarget; });
+        if (stackIt != st.modalParentStack.end()) {
+            st.modalParentStack.erase(stackIt, st.modalParentStack.end());
+            st.primaryIsModalDialog = !st.modalParentStack.empty();
+            return;
+        }
+    }
+    if (promotedModalOwner && promotedModalOwner != nextTarget && IsWindow(promotedModalOwner)) {
+        if (promotedModalOwner != prevPrimary) {
+            auto ownerIt = std::find_if(
+                st.modalParentStack.begin(),
+                st.modalParentStack.end(),
+                [promotedModalOwner](const ModalParentRecord& r) { return r.hwnd == promotedModalOwner; });
+            if (ownerIt != st.modalParentStack.end()) {
+                st.modalParentStack.erase(ownerIt, st.modalParentStack.end());
+            } else {
+                st.modalParentStack.clear();
+            }
+        }
+        pushModalParentRecordLocked(
+            st,
+            promotedModalOwner,
+            promotedOwnerPid,
+            promotedOwnerApp,
+            promotedOwnerBundle,
+            prevMinLogicalW);
+        st.primaryIsModalDialog = true;
+        return;
+    }
+    if (nextTarget && IsWindow(nextTarget)) {
+        const bool ownedByPrev =
+            prevPrimary && IsWindow(prevPrimary) &&
+            (GetWindow(nextTarget, GW_OWNER) == prevPrimary ||
+             GetAncestor(nextTarget, GA_ROOTOWNER) == prevPrimary);
+        if (ownedByPrev) {
+            pushModalParentRecordLocked(st, prevPrimary, prevPid, prevApp, prevBundle, prevMinLogicalW);
+            st.primaryIsModalDialog = !isStandardStageCandidateWindow(nextTarget, true);
+            return;
+        }
+        if (!isStandardStageCandidateWindow(nextTarget, true)) {
+            if (HWND owner = GetWindow(nextTarget, GW_OWNER); owner && owner != nextTarget && IsWindow(owner)) {
+                uint32_t ownerPid = 0;
+                std::string ownerApp;
+                std::string ownerBundle;
+                resolveEffectiveWindowProcess(owner, ownerPid, ownerApp, ownerBundle);
+                ownerBundle = resolveCanonicalProcessBundleIdWin(ownerPid, ownerBundle);
+                st.modalParentStack.clear();
+                pushModalParentRecordLocked(st, owner, ownerPid, ownerApp, ownerBundle, prevMinLogicalW);
+                st.primaryIsModalDialog = true;
+                return;
+            }
+        }
+    }
+    st.modalParentStack.clear();
+    st.primaryIsModalDialog = false;
+}
+
+HWND pickInitialStageWindow(
+    const std::optional<std::string>& targetWindowId,
+    uint32_t targetPid,
+    HWND existingPrimary = nullptr,
+    uint32_t existingPrimaryPid = 0,
+    HWND existingSecondary = nullptr,
+    uint32_t existingSecondaryPid = 0) {
     if (targetWindowId.has_value() && !targetWindowId->empty()) {
-        if (HWND h = parseStageHwnd(*targetWindowId); h && isStandardStageCandidateWindow(h, true)) {
+        if (HWND h = parseStageHwnd(*targetWindowId);
+            h && isExplicitlyTargetableStageWindowWin(
+                     h,
+                     existingPrimary,
+                     existingPrimaryPid,
+                     existingSecondary,
+                     existingSecondaryPid)) {
             return h;
+        }
+        if (targetPid == 0 && existingPrimary && isWindowLiveVisibleOrMinimized(existingPrimary)) {
+            return existingPrimary;
         }
     }
     if (targetPid > 0) {
@@ -1874,7 +2029,14 @@ HWND pickInitialStageWindow(const std::optional<std::string>& targetWindowId, ui
     }
 
     HWND fg = GetForegroundWindow();
-    if (fg && isStandardStageCandidateWindow(fg, false)) {
+    if (fg &&
+        (isStandardStageCandidateWindow(fg, false) ||
+         isExplicitlyTargetableStageWindowWin(
+             fg,
+             existingPrimary,
+             existingPrimaryPid,
+             existingSecondary,
+             existingSecondaryPid))) {
         return fg;
     }
 
@@ -2046,6 +2208,90 @@ StageRect runLayoutAndPrepareSyncUnderLifecycleLock(PendingSubsystemSync& outSyn
         outSync = prepareSubsystemSyncLocked(st);
     }
     return shown;
+}
+
+bool popLiveModalParentLocked(CoordinatorState& st, HWND excludingHwnd, ModalParentRecord& outParent) {
+    while (!st.modalParentStack.empty()) {
+        ModalParentRecord cand = std::move(st.modalParentStack.back());
+        st.modalParentStack.pop_back();
+        if (!cand.hwnd || cand.hwnd == excludingHwnd || !IsWindow(cand.hwnd)) {
+            continue;
+        }
+        if (IsWindowVisible(cand.hwnd) || IsIconic(cand.hwnd)) {
+            outParent = std::move(cand);
+            return true;
+        }
+    }
+    return false;
+}
+
+void restoreModalParentAsPrimaryUnderLifecycleLock(
+    const ModalParentRecord& parent,
+    StageEventPayload& outEv,
+    PendingSubsystemSync& outSync) {
+    auto& st = coordState();
+    StageViewport vp{};
+    int targetFps = 120;
+    int curSessionMinW = 0;
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        vp = st.viewport;
+        targetFps = st.targetFps;
+        curSessionMinW = st.sessionMinLogicalWidth;
+    }
+    if (parent.prevMinLogicalWidth != curSessionMinW) {
+        const int nextMinW = std::max(
+            parent.prevMinLogicalWidth,
+            queryWindowRequiredMinLogicalWidth(parent.hwnd, vp));
+        StageDisplaySnapshot nextDisp{};
+        std::string dispErr;
+        if (StageDisplayManagerWin::instance().ensureDisplay(vp, targetFps, nextMinW, nextDisp, dispErr)) {
+            std::lock_guard<std::mutex> lock(st.mu);
+            st.sessionMinLogicalWidth = nextMinW;
+            st.display = nextDisp;
+        }
+    }
+    SavedWinPlacementRecord savedRec{};
+    bool clearedDuplicateSecondary = false;
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        savedRec = recordBeforeStagedLocked(st, parent.hwnd);
+        if (parent.hwnd == st.secondaryHwnd) {
+            st.secondaryHwnd = nullptr;
+            st.secondaryPid = 0;
+            st.secondaryAppName.clear();
+            st.splitRatio = 0.5;
+            clearedDuplicateSecondary = true;
+        }
+        st.lastLaidOutPrimaryHwnd = nullptr;
+        st.lastAchievedPrimaryVis = StageRect{};
+        st.primaryHwnd = parent.hwnd;
+        st.primaryPid = parent.pid;
+        st.primaryAppName = parent.appName;
+        st.primaryBundleId = parent.bundleId;
+        st.primaryIsModalDialog = !st.modalParentStack.empty();
+        st.lastActivePaneHwnd = parent.hwnd;
+        st.suppressObserverAdoptUntilMs = stageMonotonicMs() + 250;
+    }
+
+    runLayoutAndPrepareSyncUnderLifecycleLock(outSync);
+    const std::string restoredDocPath = resolveWindowDocumentPathWin(parent.hwnd);
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        outEv.eventKind = "focus_changed";
+        outEv.windowId = formatStageHwnd(st.primaryHwnd);
+        outEv.pid = st.primaryPid;
+        outEv.appName = st.primaryAppName;
+        outEv.bundleId = st.primaryBundleId;
+        outEv.activeDocumentPath = restoredDocPath;
+        outEv.shownArea = st.physShownArea;
+        outEv.originalFrame = savedRec.rawRect;
+        outEv.wasMinimized = savedRec.wasMinimized;
+        outEv.wasFullScreen = savedRec.wasZoomed;
+        if (clearedDuplicateSecondary) {
+            outEv.secondaryWindowId = std::string{};
+        }
+    }
 }
 
 // Promotes a live split-screen `secondaryHwnd` to full-bleed `primaryHwnd` when the previous
@@ -3030,7 +3276,13 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
     StageViewport vp{};
     int targetFps = 120;
     int prevMinLogicalW = 0;
+    bool hadActiveStageBefore = false;
     HWND existingPrimary = nullptr;
+    uint32_t existingPrimaryPid = 0;
+    std::string existingPrimaryApp;
+    std::string existingPrimaryBundle;
+    HWND existingSecondary = nullptr;
+    uint32_t existingSecondaryPid = 0;
     {
         std::lock_guard<std::mutex> lock(st.mu);
         if (req.viewportPoints.has_value()) {
@@ -3046,12 +3298,43 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
         vp = st.viewport;
         targetFps = st.targetFps;
         prevMinLogicalW = st.sessionMinLogicalWidth;
+        hadActiveStageBefore = st.active && st.display.active;
         existingPrimary = st.active ? st.primaryHwnd : nullptr;
+        existingPrimaryPid = st.active ? st.primaryPid : 0;
+        existingPrimaryApp = st.active ? st.primaryAppName : std::string{};
+        existingPrimaryBundle = st.active ? st.primaryBundleId : std::string{};
+        existingSecondary = st.active ? st.secondaryHwnd : nullptr;
+        existingSecondaryPid = st.active ? st.secondaryPid : 0;
+    }
+
+    std::string staleRequestedWindowId;
+    if (req.targetWindowId.has_value() && !req.targetWindowId->empty()) {
+        const HWND parsedReq = parseStageHwnd(*req.targetWindowId);
+        if (!parsedReq || !IsWindow(parsedReq)) {
+            staleRequestedWindowId = *req.targetWindowId;
+        }
     }
 
     HWND candidate = existingPrimary;
     if (req.targetWindowId.has_value() || req.targetPid > 0 || !candidate || !IsWindow(candidate)) {
-        candidate = pickInitialStageWindow(req.targetWindowId, req.targetPid);
+        candidate = pickInitialStageWindow(
+            req.targetWindowId,
+            req.targetPid,
+            existingPrimary,
+            existingPrimaryPid,
+            existingSecondary,
+            existingSecondaryPid);
+    }
+
+    HWND promotedModalOwner = nullptr;
+    uint32_t promotedOwnerPid = 0;
+    std::string promotedOwnerApp;
+    std::string promotedOwnerBundle;
+    if (HWND blockingModal = resolveBlockingOwnedModalPopupWin(candidate)) {
+        promotedModalOwner = candidate;
+        resolveEffectiveWindowProcess(promotedModalOwner, promotedOwnerPid, promotedOwnerApp, promotedOwnerBundle);
+        promotedOwnerBundle = resolveCanonicalProcessBundleIdWin(promotedOwnerPid, promotedOwnerBundle);
+        candidate = blockingModal;
     }
 
     int candReqLogicalW = 0;
@@ -3068,6 +3351,9 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
     int minLogicalWidthHint = std::max(prevMinLogicalW, candReqLogicalW);
     if (candidate && IsWindow(candidate)) {
         std::lock_guard<std::mutex> lock(st.mu);
+        if (promotedModalOwner && IsWindow(promotedModalOwner)) {
+            recordBeforeStagedLocked(st, promotedModalOwner);
+        }
         savedRec = recordBeforeStagedLocked(st, candidate);
         st.sessionMinLogicalWidth = std::max(st.sessionMinLogicalWidth, candReqLogicalW);
         minLogicalWidthHint = st.sessionMinLogicalWidth;
@@ -3100,18 +3386,37 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
         std::lock_guard<std::mutex> lock(st.mu);
         st.active = true;
         st.display = dispSnap;
-        st.suppressObserverAdoptUntilMs = stageMonotonicMs() + 1200;
+        const bool isPassiveSameTargetConfigure =
+            hadActiveStageBefore &&
+            candidate != nullptr &&
+            candidate == existingPrimary &&
+            promotedModalOwner == nullptr;
+        if (!isPassiveSameTargetConfigure) {
+            st.suppressObserverAdoptUntilMs = stageMonotonicMs() + 1200;
+        }
 
-        if (req.targetWindowId.has_value() || req.targetPid > 0) {
-            st.modalParentStack.clear();
-            st.primaryIsModalDialog = false;
+        if (req.targetWindowId.has_value() || req.targetPid > 0 || candidate != existingPrimary || promotedModalOwner != nullptr) {
+            reconcileModalParentStackOnTargetSwitchLocked(
+                st,
+                existingPrimary,
+                existingPrimaryPid,
+                existingPrimaryApp,
+                existingPrimaryBundle,
+                prevMinLogicalW,
+                candidate,
+                promotedModalOwner,
+                promotedOwnerPid,
+                promotedOwnerApp,
+                promotedOwnerBundle);
         }
 
         if (candidate && IsWindow(candidate)) {
-            if (candidate == st.secondaryHwnd) {
+            if (candidate == st.secondaryHwnd ||
+                (promotedModalOwner != nullptr && promotedModalOwner == st.secondaryHwnd)) {
                 st.secondaryHwnd = nullptr;
                 st.secondaryPid = 0;
                 st.secondaryAppName.clear();
+                st.splitRatio = 0.5;
             }
             st.primaryHwnd = candidate;
             st.lastActivePaneHwnd = candidate;
@@ -3130,7 +3435,11 @@ StageConfigureResponse StageCoordinatorWin::configure(const StageConfigureReques
         evicted = detachNonActiveStagedWindowsLocked(st);
     }
 
-    const auto restoredIds = restoreEvictedWindowsNow(evicted, activePrimaryForRestore);
+    auto restoredIds = restoreEvictedWindowsNow(evicted, activePrimaryForRestore);
+    if (!staleRequestedWindowId.empty() &&
+        std::find(restoredIds.begin(), restoredIds.end(), staleRequestedWindowId) == restoredIds.end()) {
+        restoredIds.push_back(staleRequestedWindowId);
+    }
     PendingSubsystemSync unusedLayoutSync{};
     runLayoutAndPrepareSyncUnderLifecycleLock(unusedLayoutSync);
     StagePrivacyCoverManagerWin::instance().setEnabled(req.privacyCover);
@@ -3190,8 +3499,12 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
             bool wasActivePrimary = false;
             bool wasActiveSecondary = false;
             bool stageStillActive = false;
+            bool hasModalParentToRestore = false;
+            ModalParentRecord modalParent{};
+            StageHostBridge br{};
             {
                 std::lock_guard<std::mutex> lock(st.mu);
+                br = st.bridge;
                 const uintptr_t key = reinterpret_cast<uintptr_t>(hwnd);
                 st.evictedAdoptCooldownUntilMs[key] = stageMonotonicMs() + 1500;
                 if (auto it = st.savedPlacements.find(key); it != st.savedPlacements.end()) {
@@ -3213,16 +3526,28 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
                     }
                 } else if (hwnd == st.primaryHwnd) {
                     wasActivePrimary = true;
+                    if (stageStillActive && popLiveModalParentLocked(st, hwnd, modalParent)) {
+                        hasModalParentToRestore = true;
+                    }
                 }
             }
             restoreSavedWindowRecord(recToRestore, req.originalFrame, req.wasMinimized, req.wasFullScreen);
             if (stageStillActive && (wasActivePrimary || wasActiveSecondary)) {
-                if (wasActivePrimary) {
-                    promoteSecondaryOrClearPrimaryUnderLifecycleLock();
-                }
                 PendingSubsystemSync restoreSync{};
-                runLayoutAndPrepareSyncUnderLifecycleLock(restoreSync);
-                applySubsystemSyncUnlocked(restoreSync);
+                StageEventPayload modalEv{};
+                if (hasModalParentToRestore) {
+                    restoreModalParentAsPrimaryUnderLifecycleLock(modalParent, modalEv, restoreSync);
+                    applySubsystemSyncUnlocked(restoreSync);
+                    if (br.emitStageEvent) {
+                        br.emitStageEvent(modalEv);
+                    }
+                } else {
+                    if (wasActivePrimary) {
+                        promoteSecondaryOrClearPrimaryUnderLifecycleLock();
+                    }
+                    runLayoutAndPrepareSyncUnderLifecycleLock(restoreSync);
+                    applySubsystemSyncUnlocked(restoreSync);
+                }
             }
         }
         resp.ok = true;
@@ -3250,8 +3575,12 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         bool wasPrimary = false;
         bool wasSecondary = false;
         bool stageActive = false;
+        bool hasModalParentToRestore = false;
+        ModalParentRecord modalParent{};
+        StageHostBridge br{};
         {
             std::lock_guard<std::mutex> lock(st.mu);
+            br = st.bridge;
             st.savedPlacements.erase(reinterpret_cast<uintptr_t>(target));
             stageActive = st.active;
             if (target == st.secondaryHwnd) {
@@ -3265,22 +3594,35 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
                 }
             } else if (target == st.primaryHwnd) {
                 wasPrimary = true;
+                if (stageActive && popLiveModalParentLocked(st, target, modalParent)) {
+                    hasModalParentToRestore = true;
+                }
             }
         }
 
         PendingSubsystemSync closeSync{};
+        StageEventPayload modalEv{};
         if (stageActive && wasSecondary) {
             runLayoutAndPrepareSyncUnderLifecycleLock(closeSync);
+            applySubsystemSyncUnlocked(closeSync);
         } else if (stageActive && wasPrimary) {
-            const bool promoted = promoteSecondaryOrClearPrimaryUnderLifecycleLock();
-            if (promoted) {
-                runLayoutAndPrepareSyncUnderLifecycleLock(closeSync);
+            if (hasModalParentToRestore) {
+                restoreModalParentAsPrimaryUnderLifecycleLock(modalParent, modalEv, closeSync);
+                applySubsystemSyncUnlocked(closeSync);
+                if (br.emitStageEvent) {
+                    br.emitStageEvent(modalEv);
+                }
             } else {
-                std::lock_guard<std::mutex> lock(st.mu);
-                closeSync = prepareSubsystemSyncLocked(st);
+                const bool promoted = promoteSecondaryOrClearPrimaryUnderLifecycleLock();
+                if (promoted) {
+                    runLayoutAndPrepareSyncUnderLifecycleLock(closeSync);
+                } else {
+                    std::lock_guard<std::mutex> lock(st.mu);
+                    closeSync = prepareSubsystemSyncLocked(st);
+                }
+                applySubsystemSyncUnlocked(closeSync);
             }
         }
-        applySubsystemSyncUnlocked(closeSync);
         PostMessageW(target, WM_CLOSE, 0, 0);
         resp.ok = true;
         resp.windowId = formatStageHwnd(target);
@@ -3748,14 +4090,35 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
         return resp;
     }
 
+    HWND promotedModalOwner = nullptr;
+    uint32_t promotedOwnerPid = 0;
+    std::string promotedOwnerApp;
+    std::string promotedOwnerBundle;
+    if (HWND blockingModal = resolveBlockingOwnedModalPopupWin(target)) {
+        promotedModalOwner = target;
+        resolveEffectiveWindowProcess(promotedModalOwner, promotedOwnerPid, promotedOwnerApp, promotedOwnerBundle);
+        promotedOwnerBundle = resolveCanonicalProcessBundleIdWin(promotedOwnerPid, promotedOwnerBundle);
+        target = blockingModal;
+    }
+
+    HWND prevPrimary = nullptr;
+    uint32_t prevPrimaryPid = 0;
+    std::string prevPrimaryApp;
+    std::string prevPrimaryBundle;
     HWND curSecondary = nullptr;
     int prevSessionMinW = 0;
     {
         std::lock_guard<std::mutex> lock(st.mu);
-        if (target == st.secondaryHwnd) {
+        prevPrimary = st.primaryHwnd;
+        prevPrimaryPid = st.primaryPid;
+        prevPrimaryApp = st.primaryAppName;
+        prevPrimaryBundle = st.primaryBundleId;
+        if (target == st.secondaryHwnd ||
+            (promotedModalOwner != nullptr && promotedModalOwner == st.secondaryHwnd)) {
             st.secondaryHwnd = nullptr;
             st.secondaryPid = 0;
             st.secondaryAppName.clear();
+            st.splitRatio = 0.5;
         }
         curSecondary = st.secondaryHwnd;
         vp = st.viewport;
@@ -3788,14 +4151,26 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
     {
         std::lock_guard<std::mutex> lock(st.mu);
         st.sessionMinLogicalWidth = nextSessionMinW;
+        reconcileModalParentStackOnTargetSwitchLocked(
+            st,
+            prevPrimary,
+            prevPrimaryPid,
+            prevPrimaryApp,
+            prevPrimaryBundle,
+            prevSessionMinW,
+            target,
+            promotedModalOwner,
+            promotedOwnerPid,
+            promotedOwnerApp,
+            promotedOwnerBundle);
         savedRec = recordBeforeStagedLocked(st, target);
-        st.modalParentStack.clear();
-        st.primaryIsModalDialog = false;
         st.lastLaidOutPrimaryHwnd = nullptr;
         st.lastAchievedPrimaryVis = StageRect{};
         st.primaryHwnd = target;
         st.lastActivePaneHwnd = target;
-        st.suppressObserverAdoptUntilMs = stageMonotonicMs() + 450;
+        if (target != prevPrimary || promotedModalOwner != nullptr) {
+            st.suppressObserverAdoptUntilMs = stageMonotonicMs() + 450;
+        }
         st.primaryPid = pid;
         st.primaryAppName = std::move(appName);
         st.primaryBundleId = std::move(bundleId);
@@ -3843,78 +4218,6 @@ StageWindowActionResponse StageCoordinatorWin::windowAction(const StageWindowAct
     applySubsystemSyncUnlocked(sync);
     return resp;
 }
-
-namespace {
-
-bool popLiveModalParentLocked(CoordinatorState& st, HWND excludingHwnd, ModalParentRecord& outParent) {
-    while (!st.modalParentStack.empty()) {
-        ModalParentRecord cand = std::move(st.modalParentStack.back());
-        st.modalParentStack.pop_back();
-        if (!cand.hwnd || cand.hwnd == excludingHwnd || !IsWindow(cand.hwnd)) {
-            continue;
-        }
-        if (IsWindowVisible(cand.hwnd) || IsIconic(cand.hwnd)) {
-            outParent = std::move(cand);
-            return true;
-        }
-    }
-    return false;
-}
-
-void restoreModalParentAsPrimaryUnderLifecycleLock(
-    const ModalParentRecord& parent,
-    StageEventPayload& outEv,
-    PendingSubsystemSync& outSync) {
-    auto& st = coordState();
-    StageViewport vp{};
-    int targetFps = 120;
-    int curSessionMinW = 0;
-    {
-        std::lock_guard<std::mutex> lock(st.mu);
-        vp = st.viewport;
-        targetFps = st.targetFps;
-        curSessionMinW = st.sessionMinLogicalWidth;
-    }
-    if (parent.prevMinLogicalWidth != curSessionMinW) {
-        const int nextMinW = std::max(
-            parent.prevMinLogicalWidth,
-            queryWindowRequiredMinLogicalWidth(parent.hwnd, vp));
-        StageDisplaySnapshot nextDisp{};
-        std::string dispErr;
-        if (StageDisplayManagerWin::instance().ensureDisplay(vp, targetFps, nextMinW, nextDisp, dispErr)) {
-            std::lock_guard<std::mutex> lock(st.mu);
-            st.sessionMinLogicalWidth = nextMinW;
-            st.display = nextDisp;
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lock(st.mu);
-        st.lastLaidOutPrimaryHwnd = nullptr;
-        st.lastAchievedPrimaryVis = StageRect{};
-        st.primaryHwnd = parent.hwnd;
-        st.primaryPid = parent.pid;
-        st.primaryAppName = parent.appName;
-        st.primaryBundleId = parent.bundleId;
-        st.primaryIsModalDialog = !st.modalParentStack.empty();
-        st.lastActivePaneHwnd = parent.hwnd;
-        st.suppressObserverAdoptUntilMs = stageMonotonicMs() + 250;
-    }
-
-    runLayoutAndPrepareSyncUnderLifecycleLock(outSync);
-    const std::string restoredDocPath = resolveWindowDocumentPathWin(parent.hwnd);
-    {
-        std::lock_guard<std::mutex> lock(st.mu);
-        outEv.eventKind = "focus_changed";
-        outEv.windowId = formatStageHwnd(st.primaryHwnd);
-        outEv.pid = st.primaryPid;
-        outEv.appName = st.primaryAppName;
-        outEv.bundleId = st.primaryBundleId;
-        outEv.activeDocumentPath = restoredDocPath;
-        outEv.shownArea = st.physShownArea;
-    }
-}
-
-} // namespace
 
 void StageCoordinatorWin::onObserverWindowClosed(HWND closedHwnd) {
     auto lifeLock = acquireObserverLifecycleLock();
@@ -4373,18 +4676,9 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
         if (!curModalGone) {
             return false;
         }
-        std::optional<SavedWinPlacementRecord> oldModalSaved;
+        std::vector<SavedWinPlacementRecord> evicted;
         {
             std::lock_guard<std::mutex> lock(st.mu);
-            if (curPrimary) {
-                const uintptr_t curKey = reinterpret_cast<uintptr_t>(curPrimary);
-                if (auto sIt = st.savedPlacements.find(curKey); sIt != st.savedPlacements.end()) {
-                    oldModalSaved = sIt->second;
-                    if (curPrimaryIsModal || !IsWindowVisible(curPrimary)) {
-                        st.savedPlacements.erase(sIt);
-                    }
-                }
-            }
             auto eraseIt = std::find_if(
                 st.modalParentStack.begin(),
                 st.modalParentStack.end(),
@@ -4392,11 +4686,39 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
             if (eraseIt != st.modalParentStack.end()) {
                 st.modalParentStack.erase(eraseIt, st.modalParentStack.end());
             }
+            if (matchedModalParent.hwnd == st.secondaryHwnd) {
+                st.secondaryHwnd = nullptr;
+                st.secondaryPid = 0;
+                st.secondaryAppName.clear();
+                st.splitRatio = 0.5;
+            }
+            st.primaryHwnd = matchedModalParent.hwnd;
+            evicted = detachNonActiveStagedWindowsLocked(st);
         }
-        if (oldModalSaved.has_value()) {
-            restoreHiddenSavedPlacementQuietly(*oldModalSaved);
+        std::vector<SavedWinPlacementRecord> visibleEvicted;
+        std::vector<std::string> restoredIds;
+        for (const auto& rec : evicted) {
+            if (!rec.hwnd || !IsWindow(rec.hwnd)) {
+                if (rec.hwnd) restoredIds.push_back(formatStageHwnd(rec.hwnd));
+                continue;
+            }
+            if (!IsWindowVisible(rec.hwnd) && !IsIconic(rec.hwnd)) {
+                restoreHiddenSavedPlacementQuietly(rec);
+                restoredIds.push_back(formatStageHwnd(rec.hwnd));
+            } else {
+                visibleEvicted.push_back(rec);
+            }
+        }
+        if (!visibleEvicted.empty()) {
+            const auto visRestored = restoreEvictedWindowsNow(visibleEvicted, matchedModalParent.hwnd);
+            for (const auto& id : visRestored) {
+                if (std::find(restoredIds.begin(), restoredIds.end(), id) == restoredIds.end()) {
+                    restoredIds.push_back(id);
+                }
+            }
         }
         restoreModalParentAsPrimaryUnderLifecycleLock(matchedModalParent, ev, sync);
+        ev.restoredWindowIds = std::move(restoredIds);
         applySubsystemSyncUnlocked(sync);
         if (br.emitStageEvent) {
             br.emitStageEvent(ev);
@@ -4634,7 +4956,6 @@ bool tryAdoptObserverWindow(HWND candHwnd, bool isForegroundEvent) {
     const bool userTriggeredSameAppPopup =
         wasRecentlyShown &&
         sameAppAsPrimary &&
-        !alreadyOnStageMon &&
         sinceRemoteMs <= 3500 &&
         activelyFocusedOrModal;
     if (!isModalDialog && !userTriggeredSameAppPopup && nowMs < suppressUntilMs && !matchesPendingLaunch) {
