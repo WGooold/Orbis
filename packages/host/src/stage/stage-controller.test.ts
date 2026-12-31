@@ -542,6 +542,44 @@ describe("StageController", () => {
     expect(helper.stageWindowActionCalls.at(-1)?.action).toBe("focus");
     expect(controller.ledger.get("win-safari-1")?.originalFrame).toEqual({ x: 50, y: 60, width: 1024, height: 768 });
 
+    // Case A2: Another vendor's open window sharing the same display name ("Gemini") with a distinct
+    // macOS bundleId must NOT hijack an explicit `open_app` request for `com.google.GeminiMacOS`.
+    helper.launcherWindows.push({
+      windowId: "win-other-gemini",
+      pid: 3399,
+      appName: "Gemini",
+      bundleId: "com.othervendor.Gemini",
+      title: "Duplicate Finder",
+      bounds: { x: 80, y: 80, width: 900, height: 640 },
+      isFocused: false,
+      isMinimized: false,
+    });
+    helper.onStageWindowAction = async (params) => ({
+      ok: true,
+      action: params.action,
+      windowId: params.action === "open_app" ? "win-google-gemini" : (params.windowId ?? "win-other-gemini"),
+      pid: params.action === "open_app" ? 5501 : (params.pid ?? 3399),
+      appName: "Gemini",
+      bundleId: params.bundleId ?? "com.google.GeminiMacOS",
+      shownArea: { x: 2560, y: 0, width: 390, height: 844 },
+      originalFrame: { x: 100, y: 100, width: 1000, height: 700 },
+    });
+    const distinctBundleRes = await controller.handleWindowAction("dev-1", {
+      type: "host.desktop.stage.window.action",
+      requestId: "req-open-distinct-gemini",
+      sessionId,
+      action: "open_app",
+      bundleId: "com.google.GeminiMacOS",
+      appName: "Gemini",
+    });
+    expect(distinctBundleRes).toMatchObject({
+      ok: true,
+      action: "open_app",
+      windowId: "win-google-gemini",
+      pid: 5501,
+    });
+    expect(helper.stageWindowActionCalls.at(-1)?.action).toBe("open_app");
+
     // Case B: App has no existing window -> calls open_app, then waits until focus_changed delivers its new window.
     helper.onStageWindowAction = async (params) => {
       if (params.action === "open_app") {

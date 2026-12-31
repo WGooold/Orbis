@@ -6676,7 +6676,7 @@ export class BotManager {
         branch: null,
         dirtyCount: null,
         lastActiveAt: now,
-        agents: [...new Set(liveSessions.filter((s) => !isBotRuntimeId(s.runtimeId ?? "") && s.cwd.startsWith(repoPath)).map((s) => s.agentKind))].slice(0, 16),
+        agents: [...new Set(liveSessions.filter((s) => !isBotRuntimeId(s.runtimeId ?? "") && s.cwd.startsWith(repoPath)).map((s) => s.agentKind))].slice(0, 128),
       }));
     }
 

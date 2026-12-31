@@ -84,9 +84,11 @@ internal class DrawerCatalogWorker(
         val old = previous
         if (tree === previousTree && old?.identity?.matches(request) == true && previousQuery === request.state?.catalogQuery) return@withContext old
         val filter = request.filter
-        val agent = drawerAgentFilter(filter.agentKey)
-        val facets = request.state?.catalogQuery?.takeIf { it.query.agentKind == agent.key }
-        val options = codexProviderOptions(tree, filter.currentProvider, agent.key, request.language,
+        val isExtFilter = AgentCatalog.isExtKind(filter.agentKey)
+        val agent = if (isExtFilter) DrawerAgentFilter.All else drawerAgentFilter(filter.agentKey)
+        val effectiveFilterKey = if (isExtFilter) filter.agentKey else agent.key
+        val facets = request.state?.catalogQuery?.takeIf { it.query.agentKind == effectiveFilterKey }
+        val options = codexProviderOptions(tree, filter.currentProvider, effectiveFilterKey, request.language,
             facets?.providers.orEmpty(), facets?.unknownProvider == true)
         val provider = filter.requestedProvider.takeIf { key -> options.any { it.key == key } } ?: CURRENT_CODEX_PROVIDER
         val botSnap = request.state?.botSnapshot
@@ -95,12 +97,11 @@ internal class DrawerCatalogWorker(
                 if (isBotHomePath(directory.cwd, botSnap?.homeDir)) return@mapNotNull null
                 val matchesPath = filter.query.isEmpty() || directory.cwd.contains(filter.query, ignoreCase = true)
                 val sessions = directory.sessions.filter { row ->
+                    val rowKind = row.catalogEntry?.agentKind ?: inferredCatalogAgentKind(row.sessionId) ?: "pi"
                     !isBotOwnedSession(row.sessionId, row.cwd, botSnap) &&
                         (row.runtimeId == null || request.state?.runtimes?.get(row.runtimeId)?.let { isBotOwnedRuntime(it, botSnap) } != true) &&
-                        ((row.catalogEntry?.agentKind ?: inferredCatalogAgentKind(row.sessionId) ?: "pi").let {
-                            filter.enabledAgentKinds?.contains(it) != false
-                        }) &&
-                        agent.matches(row) && row.isArchived == filter.archived &&
+                        (filter.enabledAgentKinds?.contains(rowKind) != false) &&
+                        (if (isExtFilter) rowKind == filter.agentKey else agent.matches(row)) && row.isArchived == filter.archived &&
                         (!agent.hasProviderFilter || host.hostId != request.state?.hostId ||
                             matchesCodexProvider(row, provider, filter.hostProvider)) &&
                         (matchesPath || row.title.contains(filter.query, ignoreCase = true))

@@ -435,6 +435,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
             m_agentVersionRequirements = obj.value("agentVersionRequirements").toObject().toVariantMap();
             applyAgentEnablement(obj.value("agentEnablement").toObject());
             if (obj.value("agentExtensions").isObject()) applyAgentExtensions(obj.value("agentExtensions").toObject());
+            if (obj.value("customAgents").isObject()) applyCustomAgents(obj.value("customAgents").toObject());
             if (obj.value("hostBot").isObject()) applyHostBot(obj.value("hostBot").toObject());
             if (obj.value("geminiMcp").isObject()) applyGeminiMcpStatus(obj.value("geminiMcp").toObject());
             if (obj.value("desktopControl").isObject()) applyDesktopControlStatus(obj.value("desktopControl").toObject());
@@ -620,6 +621,7 @@ void HostController::finishBridge(int code) {
     m_agentEnablement.clear(); m_agentChoices.clear(); m_agentReview.reset(); m_agentInFlight.reset(); m_agentWriteId = -1; m_agentChoiceRecheck = false; m_agentReadPending = false;
     emit agentEnablementChanged();
     m_agentExtensions.clear(); emit agentExtensionsChanged();
+    m_customAgents.clear(); emit customAgentsChanged();
     m_hostBot.clear(); emit hostBotChanged();
     m_kimiCodeSupported = false;
     m_openCodeTuiTabsSupported = m_openCodeTuiTabsEnabled = false;
@@ -693,7 +695,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "bot.connector.test" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("agy.accounts.") || method.startsWith("github.star.") || method == "openclaw.config.read" || method.startsWith("desktopControl.") || method.startsWith("geminiMcp.") || method.startsWith("geminiWeb.");
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "bot.connector.test" || method == "extensions.read" || method == "extensions.mcp.get" || method == "customAgents.read" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("agy.accounts.") || method.startsWith("github.star.") || method == "openclaw.config.read" || method.startsWith("desktopControl.") || method.startsWith("geminiMcp.") || method.startsWith("geminiWeb.");
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -736,6 +738,12 @@ static QPair<QString, QString> activityFor(const QString &method, const QJsonObj
         if (method == "extensions.import") return { "extensions", "正在导入扩展配置" };
         if (method == "extensions.resync") return { "extensions", "正在同步扩展配置" };
         return { "extensions", "正在保存扩展设置" };
+    }
+    if (method.startsWith("customAgents.")) {
+        if (method == "customAgents.read") return { "customAgentsRead", "正在读取接入 Agent" };
+        if (method == "customAgents.importAgentServers") return { "customAgents", "正在导入 agent_servers 配置" };
+        if (method == "customAgents.reconnect") return { "customAgents", "正在重连接入 Agent" };
+        return { "customAgents", "正在保存接入 Agent" };
     }
     if (method.startsWith("bot.")) {
         if (method == "bot.read") return { "botRead", "正在读取 Bot 状态" };
@@ -1061,6 +1069,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         }
         else if (event == "agentEnablement") { applyAgentEnablement(line.value("snapshot").toObject(), true); }
         else if (event == "agentExtensions") { applyAgentExtensions(line.value("snapshot").toObject()); }
+        else if (event == "customAgents") { applyCustomAgents(line.value("snapshot").toObject()); }
         else if (event == "hostBot") { applyHostBot(line.value("snapshot").toObject()); }
         else if (event == "botChanged") {
             // Provider updates carry the default bot. A pinned or secondary bot
@@ -2786,6 +2795,54 @@ void HostController::resyncExtensions(const QString &target) {
         const auto msg = res.value("message").toString();
         if (res.value("status").toString() == "conflict") setMessage(msg.isEmpty() ? "部分扩展目标存在冲突，未覆盖手动修改项" : msg);
         else setMessage(msg.isEmpty() ? "已重新同步扩展配置" : msg);
+    });
+}
+void HostController::applyCustomAgents(const QJsonObject &snapshot) {
+    if (snapshot.isEmpty() || !snapshot.contains("agents")) return;
+    m_customAgents = snapshot.toVariantMap();
+    emit customAgentsChanged();
+}
+void HostController::refreshCustomAgents() {
+    if (!m_bridgeReady) return;
+    command("customAgents.read", {}, [this](const QJsonValue &value) { applyCustomAgents(value.toObject()); });
+}
+void HostController::upsertCustomAgent(const QVariantMap &agent, bool allowOverwrite) {
+    if (!m_bridgeReady) return;
+    command("customAgents.upsert", {{"agent", QJsonObject::fromVariantMap(agent)}, {"allowOverwrite", allowOverwrite}}, [this](const QJsonValue &value) {
+        applyCustomAgents(value.toObject());
+        emit customAgentsSaved("upsert");
+        setMessage("接入 Agent 已保存");
+    });
+}
+void HostController::setCustomAgentEnabled(const QString &slug, bool enabled) {
+    if (!m_bridgeReady || slug.trimmed().isEmpty()) return;
+    command("customAgents.setEnabled", {{"slug", slug.trimmed()}, {"enabled", enabled}}, [this, enabled](const QJsonValue &value) {
+        applyCustomAgents(value.toObject());
+        setMessage(enabled ? "接入 Agent 已启用" : "接入 Agent 已停用");
+    });
+}
+void HostController::removeCustomAgent(const QString &slug) {
+    if (!m_bridgeReady || slug.trimmed().isEmpty()) return;
+    command("customAgents.remove", {{"slug", slug.trimmed()}}, [this](const QJsonValue &value) {
+        applyCustomAgents(value.toObject());
+        setMessage("接入 Agent 已移除");
+    });
+}
+void HostController::importCustomAgentServers(const QString &jsonText) {
+    if (!m_bridgeReady || jsonText.trimmed().isEmpty()) return;
+    command("customAgents.importAgentServers", {{"json", jsonText}}, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyCustomAgents(res.value("snapshot").toObject());
+        const int count = res.value("importedCount").toInt();
+        emit customAgentsSaved("import");
+        setMessage(count > 0 ? QString("已导入 %1 个接入 Agent").arg(count) : "未发现可导入的 Agent 配置");
+    });
+}
+void HostController::reconnectCustomAgent(const QString &slug) {
+    if (!m_bridgeReady || slug.trimmed().isEmpty()) return;
+    command("customAgents.reconnect", {{"slug", slug.trimmed()}}, [this](const QJsonValue &value) {
+        applyCustomAgents(value.toObject());
+        setMessage("已请求重连接入 Agent");
     });
 }
 void HostController::applyHostBot(const QJsonObject &snapshot, bool forceSwitch) {

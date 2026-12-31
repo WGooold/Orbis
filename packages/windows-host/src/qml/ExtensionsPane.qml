@@ -8,7 +8,16 @@ ColumnLayout {
     id: root
     objectName: "extensionsPane"
     required property var controller
+    property int initialSection: 0
+    onInitialSectionChanged: if (initialSection >= 0 && initialSection <= 3) sectionIndex = initialSection
     readonly property var snapshot: controller ? (controller.agentExtensions || ({})) : ({})
+    readonly property var customSnapshot: controller ? (controller.customAgents || ({})) : ({})
+    readonly property var customAgentRows: customSnapshot.agents || []
+    onCustomAgentRowsChanged: Theme.syncCustomAgents(customAgentRows)
+    Component.onCompleted: {
+        Theme.syncCustomAgents(customAgentRows)
+        if (initialSection >= 0 && initialSection <= 3) sectionIndex = initialSection
+    }
     readonly property var mcpRows: snapshot.mcpServers || []
     readonly property var skillRows: snapshot.skills || []
     readonly property var unmanagedRows: snapshot.unmanaged || []
@@ -17,7 +26,8 @@ ColumnLayout {
     readonly property string deployMode: snapshot.skillDeployMode || "auto"
     readonly property var activityKinds: controller ? (controller.activityKinds || []) : []
     readonly property bool busyWrite: !controller || !controller.bridgeReady || activityKinds.indexOf("extensions") >= 0
-    readonly property bool reading: activityKinds.indexOf("extensionsRead") >= 0
+    readonly property bool reading: activityKinds.indexOf("extensionsRead") >= 0 || activityKinds.indexOf("customAgentsRead") >= 0
+    readonly property bool busyCustomAgents: !controller || !controller.bridgeReady || activityKinds.indexOf("customAgents") >= 0
 
     property int sectionIndex: 0
     property string searchQuery: ""
@@ -25,11 +35,13 @@ ColumnLayout {
     property bool showBuiltin: false
     property string selectedMcpId: ""
     property string selectedSkillId: ""
+    property string selectedCustomSlug: ""
     property string pendingToggleKey: ""
     property string deleteMcpId: ""
     property bool deleteMcpIsBuiltin: false
     property string deleteSkillId: ""
     property bool deleteSkillIsBuiltin: false
+    property string deleteCustomSlug: ""
     property string popupSkillId: ""
 
     onBusyWriteChanged: if (!busyWrite) pendingToggleKey = ""
@@ -180,6 +192,41 @@ ColumnLayout {
     readonly property var activeSkillItem: {
         const hit = filteredSkillRows.find(s => s.id === selectedSkillId)
         return hit || (filteredSkillRows.length > 0 ? filteredSkillRows[0] : null)
+    }
+    readonly property var filteredCustomAgentRows: customAgentRows.filter(a => {
+        const q = searchQuery.trim().toLowerCase()
+        if (!q.length) return true
+        const hay = ((a.title || "") + " " + (a.shortTitle || "") + " " + (a.kind || "") + " " + (a.slug || "") + " " + (a.endpointSummary || "") + " " + (a.transport || "")).toLowerCase()
+        return hay.indexOf(q) >= 0
+    })
+    readonly property var activeCustomAgentItem: {
+        const hit = filteredCustomAgentRows.find(a => a.slug === selectedCustomSlug)
+        return hit || (filteredCustomAgentRows.length > 0 ? filteredCustomAgentRows[0] : null)
+    }
+
+    function customTransportLabel(mode) {
+        if (mode === "acp-ws") return "ACP WS"
+        if (mode === "acp-stdio") return "ACP STDIO"
+        if (mode === "loopback") return "LOOPBACK"
+        return String(mode || "").toUpperCase()
+    }
+    function customStatusText(item) {
+        if (!item) return "待连接"
+        if (item.enabled === false) return "已停用"
+        const n = Number(item.onlineSessions || 0)
+        if (n > 0) return n + " 会话在线"
+        if (item.ready === true) return "已就绪"
+        if (item.launchable === true) return "按需启动"
+        return item.transport === "loopback" ? "待终端接入" : "待连接"
+    }
+    function customStatusColor(item) {
+        if (!item || item.enabled === false) return Theme.inkFaint
+        if (Number(item.onlineSessions || 0) > 0 || item.ready === true) return Theme.success
+        if (item.launchable === true) return Theme.accent
+        return Theme.inkMuted
+    }
+    function slugifyDraft(text) {
+        return String(text || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 31).replace(/-+$/g, "")
     }
 
     component OriginBadge: Rectangle {
@@ -568,6 +615,167 @@ ColumnLayout {
     property string skillFormError: ""
     property int skillSourceMode: 0
     property var skillTargetDraft: ({})
+    property bool customCreateMode: true
+    property int customTransportIdx: 0
+    property string customFormError: ""
+    property string importAgentServersError: ""
+
+    function openCreateCustomAgent() {
+        customCreateMode = true
+        customFormError = ""
+        customTransportIdx = 0
+        customSlugField.text = ""
+        customTitleField.text = ""
+        customShortTitleField.text = ""
+        customMonogramField.text = ""
+        customWsUrlField.text = ""
+        customWsHeadersArea.text = "{}"
+        customStdioCmdField.text = ""
+        customStdioArgsArea.text = ""
+        customEnvArea.text = "{}"
+        customLoopbackViewOnlyCheck.checked = false
+        customAgentEditorDialog.open()
+    }
+    function formatArgsForEditor(args) {
+        if (!Array.isArray(args) || args.length === 0) return ""
+        var needsJson = false
+        for (var i = 0; i < args.length; ++i) {
+            var item = typeof args[i] === "string" ? args[i] : String(args[i])
+            if (item.length === 0 || item !== item.trim() || item.indexOf("\n") >= 0 || item.indexOf("\r") >= 0 || (i === 0 && item.trim().indexOf("[") === 0)) {
+                needsJson = true
+                break
+            }
+        }
+        return needsJson ? JSON.stringify(args) : args.join("\n")
+    }
+    function parseArgsFromEditor(rawText) {
+        var trimmed = String(rawText || "").trim()
+        if (!trimmed.length) return { ok: true, args: [] }
+        if (trimmed.charAt(0) === "[") {
+            var parsed = null
+            try { parsed = JSON.parse(trimmed) } catch (e) { return { ok: false, error: "启动参数 JSON 数组格式无效" } }
+            if (!Array.isArray(parsed) || parsed.some(function(a) { return typeof a !== "string" })) {
+                return { ok: false, error: "启动参数 JSON 数组的元素必须全部为字符串" }
+            }
+            return { ok: true, args: parsed }
+        }
+        return { ok: true, args: String(rawText || "").split(/\r?\n/).map(function(s) { return s.trim() }).filter(Boolean) }
+    }
+    function openEditCustomAgent(item) {
+        if (!item) return
+        const reg = item.registration || ({})
+        const tr = reg.transport || ({ mode: item.transport || "acp-ws" })
+        const br = reg.brand || ({})
+        customCreateMode = false
+        customFormError = ""
+        customSlugField.text = reg.slug || item.slug || ""
+        customTitleField.text = reg.title || item.title || ""
+        customShortTitleField.text = reg.shortTitle || ""
+        customMonogramField.text = br.monogram || ""
+        const mode = tr.mode || item.transport || "acp-ws"
+        customTransportIdx = mode === "loopback" ? 2 : mode === "acp-stdio" ? 1 : 0
+        customWsUrlField.text = mode === "acp-ws" ? (tr.url || "") : ""
+        customWsHeadersArea.text = JSON.stringify((mode === "acp-ws" && tr.headers) ? tr.headers : ({}), null, 2)
+        if (mode === "acp-stdio") {
+            customStdioCmdField.text = tr.command || ""
+            customStdioArgsArea.text = formatArgsForEditor(tr.args)
+            customEnvArea.text = JSON.stringify(tr.env || ({}), null, 2)
+            customLoopbackViewOnlyCheck.checked = false
+        } else if (mode === "loopback") {
+            customStdioCmdField.text = tr.launchCommand || ""
+            customStdioArgsArea.text = formatArgsForEditor(tr.launchArgs)
+            customEnvArea.text = JSON.stringify(tr.env || ({}), null, 2)
+            customLoopbackViewOnlyCheck.checked = tr.viewOnlyClose === true
+        } else {
+            customStdioCmdField.text = ""
+            customStdioArgsArea.text = ""
+            customEnvArea.text = "{}"
+            customLoopbackViewOnlyCheck.checked = false
+        }
+        customAgentEditorDialog.open()
+    }
+    function openImportCustomAgentDialog() {
+        importAgentServersError = ""
+        importAgentServersArea.text = ""
+        importAgentServersDialog.open()
+    }
+    function submitCustomAgentEditor() {
+        const title = customTitleField.text.trim()
+        if (!title.length) { customFormError = "请填写显示名称"; return }
+        let slug = customSlugField.text.trim().toLowerCase().replace(/^ext\./, "")
+        if (!slug.length && customCreateMode) slug = slugifyDraft(title)
+        if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(slug)) {
+            customFormError = "标识需为 1-31 位小写字母、数字或连字符，且以字母或数字开头"
+            return
+        }
+        const existing = customAgentRows.find(a => a.slug === slug)
+        if (customCreateMode && existing) {
+            customFormError = "标识 ext." + slug + " 已存在，请更换标识或直接编辑现有项"
+            return
+        }
+        let transport = null
+        if (customTransportIdx === 0) {
+            const url = customWsUrlField.text.trim()
+            if (!url.length) { customFormError = "请填写 ACP WebSocket 地址"; return }
+            let headers = {}
+            try { headers = JSON.parse(customWsHeadersArea.text.trim() || "{}") } catch (e) { customFormError = "请求头必须是有效 JSON 对象"; return }
+            if (!headers || Array.isArray(headers) || typeof headers !== "object") { customFormError = "请求头必须是键值对象"; return }
+            transport = { mode: "acp-ws", url: url }
+            if (Object.keys(headers).length > 0) transport.headers = headers
+        } else if (customTransportIdx === 1) {
+            const cmd = customStdioCmdField.text.trim()
+            if (!cmd.length) { customFormError = "请填写启动命令"; return }
+            let envObj = {}
+            try { envObj = JSON.parse(customEnvArea.text.trim() || "{}") } catch (e) { customFormError = "环境变量必须是有效 JSON 对象"; return }
+            if (!envObj || Array.isArray(envObj) || typeof envObj !== "object") { customFormError = "环境变量必须是键值对象"; return }
+            const parsedArgs = parseArgsFromEditor(customStdioArgsArea.text)
+            if (!parsedArgs.ok) { customFormError = parsedArgs.error; return }
+            transport = { mode: "acp-stdio", command: cmd, args: parsedArgs.args }
+            if (Object.keys(envObj).length > 0) transport.env = envObj
+        } else {
+            let envObj = {}
+            try { envObj = JSON.parse(customEnvArea.text.trim() || "{}") } catch (e) { customFormError = "环境变量必须是有效 JSON 对象"; return }
+            if (!envObj || Array.isArray(envObj) || typeof envObj !== "object") { customFormError = "环境变量必须是键值对象"; return }
+            const cmd = customStdioCmdField.text.trim()
+            const parsedArgs = parseArgsFromEditor(customStdioArgsArea.text)
+            if (!parsedArgs.ok) { customFormError = parsedArgs.error; return }
+            const args = parsedArgs.args
+            const prevTransport = (existing && existing.registration && existing.registration.transport && existing.registration.transport.mode === "loopback")
+                ? existing.registration.transport
+                : null
+            transport = { mode: "loopback", launchArgs: cmd.length ? args : [] }
+            if (cmd.length) transport.launchCommand = cmd
+            if (prevTransport && typeof prevTransport.listCommand === "string" && prevTransport.listCommand.trim().length > 0) {
+                transport.listCommand = prevTransport.listCommand
+                transport.listArgs = Array.isArray(prevTransport.listArgs) ? prevTransport.listArgs : []
+            }
+            if (Object.keys(envObj).length > 0) transport.env = envObj
+            if (customLoopbackViewOnlyCheck.checked) transport.viewOnlyClose = true
+        }
+        const payload = {
+            slug: slug,
+            title: title,
+            enabled: existing ? (existing.enabled !== false) : true,
+            transport: transport
+        }
+        const shortTitle = customShortTitleField.text.trim()
+        if (shortTitle.length > 0) payload.shortTitle = shortTitle.slice(0, 32)
+        const existingBrand = (existing && existing.registration && existing.registration.brand) ? Object.assign({}, existing.registration.brand) : ({})
+        const monogram = customMonogramField.text.trim().toUpperCase()
+        if (monogram.length > 0) existingBrand.monogram = monogram.slice(0, 3)
+        else delete existingBrand.monogram
+        if (Object.keys(existingBrand).length > 0) payload.brand = existingBrand
+        customFormError = ""
+        root.selectedCustomSlug = slug
+        controller.upsertCustomAgent(payload, !customCreateMode)
+    }
+    function submitImportAgentServers() {
+        const raw = importAgentServersArea.text.trim()
+        if (!raw.length) { importAgentServersError = "请粘贴 JSON 配置"; return }
+        try { JSON.parse(raw) } catch (e) { importAgentServersError = "JSON 格式无效"; return }
+        importAgentServersError = ""
+        controller.importCustomAgentServers(raw)
+    }
 
     function toggleMcpDraftTarget(id, checked) {
         const next = Object.assign({}, mcpTargetDraft); next[id] = checked; mcpTargetDraft = next
@@ -638,6 +846,10 @@ ColumnLayout {
         function onExtensionSaved(kind) {
             if (kind === "mcp") mcpEditorDialog.close()
             else if (kind === "skill") skillInstallDialog.close()
+        }
+        function onCustomAgentsSaved(action) {
+            if (action === "upsert") customAgentEditorDialog.close()
+            else if (action === "import") importAgentServersDialog.close()
         }
     }
 
@@ -711,7 +923,8 @@ ColumnLayout {
                     model: [
                         { label: "MCP（" + root.visibleMcpRows.length + "）", idx: 0 },
                         { label: "Skill（" + root.visibleSkillRows.length + "）", idx: 1 },
-                        { label: "未纳管（" + root.visibleUnmanagedRows.length + "）", idx: 2 }
+                        { label: "未纳管（" + root.visibleUnmanagedRows.length + "）", idx: 2 },
+                        { label: "接入 Agent（" + root.customAgentRows.length + "）", idx: 3 }
                     ]
                     delegate: AbstractButton {
                         id: segTabBtn
@@ -749,11 +962,14 @@ ColumnLayout {
             symbol: "refresh"; tipText: "刷新"
             enabled: root.controller && root.controller.bridgeReady && !root.reading
             loading: root.reading
-            onClicked: root.controller.loadExtensions()
+            onClicked: {
+                root.controller.loadExtensions()
+                root.controller.refreshCustomAgents()
+            }
         }
         ActionButton {
             objectName: "resyncExtensionsBtn"
-            visible: root.driftedCount > 0
+            visible: root.sectionIndex !== 3 && root.driftedCount > 0
             text: "重新同步（" + root.driftedCount + "）"
             symbol: "sync"; primary: true
             enabled: !root.busyWrite
@@ -775,8 +991,24 @@ ColumnLayout {
             enabled: !root.busyWrite
             onClicked: root.openInstallSkill()
         }
+        ActionButton {
+            objectName: "importAgentServersBtn"
+            visible: root.sectionIndex === 3
+            text: "导入配置"; symbol: "download"
+            enabled: !root.busyCustomAgents
+            onClicked: root.openImportCustomAgentDialog()
+        }
+        ActionButton {
+            objectName: "addCustomAgentBtn"
+            visible: root.sectionIndex === 3
+            text: "添加 Agent"; symbol: "add"
+            primary: true
+            enabled: !root.busyCustomAgents
+            onClicked: root.openCreateCustomAgent()
+        }
         QuietIconButton {
             id: moreMenuBtn
+            visible: root.sectionIndex !== 3
             objectName: "extensionsMoreBtn"
             symbol: "more_horiz"; tipText: "导入与部署设置"
             active: extensionsMoreMenu.visible
@@ -847,6 +1079,7 @@ ColumnLayout {
             onTextChanged: root.searchQuery = text
         }
         Item {
+            visible: root.sectionIndex !== 3
             implicitHeight: 40; implicitWidth: filterStripRow.implicitWidth + 8
             Surface { anchors.fill: parent; anchors.margins: -6; margin: 6; cornerRadius: 20; inset: true; shadowScale: 0.35 }
             RowLayout {
@@ -929,7 +1162,7 @@ ColumnLayout {
         }
         FilterPill {
             objectName: "toggleBuiltinBtn"
-            visible: root.builtinTotalCount > 0 || root.showBuiltin
+            visible: root.sectionIndex !== 3 && (root.builtinTotalCount > 0 || root.showBuiltin)
             implicitHeight: 38
             text: root.builtinTotalCount > 0 ? ("显示自带（" + root.builtinTotalCount + "）") : "显示自带"
             active: root.showBuiltin
@@ -1616,6 +1849,339 @@ ColumnLayout {
                     }
                 }
             }
+        }
+    }
+
+    // Section 3: Custom Agent Extensions Split View (ACP WS / ACP STDIO / Loopback SDK)
+    RowLayout {
+        visible: root.sectionIndex === 3
+        Layout.fillWidth: true; spacing: 16
+
+        Card {
+            visible: root.filteredCustomAgentRows.length === 0
+            Layout.fillWidth: true
+            RowLayout {
+                anchors.fill: parent; spacing: 14
+                Label {
+                    text: root.customAgentRows.length === 0 ? "尚未添加第三方接入 Agent（支持 ACP WebSocket、ACP STDIO 与 Loopback SDK）" : "没有符合筛选条件的接入 Agent"
+                    color: Theme.inkMuted; font.pixelSize: Theme.body; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                }
+                ActionButton { visible: root.customAgentRows.length === 0; text: "导入配置"; symbol: "download"; enabled: !root.busyCustomAgents; onClicked: root.openImportCustomAgentDialog() }
+                ActionButton { visible: root.customAgentRows.length === 0; text: "添加 Agent"; symbol: "add"; primary: true; enabled: !root.busyCustomAgents; onClicked: root.openCreateCustomAgent() }
+            }
+        }
+
+        Item {
+            visible: root.filteredCustomAgentRows.length > 0
+            Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.minimumWidth: 420; Layout.alignment: Qt.AlignTop
+            implicitHeight: customAgentListCol.implicitHeight + 16
+            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35 }
+            ColumnLayout {
+                id: customAgentListCol
+                x: 8; y: 8; width: parent.width - 16; spacing: 4
+                RowLayout {
+                    Layout.fillWidth: true; Layout.leftMargin: 10; Layout.rightMargin: 8; Layout.topMargin: 2; Layout.bottomMargin: 4
+                    Label { text: "接入 Agent"; color: Theme.inkFaint; font.pixelSize: Theme.caption; Layout.fillWidth: true }
+                    Label { text: "状态与启停"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
+                }
+                Repeater {
+                    model: root.visible && root.sectionIndex === 3 ? root.filteredCustomAgentRows : []
+                    delegate: Item {
+                        id: customRow
+                        required property var modelData
+                        readonly property bool isSelected: root.activeCustomAgentItem !== null && root.activeCustomAgentItem.slug === modelData.slug
+                        objectName: "customAgentCard-" + modelData.slug
+                        Layout.fillWidth: true
+                        implicitHeight: customRowContent.implicitHeight + 14
+
+                        Rectangle {
+                            anchors.fill: parent; radius: Theme.radiusSm
+                            color: customRow.isSelected ? Theme.surfaceTop : (customRowHover.hovered ? Theme.surfaceLift : "transparent")
+                        }
+                        Rectangle {
+                            visible: customRow.isSelected
+                            x: 0; y: 10; width: 3; height: parent.height - 20; radius: 1.5
+                            color: Theme.accent
+                        }
+                        HoverHandler { id: customRowHover }
+                        TapHandler { onTapped: root.selectedCustomSlug = customRow.modelData.slug }
+
+                        RowLayout {
+                            id: customRowContent
+                            x: 10; y: 7; width: parent.width - 18; spacing: 10
+                            AgentMark {
+                                kind: customRow.modelData.kind || ""
+                                Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd
+                                opacity: customRow.modelData.enabled !== false ? 1 : 0.45
+                            }
+                            ColumnLayout {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1; spacing: 2
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 6
+                                    Label {
+                                        text: customRow.modelData.title || customRow.modelData.slug
+                                        font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink
+                                        elide: Text.ElideRight; Layout.fillWidth: true; Layout.minimumWidth: 60
+                                    }
+                                    Rectangle {
+                                        implicitHeight: 22; implicitWidth: Theme.capsuleWidth(22, customTransLbl.implicitWidth, false, false, 0, 0)
+                                        radius: 11; color: customRow.isSelected ? Theme.surfaceBase : Theme.surfaceTop
+                                        Label {
+                                            id: customTransLbl; anchors.centerIn: parent
+                                            text: root.customTransportLabel(customRow.modelData.transport)
+                                            color: Theme.accent; font.pixelSize: Theme.caption; font.weight: Font.DemiBold
+                                        }
+                                    }
+                                }
+                                Label {
+                                    text: (customRow.modelData.kind || "") + " · " + (customRow.modelData.endpointSummary || "")
+                                    color: Theme.inkMuted; font.pixelSize: Theme.caption; elide: Text.ElideMiddle; Layout.fillWidth: true
+                                }
+                            }
+                            RowLayout {
+                                spacing: 8
+                                StatusDot {
+                                    diameter: 6
+                                    color: root.customStatusColor(customRow.modelData)
+                                    idle: customRow.modelData.enabled === false || (!customRow.modelData.ready && Number(customRow.modelData.onlineSessions || 0) === 0)
+                                }
+                                Label {
+                                    text: root.customStatusText(customRow.modelData)
+                                    color: root.customStatusColor(customRow.modelData)
+                                    font.pixelSize: Theme.caption
+                                }
+                                FilterPill {
+                                    objectName: "toggleCustomAgentBtn-" + customRow.modelData.slug
+                                    text: customRow.modelData.enabled !== false ? "已启用" : "已停用"
+                                    active: customRow.modelData.enabled !== false
+                                    enabled: !root.busyCustomAgents
+                                    onClicked: {
+                                        root.selectedCustomSlug = customRow.modelData.slug
+                                        root.controller.setCustomAgentEnabled(customRow.modelData.slug, customRow.modelData.enabled === false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Card {
+            id: customInspector
+            objectName: "customAgentInspector"
+            visible: root.activeCustomAgentItem !== null
+            Layout.preferredWidth: 276; Layout.minimumWidth: 248; Layout.maximumWidth: 296; Layout.alignment: Qt.AlignTop
+            readonly property var item: root.activeCustomAgentItem || ({})
+            ColumnLayout {
+                width: parent.width; spacing: 12
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 10
+                    AgentMark {
+                        kind: customInspector.item.kind || ""
+                        Layout.preferredWidth: 28; Layout.preferredHeight: 28
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 2
+                        Label {
+                            text: customInspector.item.title || customInspector.item.slug || ""
+                            font.pixelSize: Theme.title; font.weight: Font.DemiBold; color: Theme.ink
+                            elide: Text.ElideRight; Layout.fillWidth: true
+                        }
+                        Label {
+                            text: customInspector.item.kind || ""
+                            color: Theme.inkFaint; font.pixelSize: Theme.caption
+                        }
+                    }
+                }
+                Item {
+                    visible: !!(customInspector.item.endpointSummary && customInspector.item.endpointSummary.length)
+                    Layout.fillWidth: true; implicitHeight: customEndpointLbl.implicitHeight + 14
+                    Surface { anchors.fill: parent; anchors.margins: -6; margin: 6; cornerRadius: Theme.radiusSm; inset: true; shadowScale: 0.3 }
+                    Label {
+                        id: customEndpointLbl
+                        x: 10; y: 7; width: parent.width - 20
+                        text: customInspector.item.endpointSummary || ""
+                        color: Theme.inkMuted; font.pixelSize: Theme.caption; wrapMode: Text.WrapAnywhere
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
+                ColumnLayout {
+                    Layout.fillWidth: true; spacing: 6
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label { text: "接入拓扑"; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.fillWidth: true }
+                        Label { text: root.customTransportLabel(customInspector.item.transport); color: Theme.ink; font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label { text: "运行状态"; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.fillWidth: true }
+                        Label { text: root.customStatusText(customInspector.item); color: root.customStatusColor(customInspector.item); font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label { text: "手机新建会话"; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.fillWidth: true }
+                        Label { text: customInspector.item.launchable === true ? "支持" : "仅附着实时会话"; color: Theme.ink; font.pixelSize: Theme.caption }
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
+                ActionButton {
+                    visible: customInspector.item.transport === "acp-ws" && customInspector.item.enabled !== false
+                    Layout.fillWidth: true
+                    text: "重新连接"; symbol: "sync"
+                    enabled: !root.busyCustomAgents
+                    onClicked: root.controller.reconnectCustomAgent(customInspector.item.slug)
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    ActionButton {
+                        Layout.fillWidth: true
+                        text: "编辑"; symbol: "edit"
+                        enabled: !root.busyCustomAgents
+                        onClicked: root.openEditCustomAgent(customInspector.item)
+                    }
+                    ActionButton {
+                        objectName: "deleteCustomAgentBtn-" + (customInspector.item.slug || "")
+                        Layout.fillWidth: true
+                        text: "移除"; symbol: "delete"; danger: true
+                        enabled: !root.busyCustomAgents
+                        onClicked: {
+                            root.deleteCustomSlug = customInspector.item.slug || ""
+                            deleteCustomAgentDialog.open()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ExtDialog {
+        id: customAgentEditorDialog; objectName: "customAgentEditorDialog"
+        title: root.customCreateMode ? "添加接入 Agent" : "编辑接入 Agent"
+        width: 620
+        contentItem: ScrollView {
+            implicitHeight: Math.min(540, customFormCol.implicitHeight)
+            clip: true; ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            ColumnLayout {
+                id: customFormCol; width: parent.width; spacing: 12
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 12
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 6
+                        Label { text: "显示名称"; color: Theme.inkMuted; font.pixelSize: Theme.label }
+                        ExtField { id: customTitleField; Layout.fillWidth: true; placeholderText: "如 Cursor Agent 或 Aider" }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 6
+                        Label { text: "唯一标识（ext.<slug>）"; color: Theme.inkMuted; font.pixelSize: Theme.label }
+                        ExtField {
+                            id: customSlugField; Layout.fillWidth: true
+                            readOnly: !root.customCreateMode; enabled: root.customCreateMode
+                            placeholderText: root.customCreateMode && customTitleField.text.trim().length > 0 ? root.slugifyDraft(customTitleField.text) : "如 cursor-agent"
+                        }
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 12
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 6
+                        Label { text: "简称（可选）"; color: Theme.inkMuted; font.pixelSize: Theme.label }
+                        ExtField { id: customShortTitleField; Layout.fillWidth: true; placeholderText: "移动端筛选条短名" }
+                    }
+                    ColumnLayout {
+                        Layout.preferredWidth: 160; spacing: 6
+                        Label { text: "角标（1-3 字符）"; color: Theme.inkMuted; font.pixelSize: Theme.label }
+                        ExtField { id: customMonogramField; Layout.fillWidth: true; placeholderText: "留空自动提取" }
+                    }
+                }
+                Label { text: "接入拓扑"; color: Theme.inkMuted; font.pixelSize: Theme.label }
+                RowLayout {
+                    spacing: 8
+                    Repeater {
+                        model: [
+                            { label: "ACP WebSocket", idx: 0 },
+                            { label: "ACP STDIO", idx: 1 },
+                            { label: "Loopback SDK", idx: 2 }
+                        ]
+                        delegate: ActionButton {
+                            required property var modelData
+                            text: modelData.label; primary: root.customTransportIdx === modelData.idx
+                            onClicked: root.customTransportIdx = modelData.idx
+                        }
+                    }
+                }
+                ColumnLayout {
+                    visible: root.customTransportIdx === 0; Layout.fillWidth: true; spacing: 10
+                    Label { text: "ACP WebSocket 地址"; color: Theme.inkMuted; font.pixelSize: Theme.label }
+                    ExtField { id: customWsUrlField; Layout.fillWidth: true; placeholderText: "本机 ws://127.0.0.1:端口/acp 或远程 wss://..." }
+                    Label { text: "请求头 JSON（可选）"; color: Theme.inkMuted; font.pixelSize: Theme.label }
+                    ExtArea { id: customWsHeadersArea; Layout.fillWidth: true; implicitHeight: 76; placeholderText: "{}" }
+                }
+                ColumnLayout {
+                    visible: root.customTransportIdx !== 0; Layout.fillWidth: true; spacing: 10
+                    Label {
+                        text: root.customTransportIdx === 1 ? "启动命令" : "启动命令（可选，填写后支持手机端直接新建会话）"
+                        color: Theme.inkMuted; font.pixelSize: Theme.label
+                    }
+                    ExtField { id: customStdioCmdField; Layout.fillWidth: true; placeholderText: "可执行文件或命令名" }
+                    Label { text: "命令参数（每行一项）"; color: Theme.inkMuted; font.pixelSize: Theme.label }
+                    ExtArea { id: customStdioArgsArea; Layout.fillWidth: true; implicitHeight: 76; placeholderText: "--acp" }
+                    Label { text: "环境变量 JSON（可选）"; color: Theme.inkMuted; font.pixelSize: Theme.label }
+                    ExtArea { id: customEnvArea; Layout.fillWidth: true; implicitHeight: 76; placeholderText: "{}" }
+                    ExtCheck {
+                        visible: root.customTransportIdx === 2
+                        id: customLoopbackViewOnlyCheck
+                        text: "手机关闭会话时仅断开视图（保持本机进程运行）"
+                    }
+                }
+                Label { visible: root.customFormError.length > 0; text: root.customFormError; color: Theme.danger; font.pixelSize: Theme.label; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            }
+        }
+        footer: RowLayout {
+            spacing: 10
+            Item { Layout.fillWidth: true }
+            ActionButton { text: "取消"; onClicked: customAgentEditorDialog.close() }
+            ActionButton { text: "保存"; primary: true; enabled: !root.busyCustomAgents; onClicked: root.submitCustomAgentEditor() }
+        }
+    }
+
+    ExtDialog {
+        id: importAgentServersDialog; objectName: "importAgentServersDialog"
+        title: "导入 agent_servers 配置"
+        width: 580
+        contentItem: ColumnLayout {
+            spacing: 10
+            Label {
+                text: "粘贴标准 ACP agent_servers JSON（兼容 Zed / JetBrains 格式）"
+                color: Theme.inkMuted; font.pixelSize: Theme.label; wrapMode: Text.WordWrap; Layout.fillWidth: true
+            }
+            ExtArea {
+                id: importAgentServersArea
+                Layout.fillWidth: true; implicitHeight: 200
+                placeholderText: "{\n  \"agent_servers\": {\n    \"my-agent\": { \"command\": \"my-agent\", \"args\": [\"--acp\"] }\n  }\n}"
+            }
+            Label { visible: root.importAgentServersError.length > 0; text: root.importAgentServersError; color: Theme.danger; font.pixelSize: Theme.label; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+        }
+        footer: RowLayout {
+            spacing: 10
+            Item { Layout.fillWidth: true }
+            ActionButton { text: "取消"; onClicked: importAgentServersDialog.close() }
+            ActionButton { text: "导入"; primary: true; enabled: !root.busyCustomAgents; onClicked: root.submitImportAgentServers() }
+        }
+    }
+
+    ExtDialog {
+        id: deleteCustomAgentDialog
+        title: "移除接入 Agent？"
+        width: 440
+        contentItem: Label {
+            text: "将从 Host 移除 ext." + root.deleteCustomSlug + " 并断开其当前桥接连接。"
+            color: Theme.inkMuted; font.pixelSize: Theme.body; wrapMode: Text.WordWrap
+        }
+        footer: RowLayout {
+            spacing: 10; Item { Layout.fillWidth: true }
+            ActionButton { text: "取消"; onClicked: deleteCustomAgentDialog.close() }
+            ActionButton { text: "移除"; danger: true; onClicked: { root.controller.removeCustomAgent(root.deleteCustomSlug); deleteCustomAgentDialog.close() } }
         }
     }
 

@@ -29,6 +29,7 @@ internal fun deviceAgentFeatures(
         AGY_DESKTOP_FEATURE,
         AGY_DESKTOP_ARCHIVE_FEATURE,
         GEMINI_WEB_FEATURE,
+        EXT_AGENTS_FEATURE,
         AGENT_ENABLEMENT_FEATURE,
         AGENT_DIAL_REVIEW_FEATURE,
         AGENT_EXTENSIONS_FEATURE.takeIf { enableAgentExtensions },
@@ -76,7 +77,8 @@ internal fun RemoteState.supportsKimiCode(kind: String?, id: String? = null): Bo
     KIMI_CODE_DESKTOP_KIND -> kimiCodeDesktopSupported
     else -> true
 }
-internal fun kimiSpawnMode(kind: String?, original: String): String = if (kind == KIMI_CODE_KIND || kind == KIMI_CODE_DESKTOP_KIND) "headless" else original
+internal fun kimiSpawnMode(kind: String?, original: String): String =
+    if (kind == KIMI_CODE_KIND || kind == KIMI_CODE_DESKTOP_KIND || AgentCatalog.isExtKind(kind)) "headless" else original
 internal fun RuntimeSummary.withKimiIdentity(): RuntimeSummary {
     val resolved = kimiKind(agentKind, runtimeId)
     return if (agentKind == null && resolved != null) copy(agentKind = resolved) else this

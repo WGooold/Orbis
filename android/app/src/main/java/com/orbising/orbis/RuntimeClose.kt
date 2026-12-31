@@ -9,9 +9,8 @@ internal const val RUNTIME_CLOSE_CAPABILITY = "orbis-close"
 internal const val RUNTIME_VIEW_CLOSE_FEATURE = "runtime.view-close.v1"
 internal const val RUNTIME_VIEW_CLOSE_CAPABILITY = "orbis-exit-view"
 
-private val sharedViewKinds = AgentCatalog.sharedRemoteViewKinds
 internal val RuntimeSummary.viewOnlyClose: Boolean
-    get() = agentKind in AgentCatalog.viewOnlyCloseKinds
+    get() = AgentCatalog.isViewOnlyClose(agentKind)
 
 /** SESSION-CLOSE-01: a dialog authorizes only these sessions on this connection. */
 internal data class RuntimeCloseTarget(
@@ -60,8 +59,8 @@ internal fun RuntimeSummary.remoteCloseCommand(
     viewCloseNegotiated: Boolean = negotiated,
 ): RuntimeSlashCommand? {
     val name = when {
-        agentKind in sharedViewKinds -> if (negotiated && viewCloseNegotiated) RUNTIME_VIEW_CLOSE_CAPABILITY else return null
-        negotiated && (agentKind == "claude" || agentKind == AGY_KIND) -> RUNTIME_CLOSE_CAPABILITY
+        AgentCatalog.usesSharedRemoteView(agentKind) -> if (negotiated && viewCloseNegotiated) RUNTIME_VIEW_CLOSE_CAPABILITY else return null
+        negotiated && (agentKind == "claude" || agentKind == AGY_KIND || AgentCatalog.isExtKind(agentKind)) -> RUNTIME_CLOSE_CAPABILITY
         else -> "quit"
     }
     return commands.firstOrNull { it.name == name && it.argument?.required != true && (!negotiated || it.source == "builtin") &&

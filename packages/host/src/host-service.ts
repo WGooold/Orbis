@@ -38,7 +38,21 @@ import { BotError, BotWorkerStartupError, type BotHostCallbacks, type BotManager
 import { BOT_ENGINE_LABELS } from "./bot-engine.js";
 import type { SessionVersion } from "./bot-suggestions.js";
 import type { BotArchiveOutcome, BotReadTarget, BotSessionTarget } from "./bot-history.js";
-import { ORBIS_DEFAULT_BOT_ID, botRuntimeId, isBotRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
+import {
+  DEVICE_FEATURE_EXT_AGENTS,
+  ORBIS_DEFAULT_BOT_ID,
+  botRuntimeId,
+  isBotRuntimeId,
+  isExtAgentKind,
+  parseBotIdFromRuntimeId,
+  resolveExtRuntimeAgentKind,
+  type BuiltInAgentKind,
+  type CustomAgentDescriptor,
+  type ExtAgentKind,
+} from "@orbis/protocol";
+import { CustomAgentRegistry, type CustomAgentRegistration } from "./custom-agent-registry.js";
+import { ExtAcpBackend } from "./ext-acp-backend.js";
+import { ExtLoopbackBackend } from "./ext-loopback-backend.js";
 import { BotFleetManager } from "./bot-fleet.js";
 import { validCodexWorkerPermissions } from "./codex-permissions.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
@@ -235,7 +249,7 @@ import { CodexHistoryCatalog, codexMode, isCodexHistoryId, isCodexKind, type Cod
 import { OpenCodeServiceConnection, type OpenCodeServiceStatus } from "./opencode-service-connection.js";
 import { OpenCodeBackend } from "./opencode-backend.js";
 import type { DshRuntime } from "./dsh-runtime.js";
-import { AGY_DESKTOP_KIND, DSH_DESKTOP_KIND, OPENCODE_KIND, OPENCODE_RUNTIME_PREFIX, policyAgentViews, allowsAgent, allowsAgentIdentity, allowsAgentRequest, allowsRuntime, applyDeviceViewEpoch, deviceAgentView,
+import { AGY_DESKTOP_KIND, DSH_DESKTOP_KIND, OPENCODE_KIND, OPENCODE_RUNTIME_PREFIX, policyAgentViews, allowsAgent, allowsAgentIdentity, allowsAgentRequest, allowsExtAgents, allowsRuntime, applyDeviceViewEpoch, deviceAgentView,
   hiddenKinds, negotiatedAgentFeature, projectAgentMessage, projectBackendDomain, type AgentView } from "./device-agent-visibility.js";
 import { GEMINI_WEB_KIND, isGeminiWebId, type GeminiWebRuntimeController } from "./gemini-web-types.js";
 import { OpenClawBackend } from "./openclaw-backend.js";
@@ -291,7 +305,7 @@ const sessionLane = (sessionId: string): string => JSON.stringify(["session", se
 /** The backend a resume addresses, from its explicit kind or namespaced ID; a legacy bare ID stays undefined. */
 function resumeAgentKind(target: { sessionId: string; agentKind?: AgentKind | undefined }): AgentKind | undefined {
   const id = target.sessionId, history = isCodexHistoryId(id as unknown);
-  return (kimiKindFromId(id) ?? (isAgyDesktopId(id) ? AGY_DESKTOP_KIND : undefined) ?? (isAgyId(id) ? AGY_KIND : undefined) ?? (isGeminiWebId(id) ? GEMINI_WEB_KIND : undefined) ?? target.agentKind) ?? (id.startsWith(OPENCLAW_PREFIX) ? OPENCLAW_KIND : id.startsWith("hermes:") ? "hermes"
+  return (kimiKindFromId(id) ?? (isAgyDesktopId(id) ? AGY_DESKTOP_KIND : undefined) ?? (isAgyId(id) ? AGY_KIND : undefined) ?? (isGeminiWebId(id) ? GEMINI_WEB_KIND : undefined) ?? resolveExtRuntimeAgentKind(id) ?? target.agentKind) ?? (id.startsWith(OPENCLAW_PREFIX) ? OPENCLAW_KIND : id.startsWith("hermes:") ? "hermes"
     : history ? "codex" : id.startsWith("codex-desktop:") ? "codexDesktop"
     : id.startsWith("dsh-desktop:") ? "dshDesktop" : id.startsWith("dsh:") ? "dsh" : undefined);
 }
@@ -492,6 +506,9 @@ export type HostServiceOptions = {
   /** Explicit isolated fixture, or false to prevent inheriting a user's opt-in. */
   openClaw?: OpenClawConfig | false;
   openClawLauncher?: OpenClawLocalLauncher;
+  /** ADR-0131: Pre-seeded or dynamically registered third-party extension agents (`ext.<slug>`). */
+  customAgents?: readonly CustomAgentRegistration[];
+  onCustomAgentsChanged?: () => void;
   /** Staged composition: only sources with a registered lifecycle can be edited by paired clients. */
   agentEnablement?: AgentEnablementController;
   extensionManager?: ExtensionManager;
@@ -567,6 +584,8 @@ export class HostService {
    * 接口，不为单个后端写特判。
    */
   #backends: AgentBackend[];
+  readonly #extBackends = new Map<ExtAgentKind, ExtAcpBackend | ExtLoopbackBackend>();
+  #constructed = false;
   #agy: AgyRuntime | undefined;
   #agyRetry: ReturnType<typeof setTimeout> | undefined;
   #agyDesktop: AgyDesktopRuntime | undefined;
@@ -584,7 +603,7 @@ export class HostService {
       },
       stop: async () => {
         this.#piLaunchable = false;
-        this.#loopback?.disconnectRuntimes("agent_disabled");
+        this.#loopback?.disconnectMatching((id) => !id.startsWith("ext."), "agent_disabled");
       },
     },
     claude: {
@@ -623,7 +642,7 @@ export class HostService {
     geminiWeb: { start: async lease => this.#startManagedGeminiWeb(lease), stop: () => this.#stopManagedGeminiWeb() },
     opencode: { start: async lease => this.#startOpenCode(true, lease.isCurrent), stop: async () => this.#stopOpenCode() },
     openclaw: { start: async lease => this.#startOpenClaw(lease.isCurrent), stop: async () => this.#stopManagedOpenClaw() },
-  } satisfies Record<AgentKind, AgentLifecycleRegistration>, (kind, phase) => this.#options.log?.(`Agent ${kind} ${phase} failed`));
+  } satisfies Record<BuiltInAgentKind, AgentLifecycleRegistration>, (kind, phase) => this.#options.log?.(`Agent ${kind} ${phase} failed`));
   #managedPolicy: AgentEnablementSnapshot | undefined;
   #disabledSources = new Set<AgentKind>();
   #unsubscribeEnablement: (() => void) | undefined;
@@ -943,7 +962,7 @@ export class HostService {
     }
     facts.identity({ hostId: this.#identity.hostId, hostName: this.#identity.hostName, protocolVersion: PROTOCOL_VERSION });
     const agents = this.#agentsSnapshot(); const launchableAgents = this.#launchableAgentsSnapshot();
-    const kinds: AgentKind[] = ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", ...(this.#openCodeBackend ? [OPENCODE_KIND] as const : []), ...(this.#agy ? [AGY_KIND] : []), ...(this.#agyDesktop ? [AGY_DESKTOP_KIND] : []), ...(this.#geminiWeb ? [GEMINI_WEB_KIND] : []), ...KIMI_KINDS.filter(kind => this.#kimi[kind] !== undefined || this.#managedPolicy && !this.#disabledSources.has(kind) && (kind !== KIMI_DESKTOP_KIND || this.#options.kimiCodeDesktopSupported === true))];
+    const kinds: AgentKind[] = ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", ...(this.#openCodeBackend ? [OPENCODE_KIND] as const : []), ...(this.#agy ? [AGY_KIND] : []), ...(this.#agyDesktop ? [AGY_DESKTOP_KIND] : []), ...(this.#geminiWeb ? [GEMINI_WEB_KIND] : []), ...KIMI_KINDS.filter(kind => this.#kimi[kind] !== undefined || this.#managedPolicy && !this.#disabledSources.has(kind) && (kind !== KIMI_DESKTOP_KIND || this.#options.kimiCodeDesktopSupported === true)), ...[...this.#extBackends.keys()].filter(kind => !this.#disabledSources.has(kind))];
     // A configured Gateway can fail before a backend exists. Project its diagnosis,
     // not an Agent or launch capability. Unconfigured hosts still have no row.
     if (this.#openClaw || this.#openClawSetupIssue) kinds.push(OPENCLAW_KIND);
@@ -996,7 +1015,7 @@ export class HostService {
       sync: this.#sessionSync.aggregateStats(), transfers: { uploads: this.#uploads.activeUploads, downloads: this.#downloads.activeDownloads }, retentionMs: 300_000,
       items: [...this.#sharedOperations.values()], truncated: this.#sharedOperationsTruncatedAt > Date.now() - 300_000 });
     facts.management({ lifecycle: this.#modelLifecycle, platform: process.platform, nodeVersion: process.version,
-      backends: this.#options.managementBackends?.() ?? kinds.filter(kind => kind !== OPENCLAW_KIND).map(kind => ({ kind, installed: null, version: null })) });
+      backends: this.#options.managementBackends?.() ?? kinds.filter(kind => kind !== OPENCLAW_KIND && !isExtAgentKind(kind)).map(kind => ({ kind, installed: null, version: null })) });
   }
 
   /** Desktop and mobile share the same committed model and snapshot serializer. */
@@ -1004,6 +1023,17 @@ export class HostService {
     this.refreshHostFacts();
     return buildAgentStateSnapshot({ registry: this.#agentStateRegistry, requestId: "desktop:host-state", scope: { kind: "host" },
       ...(domains === undefined ? {} : { domains }) });
+  }
+
+  readAgentState(runtimeId: string, domains?: readonly string[]): ReturnType<typeof buildAgentStateSnapshot> | undefined {
+    const scope = this.#agentFacts.scopeOf(runtimeId);
+    if (!scope || scope.kind !== "agent") return undefined;
+    return buildAgentStateSnapshot({
+      registry: this.#agentStateRegistry,
+      requestId: `desktop:agent-state:${runtimeId}`,
+      scope,
+      ...(domains === undefined ? {} : { domains }),
+    });
   }
 
   /** The first range read reconciles the source; cursor continuations read one committed immutable inventory. */
@@ -1111,6 +1141,7 @@ export class HostService {
   readonly #hermesConfigurations: SessionConfigurationStore;
   readonly #agyDesktopConfigurations: SessionConfigurationStore;
   readonly #geminiWebConfigurations: SessionConfigurationStore;
+  readonly #extSessionConfigurations: SessionConfigurationStore;
   readonly #multiAgentSubscriptions: MultiAgentSubscriptionManager;
   readonly #subscriptionAutoSwitch: SubscriptionAutoSwitchController;
   readonly #recentRuntimeErrors = new Map<string, { text: string; code?: string; at: number }>();
@@ -1151,6 +1182,7 @@ export class HostService {
     this.#agyDesktopConfigurations = new SessionConfigurationStore(join(stateDir, "agy-desktop-session-configuration.json"));
     // Released Hosts strictly parse their launch journal; keep this new kind in its own file.
     this.#geminiWebConfigurations = new SessionConfigurationStore(join(stateDir, "gemini-web-session-configuration.json"));
+    this.#extSessionConfigurations = new SessionConfigurationStore(join(stateDir, "ext-session-configuration.json"));
     const defaultPiDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
     const hasIsolatedProviderPaths =
       options.providers?.paths !== undefined && options.providers.paths.pi !== defaultPiDir;
@@ -1596,7 +1628,219 @@ export class HostService {
       this.#attachGeminiWebBackend(options.geminiWebRuntime);
     }
     if (!options.agentEnablement) this.#startOpenCode(false);
+    if (options.customAgents) {
+      for (const reg of options.customAgents) {
+        this.registerCustomAgent(reg, false);
+      }
+    }
+    this.#constructed = true;
     this.refreshHostFacts();
+  }
+
+  #isEnabledExtLoopback(kind: ExtAgentKind): boolean {
+    return !this.#disabledSources.has(kind) && this.#extBackends.get(kind) instanceof ExtLoopbackBackend;
+  }
+
+  #isSharedViewAgent(kind: AgentKind | undefined): boolean {
+    if (!kind) return false;
+    if (sharedViewBackend(kind)) return true;
+    if (isExtAgentKind(kind)) return this.#extBackends.get(kind)?.descriptor.viewOnlyClose === true;
+    return false;
+  }
+
+  #isNativeCloseAgent(kind: AgentKind | undefined): boolean {
+    if (!kind) return false;
+    if (kind === "claude" || kind === AGY_KIND) return true;
+    if (isExtAgentKind(kind)) {
+      const ext = this.#extBackends.get(kind);
+      return ext !== undefined && !ext.descriptor.viewOnlyClose && ext.canCloseSessions();
+    }
+    return false;
+  }
+
+  async #ensureExtBackendReady(kind: ExtAgentKind, current: () => boolean): Promise<ExtAcpBackend | ExtLoopbackBackend> {
+    if (!current() || this.#disabledSources.has(kind)) throw new AgentLaunchRevoked();
+    const ext = this.#extBackends.get(kind);
+    if (!ext) throw new ActivationError("agent_unsupported", `未注册扩展 Agent：${kind}`);
+    if (ext instanceof ExtAcpBackend && !ext.isReady()) {
+      await ext.start();
+      if (!current() || this.#extBackends.get(kind) !== ext || this.#disabledSources.has(kind)) {
+        throw new AgentLaunchRevoked();
+      }
+      if (!ext.isReady()) {
+        throw new ActivationError("agent_unsupported", `${ext.descriptor.title} 连接未就绪`);
+      }
+    }
+    return ext;
+  }
+
+  registerCustomAgent(registration: CustomAgentRegistration, autoStart = true): ExtAcpBackend | ExtLoopbackBackend {
+    const existingKind = `ext.${registration.slug}` as ExtAgentKind;
+    const prev = this.#extBackends.get(existingKind);
+    if (prev) {
+      this.#backends = this.#backends.filter((b) => b !== prev);
+      this.#extBackends.delete(existingKind);
+      if (prev instanceof ExtAcpBackend) {
+        void prev.stop().catch(() => {});
+      } else if (registration.transport.mode !== "loopback" || registration.enabled === false) {
+        this.#loopback?.disconnectMatching((id) => id.startsWith(`${existingKind}:`), "custom_agent_updated");
+      }
+    }
+
+    if (registration.transport.mode === "loopback") {
+      const backend = new ExtLoopbackBackend({
+        registration,
+        descriptorPath: () => this.#loopback?.descriptorPath,
+        toolContents: this.#piToolContents,
+        sendCommand: (runtimeId, commandId, command) => this.#loopback?.sendCommand(runtimeId, commandId, command) ?? false,
+        publishEvent: (runtimeId, event) => {
+          if (!this.#providerFactsClosing && !this.#serviceClosed) {
+            this.#publishRuntimeEvent(runtimeId, event);
+          }
+        },
+        onViewDetached: (runtime, reason) => {
+          if (this.#providerFactsClosing || this.#serviceClosed) return;
+          this.#notifications.end(runtime.runtimeId);
+          this.#markRuntimeOffline(runtime.runtimeId, reason);
+          this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId: runtime.runtimeId, reason });
+          this.#options.onCustomAgentsChanged?.();
+        },
+        onViewAttached: (runtime) => {
+          if (this.#providerFactsClosing || this.#serviceClosed) return;
+          this.#agentFacts.observe(runtime.runtimeId, { type: "runtime.metadata", metadata: runtime });
+          this.#notifications.attach(runtime.runtimeId, runtime.sessionId);
+          this.#broadcastDeviceMessage({ type: "runtime.online", runtime });
+          const capEntry = this.#loopback?.runtimeCapabilities().find((item) => item.runtimeId === runtime.runtimeId);
+          if (capEntry) {
+            this.#publishRuntimeEvent(runtime.runtimeId, backend.normalizeRuntimeEvent(capEntry.event));
+          }
+          this.#options.onCustomAgentsChanged?.();
+        },
+        allLoopbackRuntimes: () => this.#loopback?.runtimes ?? [],
+        ...(this.#options.log ? { log: this.#options.log } : {}),
+      });
+      this.#extBackends.set(backend.kind, backend);
+      if (registration.enabled !== false) {
+        this.#disabledSources.delete(backend.kind);
+        this.#backends.push(backend);
+      } else {
+        this.#disabledSources.add(backend.kind);
+      }
+      if (this.#constructed && !this.#providerFactsClosing && !this.#serviceClosed) {
+        this.#invalidateCatalog();
+        this.#broadcastDeviceReady(backend.kind);
+        void this.#botBackend?.refreshAllBots();
+      }
+      return backend;
+    }
+
+    const backend = new ExtAcpBackend({
+      hostId: this.#identity.hostId,
+      registration,
+      ...(this.#options.log ? { log: this.#options.log } : {}),
+    });
+    if (this.#toolContentStore) {
+      backend.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
+    }
+    backend.setEventSink((event, runtimeId) => {
+      if (!this.#providerFactsClosing && !this.#serviceClosed) {
+        this.#publishRuntimeEvent(runtimeId, event);
+      }
+    });
+    backend.onCatalogChange = () => {
+      if (!this.#providerFactsClosing && !this.#serviceClosed) this.#invalidateCatalog();
+    };
+    backend.onMetadataChange = (metadata) => {
+      if (this.#providerFactsClosing || this.#serviceClosed) return;
+      const { runtimeId, sessionId } = metadata;
+      const isNewOnline = !this.#notifications.has(runtimeId) || this.#notifications.needsAttach(runtimeId);
+      if (isNewOnline) {
+        this.#notifications.attach(runtimeId, sessionId);
+      }
+      this.#publishRuntimeEvent(runtimeId, { type: "runtime.metadata", metadata });
+      this.#broadcastDeviceMessage({ type: "runtime.online", runtime: metadata });
+      if (isNewOnline) {
+        this.#options.onCustomAgentsChanged?.();
+      }
+    };
+    backend.onOffline = (metadata, reason) => {
+      if (this.#providerFactsClosing || this.#serviceClosed) return;
+      this.#notifications.end(metadata.runtimeId);
+      this.#markRuntimeOffline(metadata.runtimeId, reason);
+      this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId: metadata.runtimeId, reason });
+      this.#options.onCustomAgentsChanged?.();
+    };
+    backend.onReadyChange = () => {
+      if (this.#providerFactsClosing || this.#serviceClosed) return;
+      this.#invalidateCatalog();
+      this.#broadcastDeviceReady(backend.kind);
+      void this.#botBackend?.refreshAllBots();
+      this.#options.onCustomAgentsChanged?.();
+    };
+
+    this.#extBackends.set(backend.kind, backend);
+    if (registration.enabled !== false) {
+      this.#disabledSources.delete(backend.kind);
+      this.#backends.push(backend);
+      if (autoStart && backend.descriptor.transport === "acp-ws") {
+        void backend.start().catch((err) => this.#options.log?.(`${backend.kind} 启动失败：${describeError(err)}`));
+      }
+    } else {
+      this.#disabledSources.add(backend.kind);
+    }
+    if (this.#constructed && !this.#providerFactsClosing && !this.#serviceClosed) {
+      this.#invalidateCatalog();
+      this.#broadcastDeviceReady(backend.kind);
+      void this.#botBackend?.refreshAllBots();
+    }
+    return backend;
+  }
+
+  getCustomAgentBackend(slugOrKind: string): ExtAcpBackend | ExtLoopbackBackend | undefined {
+    const kind = (slugOrKind.startsWith("ext.") ? slugOrKind : `ext.${slugOrKind}`) as ExtAgentKind;
+    return this.#extBackends.get(kind);
+  }
+
+  listCustomAgentStatuses(): Array<{
+    registration: CustomAgentRegistration;
+    descriptor: CustomAgentDescriptor;
+    enabled: boolean;
+    ready: boolean;
+    launchable: boolean;
+    onlineSessions: number;
+  }> {
+    const launchable = new Set(this.#launchableAgentsSnapshot());
+    return [...this.#extBackends.values()].map((b) => ({
+      registration: b.registration,
+      descriptor: b.descriptor,
+      enabled: !this.#disabledSources.has(b.kind),
+      ready: !this.#disabledSources.has(b.kind) && b.isReady(),
+      launchable: launchable.has(b.kind),
+      onlineSessions: b.directoryEntries().length,
+    }));
+  }
+
+  async unregisterCustomAgent(slugOrKind: string): Promise<void> {
+    const kind = (slugOrKind.startsWith("ext.") ? slugOrKind : `ext.${slugOrKind}`) as ExtAgentKind;
+    const backend = this.#extBackends.get(kind);
+    if (!backend) return;
+    this.#extBackends.delete(kind);
+    this.#backends = this.#backends.filter((b) => b !== backend);
+    this.#disabledSources.delete(kind);
+    if (backend instanceof ExtAcpBackend) {
+      await backend.stop().catch(() => {});
+    } else {
+      this.#loopback?.disconnectMatching((id) => id.startsWith(`${kind}:`), "custom_agent_removed");
+    }
+    this.#invalidateCatalog();
+    this.#broadcastDeviceReady(kind);
+    void this.#botBackend?.refreshAllBots();
+  }
+
+  #customAgentDescriptors(): CustomAgentDescriptor[] {
+    return [...this.#extBackends.values()]
+      .filter((b) => !this.#disabledSources.has(b.kind))
+      .map((b) => b.descriptor);
   }
 
   refreshAgyConnection(): Promise<void> {
@@ -2335,7 +2579,20 @@ export class HostService {
     // 那必须让用户看到，而不是悄悄重建。
     const identity = await loadOrCreateHostIdentity({ dir: stateDir });
     const store = await loadDeviceStore(stateDir);
-    const service = new HostService(options, stateDir, identity, store);
+    let customAgents = options.customAgents;
+    if (customAgents === undefined) {
+      try {
+        customAgents = await new CustomAgentRegistry(stateDir).list();
+      } catch (error) {
+        options.log?.(`读取自定义扩展 Agent 注册表失败：${describeError(error)}`);
+      }
+    }
+    const service = new HostService(
+      customAgents !== undefined ? { ...options, customAgents } : options,
+      stateDir,
+      identity,
+      store,
+    );
     try {
       const ids: unknown = JSON.parse(await readFile(join(stateDir, "codex-desktop-threads.json"), "utf8"));
       if (Array.isArray(ids)) {
@@ -2470,9 +2727,13 @@ export class HostService {
     return localLanEndpoints(this.#lan?.port ?? this.#lanPort);
   }
 
-  /** 当前已接入 Host 的本机 runtime（Pi 进程）。 */
+  /** 当前已接入 Host 的本机 runtime（Pi 进程；第三方 `ext.<slug>:*` 由各自 ExtLoopbackBackend 归属）。 */
   get localRuntimes(): readonly RuntimeMetadata[] {
-    return this.#disabledSources.has("pi") ? [] : this.#loopback?.runtimes ?? [];
+    return this.#disabledSources.has("pi")
+      ? []
+      : (this.#loopback?.runtimes ?? []).filter(
+          (runtime) => !runtime.runtimeId.startsWith("ext.") && !runtime.sessionId?.startsWith("ext."),
+        );
   }
 
   async assertProviderSwitchReady(kind: AgentKind): Promise<void> {
@@ -2693,6 +2954,9 @@ export class HostService {
         if (this.#hermes?.backend?.ownsRuntime(runtimeId)) this.#hermes.backend.announce(runtimeId);
         if (this.#openCodeBackend?.ownsRuntime(runtimeId)) this.#openCodeBackend.announce(runtimeId);
         if (this.#botBackend?.ownsRuntime(runtimeId)) this.#botBackend.announce(runtimeId);
+        for (const ext of this.#extBackends.values()) {
+          if (ext instanceof ExtAcpBackend && ext.ownsRuntime(runtimeId)) ext.announce(runtimeId);
+        }
       } finally {
         if (suppressKey !== undefined) this.#reconcilingCompactCapabilities.delete(suppressKey);
       }
@@ -2902,6 +3166,15 @@ export class HostService {
   /** Capture the source generation before starting an async operation. A later
    * re-enable must not resume an operation from the previous generation. */
   #sourceCurrent(kind: AgentKind): () => boolean {
+    if (isExtAgentKind(kind)) {
+      const ext = this.#extBackends.get(kind);
+      return () =>
+        !this.#providerFactsClosing &&
+        !this.#serviceClosed &&
+        ext !== undefined &&
+        this.#extBackends.get(kind) === ext &&
+        !this.#disabledSources.has(kind);
+    }
     const policy = this.#options.agentEnablement;
     const lease = policy?.lease(kind);
     return () => !this.#providerFactsClosing && !this.#serviceClosed && (policy === undefined || lease?.isCurrent() === true);
@@ -3245,7 +3518,7 @@ export class HostService {
     }
     // Policy visibility never changes the set of parsers negotiated by this device.
     const ready = message as { type?: string; deviceFeatures?: string[] };
-    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#options.botManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_HEVC) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_MOMENTUM) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_P2P_V2)) && ready.type === "device.ready" ? {
+    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#options.botManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_EXT_AGENTS) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_HEVC) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_MOMENTUM) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_P2P_V2)) && ready.type === "device.ready" ? {
       ...visible,
       ...(ready.deviceFeatures ? { deviceFeatures: ready.deviceFeatures } : {}),
       ...(this.#disabledSources.has("dshDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("dshDesktop")!) ? { dshDesktop: null } : {}),
@@ -3407,6 +3680,21 @@ export class HostService {
     const desktop = this.#dshDesktopSnapshot()?.state;
     if ((this.#managedPolicy ? this.#managedDshLaunchable.has("dshDesktop") : this.#options.dshDesktopLaunchable === true) && !agents.includes("dshDesktop")
       && desktop !== "unsupported" && desktop !== "notInstalled" && desktop !== "incompatible") agents.push("dshDesktop");
+    for (const ext of this.#extBackends.values()) {
+      if (this.#disabledSources.has(ext.kind)) continue;
+      if (ext instanceof ExtLoopbackBackend) {
+        if (!ext.canLaunch()) {
+          const idx = agents.indexOf(ext.kind);
+          if (idx >= 0) agents.splice(idx, 1);
+        } else if (!agents.includes(ext.kind)) {
+          agents.push(ext.kind);
+        }
+      } else if (ext instanceof ExtAcpBackend) {
+        if (!agents.includes(ext.kind)) {
+          agents.push(ext.kind);
+        }
+      }
+    }
     return agents.filter(kind => !this.#disabledSources.has(kind));
   }
 
@@ -3540,8 +3828,10 @@ export class HostService {
       dshDesktop: this.#dshDesktopSnapshot(),
       agyDesktop: this.#agyDesktopSnapshot(),
       geminiWeb: this.#geminiWebSnapshot(),
+      customAgents: this.#customAgentDescriptors(),
       hostFeatures: [
         HOST_FEATURE_DEVICE_FEATURES,
+        DEVICE_FEATURE_EXT_AGENTS,
         ...(this.#managedPolicy || this.#codexRuntimes().length || this.#options.ensureCodexRuntime || this.#options.ensureCodexDesktop ? [CODEX_UNIFIED_HISTORY] : []),
         ...(this.#managedPolicy ? [AGENT_ENABLEMENT_FEATURE, AGENT_ENABLEMENT_REVIEW_FEATURE] : []),
         ...(this.#options.extensionManager ? [AGENT_EXTENSIONS_FEATURE] : []),
@@ -3579,7 +3869,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(DEVICE_FEATURE_PROMPT_SUGGESTIONS) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_HEVC) || features.has(HOST_FEATURE_DESKTOP_MOMENTUM) || features.has(HOST_FEATURE_DESKTOP_STAGE) || features.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || features.has(HOST_FEATURE_SESSION_P2P) || features.has(HOST_FEATURE_P2P_V2) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
+      ...(features && (features.has(DEVICE_FEATURE_EXT_AGENTS) || features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) || features.has(DEVICE_FEATURE_GEMINI_WEB) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(DEVICE_FEATURE_PROMPT_SUGGESTIONS) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_DESKTOP_HEVC) || features.has(HOST_FEATURE_DESKTOP_MOMENTUM) || features.has(HOST_FEATURE_DESKTOP_STAGE) || features.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS) || features.has(HOST_FEATURE_SESSION_P2P) || features.has(HOST_FEATURE_P2P_V2) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -3636,8 +3926,20 @@ export class HostService {
       this.#hermes?.backend?.announce();
       this.#openCodeBackend?.announce();
       this.#botBackend?.announce();
-      for (const { runtimeId, event } of this.#loopback?.runtimeCapabilities() ?? []) {
+      for (const ext of this.#extBackends.values()) {
+        if (!this.#disabledSources.has(ext.kind) && ext instanceof ExtAcpBackend) ext.announce();
+      }
+      for (let { runtimeId, event } of this.#loopback?.runtimeCapabilities() ?? []) {
         if (this.#compactStateSubscriptions.owns(deviceId, runtimeId, "capabilities")) continue;
+        const extKind = resolveExtRuntimeAgentKind(runtimeId);
+        if (extKind) {
+          if (!this.#isEnabledExtLoopback(extKind)) continue;
+          const extBackend = this.#extBackends.get(extKind);
+          if (extBackend instanceof ExtLoopbackBackend) {
+            if (extBackend.isDetachedView(runtimeId)) continue;
+            event = extBackend.normalizeRuntimeEvent(event);
+          }
+        }
         this.#sendToDeviceOn(deviceId, kind, { type: "runtime.event", protocolVersion: PROTOCOL_VERSION, runtimeId,
           sequence: this.#nextEventSequence(runtimeId, channelForDeviceMessage({ type: "runtime.event", event })), event });
       }
@@ -3773,7 +4075,16 @@ export class HostService {
         hostId: this.#identity.hostId,
         ...(this.#options.log === undefined ? {} : { log: this.#options.log }),
         ...(this.#options.codexLaunch === undefined ? {} : { onCodexLaunch: this.#options.codexLaunch }),
-        admitRuntime: () => !this.#disabledSources.has("pi") && !this.#providerFactsClosing,
+        admitRuntime: (metadata) => {
+          if (this.#providerFactsClosing) return false;
+          if (metadata?.runtimeId.startsWith("ext.") || metadata?.sessionId?.startsWith("ext.")) {
+            const extKind = metadata ? resolveExtRuntimeAgentKind(metadata.runtimeId) : null;
+            if (!extKind || !metadata) return false;
+            if (metadata.sessionId !== undefined && metadata.sessionId !== metadata.runtimeId) return false;
+            return this.#isEnabledExtLoopback(extKind);
+          }
+          return !this.#disabledSources.has("pi");
+        },
         ...(this.#options.botManager
           ? {
               onBotRpc: (input: unknown) => this.#options.botManager!.handleLoopbackRpc(input),
@@ -3856,6 +4167,17 @@ export class HostService {
         },
         onFileChangeBoundary: (input, signal) => this.#acceptFileChangeBoundary(input, signal),
         onRuntimeOnline: (metadata) => {
+          const isExtAttempt = metadata.runtimeId.startsWith("ext.") || metadata.sessionId?.startsWith("ext.");
+          const extKind = resolveExtRuntimeAgentKind(metadata.runtimeId);
+          if (
+            isExtAttempt &&
+            (!extKind ||
+              !this.#isEnabledExtLoopback(extKind) ||
+              (metadata.sessionId !== undefined && metadata.sessionId !== metadata.runtimeId))
+          ) {
+            this.#loopback?.disconnectMatching((id) => id === metadata.runtimeId, "custom_agent_disabled");
+            return;
+          }
           const displaced = this.#agentFacts.displacedRuntime(metadata.runtimeId, metadata);
           if (displaced) this.#markRuntimeOffline(displaced.runtimeId, "replaced_by_new_runtime");
           this.#agentFacts.observe(metadata.runtimeId, { type: "runtime.metadata", metadata });
@@ -3864,18 +4186,58 @@ export class HostService {
             type: "runtime.online",
             runtime: metadata,
           });
+          if (extKind) {
+            const extBackend = this.#extBackends.get(extKind);
+            if (extBackend instanceof ExtLoopbackBackend) {
+              extBackend.clearDetachedView(metadata.runtimeId);
+            }
+            this.#invalidateCatalog();
+            this.#broadcastDeviceReady(extKind);
+            void this.#botBackend?.refreshAllBots();
+            this.#options.onCustomAgentsChanged?.();
+          }
         },
         onRuntimeOffline: (runtimeId, reason) => {
+          const extKind = resolveExtRuntimeAgentKind(runtimeId);
+          const extBackend = extKind ? this.#extBackends.get(extKind) : undefined;
+          const wasDetached = extBackend instanceof ExtLoopbackBackend && extBackend.isDetachedView(runtimeId);
+          if (extBackend instanceof ExtLoopbackBackend) {
+            extBackend.clearDetachedView(runtimeId);
+          }
           this.#markRuntimeOffline(runtimeId, reason);
           this.#notifications.offline(runtimeId);
-          this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
+          if (!wasDetached) {
+            this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
+          }
+          if (extKind) {
+            this.#invalidateCatalog();
+            this.#broadcastDeviceReady(extKind);
+            void this.#botBackend?.refreshAllBots();
+            this.#options.onCustomAgentsChanged?.();
+          }
         },
-        onRuntimeEvent: (runtimeId, _piSequence, event) => {
+        onRuntimeEvent: (runtimeId, _piSequence, rawEvent) => {
+          let event = rawEvent;
+          const extKind = resolveExtRuntimeAgentKind(runtimeId);
+          if (extKind) {
+            if (!this.#isEnabledExtLoopback(extKind)) return;
+            const extBackend = this.#extBackends.get(extKind);
+            if (extBackend instanceof ExtLoopbackBackend) {
+              if (extBackend.isDetachedView(runtimeId)) return;
+              event = extBackend.normalizeRuntimeEvent(event);
+            }
+          }
           // 顺手记下 artifact 的元数据（含 path）：这是 Host 之后能替 runtime 服务下载的依据。
           if (event.type === "artifact.started") this.#downloads.noteArtifact(runtimeId, event.artifact);
           this.#publishRuntimeEvent(runtimeId, event);
         },
         onRuntimeFrame: (_runtimeId, frame) => {
+          const extKind = resolveExtRuntimeAgentKind(_runtimeId);
+          if (extKind) {
+            if (!this.#isEnabledExtLoopback(extKind)) return;
+            const extBackend = this.#extBackends.get(extKind);
+            if (extBackend instanceof ExtLoopbackBackend && extBackend.isDetachedView(_runtimeId)) return;
+          }
           // artifact 分片是裸字节。以前它被当成 `data` 载荷发出去，手机按 UTF-8 解读再拿去
           // 解析 JSON，于是「下载」等于「界面报一句收到无效的中继服务器消息」。
           this.#broadcastBinary(frame, _runtimeId);
@@ -3883,6 +4245,12 @@ export class HostService {
       });
       this.#loopback = loopback;
       await loopback.start();
+    }
+
+    for (const extBackend of this.#extBackends.values()) {
+      if (!this.#disabledSources.has(extBackend.kind) && extBackend instanceof ExtAcpBackend && extBackend.descriptor.transport === "acp-ws") {
+        void extBackend.start().catch((err) => this.#options.log?.(`${extBackend.kind} 启动失败：${describeError(err)}`));
+      }
     }
 
     if (this.#options.codexRuntime !== undefined && !this.#disabledSources.has("codex")) {
@@ -4148,8 +4516,12 @@ export class HostService {
     return this.#resources.readSnapshot(forceFresh);
   }
 
-  executeResourceAction(requestId: string, action: HostResourceAction): Promise<HostResourcesActionResultMessage> {
-    return this.#resources.executeAction(requestId, action);
+  executeResourceAction(
+    requestId: string,
+    action: HostResourceAction,
+    allowAgent?: (kind: AgentKind) => boolean,
+  ): Promise<HostResourcesActionResultMessage> {
+    return this.#resources.executeAction(requestId, action, allowAgent);
   }
 
   #backendLocality(backend: AgentBackend): ResourceLocality {
@@ -4162,6 +4534,9 @@ export class HostService {
     if (backend.kind === "dsh") {
       const endpointUrl = (backend as DshRuntime).endpointUrl;
       return endpointUrl && !isLoopbackEndpoint(endpointUrl) ? "remote" : "local";
+    }
+    if (backend instanceof ExtAcpBackend) {
+      return backend.isRemoteEndpoint ? "remote" : "local";
     }
     return "local";
   }
@@ -4180,14 +4555,18 @@ export class HostService {
         seen.add(entry.runtimeId);
         const claudeProc = backend.kind === "claude" ? claudeProcesses.get(entry.runtimeId) : undefined;
         const piPid = backend.kind === "pi" ? this.#loopback?.runtimePid(entry.runtimeId) : undefined;
-        const canCloseSession = backend.kind === GEMINI_WEB_KIND || (!sharedViewBackend(backend.kind) && (
-          backend.kind === "pi"
-          || (backend.kind === "claude" && claudeProc !== undefined)
-          || backend.kind === AGY_KIND
-          || backend.kind === "codex"
-          || backend.kind === "dsh"
-          || backend.kind === KIMI_KIND
-        ));
+        const extBackend = isExtAgentKind(backend.kind) ? this.#extBackends.get(backend.kind) : undefined;
+        const extLoopbackPid = extBackend instanceof ExtLoopbackBackend ? this.#loopback?.runtimePid(entry.runtimeId) : undefined;
+        const canCloseSession = extBackend
+          ? extBackend.canCloseSessions()
+          : backend.kind === GEMINI_WEB_KIND || (!this.#isSharedViewAgent(backend.kind) && (
+              backend.kind === "pi"
+              || (backend.kind === "claude" && claudeProc !== undefined)
+              || backend.kind === AGY_KIND
+              || backend.kind === "codex"
+              || backend.kind === "dsh"
+              || backend.kind === KIMI_KIND
+            ));
         result.push({
           runtimeId: entry.runtimeId,
           sessionId: entry.sessionId ?? null,
@@ -4198,7 +4577,11 @@ export class HostService {
           locality,
           ...(claudeProc
             ? { pid: claudeProc.pid, ownedProcess: true }
-            : piPid !== undefined ? { pid: piPid } : {}),
+            : piPid !== undefined
+              ? { pid: piPid }
+              : extLoopbackPid !== undefined
+                ? { pid: extLoopbackPid }
+                : {}),
           canCloseSession,
         });
       }
@@ -4429,12 +4812,37 @@ export class HostService {
         });
       }
     }
+    for (const ext of this.#extBackends.values()) {
+      if (this.#disabledSources.has(ext.kind) || !(ext instanceof ExtAcpBackend)) continue;
+      const serviceId = `service:${ext.kind}`;
+      if (hasService(serviceId)) continue;
+      if (!ext.isReady() && !ext.isStarting && ext.pid === undefined) continue;
+      services.push({
+        id: serviceId,
+        agentKind: ext.kind,
+        label: ext.descriptor.title,
+        pid: ext.pid ?? null,
+        status: ext.isReady() ? "running" : "starting",
+        locality: ext.isRemoteEndpoint ? "remote" : "local",
+        ownedProcess: ext.descriptor.transport === "acp-stdio",
+        canTerminate: !ext.isRemoteEndpoint && (ext.isReady() || ext.isStarting),
+        canRestart: true,
+      });
+    }
     return services;
   }
 
   async #restartResourceService(serviceId: string): Promise<boolean> {
     if (this.#options.restartResourceService && await this.#options.restartResourceService(serviceId)) {
       return true;
+    }
+    if (serviceId.startsWith("service:ext.")) {
+      const extKind = serviceId.slice("service:".length) as ExtAgentKind;
+      const ext = this.#extBackends.get(extKind);
+      if (ext instanceof ExtAcpBackend && !this.#disabledSources.has(ext.kind)) {
+        return ext.reconnect();
+      }
+      return false;
     }
     if (serviceId === "service:agy") {
       await this.#suspendManagedAgy();
@@ -4454,6 +4862,15 @@ export class HostService {
   async #terminateResourceService(serviceId: string): Promise<boolean> {
     if (this.#options.terminateResourceService && await this.#options.terminateResourceService(serviceId)) {
       return true;
+    }
+    if (serviceId.startsWith("service:ext.")) {
+      const extKind = serviceId.slice("service:".length) as ExtAgentKind;
+      const ext = this.#extBackends.get(extKind);
+      if (ext instanceof ExtAcpBackend && (ext.isReady() || ext.isStarting)) {
+        await ext.disconnect();
+        return true;
+      }
+      return false;
     }
     switch (serviceId) {
       case "service:agy":
@@ -4544,6 +4961,11 @@ export class HostService {
     if (target.agentKind === "pi") {
       return this.#loopback?.sendCommand(target.runtimeId, randomUUID(), { type: "slash.execute", name: "quit", args: "" }) ?? false;
     }
+    if (isExtAgentKind(target.agentKind)) {
+      const ext = this.#extBackends.get(target.agentKind);
+      if (!ext || !ext.canCloseSessions()) return false;
+      return ext.closeSessionFromResources(target.runtimeId);
+    }
     if (sharedViewBackend(target.agentKind) && target.agentKind !== GEMINI_WEB_KIND) return false;
     const backend = this.#backends.find(candidate => candidate.kind === target.agentKind && candidate.isReady() && candidate.ownsRuntime(target.runtimeId));
     if (!backend) return false;
@@ -4592,6 +5014,9 @@ export class HostService {
     if (!this.#options.createAgyRuntime) this.#disabledSources.add(AGY_KIND);
     if (!this.#agyDesktopConfigured()) this.#disabledSources.add(AGY_DESKTOP_KIND);
     if (!this.#geminiWebConfigured()) this.#disabledSources.add(GEMINI_WEB_KIND);
+    for (const ext of this.#extBackends.values()) {
+      if (ext.registration.enabled === false) this.#disabledSources.add(ext.kind);
+    }
   }
 
   #applyManagedPolicy(snapshot: AgentEnablementSnapshot): void {
@@ -4862,8 +5287,8 @@ export class HostService {
     const scope = runtimeId ? this.#agentFacts.scopeOf(runtimeId) : undefined;
     const closeKind = (scope?.kind === "agent" ? scope.key.agentKind : undefined) ?? agentKind ?? undefined;
     const resolvedSessionId = sessionId ?? (scope?.kind === "agent" ? scope.key.sessionId : undefined);
-    const viewOnly = closeKind !== undefined && sharedViewBackend(closeKind);
-    const nativeClose = closeKind === "claude" || closeKind === AGY_KIND;
+    const viewOnly = this.#isSharedViewAgent(closeKind);
+    const nativeClose = this.#isNativeCloseAgent(closeKind);
     const menu = scope ? this.#agentStateRegistry.read<Record<string, AgentCapabilityItem>>(scope, "capabilities") : undefined;
     const capKey = viewOnly ? RUNTIME_VIEW_CLOSE_CAPABILITY : nativeClose ? RUNTIME_CLOSE_CAPABILITY : "quit";
     const closeGeneration = menu?.value?.[capKey]?.closeGeneration;
@@ -5757,7 +6182,7 @@ export class HostService {
             }
             return backend.dispatchCommand(runtimeId, id, command) === "handled";
           },
-          ...(backend.sessionConfiguration && (isCodexKind(kind) || kind === OPENCODE_KIND || kind === "dsh" || kind === "dshDesktop")
+          ...(backend.sessionConfiguration && (isCodexKind(kind) || kind === OPENCODE_KIND || kind === "dsh" || kind === "dshDesktop" || isExtAgentKind(kind))
             ? { catalog: () => backend.sessionConfiguration!(target.cwd, "session-only") } : {}),
         });
         const stamp = kind === AGY_KIND && outcome.applied ? this.#agy?.workerConfigurationStamp(runtimeId) : undefined;
@@ -5858,6 +6283,9 @@ export class HostService {
           backend = this.#backends.find(b => b.kind === kind && b.isReady());
         } else if (!backend && kind === AGY_KIND) {
           await this.#ensureAgyReady(() => !this.#serviceClosed);
+          backend = this.#backends.find(b => b.kind === kind && b.isReady());
+        } else if (!backend && isExtAgentKind(kind)) {
+          await this.#ensureExtBackendReady(kind, () => current() && !this.#serviceClosed);
           backend = this.#backends.find(b => b.kind === kind && b.isReady());
         }
         if (!backend || !backend.isReady()) throw new BotError(`${kind} 后端尚未就绪`);
@@ -6307,9 +6735,47 @@ export class HostService {
         if (!(manager instanceof BotFleetManager) && targetBotId && targetBotId !== manager.botId) {
           throw new BotError(`未找到 Bot: ${targetBotId}`);
         }
+        let dispatchPool = message.dispatchPool;
+        if (dispatchPool !== undefined && dispatchPool !== null && !features?.has(DEVICE_FEATURE_EXT_AGENTS)) {
+          const incomingPool = dispatchPool;
+          const currentSnap = manager instanceof BotFleetManager ? await manager.read(targetBotId) : await manager.read();
+          const currentConfig = currentSnap.dispatchPool?.config;
+          const allEnabledExtKinds = [...this.#extBackends.keys()].filter((k) => !this.#disabledSources.has(k));
+          const preservedEnabled = Array.isArray(currentConfig?.enabledAgents)
+            ? currentConfig.enabledAgents.filter(isExtAgentKind)
+            : allEnabledExtKinds;
+          const preservedModels = Object.fromEntries(
+            Object.entries(currentConfig?.allowedModels ?? {}).filter(([k]) => isExtAgentKind(k)),
+          );
+          const preservedDefault =
+            currentConfig?.defaultWorker && isExtAgentKind(currentConfig.defaultWorker.agentKind)
+              ? currentConfig.defaultWorker
+              : undefined;
+          const incomingAllowedModels =
+            incomingPool.allowedModels && typeof incomingPool.allowedModels === "object"
+              ? incomingPool.allowedModels
+              : {};
+          dispatchPool = {
+            ...incomingPool,
+            ...(Array.isArray(incomingPool.enabledAgents) && preservedEnabled.length > 0
+              ? {
+                  enabledAgents: [
+                    ...incomingPool.enabledAgents,
+                    ...preservedEnabled.filter((k) => !incomingPool.enabledAgents!.includes(k)),
+                  ],
+                }
+              : {}),
+            ...(Object.keys(preservedModels).length > 0
+              ? { allowedModels: { ...preservedModels, ...incomingAllowedModels } }
+              : {}),
+            ...((incomingPool.defaultWorker === null || incomingPool.defaultWorker === undefined) && preservedDefault
+              ? { defaultWorker: preservedDefault }
+              : {}),
+          };
+        }
         const res = await manager.configure({
           ...(message.codexWorkerPermissions === undefined ? {} : { codexWorkerPermissions: message.codexWorkerPermissions }),
-          ...(message.dispatchPool === undefined ? {} : { dispatchPool: message.dispatchPool }),
+          ...(dispatchPool === undefined ? {} : { dispatchPool }),
           ...(targetBotId ? { botId: targetBotId } : {}),
           expectedRevision: message.expectedRevision,
           ...(message.avatarColor !== undefined ? { avatarColor: message.avatarColor } : {}),
@@ -6624,6 +7090,9 @@ export class HostService {
       this.#catalogQueryDevices.clear();
       await this.#loopback?.stop();
       this.#loopback = undefined;
+      await Promise.allSettled(
+        [...this.#extBackends.values()].flatMap((b) => (b instanceof ExtAcpBackend ? [b.stop()] : [])),
+      );
       await this.#relay?.stop();
       this.#relay = undefined;
       await this.#persistChain;
@@ -7015,6 +7484,11 @@ export class HostService {
       if (allowsAgent(after, GEMINI_WEB_KIND)) this.#geminiWeb?.announce();
       if (allowsAgent(after, "hermes")) this.#hermes?.backend?.announce();
       if (allowsAgent(after, OPENCODE_KIND)) this.#openCodeBackend?.announce();
+      if (allowsExtAgents(after)) {
+        for (const ext of this.#extBackends.values()) {
+          if (!this.#disabledSources.has(ext.kind) && ext instanceof ExtAcpBackend) ext.announce();
+        }
+      }
       return;
     }
     if (message.type === "agent.enablement.read" || message.type === "agent.enablement.write") {
@@ -7352,7 +7826,11 @@ export class HostService {
     if (message.type === "host.resources.action") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      void this.executeResourceAction(message.requestId, message.action).then(result => {
+      void this.executeResourceAction(
+        message.requestId,
+        message.action,
+        (kind) => allowsAgent(this.#agentView(deviceId), kind),
+      ).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, {
           ...result,
@@ -7703,6 +8181,7 @@ export class HostService {
           : runtimeId.startsWith(OPENCODE_RUNTIME_PREFIX) ? this.#openCodeConfigurations
           : isAgyDesktopId(sessionId) ? this.#agyDesktopConfigurations
           : isGeminiWebId(sessionId) ? this.#geminiWebConfigurations
+          : resolveExtRuntimeAgentKind(runtimeId) || resolveExtRuntimeAgentKind(sessionId) ? this.#extSessionConfigurations
           : this.#sessionConfigurations).blocks(sessionId).then(async blocked => {
           const attachmentsVerified = !importTarget || blocked || await this.#uploads.ownsImportAttachments(deviceId, importTarget, command.attachments ?? []);
           if (epoch !== this.#deviceViewEpochs.get(deviceId) || !allowsRuntime(this.#agentView(deviceId), runtimeId)) return;
@@ -7980,8 +8459,8 @@ export class HostService {
           reject("会话已变化，请重新确认关闭。"); return;
         }
         closeKind = scope.key.agentKind;
-        viewOnly = sharedViewBackend(closeKind);
-        nativeClose = closeKind === "claude" || closeKind === AGY_KIND;
+        viewOnly = this.#isSharedViewAgent(closeKind);
+        nativeClose = this.#isNativeCloseAgent(closeKind);
         if (viewOnly && !this.#deviceFeatures.get(deviceId)?.has(RUNTIME_VIEW_CLOSE_FEATURE)) { reject("unsupported_command"); return; }
         const menu = this.#agentStateRegistry.read<Record<string, AgentCapabilityItem>>(scope, "capabilities");
         const capability = menu?.value?.[viewOnly ? RUNTIME_VIEW_CLOSE_CAPABILITY : nativeClose ? RUNTIME_CLOSE_CAPABILITY : "quit"];
@@ -8278,6 +8757,7 @@ export class HostService {
       throw new SessionConfigurationError("configuration_unavailable", "Hermes Gateway 未连接");
     }
     let backend = this.#backends.find(item => item.kind === kind);
+    if (isExtAgentKind(kind) && !backend?.isReady()) await this.#ensureExtBackendReady(kind, current);
     if (kind === AGY_KIND && !backend?.isReady()) await this.#ensureAgyReady(current);
     if (kind === AGY_DESKTOP_KIND && !backend?.isReady()) await this.#ensureAgyDesktopReady(current);
     if (kind === GEMINI_WEB_KIND && !backend?.isReady()) await this.#ensureGeminiWebReady(current);
@@ -8308,7 +8788,8 @@ export class HostService {
     if (!current() || !allowsAgentRequest(this.#agentView(deviceId), message)) { this.#rejectAgentFeature(deviceId, message); return; }
     let ledger = isKimiKind(kind) ? this.#kimiConfigurations[kind] : kind === GEMINI_WEB_KIND ? this.#geminiWebConfigurations : kind === OPENCLAW_KIND ? this.#openClawLaunches
       : kind === "hermes" ? this.#hermesConfigurations : kind === OPENCODE_KIND ? this.#openCodeConfigurations
-      : kind === AGY_DESKTOP_KIND ? this.#agyDesktopConfigurations : this.#sessionConfigurations;
+      : kind === AGY_DESKTOP_KIND ? this.#agyDesktopConfigurations
+      : isExtAgentKind(kind) ? this.#extSessionConfigurations : this.#sessionConfigurations;
     const sendLaunch = async (launchId: string) => {
       const observed = await ledger.result(deviceId, launchId, message.requestId);
       if (!current()) return;
@@ -8356,6 +8837,12 @@ export class HostService {
               && await candidateLedger.result(deviceId, message.launchId, message.requestId)
             ) {
               ledger = candidateLedger;
+              matched = true;
+            }
+          }
+          if (!matched && current() && allowsExtAgents(this.#agentView(deviceId))) {
+            if (await this.#extSessionConfigurations.result(deviceId, message.launchId, message.requestId)) {
+              ledger = this.#extSessionConfigurations;
               matched = true;
             }
           }
@@ -8999,6 +9486,10 @@ export class HostService {
           await this.#ensureGeminiWebReady(() => { try { requireCurrent(); return true; } catch { return false; } });
           backend = this.#backends.find(candidate => candidate.kind === GEMINI_WEB_KIND);
         }
+        if ((backend === undefined || !backend.isReady()) && isExtAgentKind(target.agentKind)) {
+          await this.#ensureExtBackendReady(target.agentKind, () => { try { requireCurrent(); return true; } catch { return false; } });
+          backend = this.#backends.find(candidate => candidate.kind === target.agentKind);
+        }
         if (backend === undefined) {
           throw new ActivationError(
             "agent_unsupported",
@@ -9037,6 +9528,10 @@ export class HostService {
         const current = requireLaunch(GEMINI_WEB_KIND);
         await this.#ensureGeminiWebReady(() => { try { current(); return true; } catch { return false; } });
       }
+      if (resumeKind !== undefined && isExtAgentKind(resumeKind) && this.#backends.every(backend => backend.kind !== resumeKind || !backend.isReady())) {
+        const current = requireLaunch(resumeKind);
+        await this.#ensureExtBackendReady(resumeKind, () => { try { current(); return true; } catch { return false; } });
+      }
       if (isKimiKind(resumeKind) && !this.#kimi[resumeKind]?.isReady()) {
         const current = this.#sourceCurrent(resumeKind);
         await this.#ensureKimiReady(resumeKind, () => current() && link?.active !== undefined && link === this.#links.get(deviceId) && epoch === this.#deviceViewEpochs.get(deviceId), target.sessionId);
@@ -9069,7 +9564,7 @@ export class HostService {
       for (const backend of this.#backends) {
         if (!backend.isReady() || !allowsAgent(this.#agentView(deviceId), backend.kind)) continue;
         if (resumeKind !== undefined && backend.kind !== resumeKind) continue;
-        if (resumeKind === undefined && (backend.kind === "codexDesktop" || backend.kind === "dshDesktop" || isKimiKind(backend.kind) || backend.kind === OPENCLAW_KIND || backend.kind === "hermes" || backend.kind === OPENCODE_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND)) continue;
+        if (resumeKind === undefined && (backend.kind === "codexDesktop" || backend.kind === "dshDesktop" || isKimiKind(backend.kind) || backend.kind === OPENCLAW_KIND || backend.kind === "hermes" || backend.kind === OPENCODE_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND || backend.kind === GEMINI_WEB_KIND || isExtAgentKind(backend.kind))) continue;
         try {
           const requireCurrent = requireLaunch(backend.kind);
           requireCurrent();
@@ -9539,6 +10034,13 @@ export class HostService {
     return current?.epoch === event.source.epoch && current.seq === event.source.seq && current.ready === event.source.ready;
   }
 
+  #ownsExtAcpRuntime(runtimeId: string): boolean {
+    for (const ext of this.#extBackends.values()) {
+      if (ext instanceof ExtAcpBackend && ext.ownsRuntime(runtimeId)) return true;
+    }
+    return false;
+  }
+
   #publishRuntimeEvent(
     runtimeId: string,
     event: RuntimeEvent,
@@ -9548,7 +10050,9 @@ export class HostService {
       event = { ...event, capabilities: boundRuntimeCapabilities(event.capabilities) };
     }
     if (this.#isCodexRuntime(runtimeId)) this.#deviceMessageRendering.observe(runtimeId, event);
-    if (!isKimiId(runtimeId) && !isAgyId(runtimeId) && !runtimeId.startsWith(OPENCLAW_PREFIX)) this.#fileChangeTurns.observe(runtimeId, event);
+    if (!isKimiId(runtimeId) && !isAgyId(runtimeId) && !runtimeId.startsWith(OPENCLAW_PREFIX) && !this.#ownsExtAcpRuntime(runtimeId)) {
+      this.#fileChangeTurns.observe(runtimeId, event);
+    }
     if (event.type === "tool.activity") {
       this.#options.botManager?.observeWorkerActivity(runtimeId, event.summary.tool.agent.sessionId, event);
       return;
@@ -9704,6 +10208,7 @@ export class HostService {
       this.#workerControls.observe(runtimeId, event);
       const turnBound = event.type === "command.result" && event.status === "pending" &&
         (this.#botBackend?.ownsRuntime(runtimeId) || this.#agy?.ownsRuntime(runtimeId) ||
+          this.#ownsExtAcpRuntime(runtimeId) ||
           (this.#dsh.dsh.runtime?.usesAcp && this.#dsh.dsh.runtime.ownsRuntime(runtimeId)));
       const owner = this.#commandOwners.receive(runtimeId, event, turnBound);
       if (owner !== undefined) {

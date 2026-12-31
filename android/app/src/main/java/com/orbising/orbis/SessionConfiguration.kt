@@ -112,16 +112,19 @@ internal fun RemoteState.sessionSpawnMode(explicit: String?): String = explicit 
 
 internal fun requiresHeadlessActivation(agentKind: String?, sessionId: String?): Boolean =
     agentKind in setOf(KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_DESKTOP_KIND, GEMINI_WEB_KIND, "openclaw") ||
+        AgentCatalog.isExtKind(agentKind) ||
         kimiKind(agentKind, sessionId) != null ||
         sessionId?.startsWith("agy-desktop:") == true ||
         sessionId?.startsWith("openclaw:") == true ||
-        sessionId?.startsWith("gemini-web:") == true
+        sessionId?.startsWith("gemini-web:") == true ||
+        sessionId?.startsWith("ext.") == true
 
 internal fun requiresConfiguredSessionCreate(agentKind: String): Boolean =
-    agentKind in setOf("openclaw", KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_KIND, AGY_DESKTOP_KIND, GEMINI_WEB_KIND)
+    agentKind in setOf("openclaw", KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_KIND, AGY_DESKTOP_KIND, GEMINI_WEB_KIND) ||
+        AgentCatalog.isExtKind(agentKind)
 
 internal fun configuredCreateSessionSpawnMode(agentKind: String, explicitSpawnMode: String?): String? =
-    if (agentKind in setOf("openclaw", KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_DESKTOP_KIND, GEMINI_WEB_KIND)) "headless"
+    if (agentKind in setOf("openclaw", KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_DESKTOP_KIND, GEMINI_WEB_KIND) || AgentCatalog.isExtKind(agentKind)) "headless"
     else explicitSpawnMode
 
 internal fun RemoteState.sessionActivationRequest(id: String, target: JsonObject, spawnMode: String? = null, codexLaunchMode: String? = null): JsonObject = buildJsonObject {

@@ -1,11 +1,11 @@
-import { AGENT_ENABLEMENT_CATALOG, AGENT_ENABLEMENT_ORDER, AgentEnablementChoiceSchema, AgentEnablementRevisionSchema, AgentKindSchema, type AgentKind, type AgentDisableReview } from "@orbis/protocol";
+import { AGENT_ENABLEMENT_CATALOG, AGENT_ENABLEMENT_ORDER, AgentEnablementChoiceSchema, AgentEnablementRevisionSchema, AgentKindSchema, BUILT_IN_AGENT_KINDS, type AgentKind, type AgentDisableReview, type BuiltInAgentKind } from "@orbis/protocol";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 
 /** The exhaustive Host-side catalog. Clients render rows, not per-Agent settings implementations. */
-export const agentEnablementCatalog = AGENT_ENABLEMENT_CATALOG satisfies Record<AgentKind, { label: string }>;
+export const agentEnablementCatalog = AGENT_ENABLEMENT_CATALOG satisfies Record<BuiltInAgentKind, { label: string }>;
 
 const fileName = "agent-enablement.json";
 const fileSchema = z.strictObject({
@@ -21,12 +21,12 @@ export class AgentDisableConfirmationRequired extends Error {
 }
 
 // Keep sibling sources adjacent without changing the shared AgentKind wire enum.
-export const agentEnablementOrder: AgentKind[] = [...AGENT_ENABLEMENT_ORDER];
+export const agentEnablementOrder: BuiltInAgentKind[] = [...AGENT_ENABLEMENT_ORDER];
 
 const changeSchema = AgentEnablementChoiceSchema.extend({ kind: AgentKindSchema });
 // Desktop bridge only. The paired protocol keeps its negotiated single-source write.
 const batchSchema = z.strictObject({
-  kinds: z.array(AgentKindSchema).min(1).max(agentEnablementOrder.length).refine(kinds => new Set(kinds).size === kinds.length),
+  kinds: z.array(AgentKindSchema).min(1).max(64).refine(kinds => new Set(kinds).size === kinds.length),
   enabled: z.boolean(),
   expectedRevision: AgentEnablementRevisionSchema,
   reviews: z.partialRecord(AgentKindSchema, AgentEnablementChoiceSchema.shape.review.unwrap()).optional(),
@@ -137,7 +137,7 @@ export class AgentEnablementStore {
       // default off without seeding their entries from ambient legacy configuration.
       const legacy = await this.#legacyChoices();
       const choices: File["choices"] = {};
-      for (const kind of AgentKindSchema.options) {
+      for (const kind of BUILT_IN_AGENT_KINDS) {
         const choice = legacy[kind];
         if (Object.hasOwn(legacy, kind) && typeof choice === "boolean") choices[kind] = choice;
       }
@@ -286,7 +286,7 @@ export class AgentLifecycleRegistry {
     registrations: Readonly<Partial<Record<AgentKind, AgentLifecycleRegistration>>>,
     private readonly onError: (kind: AgentKind, phase: "start" | "stop", error: unknown) => void,
   ) {
-    this.#slots = new Map(AgentKindSchema.options.flatMap(kind => {
+    this.#slots = new Map(BUILT_IN_AGENT_KINDS.flatMap(kind => {
       const registration = registrations[kind];
       return registration === undefined ? [] : [[kind, { registration, queue: Promise.resolve() }]];
     }));

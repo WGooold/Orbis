@@ -44,6 +44,7 @@ internal fun reconcileDraftAgent(
     if (supported != null) {
         val fallback = AgentCatalog.draftFallbackOrder
             .firstOrNull { it in supported && agentFamily(it) in kinds && (it != "opencode" || canChooseOpenCode) }
+            ?: kinds.firstOrNull { AgentCatalog.isExtKind(it) && it in supported }
             ?: "opencode".takeIf { "opencode" in kinds }
         if (fallback != null) {
             return DraftAgentReconciliation(fallback, allowUnavailableOpenCode = fallback == "opencode")

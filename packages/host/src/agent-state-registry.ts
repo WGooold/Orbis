@@ -276,6 +276,17 @@ export class AgentStateRegistry {
     return entry === undefined ? undefined : structuredClone(entry.state) as DomainState<T>;
   }
 
+  /** Fast primitive-only header peek avoiding a structuredClone on every paginated range check. */
+  peekMeta(scope: StateScope, domain: StateDomain): { readonly revision: number; readonly modelEpoch: string; readonly snapshotId: string | null } | undefined {
+    const entry = this.#entries.get(entryKey(scope, domain));
+    if (entry === undefined) return undefined;
+    const rawValue = entry.state.value;
+    const snapshotId = rawValue && typeof rawValue === "object" && typeof (rawValue as { snapshotId?: unknown }).snapshotId === "string"
+      ? (rawValue as { snapshotId: string }).snapshotId
+      : null;
+    return { revision: entry.state.revision, modelEpoch: entry.state.modelEpoch, snapshotId };
+  }
+
   /**
    * 基线读取契约：调用方带上自己已应用的版本，决定是「没变」「可直接应用」还是「必须重建基线」。
    * 只有 `ready` + `complete` 且有值的当前投影才自足；未知/部分/不可用都要回来源核对。

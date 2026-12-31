@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { AgentKindSchema, type AgentKind } from "@orbis/protocol";
+import { BUILT_IN_AGENT_KINDS, type AgentKind } from "@orbis/protocol";
 import { AgentBatchConfirmationRequired, AgentEnablementController, AgentEnablementStore, AgentLifecycleRegistry, type AgentLifecycleLease } from "./agent-enablement.js";
 
 const directories: string[] = [];
@@ -17,7 +17,7 @@ afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(p
 it("persists an all-off baseline for every known source", async () => {
   const path = await directory();
   const snapshot = await new AgentEnablementStore(path).read();
-  expect(snapshot.agents.map(row => row.kind).sort()).toEqual([...AgentKindSchema.options].sort());
+  expect(snapshot.agents.map(row => row.kind).sort()).toEqual([...BUILT_IN_AGENT_KINDS].sort());
   expect(snapshot.agents.map(row => row.kind).slice(0, 5)).toEqual(["codex", "codexDesktop", "claude", "dsh", "dshDesktop"]);
   expect(Object.fromEntries(snapshot.agents.filter(row => row.kind.endsWith("Desktop")).map(row => [row.kind, row.label]))).toEqual({
     codexDesktop: "Codex Desktop", dshDesktop: "DeepSeek Desktop", kimiCodeDesktop: "Kimi Code Desktop", agyDesktop: "Antigravity Desktop",

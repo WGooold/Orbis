@@ -347,9 +347,11 @@ export type SessionCatalogEntry = z.infer<typeof SessionCatalogEntrySchema>;
  * `agent-kind.ts` 是多个领域共用的身份枚举；AgentKey 与领域 envelope 在 `agent-state.ts`。
  * 客户端仍从 `@orbis/protocol` 取类型。
  */
+import { CustomAgentDescriptorSchema } from "./custom-agents.js";
 export * from "./agent-state.js";
 export * from "./agent-enablement.js";
 export * from "./agent-extensions.js";
+export * from "./custom-agents.js";
 export * from "./host-bot.js";
 export * from "./host-model-domains.js";
 
@@ -1728,6 +1730,14 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
      agyDesktop: AgyDesktopAttachSchema.nullable().optional(),
      /** Gemini Web Chrome 桥接入分档（ADR-0135）；只发给声明了 `agent.geminiWeb` 的设备。 */
      geminiWeb: GeminiWebAttachSchema.nullable().optional(),
+     /** ADR-0131: 第三方扩展 Agent 动态品牌与传输描述符；只发给声明了 `agent.ext.v1` 的设备。 */
+     customAgents: z
+       .array(CustomAgentDescriptorSchema)
+       .max(64)
+       .refine((items) => new Set(items.map((item) => item.kind)).size === items.length, {
+         message: "Duplicate custom agent kind in device.ready",
+       })
+       .optional(),
      /** Host 能接收的设备侧协商消息；旧 App 忽略此字段。 */
      hostFeatures: z.array(DeviceFeatureSchema).max(128).optional(),
      /** Echo the admitted features only to an App that has declared OpenClaw support. */

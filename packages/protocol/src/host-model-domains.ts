@@ -41,9 +41,9 @@ export const HostBackendsStateSchema = z.strictObject({
   backends: z.array(z.strictObject({
     kind: AgentKindSchema, ready: z.boolean(), launchable: z.boolean().nullable(), runtimeCount: count,
     reason: z.string().max(500).nullable(),
-  })).max(16),
-  agents: z.array(AgentKindSchema).max(16).optional(),
-  launchableAgents: z.array(AgentKindSchema).max(16).optional(),
+  })).max(128),
+  agents: z.array(AgentKindSchema).max(128).optional(),
+  launchableAgents: z.array(AgentKindSchema).max(128).optional(),
   codexDesktop: z.strictObject({
     state: z.enum(["unsupported", "notInstalled", "closed", "attached", "error"]), reason: z.string().min(1).max(256),
   }).nullable().optional(),
@@ -103,7 +103,7 @@ export type HostConnectionsState = z.infer<typeof HostConnectionsStateSchema>;
 export const HostManagementStateSchema = z.strictObject({
   lifecycle: z.enum(["starting", "running", "stopping", "stopped"]),
   platform: z.string().min(1).max(64), nodeVersion: z.string().min(1).max(64),
-  backends: z.array(z.strictObject({ kind: AgentKindSchema, installed: z.boolean().nullable(), version: z.string().max(128).nullable() })).max(16),
+  backends: z.array(z.strictObject({ kind: AgentKindSchema, installed: z.boolean().nullable(), version: z.string().max(128).nullable() })).max(128),
 });
 export type HostManagementState = z.infer<typeof HostManagementStateSchema>;
 

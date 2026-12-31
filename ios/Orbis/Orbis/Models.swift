@@ -202,15 +202,15 @@ struct RuntimeSummary: Codable, Hashable, Identifiable {
         return remoteCloseCommand(commands, negotiated: negotiated, viewCloseNegotiated: viewCloseNegotiated) == nil ? .unavailableCommand : nil
     }
     private var usesSharedRemoteView: Bool {
-        AgentCatalog.sharedRemoteViewKinds.contains(agentKind ?? "")
+        AgentCatalog.usesSharedRemoteView(agentKind)
     }
 
-    var viewOnlyClose: Bool { AgentCatalog.viewOnlyCloseKinds.contains(agentKind ?? "") }
+    var viewOnlyClose: Bool { AgentCatalog.isViewOnlyClose(agentKind) }
 
     func remoteCloseCommand(_ commands: [SlashCommand], negotiated: Bool, viewCloseNegotiated: Bool? = nil) -> SlashCommand? {
         let viewAdmitted = viewCloseNegotiated ?? negotiated
         guard !usesSharedRemoteView || (negotiated && viewAdmitted) else { return nil }
-        let name = usesSharedRemoteView ? SlashCommand.viewCloseCapability : negotiated && (agentKind == "claude" || agentKind == "agy") ? SlashCommand.closeCapability : "quit"
+        let name = usesSharedRemoteView ? SlashCommand.viewCloseCapability : negotiated && (agentKind == "claude" || agentKind == "agy" || AgentCatalog.isExtKind(agentKind)) ? SlashCommand.closeCapability : "quit"
         return commands.first {
             $0.name == name && $0.argument?.required != true && (!negotiated || $0.source == "builtin") &&
                 (name == "quit" || $0.closeGeneration?.isEmpty == false)

@@ -5947,6 +5947,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     const initial = await wait(message => message.type === "device.ready", true);
     expect(initial.hostFeatures).toEqual([
       "device.features",
+      "agent.ext.v1",
       HOST_FEATURE_IMPORT_TARGET,
       HOST_FEATURE_WEB_PREVIEW,
       HOST_FEATURE_NATIVE_FILE_PREVIEW,

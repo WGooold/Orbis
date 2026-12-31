@@ -159,7 +159,7 @@ export const BotDeskWorkspaceSchema = z.strictObject({
   branch: z.string().max(256).nullable(),
   dirtyCount: z.number().int().nonnegative().max(100_000).nullable(),
   lastActiveAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
-  agents: z.array(AgentKindSchema).max(16),
+  agents: z.array(AgentKindSchema).max(128),
 });
 export type BotDeskWorkspace = z.infer<typeof BotDeskWorkspaceSchema>;
 
@@ -423,7 +423,7 @@ export const BotDispatchPoolModelItemSchema = z.strictObject({
 export type BotDispatchPoolModelItem = z.infer<typeof BotDispatchPoolModelItemSchema>;
 
 export const BotDispatchPoolConfigSchema = z.strictObject({
-  enabledAgents: z.array(AgentKindSchema).max(16).nullable().optional(),
+  enabledAgents: z.array(AgentKindSchema).max(128).nullable().optional(),
   allowedModels: z.record(z.string().min(1).max(64), z.array(z.string().min(1).max(1024)).max(256)).nullable().optional(),
   defaultWorker: BotDispatchDefaultWorkerSchema.nullable().optional(),
 });
@@ -441,7 +441,7 @@ export type BotDispatchPoolCatalogAgent = z.infer<typeof BotDispatchPoolCatalogA
 
 export const BotDispatchPoolSnapshotSchema = z.strictObject({
   config: BotDispatchPoolConfigSchema,
-  agents: z.array(BotDispatchPoolCatalogAgentSchema).max(16),
+  agents: z.array(BotDispatchPoolCatalogAgentSchema).max(128),
 });
 export type BotDispatchPoolSnapshot = z.infer<typeof BotDispatchPoolSnapshotSchema>;
 
@@ -569,7 +569,7 @@ export const HostBotSnapshotSchema = z.strictObject({
   lastTidyUpAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
   lastLookAroundAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
   name: z.string().min(1).max(128),
-  availableAgents: z.array(AgentKindSchema).max(16),
+  availableAgents: z.array(AgentKindSchema).max(128),
   homeDir: z.string().min(1).max(4096),
   worktreeRoot: z.string().max(4096).nullable(),
   sessionId: z.string().min(1).max(256).nullable(),

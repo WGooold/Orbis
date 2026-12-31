@@ -315,7 +315,7 @@ export function normalizeDispatchPoolConfig(raw: unknown): BotDispatchPoolConfig
       const kp = AgentKindSchema.safeParse(entry.trim());
       if (kp.success) valid.push(kp.data);
     }
-    enabledAgents = [...new Set(valid)].slice(0, 16);
+    enabledAgents = [...new Set(valid)].slice(0, 128);
   }
 
   let allowedModels: Record<string, string[]> | undefined;
@@ -449,7 +449,7 @@ export function buildDispatchPoolSnapshot(params: {
 }): BotDispatchPoolSnapshot {
   const normalizedConfig = normalizeDispatchPoolConfig(params.pool) ?? {};
   const enabledSet = new Set(resolveEffectiveDispatchableAgents(params.hostAgents, normalizedConfig));
-  const agents: BotDispatchPoolCatalogAgent[] = params.hostAgents.slice(0, 16).map((agentKind) => {
+  const agents: BotDispatchPoolCatalogAgent[] = params.hostAgents.slice(0, 128).map((agentKind) => {
     const caps = getHarnessCapabilities(agentKind);
     const cachedModels = params.cachedModelsByAgent?.get(agentKind);
     const configuredIds = getAllowedModelsForAgent(agentKind, normalizedConfig);

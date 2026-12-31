@@ -177,9 +177,27 @@ struct SessionDrawerView: View, Equatable {
     private var catalog: SessionDirectoryCatalog { store.activeConnection.directoryCatalog }
     private var enabledAgentKinds: Set<String>? { store.activeConnection.directoryEnabledAgentKinds }
     private var unifiedCodex: Bool { store.activeConnection.unifiedCodexHistory }
+    private var availableExtFilterKinds: [String] {
+        guard store.extAgentsNegotiated else { return [] }
+        var seen = Set<String>()
+        var result: [String] = []
+        let candidates = store.customAgents.map(\.kind)
+            + (store.supportedAgents ?? []).filter(AgentCatalog.isExtKind)
+            + (store.launchableAgents ?? []).filter(AgentCatalog.isExtKind)
+            + catalog.sessions.compactMap(\.agentKind).filter(AgentCatalog.isExtKind)
+            + store.runtimes.compactMap(\.agentKind).filter(AgentCatalog.isExtKind)
+        for kind in candidates where seen.insert(kind).inserted && enabledAgentKinds?.contains(kind) != false {
+            result.append(kind)
+        }
+        return result
+    }
     private var filterKind: String? {
         guard let selected = state.kind else { return nil }
         let kind = unifiedCodex && selected == "codexDesktop" ? "codex" : selected
+        if AgentCatalog.isExtKind(kind) {
+            guard store.extAgentsNegotiated, availableExtFilterKinds.contains(kind) else { return nil }
+            return kind
+        }
         guard enabledAgentKinds?.contains(kind) != false,
               supportsKimiCode(kind: kind, web: store.activeConnection.kimiCodeSupported, desktop: store.activeConnection.kimiCodeDesktopSupported),
               kind != "openclaw" || store.openClawNegotiated else { return nil }
@@ -378,7 +396,7 @@ struct SessionDrawerView: View, Equatable {
         if kind == "agy" || session.sessionId.hasPrefix("agy:") {
             guard store.agyNegotiated else { return L10n.tr("不支持归档") }
         }
-        guard kind != "hermes" else { return L10n.tr("不支持归档") }
+        guard kind != "hermes", !AgentCatalog.isExtKind(kind) else { return L10n.tr("不支持归档") }
         guard !store.isArchiving(session.sessionId) else { return L10n.tr("处理中…") }
         guard session.archived != true else { return nil }
         let runtimes = store.runtimes.filter { $0.directorySessionId == session.sessionId || $0.sessionId == session.sessionId }
@@ -401,14 +419,18 @@ struct SessionDrawerView: View, Equatable {
     }
 
     private var filterMenuItems: [OrbisMenuItem] {
-        [OrbisMenuItem(title: L10n.tr("全部"), symbol: "line.3.horizontal.decrease", checked: filterKind == nil) { selectFilter(nil) }]
-        + AgentCatalog.drawerFilterOrder.filter { kind in
+        var visibleKinds = AgentCatalog.drawerFilterOrder.filter { kind in
             guard enabledAgentKinds?.contains(kind) != false, !unifiedCodex || kind != "codexDesktop" else { return false }
             if kind == "opencode", store.activeConnection.openCodeAvailability != nil { return true }
             if kind == kimiCodeKind { return store.activeConnection.kimiCodeSupported }; if kind == kimiCodeDesktopKind { return store.activeConnection.kimiCodeDesktopSupported }; if kind == "openclaw", !store.openClawNegotiated { return false }; if kind == "agyDesktop", !store.agyDesktopNegotiated { return false }; if kind == "geminiWeb", !store.geminiWebNegotiated { return false }
             return !["dshDesktop", "openclaw", "hermes", "opencode", "agy", "agyDesktop", "geminiWeb"].contains(kind) || store.supportedAgents?.contains(kind) == true
                 || store.launchableAgents?.contains(kind) == true || catalog.sessions.contains { $0.agentKind == kind }
-        }.map { kind in
+        }
+        for kind in availableExtFilterKinds where !visibleKinds.contains(kind) {
+            visibleKinds.append(kind)
+        }
+        return [OrbisMenuItem(title: L10n.tr("全部"), symbol: "line.3.horizontal.decrease", checked: filterKind == nil) { selectFilter(nil) }]
+        + visibleKinds.map { kind in
             let providers = kind == "codex" || kind == "codexDesktop"
                 ? sessionProviderOptions(catalog.sessions, kind: kind, current: store.currentProvider(for: kind)) : []
             return OrbisMenuItem(title: unifiedCodex && kind == "codex" ? "Codex" : filterTitle(kind), agentKind: kind, checked: filterKind == kind,
@@ -702,7 +724,13 @@ struct SessionDraftView: View {
     private var allowed: [String] {
         let enabled = owner.enabledAgentKinds
         let choices = owner.launchableAgents ?? owner.supportedAgents ?? (enabled == nil ? ["pi", "codex"] : [])
-        return choices.filter { enabled?.contains($0) != false && ($0 != "agy" || owner.agyNegotiated) && ($0 != "agyDesktop" || owner.agyDesktopNegotiated) && supportsGeminiWeb(kind: $0, negotiated: owner.geminiWebNegotiated) }.filter { supportsKimiCode(kind: $0, web: owner.kimiCodeSupported, desktop: owner.kimiCodeDesktopSupported) }.filter { $0 != "openclaw" || owner.openClawNegotiated }
+        return choices.filter {
+            enabled?.contains($0) != false &&
+                ($0 != "agy" || owner.agyNegotiated) &&
+                ($0 != "agyDesktop" || owner.agyDesktopNegotiated) &&
+                supportsGeminiWeb(kind: $0, negotiated: owner.geminiWebNegotiated) &&
+                (!AgentCatalog.isExtKind($0) || owner.extAgentsNegotiated)
+        }.filter { supportsKimiCode(kind: $0, web: owner.kimiCodeSupported, desktop: owner.kimiCodeDesktopSupported) }.filter { $0 != "openclaw" || owner.openClawNegotiated }
     }
     private var family: String { agentFamily(agent) }
     private func launchLabel(_ kind: String) -> String {
@@ -713,13 +741,19 @@ struct SessionDraftView: View {
     private var showsOpenCode: Bool { openCode != nil || (owner.connection == .secured && allowed.contains("opencode")) }
     private var openClawDiagnostic: String? { owner.openClawDraftDiagnostic() }
     private var agentChoices: [String] {
-        let all = AgentCatalog.draftFamilyOrder.filter { kind in
+        var all = AgentCatalog.draftFamilyOrder.filter { kind in
             switch kind {
             case "opencode": return showsOpenCode
             case kimiCodeKind, "agy": return agentVariants(kind).contains(where: allowed.contains)
             case "openclaw": return allowed.contains(kind) || openClawDiagnostic != nil
             case "hermes", "geminiWeb": return allowed.contains(kind)
             default: return true
+            }
+        }
+        if owner.extAgentsNegotiated {
+            var seen = Set(all)
+            for kind in (owner.customAgents.map(\.kind) + allowed.filter(AgentCatalog.isExtKind)) where allowed.contains(kind) && seen.insert(kind).inserted {
+                all.append(kind)
             }
         }
         guard let enabled = owner.enabledAgentKinds else { return all }

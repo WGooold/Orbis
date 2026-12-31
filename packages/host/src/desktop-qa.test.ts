@@ -61,7 +61,7 @@ describe("QA-ACT-02 isolated desktop bridge", () => {
         agentVersionRequirements: Record<string, unknown>;
         agentEnablement: { agents: Array<{ kind: string; label: string; enabled: boolean }> };
       };
-      expect(Object.keys(result.agentVersionRequirements).sort()).toEqual([...AgentKindSchema.options].sort());
+      expect(Object.keys(result.agentVersionRequirements).sort()).toEqual([...AgentKindSchema.options[0].options].sort());
       expect(result.agentVersionRequirements).toMatchObject({
         claude: { kind: "minimum", version: "2.1.287" },
         codexDesktop: { kind: "unknown" },

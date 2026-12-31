@@ -46,6 +46,11 @@ ApplicationWindow {
     Shortcut { sequence: StandardKey.Preferences; onActivated: window.selectPage(3) }
     property var expandedOverviewAgents: ({})
     property var overviewResourceConfirm: null
+    property int pendingExtensionsSection: 0
+    readonly property var syncedCustomAgents: (host.customAgents && host.customAgents.agents) ? host.customAgents.agents : []
+    function syncCustomAgentTheme() {
+        Theme.syncCustomAgents(syncedCustomAgents)
+    }
     property string usageRange: "7d"
     property string usageAgent: "all"
     property string usageModel: "all"
@@ -1273,7 +1278,7 @@ ApplicationWindow {
         pendingInspectBotItemId = String(itemId || "")
         selectPage(7)
     }
-    function selectPage(index) { if (index < 0 || index >= pageNames.length) index = 0; if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 2) host.checkAgentUpdatesIfStale(); else if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.loadBot(); else if (index === 8) { if (!host.tokenUsage || !host.tokenUsage.summary) host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: false }); host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: true, minSyncIntervalMs: 15000 }) } else if (index === 9 && (!host.hostBot || host.hostBot.revision === undefined)) host.loadBot() }
+    function selectPage(index) { if (index < 0 || index >= pageNames.length) index = 0; if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 2) host.checkAgentUpdatesIfStale(); else if (index === 3) settingsPane.load(); else if (index === 6) { host.loadExtensions(); host.refreshCustomAgents() } else if (index === 7) host.loadBot(); else if (index === 8) { if (!host.tokenUsage || !host.tokenUsage.summary) host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: false }); host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: true, minSyncIntervalMs: 15000 }) } else if (index === 9 && (!host.hostBot || host.hostBot.revision === undefined)) host.loadBot() }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -3556,7 +3561,8 @@ ApplicationWindow {
                                 SoftToolButton { symbol: "close"; Accessible.name: "取消多选"; onClicked: window.selectedAgents = [] }
                             }
                             ActionButton { objectName: "openTokenUsageShortcut"; text: "用量统计"; symbol: "bar_chart"; enabled: host.bridgeReady; onClicked: window.selectPage(8) }
-                            ActionButton { objectName: "openExtensionsShortcut"; text: "Skill 与 MCP"; symbol: "build"; enabled: host.bridgeReady; onClicked: window.selectPage(6) }
+                            ActionButton { objectName: "openCustomAgentsShortcut"; text: window.syncedCustomAgents.length > 0 ? ("接入 Agent（" + window.syncedCustomAgents.length + "）") : "接入 Agent"; symbol: "lan"; enabled: host.bridgeReady; onClicked: { window.pendingExtensionsSection = 3; window.selectPage(6) } }
+                            ActionButton { objectName: "openExtensionsShortcut"; text: "Skill 与 MCP"; symbol: "build"; enabled: host.bridgeReady; onClicked: { window.pendingExtensionsSection = 0; window.selectPage(6) } }
                             ActionButton { text: "全部更新到最新（" + window.batchAgentTargets().length + "）"; visible: window.batchAgentTargets().length > 0; enabled: window.canEditAgent && !host.agentInstalling; onClicked: window.showAgentBatch() }
                         }
                         Hint { visible: host.bridgeReady && !window.agentRows.length; text: "无法读取 Agent 设置，请检查 Host 状态目录后重启 Host。"; Layout.fillWidth: true }
@@ -5818,6 +5824,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         sourceComponent: ExtensionsPane {
                             controller: host
+                            initialSection: window.pendingExtensionsSection
                         }
                     }
                     Loader {
@@ -8471,9 +8478,10 @@ ApplicationWindow {
         if (!host.exiting && host.qr.length > 0 && !pairDialog.visible) pairDialog.open()
         if (host.qr.length === 0 && pairDialog.visible) pairDialog.close()
     }
-    Component.onCompleted: syncModalHostState()
+    Component.onCompleted: { syncCustomAgentTheme(); syncModalHostState() }
     Connections {
         target: host
+        function onCustomAgentsChanged() { window.syncCustomAgentTheme() }
         function onExitConfirmationRequested() { window.showNormal(); window.raise(); window.requestActivate(); exitDialog.open() }
         function onUpdateConfirmationRequested() { hostUpdateDialog.open() }
         function onInstallerConfirmationRequested() { window.showNormal(); window.raise(); window.requestActivate(); installerExitDialog.open() }

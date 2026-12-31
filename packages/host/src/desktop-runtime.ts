@@ -37,6 +37,14 @@ import {
 } from "@orbis/protocol";
 import { AgentBatchConfirmationRequired, AgentDisableConfirmationRequired, AgentEnablementController, AgentEnablementStore, type AgentEnablementResult, type AgentEnablementSnapshot } from "./agent-enablement.js";
 import { ExtensionError, ExtensionManager, type DesktopMcpServerDetail, type ExtensionMutationResult, type ImportExtensionsResult } from "./extension-manager.js";
+import {
+  CustomAgentRegistry,
+  CustomAgentRegistrationSchema,
+  parseStandardAcpAgentServers,
+  toCustomAgentDescriptor,
+  type CustomAgentRegistration,
+} from "./custom-agent-registry.js";
+import { ExtAcpBackend } from "./ext-acp-backend.js";
 import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
 import { isSubscriptionQuotaAgentKind, type SubscriptionQuotaAgentKind } from "./bot-quota-awareness.js";
@@ -326,6 +334,7 @@ export class DesktopRuntime {
   #codexReloadPending = false;
   #codexRecoveryTimer: NodeJS.Timeout | undefined;
   #codexHealthyTimer: NodeJS.Timeout | undefined;
+  #customAgentsRefreshTimer: NodeJS.Timeout | undefined;
   #codexCrashCount = 0;
   #dshReloadPending = false;
   #reloadingAgent = false;
@@ -576,6 +585,7 @@ export class DesktopRuntime {
     // it may run four `claude` commands, and the desktop must not look frozen meanwhile.
     const enablement = await this.readAgentEnablement().catch(() => { this.log("无法读取 Agent 启用设置"); return null; });
     const agentExtensions = await this.readExtensions().catch(() => { this.log("无法读取扩展设置"); return null; });
+    const customAgents = await this.readCustomAgents().catch(() => { this.log("无法读取自定义接入 Agent"); return { agents: [] }; });
     const hostBot = await this.readBot().catch(() => null);
     await this.#remoteDesktop.ensureLoaded().catch(() => {});
     this.#ensureClaudeIntegration(settings);
@@ -604,7 +614,7 @@ export class DesktopRuntime {
     const kimi = await this.#kimiCodeConfig();
     return { kimiCodeSupported: !this.#qa, kimiCodeDefaultSource: kimi?.kimiCodeSource ?? "web",
       kimiDesktopSupported: !this.#qa && supportsKimiDesktop, hostId: identity.hostId, hostName: identity.hostName, hostPub: toBase64Url(identity.publicRaw), stateDir: resolve(this.#stateDir), devices, nodeVersion: process.version,
-      agentEnablement: enablement, ...(agentExtensions ? { agentExtensions } : {}), ...(hostBot ? { hostBot } : {}), agentVersionRequirements,
+      agentEnablement: enablement, ...(agentExtensions ? { agentExtensions } : {}), customAgents, ...(hostBot ? { hostBot } : {}), agentVersionRequirements,
       ...(!this.#qa && (process.platform === "darwin" || process.platform === "win32")
         ? { openCodeTuiTabsEnabled: await openCodeTuiTabsInstalled().catch(() => false) } : {}),
       agySetup: await this.agySetupInfo(),
@@ -1629,6 +1639,170 @@ export class DesktopRuntime {
     return await this.#geminiMcp.revokeClient(clientId);
   }
 
+  async readCustomAgents(): Promise<{
+    agents: Array<{
+      slug: string;
+      kind: string;
+      title: string;
+      shortTitle: string;
+      enabled: boolean;
+      ready: boolean;
+      launchable: boolean;
+      onlineSessions: number;
+      transport: string;
+      endpointSummary: string;
+      lightHex: string;
+      darkHex: string;
+      monogram: string;
+      variantBadge: string | null;
+      viewOnlyClose: boolean;
+      registration: CustomAgentRegistration;
+    }>;
+  }> {
+    const store = new CustomAgentRegistry(this.#stateDir);
+    const saved = await store.list();
+    const liveBySlug = new Map(
+      (this.#service?.listCustomAgentStatuses() ?? []).map((item) => [item.registration.slug, item]),
+    );
+    const agents = saved.map((reg) => {
+      const live = liveBySlug.get(reg.slug);
+      const desc = live?.descriptor ?? toCustomAgentDescriptor(reg);
+      const endpointSummary =
+        reg.transport.mode === "acp-ws"
+          ? reg.transport.url
+          : reg.transport.mode === "acp-stdio"
+            ? [reg.transport.command, ...reg.transport.args].join(" ")
+            : reg.transport.launchCommand
+              ? [reg.transport.launchCommand, ...reg.transport.launchArgs].join(" ")
+              : "终端主动接入 (~/.orbis/loopback.json)";
+      return {
+        slug: reg.slug,
+        kind: desc.kind,
+        title: desc.title,
+        shortTitle: desc.shortTitle,
+        enabled: reg.enabled !== false,
+        ready: live?.ready ?? false,
+        launchable: live?.launchable ?? false,
+        onlineSessions: live?.onlineSessions ?? 0,
+        transport: desc.transport,
+        endpointSummary,
+        lightHex: desc.lightHex,
+        darkHex: desc.darkHex,
+        monogram: desc.monogram,
+        variantBadge: desc.variantBadge,
+        viewOnlyClose: desc.viewOnlyClose,
+        registration: reg,
+      };
+    });
+    return { agents };
+  }
+
+  async upsertCustomAgent(
+    input: unknown,
+    allowOverwrite = true,
+  ): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
+    const parsed = CustomAgentRegistrationSchema.parse(input);
+    const store = new CustomAgentRegistry(this.#stateDir);
+    await store.upsert(parsed, { allowOverwrite });
+    if (this.#service) {
+      if (parsed.enabled === false) {
+        await this.#service.unregisterCustomAgent(parsed.slug);
+      } else {
+        this.#service.registerCustomAgent(parsed, true);
+      }
+    }
+    const snapshot = await this.readCustomAgents();
+    this.#emit({ event: "customAgents", snapshot });
+    return snapshot;
+  }
+
+  async setCustomAgentEnabled(
+    slugRaw: unknown,
+    enabled: boolean,
+  ): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
+    const slug = typeof slugRaw === "string" ? slugRaw.replace(/^ext\./u, "").trim() : "";
+    const store = new CustomAgentRegistry(this.#stateDir);
+    let updated: CustomAgentRegistration | undefined;
+    await store.mutate((existing) => {
+      const index = existing.findIndex((item) => item.slug === slug);
+      if (index < 0) throw new Error(`未找到自定义 Agent: ${slug}`);
+      updated = { ...existing[index]!, enabled };
+      const next = [...existing];
+      next[index] = updated;
+      return next;
+    });
+    if (this.#service && updated) {
+      if (!enabled) {
+        await this.#service.unregisterCustomAgent(slug);
+      } else {
+        this.#service.registerCustomAgent(updated, true);
+      }
+    }
+    const snapshot = await this.readCustomAgents();
+    this.#emit({ event: "customAgents", snapshot });
+    return snapshot;
+  }
+
+  async removeCustomAgent(
+    slugRaw: unknown,
+  ): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
+    const slug = typeof slugRaw === "string" ? slugRaw.replace(/^ext\./u, "").trim() : "";
+    if (!slug) throw new Error("缺少自定义 Agent 标识");
+    const store = new CustomAgentRegistry(this.#stateDir);
+    await store.remove(slug);
+    await this.#service?.unregisterCustomAgent(slug);
+    const snapshot = await this.readCustomAgents();
+    this.#emit({ event: "customAgents", snapshot });
+    return snapshot;
+  }
+
+  async importCustomAgentServers(rawJsonText: unknown): Promise<{
+    importedCount: number;
+    snapshot: Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>;
+  }> {
+    const parsedJson: unknown =
+      typeof rawJsonText === "string" ? JSON.parse(rawJsonText) : rawJsonText;
+    const entries = parseStandardAcpAgentServers(parsedJson);
+    if (entries.length === 0) throw new Error("未在 agent_servers 中找到可导入的 Agent 条目");
+    const store = new CustomAgentRegistry(this.#stateDir);
+    const { added } = await store.importRegistrations(entries);
+    for (const entry of added) {
+      if (entry.enabled !== false) {
+        this.#service?.registerCustomAgent(entry, true);
+      }
+    }
+    const snapshot = await this.readCustomAgents();
+    this.#emit({ event: "customAgents", snapshot });
+    return { importedCount: added.length, snapshot };
+  }
+
+  async reconnectCustomAgent(
+    slugRaw: unknown,
+  ): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
+    const slug = typeof slugRaw === "string" ? slugRaw.replace(/^ext\./u, "").trim() : "";
+    const backend = this.#service?.getCustomAgentBackend(slug);
+    if (backend instanceof ExtAcpBackend) {
+      await backend.reconnect();
+    }
+    const snapshot = await this.readCustomAgents();
+    this.#emit({ event: "customAgents", snapshot });
+    return snapshot;
+  }
+
+  #scheduleCustomAgentsPush(): void {
+    if (this.#customAgentsRefreshTimer !== undefined) return;
+    this.#customAgentsRefreshTimer = setTimeout(() => {
+      this.#customAgentsRefreshTimer = undefined;
+      if (!this.#service) return;
+      void this.readCustomAgents()
+        .then((snapshot) => {
+          if (this.#service) this.#emit({ event: "customAgents", snapshot });
+        })
+        .catch(() => undefined);
+    }, 50);
+    this.#customAgentsRefreshTimer.unref?.();
+  }
+
   async readDesktopControl(probe = false, restartIdleHelper = false): Promise<RemoteDesktopControlStatus> {
     return await this.#remoteDesktop.readStatus(!this.#qa && probe, !this.#qa && restartIdleHelper);
   }
@@ -1863,6 +2037,11 @@ export class DesktopRuntime {
         agentEnablement: this.#agentEnablement,
         extensionManager: this.#extensions,
         botManager: this.#bot,
+        onCustomAgentsChanged: () => {
+          if (this.#service === service && this.#desired === settings) {
+            this.#scheduleCustomAgentsPush();
+          }
+        },
         remoteDesktopManager: this.#remoteDesktop,
         onSubscriptionAutoSwitchChanged: state => this.#emit({ event: "autoSwitchChanged", state }),
         ...(this.#qa ? { openClaw: false as const, opencodeConnection: false as const } : {}),
@@ -3585,6 +3764,10 @@ export class DesktopRuntime {
     if (this.#codexHealthyTimer !== undefined) {
       clearTimeout(this.#codexHealthyTimer);
       this.#codexHealthyTimer = undefined;
+    }
+    if (this.#customAgentsRefreshTimer !== undefined) {
+      clearTimeout(this.#customAgentsRefreshTimer);
+      this.#customAgentsRefreshTimer = undefined;
     }
     this.#codexPending = undefined;
     const prepare = this.#codexPrepare; this.#codexPrepare = undefined; prepare?.abort();

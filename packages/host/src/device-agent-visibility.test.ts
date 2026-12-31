@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { DEVICE_FEATURE_GEMINI_WEB, type AgentSessionSummary, type CatalogQueryRequest, type HostCatalogState } from "@orbis/protocol";
+import { DEVICE_FEATURE_EXT_AGENTS, DEVICE_FEATURE_GEMINI_WEB, type AgentSessionSummary, type CatalogQueryRequest, type HostCatalogState } from "@orbis/protocol";
 import { AgentStateRegistry } from "./agent-state-registry.js";
 import { CompactStateModel } from "./compact-state-model.js";
 import { agentViews, allowsAgent, allowsAgentRequest, deviceAgentView, hiddenKinds, policyAgentViews, projectAgentMessage, projectBackendDomain } from "./device-agent-visibility.js";
 import { HostStateFacts } from "./host-state-facts.js";
 
-const kinds = ["pi", "dshDesktop", "kimiCode", "kimiCodeDesktop", "openclaw", "hermes", "agy", "agyDesktop", "geminiWeb"] as const;
-const row = (index: number): AgentSessionSummary => ({ agentKind: kinds[index % kinds.length]!, sessionId: `s${index}`,
-  cwd: `/isolated/${index % 6}`, hostname: "fixture", createdAt: 1, modifiedAt: 200 - index, messageCount: 0, firstMessage: "a".repeat(900) });
+const kinds = ["pi", "dshDesktop", "kimiCode", "kimiCodeDesktop", "openclaw", "hermes", "agy", "agyDesktop", "geminiWeb", "ext.demo"] as const;
+const row = (index: number): AgentSessionSummary => {
+  const agentKind = kinds[index % kinds.length]!;
+  const sessionId = agentKind.startsWith("ext.") ? `${agentKind}:s${index}` : `s${index}`;
+  return { agentKind, sessionId,
+    cwd: `/isolated/${index % 6}`, hostname: "fixture", createdAt: 1, modifiedAt: 200 - index, messageCount: 0, firstMessage: "a".repeat(900) };
+};
 
 describe("KIMI-06 negotiated device projections", () => {
   it("isolates Kimi Web and Desktop sessions and requests by their declared features", () => {
@@ -210,5 +214,34 @@ describe("ADR-0064 Gemini Web negotiated projections", () => {
       type: "session.activate",
       target: { type: "resume", agentKind: "geminiWeb", sessionId: runtimeId },
     })).toBe(true);
+  });
+
+  it("isolates ext.<slug> agents, customAgents metadata, and runtimes behind agent.ext.v1", () => {
+    const legacyView = deviceAgentView(new Set(["agent.agy", DEVICE_FEATURE_GEMINI_WEB]));
+    const extView = deviceAgentView(new Set(["agent.agy", DEVICE_FEATURE_GEMINI_WEB, DEVICE_FEATURE_EXT_AGENTS]));
+    const extRuntime = { runtimeId: "ext.demo:s1", sessionId: "ext.demo:s1", agentKind: "ext.demo" as const };
+    expect(allowsAgentRequest(legacyView, { type: "session.activate", target: { type: "new", agentKind: "ext.demo", cwd: "/tmp" } })).toBe(false);
+    expect(allowsAgentRequest(legacyView, { type: "session.activate", target: { type: "resume", sessionId: "ext.demo:s1" } })).toBe(false);
+    expect(allowsAgentRequest(extView, { type: "session.activate", target: { type: "new", agentKind: "ext.demo", cwd: "/tmp" } })).toBe(true);
+    expect(allowsAgentRequest(extView, { type: "session.activate", target: { type: "resume", sessionId: "ext.demo:s1" } })).toBe(true);
+
+    const ready = {
+      type: "device.ready",
+      agents: ["pi", "geminiWeb", "ext.demo"],
+      launchableAgents: ["pi", "geminiWeb", "ext.demo"],
+      runtimes: [{ runtimeId: "pi:1" }, extRuntime],
+      customAgents: [{ slug: "demo", kind: "ext.demo", title: "Demo", shortTitle: "Demo", monogram: "DE", lightHex: "#111111", darkHex: "#EEEEEE", variantBadge: "web", transport: "acp-ws", viewOnlyClose: true }],
+    };
+    const projectedLegacy = projectAgentMessage(legacyView, ready) as Record<string, unknown>;
+    expect(projectedLegacy.agents).toEqual(["pi", "geminiWeb"]);
+    expect(projectedLegacy.launchableAgents).toEqual(["pi", "geminiWeb"]);
+    expect(projectedLegacy.runtimes).toEqual([{ runtimeId: "pi:1" }]);
+    expect(projectedLegacy).not.toHaveProperty("customAgents");
+    expect(projectAgentMessage(legacyView, { type: "runtime.online", runtime: extRuntime })).toBeUndefined();
+
+    const projectedExt = projectAgentMessage(extView, ready) as Record<string, unknown>;
+    expect(projectedExt.agents).toEqual(["pi", "geminiWeb", "ext.demo"]);
+    expect(projectedExt.customAgents).toHaveLength(1);
+    expect(projectAgentMessage(extView, { type: "runtime.online", runtime: extRuntime })).toEqual({ type: "runtime.online", runtime: extRuntime });
   });
 });

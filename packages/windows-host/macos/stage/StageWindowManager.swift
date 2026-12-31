@@ -3130,14 +3130,7 @@ final class StageWindowManager: @unchecked Sendable {
     ) -> (windowId: CGWindowID, pid: pid_t, appName: String, bundleId: String)? {
         let runningApps: [(pid: pid_t, name: String, bundleId: String)] = runOnMainSync {
             NSWorkspace.shared.runningApplications
-                .filter { app in
-                    guard !app.isTerminated, !StageLauncher.isOrbisDesktopHelperProcess(app) else { return false }
-                    if app.activationPolicy == .regular { return true }
-                    if app.activationPolicy == .accessory {
-                        return StageLauncher.isTopLevelUserAppPath(app.bundleURL?.path)
-                    }
-                    return false
-                }
+                .filter { StageLauncher.isLaunchableRunningUserApp($0) }
                 .map { ($0.processIdentifier, $0.localizedName ?? "", $0.bundleIdentifier ?? "") }
         }
         let lowerBundle = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -3150,7 +3143,9 @@ final class StageWindowManager: @unchecked Sendable {
                 if !lowerBundle.isEmpty, app.bundleId.lowercased() == lowerBundle {
                     return (app.pid, (app.name, app.bundleId))
                 }
-                if !lowerName.isEmpty, app.name.lowercased() == lowerName {
+                if (lowerBundle.isEmpty || lowerBundle.hasPrefix("/") || app.bundleId.isEmpty),
+                   !lowerName.isEmpty,
+                   app.name.lowercased() == lowerName {
                     return (app.pid, (app.name, app.bundleId))
                 }
                 return nil
@@ -3231,69 +3226,179 @@ final class StageWindowManager: @unchecked Sendable {
             ?? untrustedOnscreenFallback
     }
 
-    private func resolveAppUrl(bundleId: String?, appName: String?, pid: pid_t? = nil) -> URL? {
+    struct RunningAppResolutionCandidate {
+        let pid: pid_t
+        let bundleId: String
+        let localizedName: String
+        let bundlePath: String?
+        let isLaunchableUserApp: Bool
+        let isSystemDaemonOrHelper: Bool
+    }
+
+    static func selectResolvedAppPath(
+        bundleId: String?,
+        appName: String?,
+        pid: pid_t?,
+        runningApps: [RunningAppResolutionCandidate],
+        pathExists: (String) -> Bool,
+        lookupBundleIdPath: (String) -> String?,
+        scanBundleIdPath: (String) -> String?,
+        directAppNamePath: (String, _ allowBundleId: (String) -> Bool) -> String?
+    ) -> String? {
+        let trimmedBid = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedName = appName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        func validLaunchablePath(_ raw: String?) -> String? {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return nil
+            }
+            let normalized = raw.count > 1 && raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+            guard StageLauncher.isLaunchableAppBundlePath(normalized), pathExists(normalized) else {
+                return nil
+            }
+            return normalized
+        }
+
+        func bundleIdCompatible(_ candidateBid: String) -> Bool {
+            if trimmedBid.isEmpty || trimmedBid.hasPrefix("/") || candidateBid.isEmpty {
+                return true
+            }
+            return candidateBid.caseInsensitiveCompare(trimmedBid) == .orderedSame
+        }
+
+        // 1. Explicit PID (must be a launchable user app bundle and not contradict an explicit bundleId).
         if let pid, pid > 1,
-           let runningUrl = runOnMainSync({
-               guard let app = NSRunningApplication(processIdentifier: pid),
-                     !app.isTerminated,
-                     !StageLauncher.isOrbisDesktopHelperProcess(app) else { return nil as URL? }
-               return app.bundleURL
-           }),
-           FileManager.default.fileExists(atPath: runningUrl.path) {
-            return runningUrl
+           let byPid = runningApps.first(where: { $0.pid == pid }),
+           byPid.isLaunchableUserApp,
+           !byPid.isSystemDaemonOrHelper,
+           bundleIdCompatible(byPid.bundleId),
+           let valid = validLaunchablePath(byPid.bundlePath) {
+            return valid
         }
-        if let bid = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty {
-            if bid.hasPrefix("/") && bid.hasSuffix(".app") && FileManager.default.fileExists(atPath: bid) {
-                return URL(fileURLWithPath: bid)
+
+        // 2. Explicit bundleId across all sources (path -> running user app -> LaunchServices -> app roots)
+        //    before ever falling back to display name, so background .appex / helper processes sharing
+        //    CFBundleDisplayName (e.g. Gemini's FinderSyncExtension.appex) never hijack cold launches.
+        if !trimmedBid.isEmpty {
+            if trimmedBid.hasPrefix("/"), let valid = validLaunchablePath(trimmedBid) {
+                return valid
             }
-            if let runningUrl = runOnMainSync({
-                NSWorkspace.shared.runningApplications.first(where: {
-                    !$0.isTerminated &&
-                        !StageLauncher.isOrbisDesktopHelperProcess($0) &&
-                        ($0.bundleIdentifier?.caseInsensitiveCompare(bid) == .orderedSame)
-                })?.bundleURL
-            }), FileManager.default.fileExists(atPath: runningUrl.path) {
-                return runningUrl
+            if let runningMatch = runningApps.first(where: {
+                $0.isLaunchableUserApp &&
+                    !$0.isSystemDaemonOrHelper &&
+                    $0.bundleId.caseInsensitiveCompare(trimmedBid) == .orderedSame &&
+                    validLaunchablePath($0.bundlePath) != nil
+            }), let valid = validLaunchablePath(runningMatch.bundlePath) {
+                return valid
             }
-        }
-        if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
-           let runningUrl = runOnMainSync({
-               NSWorkspace.shared.runningApplications.first(where: {
-                   !$0.isTerminated &&
-                       !StageLauncher.isOrbisDesktopHelperProcess($0) &&
-                       ($0.localizedName?.caseInsensitiveCompare(name) == .orderedSame)
-               })?.bundleURL
-           }), FileManager.default.fileExists(atPath: runningUrl.path) {
-            return runningUrl
-        }
-        let roots = StageLauncher.applicationSearchDirectories()
-        if let bid = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty {
-            if let url = runOnMainSync({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) }),
-               FileManager.default.fileExists(atPath: url.path) {
-                return url
+            if let lsPath = lookupBundleIdPath(trimmedBid),
+               let valid = validLaunchablePath(lsPath) {
+                return valid
             }
-            let lowerBid = bid.lowercased()
-            for root in roots {
-                guard let urls = try? FileManager.default.contentsOfDirectory(
-                    at: URL(fileURLWithPath: root),
-                    includingPropertiesForKeys: nil
-                ) else { continue }
-                for url in urls where url.pathExtension == "app" {
-                    if let b = Bundle(url: url)?.bundleIdentifier, b.lowercased() == lowerBid {
-                        return url
-                    }
-                }
+            if let scanned = scanBundleIdPath(trimmedBid),
+               let valid = validLaunchablePath(scanned) {
+                return valid
             }
         }
-        if let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-            for root in roots {
-                let direct = "\(root)/\(name).app"
-                if FileManager.default.fileExists(atPath: direct) {
-                    return URL(fileURLWithPath: direct)
-                }
+
+        // 3. Display-name fallback across launchable user apps and installed app directories,
+        //    never matching a bundle whose bundleIdentifier contradicts an explicit bundleId.
+        if !trimmedName.isEmpty {
+            if let runningByName = runningApps.first(where: {
+                $0.isLaunchableUserApp &&
+                    !$0.isSystemDaemonOrHelper &&
+                    $0.localizedName.caseInsensitiveCompare(trimmedName) == .orderedSame &&
+                    bundleIdCompatible($0.bundleId) &&
+                    validLaunchablePath($0.bundlePath) != nil
+            }), let valid = validLaunchablePath(runningByName.bundlePath) {
+                return valid
+            }
+            if let direct = directAppNamePath(trimmedName, bundleIdCompatible),
+               let valid = validLaunchablePath(direct) {
+                return valid
             }
         }
         return nil
+    }
+
+    static func runningAppMatchesResolvedTarget(
+        resolvedBundleId: String,
+        targetBundlePath: String,
+        runningBundleId: String?,
+        runningBundlePath: String?
+    ) -> Bool {
+        if resolvedBundleId.isEmpty || resolvedBundleId.hasPrefix("/") {
+            guard let runPath = runningBundlePath, !runPath.isEmpty else {
+                return false
+            }
+            let stdRun = URL(fileURLWithPath: runPath).standardizedFileURL.path
+            let stdTarget = URL(fileURLWithPath: targetBundlePath).standardizedFileURL.path
+            return stdRun.caseInsensitiveCompare(stdTarget) == .orderedSame
+        }
+        return runningBundleId?.caseInsensitiveCompare(resolvedBundleId) == .orderedSame
+    }
+
+    private func resolveAppUrl(bundleId: String?, appName: String?, pid: pid_t? = nil) -> URL? {
+        let runningSnapshot: [RunningAppResolutionCandidate] = runOnMainSync {
+            var apps = NSWorkspace.shared.runningApplications
+            if let pid, pid > 1,
+               !apps.contains(where: { $0.processIdentifier == pid }),
+               let explicit = NSRunningApplication(processIdentifier: pid) {
+                apps.append(explicit)
+            }
+            return apps.compactMap { app in
+                guard !app.isTerminated else { return nil }
+                let bid = app.bundleIdentifier ?? ""
+                let bPath = app.bundleURL?.path
+                return RunningAppResolutionCandidate(
+                    pid: app.processIdentifier,
+                    bundleId: bid,
+                    localizedName: app.localizedName ?? "",
+                    bundlePath: bPath,
+                    isLaunchableUserApp: StageLauncher.isLaunchableRunningUserApp(app),
+                    isSystemDaemonOrHelper: StageLauncher.isSystemDaemonOrHelperBundle(bundleId: bid, path: bPath)
+                )
+            }
+        }
+        let fm = FileManager.default
+        let roots = StageLauncher.applicationSearchDirectories()
+        let resolvedPath = Self.selectResolvedAppPath(
+            bundleId: bundleId,
+            appName: appName,
+            pid: pid,
+            runningApps: runningSnapshot,
+            pathExists: { fm.fileExists(atPath: $0) },
+            lookupBundleIdPath: { bid in
+                runOnMainSync { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid)?.path }
+            },
+            scanBundleIdPath: { bid in
+                let lowerBid = bid.lowercased()
+                for root in roots {
+                    guard let urls = try? fm.contentsOfDirectory(
+                        at: URL(fileURLWithPath: root),
+                        includingPropertiesForKeys: nil
+                    ) else { continue }
+                    for url in urls where url.pathExtension.lowercased() == "app" {
+                        if let b = Bundle(url: url)?.bundleIdentifier, b.lowercased() == lowerBid {
+                            return url.path
+                        }
+                    }
+                }
+                return nil
+            },
+            directAppNamePath: { name, allowBundleId in
+                for root in roots {
+                    let direct = "\(root)/\(name).app"
+                    guard fm.fileExists(atPath: direct) else { continue }
+                    let diskBid = Bundle(path: direct)?.bundleIdentifier ?? ""
+                    if allowBundleId(diskBid) {
+                        return direct
+                    }
+                }
+                return nil
+            }
+        )
+        return resolvedPath.map { URL(fileURLWithPath: $0) }
     }
 
     func handleActionOpenAppAsync(
@@ -3562,19 +3667,30 @@ final class StageWindowManager: @unchecked Sendable {
             candidateNames.append(cfName)
         }
 
+        let targetBundlePath = appUrl.standardizedFileURL.path
         let existingGuiPid: pid_t? = runOnMainSync {
             if let explicitPid, explicitPid > 0,
                let app = NSRunningApplication(processIdentifier: explicitPid),
-               !app.isTerminated,
-               !StageLauncher.isOrbisDesktopHelperProcess(app) {
+               StageLauncher.isLaunchableRunningUserApp(app),
+               Self.runningAppMatchesResolvedTarget(
+                   resolvedBundleId: resolvedBundleId,
+                   targetBundlePath: targetBundlePath,
+                   runningBundleId: app.bundleIdentifier,
+                   runningBundlePath: app.bundleURL?.path
+               ) {
                 return app.processIdentifier
             }
-            if !resolvedBundleId.isEmpty {
-                return NSRunningApplication.runningApplications(withBundleIdentifier: resolvedBundleId)
-                    .first(where: { !$0.isTerminated && !StageLauncher.isOrbisDesktopHelperProcess($0) })?
-                    .processIdentifier
-            }
-            return nil
+            return NSWorkspace.shared.runningApplications
+                .first(where: {
+                    StageLauncher.isLaunchableRunningUserApp($0) &&
+                        Self.runningAppMatchesResolvedTarget(
+                            resolvedBundleId: resolvedBundleId,
+                            targetBundlePath: targetBundlePath,
+                            runningBundleId: $0.bundleIdentifier,
+                            runningBundlePath: $0.bundleURL?.path
+                        )
+                })?
+                .processIdentifier
         }
         let wasAlreadyRunning = (existingGuiPid != nil)
 
@@ -3675,9 +3791,7 @@ final class StageWindowManager: @unchecked Sendable {
                snap.pid > 0,
                elapsed >= 950,
                let running = NSRunningApplication(processIdentifier: snap.pid),
-               !running.isTerminated,
-               (running.activationPolicy == .regular ||
-                (running.activationPolicy == .accessory && StageLauncher.isTopLevelUserAppPath(running.bundleURL?.path))) {
+               StageLauncher.isLaunchableRunningUserApp(running) {
                 // Only synthesize a reopen/new-window action if no off-Space / Fullscreen window is currently
                 // animating onto screen (Space transitions take ~700-900ms on macOS).
                 if !hasCrossSpaceIncomingWindow(pid: snap.pid) || elapsed >= 1_500 {
@@ -3901,11 +4015,7 @@ final class StageWindowManager: @unchecked Sendable {
                 }
             }
             if matched.isEmpty, let name = rawAppName, !name.isEmpty {
-                for app in allRunning {
-                    guard app.activationPolicy == .regular ||
-                          (app.activationPolicy == .accessory && StageLauncher.isTopLevelUserAppPath(app.bundleURL?.path)) else {
-                        continue
-                    }
+                for app in allRunning where StageLauncher.isLaunchableRunningUserApp(app) {
                     if let loc = app.localizedName, loc.caseInsensitiveCompare(name) == .orderedSame {
                         matched[app.processIdentifier] = app
                     }
@@ -5299,6 +5409,109 @@ func runSelfTestStage() -> Int32 {
           drainedParents.last?.windowId == 50018 else {
         fputs("modalParentStack drain/evict self-test failed\n", stderr)
         return 29
+    }
+
+    // App bundle eligibility & open_app resolution hierarchy self-tests (FinderSync .appex / .xpc hijack prevention)
+    guard StageLauncher.isLaunchableAppBundlePath("/Applications/Gemini.app") == true,
+          StageLauncher.isLaunchableAppBundlePath("/Applications/Gemini.app/") == true,
+          StageLauncher.isLaunchableAppBundlePath("/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app") == true,
+          StageLauncher.isLaunchableAppBundlePath("/Applications/Gemini.app/Contents/PlugIns/FinderSyncExtension.appex") == false,
+          StageLauncher.isLaunchableAppBundlePath("/System/Library/PrivateFrameworks/WorkflowKit.framework/XPCServices/ShortcutsViewService.xpc") == false,
+          StageLauncher.isLaunchableAppBundlePath("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/159/Helpers/Google Chrome Helper.app") == false else {
+        fputs("isLaunchableAppBundlePath self-test failed\n", stderr)
+        return 30
+    }
+
+    let mockExistingPaths: Set<String> = [
+        "/Applications/Gemini.app",
+        "/Applications/Gemini.app/Contents/PlugIns/FinderSyncExtension.appex",
+        "/System/Applications/Shortcuts.app",
+        "/System/Library/PrivateFrameworks/WorkflowKit.framework/XPCServices/ShortcutsViewService.xpc",
+        "/Volumes/CustomDisk/MyTray.app",
+        "/Volumes/OtherVendor/Gemini.app",
+    ]
+    let mockRunning: [StageWindowManager.RunningAppResolutionCandidate] = [
+        .init(
+            pid: 1311,
+            bundleId: "com.google.GeminiMacOS.FinderSync",
+            localizedName: "Gemini",
+            bundlePath: "/Applications/Gemini.app/Contents/PlugIns/FinderSyncExtension.appex",
+            isLaunchableUserApp: false,
+            isSystemDaemonOrHelper: false
+        ),
+        .init(
+            pid: 8487,
+            bundleId: "com.apple.WorkflowKit.ShortcutsViewService",
+            localizedName: "快捷指令",
+            bundlePath: "/System/Library/PrivateFrameworks/WorkflowKit.framework/XPCServices/ShortcutsViewService.xpc",
+            isLaunchableUserApp: false,
+            isSystemDaemonOrHelper: true
+        ),
+        .init(
+            pid: 2468,
+            bundleId: "com.example.mytray",
+            localizedName: "MyTray",
+            bundlePath: "/Volumes/CustomDisk/MyTray.app",
+            isLaunchableUserApp: true,
+            isSystemDaemonOrHelper: false
+        ),
+        .init(
+            pid: 9753,
+            bundleId: "com.othervendor.gemini",
+            localizedName: "Gemini",
+            bundlePath: "/Volumes/OtherVendor/Gemini.app",
+            isLaunchableUserApp: true,
+            isSystemDaemonOrHelper: false
+        ),
+    ]
+    func runMockResolve(bundleId: String?, appName: String?, pid: pid_t? = nil) -> String? {
+        StageWindowManager.selectResolvedAppPath(
+            bundleId: bundleId,
+            appName: appName,
+            pid: pid,
+            runningApps: mockRunning,
+            pathExists: { mockExistingPaths.contains($0) },
+            lookupBundleIdPath: { bid in
+                if bid.caseInsensitiveCompare("com.google.GeminiMacOS") == .orderedSame {
+                    return "/Applications/Gemini.app"
+                }
+                if bid.caseInsensitiveCompare("com.apple.shortcuts") == .orderedSame {
+                    return "/System/Applications/Shortcuts.app"
+                }
+                return nil
+            },
+            scanBundleIdPath: { _ in nil },
+            directAppNamePath: { name, allowBid in
+                if name.caseInsensitiveCompare("Gemini") == .orderedSame && allowBid("com.google.GeminiMacOS") {
+                    return "/Applications/Gemini.app"
+                }
+                if name.caseInsensitiveCompare("快捷指令") == .orderedSame && allowBid("com.apple.shortcuts") {
+                    return "/System/Applications/Shortcuts.app"
+                }
+                return nil
+            }
+        )
+    }
+    guard runMockResolve(bundleId: "com.google.GeminiMacOS", appName: "Gemini") == "/Applications/Gemini.app",
+          runMockResolve(bundleId: "com.google.GeminiMacOS", appName: "Gemini", pid: 1311) == "/Applications/Gemini.app",
+          runMockResolve(bundleId: "com.apple.shortcuts", appName: "快捷指令") == "/System/Applications/Shortcuts.app",
+          runMockResolve(bundleId: nil, appName: "快捷指令") == "/System/Applications/Shortcuts.app",
+          runMockResolve(bundleId: "com.example.mytray", appName: "MyTray") == "/Volumes/CustomDisk/MyTray.app",
+          runMockResolve(bundleId: "com.missing.gemini", appName: "Gemini") == nil,
+          StageWindowManager.runningAppMatchesResolvedTarget(
+              resolvedBundleId: "/Volumes/CustomDisk/NoBid.app",
+              targetBundlePath: "/Volumes/CustomDisk/NoBid.app",
+              runningBundleId: nil,
+              runningBundlePath: "/Volumes/CustomDisk/NoBid.app/"
+          ) == true,
+          StageWindowManager.runningAppMatchesResolvedTarget(
+              resolvedBundleId: "com.google.GeminiMacOS",
+              targetBundlePath: "/Applications/Gemini.app",
+              runningBundleId: "com.google.GeminiMacOS.FinderSync",
+              runningBundlePath: "/Applications/Gemini.app/Contents/PlugIns/FinderSyncExtension.appex"
+          ) == false else {
+        fputs("selectResolvedAppPath hierarchy & .appex guard self-test failed\n", stderr)
+        return 31
     }
 
     print(#"{"ok":true,"platform":"darwin","test":"stage-core","portrait":[720,1600],"wide1000":[1000,2222],"landscape":[1600,720]}"#)

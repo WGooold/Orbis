@@ -1,4 +1,4 @@
-import { DEVICE_FEATURE_AGY, DEVICE_FEATURE_AGY_DESKTOP, DEVICE_FEATURE_DSH_DESKTOP, DEVICE_FEATURE_GEMINI_WEB, DEVICE_FEATURE_KIMI_CODE, DEVICE_FEATURE_KIMI_CODE_DESKTOP, DEVICE_FEATURE_OPENCLAW, DEVICE_FEATURE_HERMES, DEVICE_FEATURE_OPENCODE, AgentKindSchema, isBotRuntimeId, type AgentKind } from "@orbis/protocol";
+import { DEVICE_FEATURE_AGY, DEVICE_FEATURE_AGY_DESKTOP, DEVICE_FEATURE_DSH_DESKTOP, DEVICE_FEATURE_EXT_AGENTS, DEVICE_FEATURE_GEMINI_WEB, DEVICE_FEATURE_KIMI_CODE, DEVICE_FEATURE_KIMI_CODE_DESKTOP, DEVICE_FEATURE_OPENCLAW, DEVICE_FEATURE_HERMES, DEVICE_FEATURE_OPENCODE, BUILT_IN_AGENT_KINDS, isBotRuntimeId, isExtAgentKind, isExtRuntimeId, type AgentKind, type ExtAgentKind } from "@orbis/protocol";
 import { kimiKindFromId, KIMI_DESKTOP_KIND, KIMI_KIND } from "./kimi-sessions.js";
 import { GEMINI_WEB_KIND } from "./gemini-web-types.js";
 export { GEMINI_WEB_KIND };
@@ -10,17 +10,42 @@ export const OPENCODE_RUNTIME_PREFIX = "opencode:";
 type Obj = Record<string, unknown>;
 const object = (value: unknown): Obj | undefined => value && typeof value === "object" && !Array.isArray(value) ? value as Obj : undefined;
 
+/** Sentinel entry in `hiddenKinds(view)` isolating catalog cursors & hiding all `ext.*` rows on un-negotiated devices. */
+export const EXT_AGENTS_HIDDEN_SENTINEL = "ext.0-all-hidden" as ExtAgentKind;
+
 /** Each distinct hidden-kind set is one directory/cursor projection. */
 const negotiatedAgents = [
-  [KIMI_KIND, DEVICE_FEATURE_KIMI_CODE], [KIMI_DESKTOP_KIND, DEVICE_FEATURE_KIMI_CODE_DESKTOP], [DSH_DESKTOP_KIND, DEVICE_FEATURE_DSH_DESKTOP], ["openclaw", DEVICE_FEATURE_OPENCLAW], ["hermes", DEVICE_FEATURE_HERMES], [OPENCODE_KIND, DEVICE_FEATURE_OPENCODE], ["agy", DEVICE_FEATURE_AGY], [AGY_DESKTOP_KIND, DEVICE_FEATURE_AGY_DESKTOP], [GEMINI_WEB_KIND, DEVICE_FEATURE_GEMINI_WEB],
+  [KIMI_KIND, DEVICE_FEATURE_KIMI_CODE],
+  [KIMI_DESKTOP_KIND, DEVICE_FEATURE_KIMI_CODE_DESKTOP],
+  [DSH_DESKTOP_KIND, DEVICE_FEATURE_DSH_DESKTOP],
+  ["openclaw", DEVICE_FEATURE_OPENCLAW],
+  ["hermes", DEVICE_FEATURE_HERMES],
+  [OPENCODE_KIND, DEVICE_FEATURE_OPENCODE],
+  ["agy", DEVICE_FEATURE_AGY],
+  [AGY_DESKTOP_KIND, DEVICE_FEATURE_AGY_DESKTOP],
+  [GEMINI_WEB_KIND, DEVICE_FEATURE_GEMINI_WEB],
+  [EXT_AGENTS_HIDDEN_SENTINEL, DEVICE_FEATURE_EXT_AGENTS],
 ] as const;
 export type AgentView = number;
 export const agentViews = Array.from({ length: 1 << negotiatedAgents.length }, (_, view) => view);
-const policyOnlyKinds = AgentKindSchema.options.filter(kind => !negotiatedAgents.some(([candidate]) => candidate === kind));
+const policyOnlyKinds = BUILT_IN_AGENT_KINDS.filter(kind => !negotiatedAgents.some(([candidate]) => candidate === kind));
 const hiddenKindOrder: readonly AgentKind[] = [...negotiatedAgents.map(([kind]) => kind), ...policyOnlyKinds];
-const kindBit = (kind: AgentKind): number => 1 << hiddenKindOrder.indexOf(kind);
+const EXT_AGENTS_HIDDEN_BIT = 1 << hiddenKindOrder.indexOf(EXT_AGENTS_HIDDEN_SENTINEL);
+const kindBit = (kind: AgentKind): number => {
+  const index = hiddenKindOrder.indexOf(kind);
+  return index >= 0 ? 1 << index : 0;
+};
 const policyMask = (disabled?: ReadonlySet<AgentKind>): number => disabled ? [...disabled].reduce((mask, kind) => mask | kindBit(kind), 0) : 0;
-export const hiddenKinds = (view: AgentView): readonly AgentKind[] => hiddenKindOrder.filter(kind => (view & kindBit(kind)) !== 0);
+export const allowsExtAgents = (view: AgentView): boolean => (view & EXT_AGENTS_HIDDEN_BIT) === 0;
+const hiddenKindsCache = new Map<AgentView, readonly AgentKind[]>();
+export const hiddenKinds = (view: AgentView): readonly AgentKind[] => {
+  let cached = hiddenKindsCache.get(view);
+  if (!cached) {
+    cached = Object.freeze(hiddenKindOrder.filter(kind => (view & kindBit(kind)) !== 0));
+    hiddenKindsCache.set(view, cached);
+  }
+  return cached;
+};
 export function deviceAgentView(features?: ReadonlySet<string>, disabled?: ReadonlySet<AgentKind>): AgentView {
   return negotiatedAgents.reduce((view, [kind, feature]) => view | (features?.has(feature) ? 0 : kindBit(kind)), policyMask(disabled));
 }
@@ -30,19 +55,25 @@ export function policyAgentViews(disabled: ReadonlySet<AgentKind>): readonly Age
   return [...new Set([0, ...agentViews.map(view => view | mask)])];
 }
 export function negotiatedAgentFeature(kind: AgentKind): string | undefined {
+  if (isExtAgentKind(kind)) return DEVICE_FEATURE_EXT_AGENTS;
   return negotiatedAgents.find(([candidate]) => candidate === kind)?.[1];
 }
-export const allowsAgent = (view: AgentView, kind: unknown): boolean => !hiddenKinds(view).some(hidden => hidden === kind);
+export const allowsAgent = (view: AgentView, kind: unknown): boolean =>
+  isExtAgentKind(kind) ? allowsExtAgents(view) : !hiddenKinds(view).some(hidden => hidden === kind);
 const runtimePrefixes: Readonly<Partial<Record<AgentKind, string>>> = {
   dshDesktop: "dsh-desktop:", dsh: "dsh:", openclaw: "openclaw:", hermes: "hermes:",
   opencode: OPENCODE_RUNTIME_PREFIX, agy: "agy:", agyDesktop: "agy-desktop:", geminiWeb: "gemini-web:", codex: "codex:", codexDesktop: "codex-desktop:", claude: "claude:",
 };
-export const allowsRuntime = (view: AgentView, id: unknown): boolean => typeof id !== "string" || !hiddenKinds(view).some(kind => {
-  if (kind === KIMI_KIND) return kimiKindFromId(id) === KIMI_KIND;
-  if (kind === KIMI_DESKTOP_KIND) return kimiKindFromId(id) === KIMI_DESKTOP_KIND;
-  const prefix = runtimePrefixes[kind];
-  return prefix !== undefined && (id.startsWith(prefix) || id === prefix.slice(0, -1));
-});
+export const allowsRuntime = (view: AgentView, id: unknown): boolean => {
+  if (typeof id !== "string") return true;
+  if (isExtRuntimeId(id)) return allowsExtAgents(view);
+  return !hiddenKinds(view).some(kind => {
+    if (kind === KIMI_KIND) return kimiKindFromId(id) === KIMI_KIND;
+    if (kind === KIMI_DESKTOP_KIND) return kimiKindFromId(id) === KIMI_DESKTOP_KIND;
+    const prefix = runtimePrefixes[kind];
+    return prefix !== undefined && (id.startsWith(prefix) || id === prefix.slice(0, -1));
+  });
+};
 export function allowsAgentIdentity(view: AgentView, value: object): boolean {
   const row = value as Obj;
   if ((typeof row.runtimeId === "string" && isBotRuntimeId(row.runtimeId)) || (typeof row.sessionId === "string" && isBotRuntimeId(row.sessionId))) {
@@ -81,6 +112,8 @@ export function projectAgentMessage(view: AgentView, message: object): object | 
       if (!allowsAgent(view, DSH_DESKTOP_KIND)) delete next.dshDesktop;
       if (!allowsAgent(view, AGY_DESKTOP_KIND)) delete next.agyDesktop;
       if (!allowsAgent(view, GEMINI_WEB_KIND)) delete next.geminiWeb;
+      if (!allowsExtAgents(view)) delete next.customAgents;
+      else if (Array.isArray(value.customAgents)) next.customAgents = filter(view, value.customAgents);
       if (!allowsAgent(view, "codexDesktop")) next.codexDesktop = null;
       if (!allowsAgent(view, "openclaw")) delete next.deviceFeatures;
       return next;
@@ -235,12 +268,47 @@ function projectBotSnapshot(view: AgentView, snap: Obj): Obj {
         return [entry];
       })
     : undefined;
+  const rawDigest = object(snap.deskDigest);
+  const deskDigest = rawDigest
+    ? {
+        ...rawDigest,
+        ...(Array.isArray(rawDigest.externalSessions)
+          ? { externalSessions: rawDigest.externalSessions.filter((row) => safeIdentity(view, row)) }
+          : {}),
+        ...(Array.isArray(rawDigest.recentWorkspaces)
+          ? {
+              recentWorkspaces: rawDigest.recentWorkspaces.map((wsRaw) => {
+                const ws = object(wsRaw);
+                if (!ws || !Array.isArray(ws.agents)) return wsRaw;
+                return { ...ws, agents: ws.agents.filter((k) => allowsAgent(view, k)) };
+              }),
+            }
+          : {}),
+      }
+    : undefined;
+  const collabGroups = Array.isArray(snap.collabGroups)
+    ? snap.collabGroups.filter((groupRaw) => {
+        const group = object(groupRaw);
+        if (!group || !Array.isArray(group.nodes)) return true;
+        return group.nodes.every((nodeRaw) => allowsAgent(view, object(nodeRaw)?.agentKind));
+      })
+    : undefined;
+  const managedRuntimeIds = Array.isArray(snap.managedRuntimeIds)
+    ? snap.managedRuntimeIds.filter((id) => allowsRuntime(view, id))
+    : undefined;
+  const managedSessionIds = Array.isArray(snap.managedSessionIds)
+    ? snap.managedSessionIds.filter((id) => allowsRuntime(view, id))
+    : undefined;
   return {
     ...snap,
     availableAgents,
     ...(snap.availableEngines !== undefined ? { availableEngines } : {}),
     ...(dispatchPool !== undefined ? { dispatchPool } : {}),
     ...(schedules !== undefined ? { schedules } : {}),
+    ...(rawDigest !== undefined ? { deskDigest } : {}),
+    ...(collabGroups !== undefined ? { collabGroups } : {}),
+    ...(managedRuntimeIds !== undefined ? { managedRuntimeIds } : {}),
+    ...(managedSessionIds !== undefined ? { managedSessionIds } : {}),
     items,
     runningCount,
     needsYouCount,

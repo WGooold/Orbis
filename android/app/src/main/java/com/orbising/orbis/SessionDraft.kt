@@ -117,20 +117,21 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
         AGY_KIND -> state.canLaunchAgy() && supported?.contains(AGY_KIND) != false
         AGY_DESKTOP_KIND -> state.canLaunchAgyDesktop() && supported?.contains(AGY_DESKTOP_KIND) != false
         GEMINI_WEB_KIND -> state.canLaunchGeminiWeb() && supported?.contains(GEMINI_WEB_KIND) != false
-        else -> supported?.contains(variant) == true && state.supportsKimiCode(variant)
+        else -> if (AgentCatalog.isExtKind(variant)) state.extAgentsNegotiated && supported?.contains(variant) == true
+        else supported?.contains(variant) == true && state.supportsKimiCode(variant)
     }
     val canUseSelectedAgent = when (kind) {
         "opencode" -> canChooseOpenCode
         "openclaw" -> canLaunchOpenClaw
         AGY_KIND, AGY_DESKTOP_KIND, GEMINI_WEB_KIND -> variantLaunchable(kind)
-        else -> supported?.contains(kind) != false
+        else -> if (AgentCatalog.isExtKind(kind)) state.extAgentsNegotiated && supported?.contains(kind) == true else supported?.contains(kind) != false
     }
     val config = state.sessionConfiguration.takeIf { it.agentKind == kind && it.cwd == cwd }
     val requiresConfirmedConfiguration = state.supportsSessionConfiguration(kind)
     LaunchedEffect(open, state.hostId, state.deviceId, kind, cwd, state.e2eReady, requiresConfirmedConfiguration, canUseSelectedAgent) {
         if (open && state.e2eReady && requiresConfirmedConfiguration && cwd.isNotBlank() && canUseSelectedAgent) onLoadConfiguration(kind, cwd)
     }
-    val kinds = AgentCatalog.draftFamilyOrder.filter {
+    val builtinKinds = AgentCatalog.draftFamilyOrder.filter {
         (enabledAgentKinds == null || agentVariants(it).any(enabledAgentKinds::contains)) && when (it) {
             "opencode" -> showOpenCode
             AGY_KIND -> state.canLaunchAgy() || state.canLaunchAgyDesktop()
@@ -140,6 +141,12 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
             else -> true
         }
     }
+    val extKinds = if (state.extAgentsNegotiated) {
+        (state.customAgents.map { it.kind } + supported.orEmpty().filter(AgentCatalog::isExtKind))
+            .distinct()
+            .filter { supported?.contains(it) == true && (enabledAgentKinds == null || it in enabledAgentKinds) }
+    } else emptyList()
+    val kinds = builtinKinds + extKinds
     val allDisabled = enabledAgentKinds?.isEmpty() == true
     fun launchLabel(kind: String): String = if (state.unifiedCodexHistory && agentFamily(kind) == "codex") {
         codexModeTitle(if (kind == "codexDesktop") "desktop" else "terminal")
@@ -217,7 +224,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
         allowUnavailableOpenCode = next.allowUnavailableOpenCode
         if (next.kind != kind) kind = next.kind
     }
-    AgentTheme(agentBrand(kind)) {
+    AgentTheme(kind) {
         NeumorphSurface(Modifier.fillMaxWidth().testTag("session-draft").onGloballyPositioned { bounds = it.boundsInWindow() },
             style = if (pressed) NeumorphStyle.Pressed else NeumorphStyle.Raised, contentPadding = 16.dp) {
             Column(Modifier.fillMaxWidth().graphicsLayer { alpha = appearance.value; translationY = 4.dp.toPx() * (1 - appearance.value) },
@@ -277,9 +284,9 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                         }) {
                             Box(Modifier.align(Alignment.Center).size(36.dp), contentAlignment = Alignment.Center) {
                                 if (selected) AgentIconRecess(Modifier.fillMaxSize(), CircleShape)
-                                AgentIcon(brand, Modifier.size(20.dp).graphicsLayer {
+                                AgentKindIcon(agent, Modifier.size(20.dp).graphicsLayer {
                                     alpha = if (selected) (if (available) 1f else 0.6f) else (if (available) 0.4f else 0.25f)
-                                }, brand.title,
+                                }, agentTitle(agent),
                                     tintOverride = if (selected && available) null else LocalOrbisPalette.current.faint)
                             }
                             if (variants.size > 1) NeumorphMenu(agentMenu == agent, { agentMenu = null }) {

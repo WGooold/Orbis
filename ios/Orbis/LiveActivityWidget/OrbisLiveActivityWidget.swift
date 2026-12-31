@@ -663,12 +663,23 @@ private struct OrbisActivityMark: View {
     let size: CGFloat
 
     var body: some View {
-        Image(agent?.assetName(dark: dark) ?? "OrbisMark")
-            .renderingMode(agent?.original == true ? .original : .template)
-            .resizable()
-            .scaledToFit()
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
+        if let monogram = agent?.monogram {
+            Text(monogram)
+                .font(.system(size: size * (monogram.count >= 3 ? 0.42 : 0.52), weight: .bold, design: .rounded))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .foregroundStyle(dark ? Color(white: 0.92) : Color(white: 0.16))
+                .frame(width: size, height: size)
+                .background(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous).fill((dark ? Color.white : Color.black).opacity(0.12)))
+                .accessibilityHidden(true)
+        } else {
+            Image(agent?.assetName(dark: dark) ?? "OrbisMark")
+                .renderingMode(agent?.original == true ? .original : .template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        }
     }
 }
 

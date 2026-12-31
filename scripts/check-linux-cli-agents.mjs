@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { AgentKindSchema } from "../packages/protocol/dist/index.js";
+import { BUILT_IN_AGENT_KINDS } from "../packages/protocol/dist/index.js";
 import { linuxCliEligible } from "../packages/host/dist/cli-profile.js";
 
 assert.equal(process.platform, "linux", "Run the CLI release gate on Linux");
@@ -29,7 +29,7 @@ const lanes = {
   agyDesktop: null,
   geminiWeb: null,
 };
-assert.deepEqual(Object.keys(lanes).sort(), [...AgentKindSchema.options].sort());
+assert.deepEqual(Object.keys(lanes).sort(), [...BUILT_IN_AGENT_KINDS].sort());
 for (const [kind, suites] of Object.entries(lanes)) assert.equal(Boolean(suites?.length), linuxCliEligible[kind], kind);
 
 const evidence = ".artifacts/linux-cli-verification";

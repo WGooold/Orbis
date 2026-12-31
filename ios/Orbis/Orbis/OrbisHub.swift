@@ -131,6 +131,7 @@ final class OrbisStore: ObservableObject {
     }
 
     private func hubFactsChanged() {
+        AgentCatalog.updateCustomAgents(activeConnection.customAgents)
         if screenPublicationsReady { chatScreens.refresh(); schedulePublication() }
     }
 
@@ -152,6 +153,10 @@ final class OrbisStore: ObservableObject {
         connection.didChangeRuntimeSelection = { [weak self, weak connection] in
             guard let self, self.screenPublicationsReady, let connection, self.activeConnection === connection else { return }
             self.chatScreens.refresh()
+        }
+        connection.didUpdateCustomAgents = { [weak self, weak connection] specs in
+            guard let self, let connection, self.activeConnection === connection else { return }
+            AgentCatalog.updateCustomAgents(specs)
         }
         connections[pairing.hostId] = connection
         connection.setFeedbackForeground(feedbackForeground && pairing.hostId == selectedHostId, appForeground: transportForeground)
@@ -462,6 +467,8 @@ final class OrbisStore: ObservableObject {
     var agyDesktopNegotiated: Bool { activeConnection.agyDesktopNegotiated }
     var agyDesktopArchiveNegotiated: Bool { activeConnection.agyDesktopArchiveNegotiated }
     var geminiWebNegotiated: Bool { activeConnection.geminiWebNegotiated }
+    var extAgentsNegotiated: Bool { activeConnection.extAgentsNegotiated }
+    var customAgents: [AgentCatalog.CustomAgentSpec] { activeConnection.customAgents }
     func supportsSessionConfiguration(for agent: String) -> Bool { activeConnection.supportsSessionConfiguration(for: agent) }
     var sessionConfiguration: SessionConfigurationSnapshot? { activeConnection.sessionConfiguration }
     var sessionConfigurationValues: SessionConfigurationValues { activeConnection.sessionConfigurationValues }

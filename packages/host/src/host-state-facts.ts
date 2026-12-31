@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   HostBackendsStateSchema, HostConnectionsStateSchema, HostFilesStateSchema, HostIdentityStateSchema,
   HostManagementStateSchema, HostOperationsStateSchema, HostWorkspacesStateSchema,
-  AgentSessionSummarySchema, HostCatalogStateSchema,
+  AgentSessionSummarySchema, HostCatalogStateSchema, isExtAgentKind,
   type AgentKind, type DomainAvailability, type DomainCompleteness, type HostBackendsState,
   type HostCatalogState, type HostConnectionsState, type HostDiagnosticsState, type HostFilesState,
   type HostIdentityState, type HostManagementState, type HostOperationsState, type HostProvidersState,
@@ -15,6 +15,12 @@ import {
 
 import { AgentStateRegistry, type CommitResult, type StateScope } from "./agent-state-registry.js";
 import { isCodexKind } from "./codex-history-catalog.js";
+import { EXT_AGENTS_HIDDEN_SENTINEL } from "./device-agent-visibility.js";
+
+function matchesHiddenEntry(hide: readonly AgentKind[], candidate: AgentKind | undefined): boolean {
+  if (candidate === undefined) return false;
+  return hide.some((h) => h === candidate || (h === EXT_AGENTS_HIDDEN_SENTINEL && isExtAgentKind(candidate)));
+}
 import { isWindowsWorkspacePath, normalizeWorkspaceCwd, pickPreferredWorkspaceCwd, workspacePathKey } from "./workspace-path.js";
 
 /**
@@ -66,10 +72,40 @@ const catalogCursor = (snapshotId: string, offset: number, hide?: string, queryH
   Buffer.from(JSON.stringify([snapshotId, offset, ...(queryHash === undefined ? [] : [queryHash]), ...(hide === undefined ? [] : [`-${hide}`])])).toString("base64url");
 type HiddenKinds = AgentKind | readonly AgentKind[];
 const hiddenList = (hide?: HiddenKinds): readonly AgentKind[] => hide === undefined ? [] : typeof hide === "string" ? [hide] : hide;
-const hiddenKey = (hide: readonly AgentKind[]): string | undefined => hide.length ? [...hide].sort().join(",") : undefined;
-const queryKey = (query: CatalogQuery): string => createHash("sha256").update(JSON.stringify([
-  query.text, query.agentKind, query.archived, query.provider, query.directory ?? null,
-])).digest("hex");
+const hiddenKeyCache = new WeakMap<readonly AgentKind[], string | null>();
+const hiddenKey = (hide: readonly AgentKind[]): string | undefined => {
+  if (!hide.length) return undefined;
+  let cached = hiddenKeyCache.get(hide);
+  if (cached === undefined) {
+    cached = [...hide].sort().join(",") || null;
+    hiddenKeyCache.set(hide, cached);
+  }
+  return cached ?? undefined;
+};
+const queryKeyCache = new WeakMap<CatalogQuery, string>();
+const queryKey = (query: CatalogQuery): string => {
+  let cached = queryKeyCache.get(query);
+  if (!cached) {
+    cached = createHash("sha256").update(JSON.stringify([
+      query.text, query.agentKind, query.archived, query.provider, query.directory ?? null,
+    ])).digest("hex");
+    queryKeyCache.set(query, cached);
+  }
+  return cached;
+};
+const cursorDecodeCache = new Map<string, readonly unknown[] | null>();
+const decodeCatalogCursor = (raw: string): readonly unknown[] | null => {
+  if (raw.length > 512 || !/^[A-Za-z0-9_-]+$/.test(raw)) return null;
+  if (cursorDecodeCache.has(raw)) return cursorDecodeCache.get(raw)!;
+  let parsed: readonly unknown[] | null = null;
+  try {
+    const candidate = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (Array.isArray(candidate)) parsed = Object.freeze(candidate);
+  } catch { /* invalid cursor */ }
+  if (cursorDecodeCache.size >= 128) cursorDecodeCache.clear();
+  cursorDecodeCache.set(raw, parsed);
+  return parsed;
+};
 const searchKey = (value: string): string => value.normalize("NFKD").toLowerCase().replace(/\p{M}/gu, "");
 
 /**
@@ -302,34 +338,32 @@ export class HostStateFacts {
   /** Pages only expose the immutable inventory attached to the currently committed catalog version. */
   // ADR-0032 §7：分页不跨 snapshotId 拼接；别为省一次重读而混版本。
   catalogRange(request: Pick<AgentStateRangeRequest, "cursor" | "limit"> & { query?: CatalogQuery } = {}, hide?: HiddenKinds, unified = false, activeOnly = false): HostCatalogRange {
-    const state = this.#registry.read<HostCatalogState>(this.#scope(), "catalog");
+    const state = this.#registry.peekMeta(this.#scope(), "catalog");
     const full = this.#catalogInventory;
     const hidden = hiddenList(hide);
     const inventory = full && (hidden.length || unified || activeOnly) ? this.#hiddenInventory(full, hidden, unified, activeOnly) : full;
     const empty = (error: NonNullable<HostCatalogRange["error"]>): HostCatalogRange => ({
-      modelEpoch: this.#registry.currentModelEpoch(), revision: state?.revision ?? 0, snapshotId: state?.value?.snapshotId ?? null,
+      modelEpoch: this.#registry.currentModelEpoch(), revision: state?.revision ?? 0, snapshotId: state?.snapshotId ?? null,
       offset: 0, totalSessions: inventory?.state.totalSessions ?? 0, sessions: [], nextCursor: null, complete: false, truncated: true, error,
     });
-    if (!inventory || inventory.modelEpoch !== this.#registry.currentModelEpoch() || state?.value?.snapshotId !== inventory.snapshotId) return empty("catalog_unavailable");
+    if (!inventory || inventory.modelEpoch !== this.#registry.currentModelEpoch() || state?.snapshotId !== inventory.snapshotId) return empty("catalog_unavailable");
     const query = request.query;
-    const projectedQuery = query && this.#projectCatalogQuery(query, unified);
-    const matched = projectedQuery ? this.#catalogMatches(projectedQuery, inventory) : inventory.sessions;
     // The cursor is still bound to the exact request the client sent, while matching
     // uses the canonical Codex family in the negotiated one-directory projection.
     const hash = query && queryKey(query);
     const view = catalogViewKey(hidden, unified, activeOnly);
     let offset = 0;
     if (request.cursor) {
-      let cursor: unknown;
-      if (request.cursor.length > 512 || !/^[A-Za-z0-9_-]+$/.test(request.cursor)) return empty("invalid_cursor");
-      try { cursor = JSON.parse(Buffer.from(request.cursor, "base64url").toString("utf8")); } catch { return empty("invalid_cursor"); }
-      if (!Array.isArray(cursor) || cursor.length !== 2 + (query ? 1 : 0) + (view === undefined ? 0 : 1)
-        || typeof cursor[0] !== "string" || !Number.isSafeInteger(cursor[1]) || cursor[1] < 0
+      const cursor = decodeCatalogCursor(request.cursor);
+      if (!cursor || cursor.length !== 2 + (query ? 1 : 0) + (view === undefined ? 0 : 1)
+        || typeof cursor[0] !== "string" || !Number.isSafeInteger(cursor[1]) || (cursor[1] as number) < 0
         || query && cursor[2] !== hash || view !== undefined && cursor[query ? 3 : 2] !== `-${view}`) return empty("invalid_cursor");
       if (cursor[0] !== inventory.snapshotId) return empty("snapshot_changed");
       offset = cursor[1] as number;
-      if (offset > matched.length) return empty("invalid_cursor");
     }
+    const projectedQuery = query && this.#projectCatalogQuery(query, unified);
+    const matched = projectedQuery ? this.#catalogMatches(projectedQuery, inventory) : inventory.sessions;
+    if (request.cursor && offset > matched.length) return empty("invalid_cursor");
     const limit = Number.isSafeInteger(request.limit) ? Math.max(1, Math.min(200, request.limit!)) : 100;
     const totals = new Map<string, number>();
     if (query) for (const row of matched) totals.set(row.cwd, (totals.get(row.cwd) ?? 0) + 1);
@@ -356,18 +390,25 @@ export class HostStateFacts {
     const key = catalogViewKey(hide, unified, activeOnly)!;
     const cached = this.#hidden.get(key);
     if (cached) return cached;
-    const visible = inventory.sessions.filter(session => !hide.includes(session.agentKind) && (!unified || !isCodexKind(session.agentKind)));
+    const visible = inventory.sessions.filter(session => !matchesHiddenEntry(hide, session.agentKind) && (!unified || !isCodexKind(session.agentKind)));
     const codex = unified ? this.#unifiedCodex : undefined;
     const all = codex ? [...visible, ...codex.sessions].sort((a, b) => b.modifiedAt - a.modifiedAt || a.sessionId.localeCompare(b.sessionId)) : visible;
     const ordered = activeOnly ? all.filter(row => !row.archived) : all;
     const sessions = unified ? boundedArray(ordered.slice(0, CATALOG_INVENTORY_ENTRIES), CATALOG_INVENTORY_BYTES, rows => ({ sessions: rows })) : ordered;
-    const removed = hide.reduce((n, kind) => n + Math.max(inventory.sessions.filter(row => row.agentKind === kind).length,
-      inventory.state.backends.find(row => row.kind === kind)?.sessions ?? 0), 0);
-    const backends = inventory.state.backends.filter(row => !hide.includes(row.kind) && (!unified || !isCodexKind(row.kind)));
+    const removed = hide.reduce((n, kind) => {
+      if (kind === EXT_AGENTS_HIDDEN_SENTINEL) {
+        const extSessionCount = inventory.sessions.filter(row => isExtAgentKind(row.agentKind)).length;
+        const extBackendSum = inventory.state.backends.filter(row => isExtAgentKind(row.kind)).reduce((s, r) => s + r.sessions, 0);
+        return n + Math.max(extSessionCount, extBackendSum);
+      }
+      return n + Math.max(inventory.sessions.filter(row => row.agentKind === kind).length,
+        inventory.state.backends.find(row => row.kind === kind)?.sessions ?? 0);
+    }, 0);
+    const backends = inventory.state.backends.filter(row => !matchesHiddenEntry(hide, row.kind) && (!unified || !isCodexKind(row.kind)));
     if (codex && (codex.ready || codex.sessions.length || !hide.includes("codex") || !hide.includes("codexDesktop"))) {
       backends.push({ kind: "codex", ready: codex.ready, sessions: codex.sessions.length, complete: codex.complete, elapsedMs: 0 });
     }
-    let providers = inventory.state.currentProviders?.filter(row => !hide.includes(row.agentKind));
+    let providers = inventory.state.currentProviders?.filter(row => !matchesHiddenEntry(hide, row.agentKind));
     if (unified && providers) {
       const codexProviders = new Set(providers.filter(row => isCodexKind(row.agentKind)).map(row => row.provider));
       providers = providers.filter(row => !isCodexKind(row.agentKind));
@@ -399,7 +440,7 @@ export class HostStateFacts {
       if (row === null || typeof row !== "object") return true;
       const entry = row as { agentKind?: AgentKind; kind?: AgentKind; archived?: boolean };
       if (activeOnly && entry.archived) return false;
-      return !(unified && (isCodexKind(entry.agentKind) || isCodexKind(entry.kind))) && !hidden.some(kind => kind === entry.kind || kind === entry.agentKind);
+      return !(unified && (isCodexKind(entry.agentKind) || isCodexKind(entry.kind))) && !matchesHiddenEntry(hidden, entry.kind) && !matchesHiddenEntry(hidden, entry.agentKind);
     };
     const next: Record<string, unknown> = { ...value };
     if (Array.isArray(value.sessions)) next.sessions = value.sessions.filter(keep);

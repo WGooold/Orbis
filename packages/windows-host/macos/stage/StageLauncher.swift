@@ -160,11 +160,57 @@ final class StageLauncher: @unchecked Sendable {
     }
 
     static func isTopLevelUserAppPath(_ path: String?) -> Bool {
-        guard let path, !path.isEmpty else { return false }
-        if path.contains(".app/Contents/") || path.hasSuffix(".appex") || path.contains("/.") {
+        guard let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return false
         }
-        return path.hasSuffix(".app")
+        let normalized = raw.count > 1 && raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+        let lower = normalized.lowercased()
+        if lower.contains(".app/contents/") || lower.hasSuffix(".appex") || normalized.contains("/.") {
+            return false
+        }
+        return lower.hasSuffix(".app")
+    }
+
+    /// Returns true only for launchable `.app` application bundles (top-level `.app` bundles or
+    /// standalone suite sub-apps under `Contents/Applications` or `Contents/Developer/Applications`),
+    /// rejecting `.appex` plugins, `.xpc` services, `.framework` helpers, and internal `.app/Contents/*` workers.
+    static func isLaunchableAppBundlePath(_ path: String?) -> Bool {
+        guard let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        let normalized = raw.count > 1 && raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+        let lower = normalized.lowercased()
+        guard lower.hasSuffix(".app"),
+              !lower.contains(".framework/"),
+              !lower.contains(".appex/"),
+              !lower.contains(".xpc/") else {
+            return false
+        }
+        let parts = lower.components(separatedBy: ".app/contents/")
+        if parts.count > 1 {
+            for tail in parts.dropFirst() {
+                if !tail.hasPrefix("applications/") && !tail.hasPrefix("developer/applications/") {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /// Single source of truth for whether a running process represents a user-facing GUI or top-level
+    /// menu-bar/tray application (excluding `.prohibited` extensions, XPC workers, and nested helpers).
+    static func isLaunchableRunningUserApp(_ app: NSRunningApplication) -> Bool {
+        guard !app.isTerminated, !isOrbisDesktopHelperProcess(app) else {
+            return false
+        }
+        let bPath = app.bundleURL?.path
+        if app.activationPolicy == .regular {
+            return bPath == nil || isLaunchableAppBundlePath(bPath)
+        }
+        if app.activationPolicy == .accessory {
+            return isTopLevelUserAppPath(bPath)
+        }
+        return false
     }
 
     static func applicationSearchDirectories() -> [String] {
@@ -515,10 +561,8 @@ final class StageLauncher: @unchecked Sendable {
                 let rawBid = app.bundleIdentifier ?? ""
                 let bPath = app.bundleURL?.path
                 let isPrimaryPolicy = (app.activationPolicy == .regular)
-                let isStageEligibleProcess = !Self.isSystemDaemonOrHelperBundle(bundleId: rawBid, path: bPath) && (
-                    isPrimaryPolicy ||
-                    (app.activationPolicy == .accessory && Self.isTopLevelUserAppPath(bPath))
-                )
+                let isStageEligibleProcess = !Self.isSystemDaemonOrHelperBundle(bundleId: rawBid, path: bPath) &&
+                    Self.isLaunchableRunningUserApp(app)
                 let effectiveBid: String = {
                     if !rawBid.isEmpty { return rawBid }
                     if let bPath, !bPath.isEmpty { return bPath }

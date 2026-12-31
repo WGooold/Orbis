@@ -232,6 +232,12 @@ input.on("line", line => {
         case "desktopControl.read": result = await runtime.readDesktopControl(p.probe === true, p.restartIdleHelper === true); break;
         case "desktopControl.setPolicy": result = await runtime.setDesktopControlPolicy(p); break;
         case "desktopControl.disconnectAll": result = await runtime.disconnectAllDesktopSessions(); break;
+        case "customAgents.read": result = await runtime.readCustomAgents(); break;
+        case "customAgents.upsert": result = await runtime.upsertCustomAgent(p.agent ?? p, typeof p.allowOverwrite === "boolean" ? p.allowOverwrite : p.mode !== "create"); break;
+        case "customAgents.setEnabled": result = await runtime.setCustomAgentEnabled(p.slug, p.enabled === true); break;
+        case "customAgents.remove": result = await runtime.removeCustomAgent(p.slug); break;
+        case "customAgents.importAgentServers": result = await runtime.importCustomAgentServers(p.json ?? p.config); break;
+        case "customAgents.reconnect": result = await runtime.reconnectCustomAgent(p.slug); break;
         case "shutdown": await runtime.close(); closing = true; break;
         default: throw new Error("Unknown desktop command");
       }

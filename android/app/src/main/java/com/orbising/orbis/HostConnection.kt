@@ -2630,7 +2630,7 @@ internal class HostConnection(
         val kimiKind = kimiKind(state.sessions[sessionId]?.agentKind, sessionId)
         val kimi = kimiKind != null
         if (!state.supportsKimiCode(kimiKind, sessionId)) return
-        if ((sessionId.startsWith("openclaw:") && !state.openClawNegotiated) || (sessionId.startsWith("$AGY_KIND:") && !state.agyNegotiated) || (sessionId.startsWith("agy-desktop:") && !state.agyDesktopNegotiated) || !supportsGeminiWeb(state.sessions[sessionId]?.agentKind, sessionId, state.geminiWebNegotiated)) return
+        if ((sessionId.startsWith("openclaw:") && !state.openClawNegotiated) || (sessionId.startsWith("$AGY_KIND:") && !state.agyNegotiated) || (sessionId.startsWith("agy-desktop:") && !state.agyDesktopNegotiated) || !supportsGeminiWeb(state.sessions[sessionId]?.agentKind, sessionId, state.geminiWebNegotiated) || ((sessionId.startsWith("ext.") || AgentCatalog.isExtKind(state.sessions[sessionId]?.agentKind)) && !state.extAgentsNegotiated)) return
         mutableState.value.codexProviderMismatch(sessionId)?.let { reason ->
             updateState { it.sessionFailure(sessionId, reason) }
             return
@@ -2657,7 +2657,7 @@ internal class HostConnection(
     /** L2：在指定目录新建会话（agentKind = pi | codex）。 */
     /** [spawnMode] overrides the Host-negotiated default; the UI-02 capture harness asks for `headless`. */
     fun createSession(agentKind: String, cwd: String, expectedHostId: String?, spawnMode: String? = null): Boolean {
-        if (agentKind == "openclaw" && !mutableState.value.canLaunchOpenClaw() || agentKind == AGY_KIND && !mutableState.value.canLaunchAgy() || agentKind == AGY_DESKTOP_KIND && !mutableState.value.canLaunchAgyDesktop() || agentKind == GEMINI_WEB_KIND && !mutableState.value.canLaunchGeminiWeb()) return false
+        if (agentKind == "openclaw" && !mutableState.value.canLaunchOpenClaw() || agentKind == AGY_KIND && !mutableState.value.canLaunchAgy() || agentKind == AGY_DESKTOP_KIND && !mutableState.value.canLaunchAgyDesktop() || agentKind == GEMINI_WEB_KIND && !mutableState.value.canLaunchGeminiWeb() || (AgentCatalog.isExtKind(agentKind) && !mutableState.value.extAgentsNegotiated)) return false
         if (!validateNewSessionTarget(expectedHostId)) return false
         if (requiresConfiguredSessionCreate(agentKind)) {
             return createConfiguredSession(agentKind, cwd, configuredCreateSessionSpawnMode(agentKind, spawnMode)) != null

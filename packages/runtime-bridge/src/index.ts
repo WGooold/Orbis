@@ -4,6 +4,7 @@ export * from "./tool-content-store.js";
 export * from "./tool-content-capture.js";
 export * from "./tool-read-wait.js";
 export * from "./tool-activity-producer.js";
+export * from "./ext-agent-bridge.js";
 import {
   NotificationSource, messageInputDecision, RuntimeInputUnconfirmedError,
   type RuntimeInputState,

@@ -16,6 +16,7 @@ type AcpLaunchOptions = {
 };
 
 export type AcpRequest = {
+  id?: string | number | undefined;
   method: string;
   params: JsonObject;
   respond: (result: unknown) => void;
@@ -164,7 +165,7 @@ export class AcpClient implements AcpConnection {
           answered = true;
           this.#send({ jsonrpc: "2.0", id: frame.id, ...value });
         };
-        const request: AcpRequest = { method: frame.method, params: record(frame.params),
+        const request: AcpRequest = { id: frame.id, method: frame.method, params: record(frame.params),
           respond: result => reply({ result }), reject: message => reply({ error: { code: -32601, message } }) };
         if (this.onRequest) {
           // A handler error belongs to that single request/session, not wire corruption of the shared transport.
