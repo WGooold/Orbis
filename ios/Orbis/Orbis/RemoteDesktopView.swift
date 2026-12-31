@@ -5409,6 +5409,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private var scrollAnchorNormY: Double? = nil
     private var isOneFingerStageScrolling = false
     private var scrollFlingTask: Task<Void, Never>?
+    private var hostMomentumActiveUntilUptime: TimeInterval = 0
     private var directDragEdgeTask: Task<Void, Never>?
     private var activeDirectDragPoint: CGPoint?
     private var activeDirectDragButton: RemoteDesktopMouseButton = .left
@@ -5753,7 +5754,22 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
             activeRawCanvasTouches.insert(ObjectIdentifier(touch))
         }
         syncCanvasTouchActivity(beganNewTouch: true)
-        cancelActiveScrollInertia(sendEndedIfOpen: true)
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if scrollFlingTask != nil || scrollMomentumOpen || nowUptime < hostMomentumActiveUntilUptime {
+            scrollFlingTask?.cancel()
+            scrollFlingTask = nil
+            scrollMomentumOpen = false
+            hostMomentumActiveUntilUptime = 0
+            if controlEnabled {
+                controller?.sendTrackpadScroll(
+                    deltaX: 0,
+                    deltaY: 0,
+                    scrollPhase: .cancelled,
+                    normX: scrollAnchorNormX,
+                    normY: scrollAnchorNormY
+                )
+            }
+        }
         let stylusTouches = touches.filter(Self.isStylusTouch)
         if (canForwardNativeStylusStream && !stylusTouches.isEmpty) || !activeNativeTouchSlots.isEmpty {
             var pts: [RemoteDesktopTouchPoint] = []
@@ -6162,7 +6178,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if decoded.codec == .h264 {
+        if decoded.codec == .h264 || decoded.codec == .hevc {
             imageLayer.contents = nil
             if let sampleBuffer = decoded.displaySampleBuffer {
                 if sessionChanged
@@ -6608,6 +6624,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
     private func cancelActiveScrollInertia(sendEndedIfOpen: Bool) {
         scrollFlingTask?.cancel()
         scrollFlingTask = nil
+        hostMomentumActiveUntilUptime = 0
         if scrollMomentumOpen {
             scrollMomentumOpen = false
             if sendEndedIfOpen && controlEnabled {
@@ -6620,6 +6637,64 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 )
             }
         }
+    }
+
+    private func finishScrollGestureWithMomentum(velocityPtsPerSec: CGPoint) {
+        guard controlEnabled else {
+            scrollSentBegan = false
+            pendingScrollX = 0
+            pendingScrollY = 0
+            return
+        }
+        let speed = hypot(velocityPtsPerSec.x, velocityPtsPerSec.y)
+        let willFling = speed >= 240
+        if let ctrl = controller, ctrl.supportsDesktopStage, ctrl.supportsDesktopMomentum {
+            scrollCoalesceTask?.cancel()
+            scrollCoalesceTask = nil
+            let sendX = Int(pendingScrollX.rounded())
+            let sendY = Int(pendingScrollY.rounded())
+            pendingScrollX = 0
+            pendingScrollY = 0
+            lastScrollEmitUptime = 0
+            let vxLogical: Double? = willFling ? Double(velocityPtsPerSec.x) * wheelGainX : nil
+            let vyLogical: Double? = willFling ? Double(velocityPtsPerSec.y) * wheelGainY : nil
+            if !scrollSentBegan && (sendX != 0 || sendY != 0 || willFling) {
+                ctrl.sendTrackpadScroll(
+                    deltaX: Double(sendX),
+                    deltaY: Double(sendY),
+                    scrollPhase: .began,
+                    normX: scrollAnchorNormX,
+                    normY: scrollAnchorNormY
+                )
+                ctrl.sendTrackpadScroll(
+                    deltaX: 0,
+                    deltaY: 0,
+                    scrollPhase: .ended,
+                    normX: scrollAnchorNormX,
+                    normY: scrollAnchorNormY,
+                    velocityX: vxLogical,
+                    velocityY: vyLogical
+                )
+            } else if scrollSentBegan {
+                ctrl.sendTrackpadScroll(
+                    deltaX: Double(sendX),
+                    deltaY: Double(sendY),
+                    scrollPhase: .ended,
+                    normX: scrollAnchorNormX,
+                    normY: scrollAnchorNormY,
+                    velocityX: vxLogical,
+                    velocityY: vyLogical
+                )
+            }
+            scrollSentBegan = false
+            if willFling {
+                hostMomentumActiveUntilUptime = ProcessInfo.processInfo.systemUptime + 2.4
+            }
+            return
+        }
+        emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .ended, flushRemainder: true)
+        scrollSentBegan = false
+        startScrollInertia(velocityPtsPerSec: velocityPtsPerSec)
     }
 
     private func startScrollInertia(velocityPtsPerSec: CGPoint) {
@@ -6786,15 +6861,13 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 emitAccumulatedScroll(dxPts: lockedDx, dyPts: lockedDy)
             case .ended:
                 panUsesWheelMode = false
-                emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .ended, flushRemainder: true)
-                scrollSentBegan = false
                 let rawVel = recognizer.velocity(in: self)
                 let lockedVel = CGPoint(
                     x: oneFingerAxis == .vertical ? 0 : rawVel.x,
                     y: oneFingerAxis == .horizontal ? 0 : rawVel.y
                 )
                 oneFingerAxis = .undecided
-                startScrollInertia(velocityPtsPerSec: lockedVel)
+                finishScrollGestureWithMomentum(velocityPtsPerSec: lockedVel)
             case .cancelled, .failed:
                 panUsesWheelMode = false
                 emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .cancelled, flushRemainder: true)
@@ -6979,17 +7052,17 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 oneFingerAxis = .undecided
                 cameraPanMovedInStroke = false
                 if recognizer.state == .ended && controlEnabled {
-                    emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .ended, flushRemainder: true)
-                    scrollSentBegan = false
                     let rawVel = recognizer.velocity(in: self)
                     if finalAxis == .horizontal && didMoveCamera {
+                        emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .ended, flushRemainder: true)
+                        scrollSentBegan = false
                         startCameraHorizontalInertia(velocityX: rawVel.x)
                     } else {
                         let lockedVel = CGPoint(
                             x: finalAxis == .vertical ? 0 : rawVel.x,
                             y: finalAxis == .horizontal ? 0 : rawVel.y
                         )
-                        startScrollInertia(velocityPtsPerSec: lockedVel)
+                        finishScrollGestureWithMomentum(velocityPtsPerSec: lockedVel)
                     }
                 } else {
                     emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .cancelled, flushRemainder: true)
@@ -7079,9 +7152,7 @@ final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelegate {
                 scrollSentBegan = false
                 return
             }
-            emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .ended, flushRemainder: true)
-            scrollSentBegan = false
-            startScrollInertia(velocityPtsPerSec: recognizer.velocity(in: self))
+            finishScrollGestureWithMomentum(velocityPtsPerSec: recognizer.velocity(in: self))
         case .cancelled, .failed:
             emitAccumulatedScroll(dxPts: 0, dyPts: 0, phase: .cancelled, flushRemainder: true)
             scrollSentBegan = false

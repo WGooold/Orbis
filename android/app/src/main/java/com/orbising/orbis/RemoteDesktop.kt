@@ -7,6 +7,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
@@ -123,6 +124,27 @@ internal fun isRemoteDesktopTransferId(transferId: String): Boolean =
 
 internal fun newRemoteDesktopSessionId(): String =
     "$REMOTE_DESKTOP_TRANSFER_PREFIX${UUID.randomUUID()}"
+
+private val cachedHardwareHevcDecoderSupport: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    runCatching {
+        val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        infos.any { info ->
+            if (info.isEncoder) return@any false
+            val supportsHevc = info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }
+            if (!supportsHevc) return@any false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                info.isHardwareAccelerated
+            } else {
+                val lower = info.name.lowercase(java.util.Locale.ROOT)
+                !lower.startsWith("omx.google.") &&
+                    !lower.startsWith("c2.android.") &&
+                    !lower.contains(".sw.")
+            }
+        }
+    }.getOrDefault(false)
+}
+
+internal fun detectHardwareHevcDecoderSupported(): Boolean = cachedHardwareHevcDecoderSupport
 
 internal enum class RemoteDesktopQualityPreset(val wireValue: String) {
     Auto("auto"),
@@ -265,6 +287,8 @@ internal sealed interface RemoteDesktopInputEvent {
         val scrollX: Double? = null,
         val scrollY: Double? = null,
         val scrollPhase: String? = null,
+        val velocityX: Double? = null,
+        val velocityY: Double? = null,
         val modifiers: List<String>? = null,
         val includeEmptyModifiers: Boolean = false,
     ) : RemoteDesktopInputEvent {
@@ -280,6 +304,8 @@ internal sealed interface RemoteDesktopInputEvent {
             scrollX?.let { put("scrollX", it.coerceIn(-16_384.0, 16_384.0)) }
             scrollY?.let { put("scrollY", it.coerceIn(-16_384.0, 16_384.0)) }
             scrollPhase?.takeIf { it in ALLOWED_SCROLL_PHASES }?.let { put("scrollPhase", it) }
+            velocityX?.takeIf { it.isFinite() }?.let { put("velocityX", it.coerceIn(-131_072.0, 131_072.0)) }
+            velocityY?.takeIf { it.isFinite() }?.let { put("velocityY", it.coerceIn(-131_072.0, 131_072.0)) }
             val cleanMods = sanitizeModifiers(modifiers)
             if (cleanMods.isNotEmpty() || includeEmptyModifiers) {
                 put("modifiers", JsonArray(cleanMods.map(::JsonPrimitive)))
@@ -459,7 +485,7 @@ internal fun buildHostDesktopStartPayload(
         maxDimension?.let { put("maxDimension", it.coerceIn(320, 4096)) }
         maxFps?.let { put("maxFps", it.coerceIn(1, 120)) }
         clientMaxFps?.let { put("clientMaxFps", it.coerceIn(30, 120)) }
-        preferredCodecs?.filter { it == "h264" || it == "jpeg" }?.distinct()?.take(2)
+        preferredCodecs?.filter { it == "hevc" || it == "h264" || it == "jpeg" }?.distinct()?.take(3)
             ?.takeIf { it.isNotEmpty() }
             ?.let { codecs -> put("preferredCodecs", JsonArray(codecs.map(::JsonPrimitive))) }
         put("controlEnabled", controlEnabled)
@@ -718,7 +744,7 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
 
     val supportedCodecs = (obj["supportedCodecs"] as? JsonArray).orEmpty()
         .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-        .filter { it == "h264" || it == "jpeg" }
+        .filter { it == "hevc" || it == "h264" || it == "jpeg" }
         .ifEmpty { listOf("h264", "jpeg") }
 
     val udpOffer = (obj["udpOffer"] as? JsonObject)?.let { offerObj ->
@@ -870,7 +896,7 @@ internal data class RemoteDesktopMediaFrame(
 
 internal fun encodeRemoteDesktopMediaFrame(frame: RemoteDesktopMediaFrame): ByteArray {
     if (
-        (frame.codec != "h264" && frame.codec != "jpeg") ||
+        (frame.codec != "h264" && frame.codec != "jpeg" && frame.codec != "hevc") ||
         frame.width !in 1..65_535 ||
         frame.height !in 1..65_535 ||
         frame.scalePercent !in 1..65_535 ||
@@ -885,7 +911,11 @@ internal fun encodeRemoteDesktopMediaFrame(frame: RemoteDesktopMediaFrame): Byte
     out[1] = 'R'.code.toByte()
     out[2] = 'B'.code.toByte()
     out[3] = 'D'.code.toByte()
-    out[4] = (if (frame.codec == "h264") 1 else 2).toByte()
+    out[4] = when (frame.codec) {
+        "h264" -> 1
+        "jpeg" -> 2
+        else -> 3
+    }.toByte()
     out[5] = (if (frame.keyframe) 1 else 0).toByte()
     val buf = ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN)
     buf.putShort(6, frame.width.toShort())
@@ -910,7 +940,7 @@ internal fun decodeRemoteDesktopMediaFrame(input: ByteArray): RemoteDesktopMedia
         throw IllegalArgumentException("invalid_remote_desktop_media_frame")
     }
     val codecCode = input[4].toInt() and 0xFF
-    if (codecCode != 1 && codecCode != 2) {
+    if (codecCode != 1 && codecCode != 2 && codecCode != 3) {
         throw IllegalArgumentException("invalid_remote_desktop_media_frame")
     }
     val flags = input[5].toInt() and 0xFF
@@ -924,7 +954,11 @@ internal fun decodeRemoteDesktopMediaFrame(input: ByteArray): RemoteDesktopMedia
     val seq = buf.getInt(12).toLong() and 0xFFFFFFFFL
     val timestampMs = buf.getInt(16).toLong() and 0xFFFFFFFFL
     return RemoteDesktopMediaFrame(
-        codec = if (codecCode == 1) "h264" else "jpeg",
+        codec = when (codecCode) {
+            1 -> "h264"
+            2 -> "jpeg"
+            else -> "hevc"
+        },
         keyframe = (flags and 1) == 1,
         width = width,
         height = height,
@@ -1840,7 +1874,7 @@ internal class OrbuFrameReassembler(
                 partial.nackCounts[idx] += 1
                 partial.lastNackedAtMs[idx] = nowMs
                 out.add(OrbuChunkRef(frameSeq = seq, chunkIdx = idx))
-                if (out.size >= ORBU_MAX_NACK_ENTRIES) return out
+                if (out.size >= ORBU_MAX_NACK_ENTRIES * 3) return out
             }
         }
         out
@@ -4517,12 +4551,14 @@ internal class RemoteDesktopUdpClient(
             waitingForKeyframe = isWaitingForKeyframeProvider(),
         )
         if (missing.isEmpty()) return
-        val pktBytes = runCatching { encodeOrbuNackPacket(key, tok, missing) }.getOrNull() ?: return
         // A late chunk on a losing socket must not move the Host back via its authenticated NACK.
         val dest = verifiedPeer ?: peerAddress
         val activeSock = verifiedSocket ?: sock
-        runCatching {
-            sendUdpDatagram(activeSock, pktBytes, pktBytes.size, dest)
+        for (batch in missing.chunked(ORBU_MAX_NACK_ENTRIES)) {
+            val pktBytes = runCatching { encodeOrbuNackPacket(key, tok, batch) }.getOrNull() ?: continue
+            runCatching {
+                sendUdpDatagram(activeSock, pktBytes, pktBytes.size, dest)
+            }
         }
     }
 
@@ -4820,14 +4856,14 @@ internal class RemoteDesktopUdpClient(
     }
 }
 
-// ── Annex-B H.264 NALU Extraction & Hardware/Bitmap Decoder ──
+// ── Annex-B H.264 / HEVC NALU Extraction & Hardware/Bitmap Decoder ──
 
 internal data class AnnexBNalu(
     val type: Int,
     val bytesWithStartCode: ByteArray,
 )
 
-internal fun extractAnnexBNalus(data: ByteArray): List<AnnexBNalu> {
+internal fun extractAnnexBNalus(data: ByteArray, isHevc: Boolean = false): List<AnnexBNalu> {
     if (data.size < 4) return emptyList()
     val starts = ArrayList<Pair<Int, Int>>() // (startCodeOffset, payloadOffset)
     var i = 0
@@ -4852,8 +4888,9 @@ internal fun extractAnnexBNalus(data: ByteArray): List<AnnexBNalu> {
         val (_, payloadStart) = starts[idx]
         val nextStart = if (idx + 1 < starts.size) starts[idx + 1].first else data.size
         if (payloadStart >= nextStart) continue
+        if (isHevc && payloadStart + 1 >= nextStart) continue
         val nalHeader = data[payloadStart].toInt() and 0xFF
-        val nalType = nalHeader and 0x1F
+        val nalType = if (isHevc) (nalHeader ushr 1) and 0x3F else nalHeader and 0x1F
         val payloadLen = nextStart - payloadStart
         val canonical = ByteArray(4 + payloadLen)
         canonical[3] = 1
@@ -4864,10 +4901,22 @@ internal fun extractAnnexBNalus(data: ByteArray): List<AnnexBNalu> {
 }
 
 internal fun extractAvcCodecConfig(annexB: ByteArray): Pair<ByteArray, ByteArray>? {
-    val nalus = extractAnnexBNalus(annexB)
+    val nalus = extractAnnexBNalus(annexB, isHevc = false)
     val sps = nalus.firstOrNull { it.type == 7 }?.bytesWithStartCode ?: return null
     val pps = nalus.firstOrNull { it.type == 8 }?.bytesWithStartCode ?: return null
     return sps to pps
+}
+
+internal fun extractHevcCodecConfig(annexB: ByteArray): ByteArray? {
+    val nalus = extractAnnexBNalus(annexB, isHevc = true)
+    val vps = nalus.firstOrNull { it.type == 32 }?.bytesWithStartCode ?: return null
+    val sps = nalus.firstOrNull { it.type == 33 }?.bytesWithStartCode ?: return null
+    val pps = nalus.firstOrNull { it.type == 34 }?.bytesWithStartCode ?: return null
+    val combined = ByteArray(vps.size + sps.size + pps.size)
+    vps.copyInto(combined, 0)
+    sps.copyInto(combined, vps.size)
+    pps.copyInto(combined, vps.size + sps.size)
+    return combined
 }
 
 internal class RemoteDesktopDecoder(
@@ -4890,13 +4939,16 @@ internal class RemoteDesktopDecoder(
     private var activeSessionId: String? = null
     private var surface: Surface? = null
     private var mediaCodec: MediaCodec? = null
+    private var configuredMime: String? = null
     private var configuredWidth = 0
     private var configuredHeight = 0
     private var cachedSps: ByteArray? = null
     private var cachedPps: ByteArray? = null
+    private var cachedHevcCsd0: ByteArray? = null
     private var pendingSurfaceKeyframe: RemoteDesktopMediaFrame? = null
     private var configuredSps: ByteArray? = null
     private var configuredPps: ByteArray? = null
+    private var configuredHevcCsd0: ByteArray? = null
     private var waitingForKeyframe: Boolean = true
         set(value) {
             field = value
@@ -4912,6 +4964,7 @@ internal class RemoteDesktopDecoder(
     private var lastGoodKeyframe: RemoteDesktopMediaFrame? = null
     private var lastGoodSps: ByteArray? = null
     private var lastGoodPps: ByteArray? = null
+    private var lastGoodHevcCsd0: ByteArray? = null
     private val bufferInfo = MediaCodec.BufferInfo()
 
     private fun resumeOnValidSurfaceInternal(sid: String) {
@@ -4921,8 +4974,12 @@ internal class RemoteDesktopDecoder(
         pendingSurfaceKeyframeAcked = false
         val cachedKf = pendingKf ?: lastGoodKeyframe
         if (cachedKf != null) {
-            if (cachedSps == null) cachedSps = lastGoodSps
-            if (cachedPps == null) cachedPps = lastGoodPps
+            if (cachedKf.codec == "hevc") {
+                if (cachedHevcCsd0 == null) cachedHevcCsd0 = lastGoodHevcCsd0
+            } else {
+                if (cachedSps == null) cachedSps = lastGoodSps
+                if (cachedPps == null) cachedPps = lastGoodPps
+            }
             val latestSeenSeq = lastProcessedSeq
             val hasNewerSeq = latestSeenSeq > cachedKf.seq
             val isReplay = pendingKf == null || pendingAlreadyAcked || hasNewerSeq
@@ -4969,11 +5026,13 @@ internal class RemoteDesktopDecoder(
             activeSessionId = sessionId
             cachedSps = null
             cachedPps = null
+            cachedHevcCsd0 = null
             pendingSurfaceKeyframe = null
             pendingSurfaceKeyframeAcked = false
             lastGoodKeyframe = null
             lastGoodSps = null
             lastGoodPps = null
+            lastGoodHevcCsd0 = null
             waitingForKeyframe = true
             consecutiveUnrenderedKeyframes = 0
             consecutiveUnrenderedFrames = 0
@@ -5038,8 +5097,8 @@ internal class RemoteDesktopDecoder(
     fun submitFrame(sessionId: String, frame: RemoteDesktopMediaFrame) {
         if (closed.get()) return
         val pending = queuedTasks.incrementAndGet()
-        if (pending > REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES && !frame.keyframe && frame.codec == "h264") {
-            // Absorb normal 60fps Wi-Fi frame bursts; only shed when queue exceeds ~530ms of backlog.
+        if (pending > REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES && !frame.keyframe && (frame.codec == "h264" || frame.codec == "hevc")) {
+            // Absorb normal 60/120fps frame bursts; only shed when queue exceeds backlog cap.
             queuedTasks.decrementAndGet()
             return
         }
@@ -5074,7 +5133,18 @@ internal class RemoteDesktopDecoder(
         lastProcessedSeq = frame.seq
 
         if (backgroundSuspended) {
-            if (frame.codec == "h264") {
+            if (frame.codec == "hevc") {
+                extractHevcCodecConfig(frame.data)?.let { csd0 ->
+                    cachedHevcCsd0 = csd0
+                }
+                val csd0 = cachedHevcCsd0
+                if (frame.keyframe && csd0 != null) {
+                    pendingSurfaceKeyframe = frame
+                    pendingSurfaceKeyframeAcked = true
+                    lastGoodKeyframe = frame
+                    lastGoodHevcCsd0 = csd0
+                }
+            } else if (frame.codec == "h264") {
                 extractAvcCodecConfig(frame.data)?.let { (sps, pps) ->
                     cachedSps = sps
                     cachedPps = pps
@@ -5112,17 +5182,26 @@ internal class RemoteDesktopDecoder(
             return
         }
 
-        // H.264 Annex-B hardware decode path:
-        extractAvcCodecConfig(frame.data)?.let { (sps, pps) ->
-            cachedSps = sps
-            cachedPps = pps
+        // Hardware Annex-B decode path (H.264 / HEVC):
+        val isHevc = frame.codec == "hevc"
+        val mimeType = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        if (isHevc) {
+            extractHevcCodecConfig(frame.data)?.let { csd0 ->
+                cachedHevcCsd0 = csd0
+            }
+        } else {
+            extractAvcCodecConfig(frame.data)?.let { (sps, pps) ->
+                cachedSps = sps
+                cachedPps = pps
+            }
         }
 
         val targetSurface = surface
-        val sps = cachedSps
-        val pps = cachedPps
-        if (targetSurface == null || !targetSurface.isValid || sps == null || pps == null) {
-            if (frame.keyframe && sps != null && pps != null) {
+        val csd0 = if (isHevc) cachedHevcCsd0 else cachedSps
+        val csd1 = if (isHevc) null else cachedPps
+        val hasValidCsd = if (isHevc) csd0 != null else (csd0 != null && csd1 != null)
+        if (targetSurface == null || !targetSurface.isValid || !hasValidCsd) {
+            if (frame.keyframe && hasValidCsd) {
                 pendingSurfaceKeyframe = frame
                 pendingSurfaceKeyframeAcked = false
             }
@@ -5147,13 +5226,18 @@ internal class RemoteDesktopDecoder(
 
         val t0 = SystemClock.elapsedRealtimeNanos()
         try {
+            val csdChanged = if (isHevc) {
+                configuredHevcCsd0?.contentEquals(csd0!!) != true
+            } else {
+                configuredSps?.contentEquals(csd0!!) != true || configuredPps?.contentEquals(csd1!!) != true
+            }
             val needsReconfigure = mediaCodec == null ||
+                configuredMime != mimeType ||
                 configuredWidth != frame.width ||
                 configuredHeight != frame.height ||
-                configuredSps?.contentEquals(sps) != true ||
-                configuredPps?.contentEquals(pps) != true
+                csdChanged
             if (needsReconfigure) {
-                configureCodecInternal(frame.width, frame.height, sps, pps, targetSurface)
+                configureCodecInternal(mimeType, frame.width, frame.height, csd0!!, csd1, targetSurface)
             }
             val codec = mediaCodec ?: run {
                 waitingForKeyframe = true
@@ -5205,7 +5289,7 @@ internal class RemoteDesktopDecoder(
                     }
                     return
                 }
-                scheduleDeferredOutputDrain(sessionId, codec, frame.width, frame.height)
+                scheduleDeferredOutputDrain(sessionId, codec, frame.width, frame.height, frame.codec)
             } else {
                 consecutiveUnrenderedKeyframes = 0
                 consecutiveUnrenderedFrames = 0
@@ -5214,15 +5298,19 @@ internal class RemoteDesktopDecoder(
             lastDecodedH264Seq = frame.seq
             if (frame.keyframe) {
                 lastGoodKeyframe = frame
-                lastGoodSps = sps
-                lastGoodPps = pps
+                if (isHevc) {
+                    lastGoodHevcCsd0 = csd0
+                } else {
+                    lastGoodSps = csd0
+                    lastGoodPps = csd1
+                }
             }
             if (rendered) {
                 if (hadJpegBitmap) {
                     hadJpegBitmap = false
                     onJpegFrame(null)
                 }
-                onVideoGeometry(frame.width, frame.height, "h264")
+                onVideoGeometry(frame.width, frame.height, frame.codec)
             }
             val decodeMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
             if (!isReplay) {
@@ -5231,7 +5319,7 @@ internal class RemoteDesktopDecoder(
         } catch (_: Throwable) {
             val hadCodecAlready = mediaCodec != null
             releaseCodecInternal()
-            if (frame.keyframe && sps != null && pps != null) {
+            if (frame.keyframe && hasValidCsd) {
                 pendingSurfaceKeyframe = frame
                 pendingSurfaceKeyframeAcked = false
             }
@@ -5262,6 +5350,7 @@ internal class RemoteDesktopDecoder(
         expectedCodec: MediaCodec,
         width: Int,
         height: Int,
+        codecName: String = "h264",
         attempt: Int = 1,
     ) {
         if (closed.get() || attempt > 3) return
@@ -5277,9 +5366,9 @@ internal class RemoteDesktopDecoder(
                             hadJpegBitmap = false
                             onJpegFrame(null)
                         }
-                        onVideoGeometry(width, height, "h264")
+                        onVideoGeometry(width, height, codecName)
                     } else if (attempt < 3) {
-                        scheduleDeferredOutputDrain(sessionId, expectedCodec, width, height, attempt + 1)
+                        scheduleDeferredOutputDrain(sessionId, expectedCodec, width, height, codecName, attempt + 1)
                     }
                 },
                 15L,
@@ -5306,17 +5395,20 @@ internal class RemoteDesktopDecoder(
     }
 
     private fun configureCodecInternal(
+        mimeType: String,
         width: Int,
         height: Int,
-        sps: ByteArray,
-        pps: ByteArray,
+        csd0: ByteArray,
+        csd1: ByteArray?,
         targetSurface: Surface,
     ) {
         releaseCodecInternal()
         fun buildFormat(lowLatency: Boolean): MediaFormat =
-            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setByteBuffer("csd-0", ByteBuffer.wrap(sps))
-                setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+            MediaFormat.createVideoFormat(mimeType, width, height).apply {
+                setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+                if (csd1 != null) {
+                    setByteBuffer("csd-1", ByteBuffer.wrap(csd1))
+                }
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, REMOTE_DESKTOP_MAX_FRAME_BYTES)
                 if (lowLatency) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -5334,7 +5426,7 @@ internal class RemoteDesktopDecoder(
                 }
             }
 
-        val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val codec = MediaCodec.createDecoderByType(mimeType)
         try {
             try {
                 codec.configure(buildFormat(lowLatency = true), targetSurface, null, 0)
@@ -5344,10 +5436,18 @@ internal class RemoteDesktopDecoder(
             }
             codec.start()
             mediaCodec = codec
+            configuredMime = mimeType
             configuredWidth = width
             configuredHeight = height
-            configuredSps = sps.copyOf()
-            configuredPps = pps.copyOf()
+            if (mimeType == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+                configuredHevcCsd0 = csd0.copyOf()
+                configuredSps = null
+                configuredPps = null
+            } else {
+                configuredSps = csd0.copyOf()
+                configuredPps = csd1?.copyOf()
+                configuredHevcCsd0 = null
+            }
         } catch (err: Throwable) {
             runCatching { codec.release() }
             throw err
@@ -5357,10 +5457,12 @@ internal class RemoteDesktopDecoder(
     private fun releaseCodecInternal() {
         val current = mediaCodec
         mediaCodec = null
+        configuredMime = null
         configuredWidth = 0
         configuredHeight = 0
         configuredSps = null
         configuredPps = null
+        configuredHevcCsd0 = null
         consecutiveUnrenderedKeyframes = 0
         consecutiveUnrenderedFrames = 0
         if (current != null) {
@@ -6512,6 +6614,8 @@ internal data class RemoteDesktopUiState(
     val fileInputLabel: String? = null,
     val fileInputProgress: Float? = null,
     val stageNegotiated: Boolean = false,
+    val hevcNegotiated: Boolean = false,
+    val momentumNegotiated: Boolean = false,
     val stageMode: RemoteDesktopStageMode = RemoteDesktopStageMode.Stage,
     val stageTargetWindowId: String? = null,
     val stageSwitchingTarget: StageSwitchingTargetUi? = null,
@@ -6635,6 +6739,7 @@ internal data class RemoteDesktopUiState(
 
     val effectiveCodecLabel: String
         get() = when (activeCodec ?: hostState?.activeCodec) {
+            "hevc" -> "HEVC"
             "jpeg" -> "JPEG"
             "h264" -> "H.264"
             else -> "H.264"
@@ -6934,6 +7039,7 @@ internal class RemoteDesktopController(
     private val micBackend: RemoteDesktopMicBackend = RemoteDesktopMicCapturer(),
     private val onDesktopNotification: ((HostDesktopNotificationEvent) -> Unit)? = null,
     private val isTransportVerified: () -> Boolean = { true },
+    private val hardwareHevcDecoderSupportedProvider: () -> Boolean = ::detectHardwareHevcDecoderSupported,
     iconCacheRootDir: File? = null,
     iconCacheRootDirProvider: (() -> File?)? = null,
 ) {
@@ -7177,6 +7283,18 @@ internal class RemoteDesktopController(
 
     fun setNotificationsFeatureNegotiated(negotiated: Boolean) {
         notificationsFeatureNegotiated = negotiated
+    }
+
+    fun setHevcFeatureNegotiated(negotiated: Boolean) {
+        mutableUi.update { current ->
+            if (current.hevcNegotiated == negotiated) current else current.copy(hevcNegotiated = negotiated)
+        }
+    }
+
+    fun setMomentumFeatureNegotiated(negotiated: Boolean) {
+        mutableUi.update { current ->
+            if (current.momentumNegotiated == negotiated) current else current.copy(momentumNegotiated = negotiated)
+        }
     }
 
     fun setDesktopNotificationsEnabled(enabled: Boolean): Boolean {
@@ -8249,7 +8367,7 @@ internal class RemoteDesktopController(
         val sid = mutableUi.value.sessionId ?: return
         if (startDispatchedSessionId != sid) {
             if (!backgroundSuspended) {
-                onConnectionReset()
+                stopSession(sendStop = false, preservePreferences = true, clearDecoderSurface = true)
             } else {
                 stopSession(
                     sendStop = false,
@@ -8304,6 +8422,13 @@ internal class RemoteDesktopController(
             pendingResumeConfigureReqId = null
         }
         notificationsFeatureNegotiated = false
+        mutableUi.update { current ->
+            if (!current.hevcNegotiated && !current.momentumNegotiated) {
+                current
+            } else {
+                current.copy(hevcNegotiated = false, momentumNegotiated = false)
+            }
+        }
         needsFreshSurfaceOnNextStart = true
         stopSession(sendStop = false, preservePreferences = true, clearDecoderSurface = true)
     }
@@ -8608,7 +8733,11 @@ internal class RemoteDesktopController(
                     maxDimension = effectiveMaxDimension,
                     maxFps = effectiveMaxFps,
                     clientMaxFps = clientDisplayMaxFps,
-                    preferredCodecs = listOf("h264", "jpeg"),
+                    preferredCodecs = if (latest.hevcNegotiated && hardwareHevcDecoderSupportedProvider()) {
+                        listOf("hevc", "h264")
+                    } else {
+                        listOf("h264", "jpeg")
+                    },
                     controlEnabled = effectiveControl,
                     audioEnabled = effectiveAudio,
                     udpCandidates = candidates.takeIf { it.isNotEmpty() },
@@ -8708,6 +8837,8 @@ internal class RemoteDesktopController(
                     surfaceEpoch = surfaceEpochCounter,
                     dragLocked = false,
                     stageNegotiated = current.stageNegotiated,
+                    hevcNegotiated = current.hevcNegotiated,
+                    momentumNegotiated = current.momentumNegotiated,
                     stageMode = if (preservePreferences) current.stageMode else RemoteDesktopStageMode.Stage,
                     stageTargetWindowId = if (preservePreferences) current.stageTargetWindowId else null,
                     stagePrivacyCover = if (preservePreferences) desiredStagePrivacyCover else false,
@@ -9880,18 +10011,22 @@ internal class RemoteDesktopController(
         normX: Float? = null,
         normY: Float? = null,
         displayId: String? = mutableUi.value.activeDisplay?.id,
+        velocityX: Double? = null,
+        velocityY: Double? = null,
     ) {
         val current = mutableUi.value
         if (!current.controlEnabled || current.sessionId == null || !isReady()) return
         val clampedX = if (deltaX.isFinite()) deltaX.coerceIn(-2400.0, 2400.0) else 0.0
         val clampedY = if (deltaY.isFinite()) deltaY.coerceIn(-2400.0, 2400.0) else 0.0
-        val isTerminal = scrollPhase == "ended" || scrollPhase == "cancelled"
-        if (!isTerminal && kotlin.math.abs(clampedX) < 0.25 && kotlin.math.abs(clampedY) < 0.25) {
+        val isLifecyclePhase = scrollPhase == "began" || scrollPhase == "ended" || scrollPhase == "cancelled"
+        if (!isLifecyclePhase && kotlin.math.abs(clampedX) < 0.25 && kotlin.math.abs(clampedY) < 0.25) {
             return
         }
         val targetX = (normX ?: localCursorNormX).coerceIn(0f, 1000f)
         val targetY = (normY ?: localCursorNormY).coerceIn(0f, 1000f)
         val mods = activeStickyModifierWireNames().takeIf { it.isNotEmpty() }
+        val sendVelX = velocityX.takeIf { current.momentumNegotiated && scrollPhase == "ended" }
+        val sendVelY = velocityY.takeIf { current.momentumNegotiated && scrollPhase == "ended" }
         sendInputEvents(
             listOf(
                 RemoteDesktopInputEvent.Mouse(
@@ -9903,6 +10038,8 @@ internal class RemoteDesktopController(
                     scrollY = clampedY,
                     scrollPhase = scrollPhase,
                     modifiers = mods,
+                    velocityX = sendVelX,
+                    velocityY = sendVelY,
                 ),
             ),
             clearStickyAfter = false,

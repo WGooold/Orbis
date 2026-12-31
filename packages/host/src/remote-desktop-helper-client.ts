@@ -100,7 +100,7 @@ export interface DesktopHelperOcrBlock {
 export interface DesktopHelperProbeResult {
   displays: RemoteDesktopDisplay[];
   permissions: RemoteDesktopPermissions;
-  supportedCodecs: RemoteDesktopCodec[];
+  supportedCodecs?: RemoteDesktopCodec[];
   sessionLocked?: boolean;
   desktopBlocker?: string;
   lastPhysicalInputAgeMs?: number;
@@ -1182,7 +1182,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       : { screenRecording: "unknown", accessibility: "unknown" };
     const rawCodecs = Array.isArray(obj.supportedCodecs) ? obj.supportedCodecs : [];
     const supportedCodecs: RemoteDesktopCodec[] = rawCodecs.filter(
-      (c): c is RemoteDesktopCodec => c === "h264" || c === "jpeg",
+      (c): c is RemoteDesktopCodec => c === "hevc" || c === "h264" || c === "jpeg",
     );
     const rawCaps = Array.isArray(obj.capabilities) ? obj.capabilities : undefined;
     const capabilities = rawCaps?.filter((c): c is string => typeof c === "string");
@@ -1332,7 +1332,8 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     }
     this.#clearIdleTimer();
     const obj = isRecord(raw) ? raw : {};
-    const codec: RemoteDesktopCodec = obj.codec === "jpeg" ? "jpeg" : "h264";
+    const codec: RemoteDesktopCodec =
+      obj.codec === "hevc" ? "hevc" : obj.codec === "jpeg" ? "jpeg" : "h264";
     const displayId = typeof obj.displayId === "string" && obj.displayId ? obj.displayId : (params.displayId ?? "1");
     return {
       displayId,

@@ -4851,6 +4851,7 @@ internal fun RemoteDesktopViewport(
     var isGestureDragging by remember { mutableStateOf(false) }
     var scrollFlingJob by remember { mutableStateOf<Job?>(null) }
     var cameraFlingJob by remember { mutableStateOf<Job?>(null) }
+    var hostMomentumActiveUntilMs by remember { mutableLongStateOf(0L) }
     var lastFramedStageWindowId by remember { mutableStateOf<String?>(null) }
     var wasBaseHorizontallyPannable by remember { mutableStateOf(false) }
     var activeTextureView by remember { mutableStateOf<TextureView?>(null) }
@@ -5016,6 +5017,7 @@ internal fun RemoteDesktopViewport(
     val cancelActiveScrollInertia: (Boolean) -> Unit = { sendEndedIfOpen ->
         scrollFlingJob?.cancel()
         scrollFlingJob = null
+        hostMomentumActiveUntilMs = 0L
         if (scrollMomentumOpen) {
             scrollMomentumOpen = false
             if (sendEndedIfOpen && currentUi.stageNegotiated && currentUi.controlEnabled) {
@@ -5055,6 +5057,7 @@ internal fun RemoteDesktopViewport(
         cancelActiveScrollInertia(false)
         cameraFlingJob?.cancel()
         cameraFlingJob = null
+        hostMomentumActiveUntilMs = 0L
         isGestureDragging = false
         directDragTouchPos = null
         val sz = currentViewportSize
@@ -5230,6 +5233,85 @@ internal fun RemoteDesktopViewport(
         }
     }
 
+    fun finishDragScroll(
+        ctrl: RemoteDesktopController,
+        snapUi: RemoteDesktopUiState,
+        displayId: String?,
+        normX: Float,
+        normY: Float,
+        tailX: Int,
+        tailY: Int,
+        sentBegan: Boolean,
+        recentLift: Boolean,
+        flingVxPxPerMs: Float,
+        flingVyPxPerMs: Float,
+        gainX: Double,
+        gainY: Double,
+    ) {
+        val willFling = recentLift && hypot(flingVxPxPerMs, flingVyPxPerMs) >= minFlingSpeedPxPerMs
+        if (snapUi.stageNegotiated && snapUi.momentumNegotiated) {
+            val vxLogical = if (willFling) flingVxPxPerMs.toDouble() * 1000.0 * gainX else null
+            val vyLogical = if (willFling) flingVyPxPerMs.toDouble() * 1000.0 * gainY else null
+            if (!sentBegan && (tailX != 0 || tailY != 0 || willFling)) {
+                ctrl.sendWheelScroll(
+                    deltaX = tailX.toDouble(),
+                    deltaY = tailY.toDouble(),
+                    scrollPhase = "began",
+                    normX = normX,
+                    normY = normY,
+                    displayId = displayId,
+                )
+                ctrl.sendWheelScroll(
+                    deltaX = 0.0,
+                    deltaY = 0.0,
+                    scrollPhase = "ended",
+                    normX = normX,
+                    normY = normY,
+                    displayId = displayId,
+                    velocityX = vxLogical,
+                    velocityY = vyLogical,
+                )
+            } else if (sentBegan) {
+                ctrl.sendWheelScroll(
+                    deltaX = tailX.toDouble(),
+                    deltaY = tailY.toDouble(),
+                    scrollPhase = "ended",
+                    normX = normX,
+                    normY = normY,
+                    displayId = displayId,
+                    velocityX = vxLogical,
+                    velocityY = vyLogical,
+                )
+            }
+            if (willFling) {
+                hostMomentumActiveUntilMs = SystemClock.uptimeMillis() + 2_400L
+            }
+            return
+        }
+        if (tailX != 0 || tailY != 0 || (snapUi.stageNegotiated && sentBegan && !willFling)) {
+            val phase = if (snapUi.stageNegotiated) {
+                when {
+                    !sentBegan -> "began"
+                    !willFling -> "ended"
+                    else -> "changed"
+                }
+            } else {
+                null
+            }
+            ctrl.sendWheelScroll(
+                deltaX = tailX.toDouble(),
+                deltaY = tailY.toDouble(),
+                scrollPhase = phase,
+                normX = normX,
+                normY = normY,
+                displayId = displayId,
+            )
+        }
+        if (recentLift) {
+            startScrollInertia(displayId, normX, normY, flingVxPxPerMs, flingVyPxPerMs, gainX, gainY)
+        }
+    }
+
     val updateLocalPointer: (Float, Float) -> Unit = { nx, ny ->
         val clampedX = nx.coerceIn(0f, 1000f)
         val clampedY = ny.coerceIn(0f, 1000f)
@@ -5310,10 +5392,25 @@ internal fun RemoteDesktopViewport(
                         beganNewTouch = true,
                     )
                     try {
-                    cancelActiveScrollInertia(true)
+                    val wasClientFlingActive = scrollFlingJob?.isActive == true || scrollMomentumOpen
+                    scrollFlingJob?.cancel()
+                    scrollFlingJob = null
+                    scrollMomentumOpen = false
                     cameraFlingJob?.cancel()
                     cameraFlingJob = null
                     val downTimeMs = SystemClock.uptimeMillis()
+                    val wasHostMomentumActive = downTimeMs < hostMomentumActiveUntilMs
+                    hostMomentumActiveUntilMs = 0L
+                    if ((wasClientFlingActive || wasHostMomentumActive) && currentUi.controlEnabled && currentUi.stageNegotiated) {
+                        currentController?.sendWheelScroll(
+                            deltaX = 0.0,
+                            deltaY = 0.0,
+                            scrollPhase = "cancelled",
+                            normX = localNormX,
+                            normY = localNormY,
+                            displayId = currentUi.activeDisplay?.id,
+                        )
+                    }
                     val startPos = down.position
                     val initialUi = currentUi
                     val nearLastSingleTap = hypot(startPos.x - lastSingleTapPos.x, startPos.y - lastSingleTapPos.y) <= doubleTapRadiusPx
@@ -5589,7 +5686,7 @@ internal fun RemoteDesktopViewport(
 
                             pendingScrollX += lockedDx * wheelGainX
                             pendingScrollY += lockedDy * wheelGainY
-                            if (now - lastScrollSentMs >= 16L) {
+                            if (now - lastScrollSentMs >= 8L) {
                                 val sendX = pendingScrollX.roundToInt()
                                 val sendY = pendingScrollY.roundToInt()
                                 if (sendX != 0 || sendY != 0) {
@@ -5621,30 +5718,24 @@ internal fun RemoteDesktopViewport(
                         if (moved) {
                             val tailX = pendingScrollX.roundToInt()
                             val tailY = pendingScrollY.roundToInt()
-                            val willStartInertia = SystemClock.uptimeMillis() - lastSampleMs <= 65L &&
-                                hypot(velX, velY) >= minFlingSpeedPxPerMs
-                            if (tailX != 0 || tailY != 0 || (initialUi.stageNegotiated && sentScrollBegan && !willStartInertia)) {
-                                val phase = if (initialUi.stageNegotiated) {
-                                    when {
-                                        !sentScrollBegan -> "began"
-                                        !willStartInertia -> "ended"
-                                        else -> "changed"
-                                    }
-                                } else {
-                                    null
-                                }
-                                activeCtrl.sendWheelScroll(
-                                    deltaX = tailX.toDouble(),
-                                    deltaY = tailY.toDouble(),
-                                    scrollPhase = phase,
-                                    normX = anchorX,
-                                    normY = anchorY,
-                                    displayId = displayId,
-                                )
-                            }
-                            if (SystemClock.uptimeMillis() - lastSampleMs <= 65L) {
-                                startScrollInertia(displayId, anchorX, anchorY, velX, velY, wheelGainX, wheelGainY)
-                            }
+                            val recentLift = SystemClock.uptimeMillis() - lastSampleMs <= 65L
+                            val flingVx = if (wheelAxis == StageSingleFingerAxis.Vertical) 0f else velX
+                            val flingVy = if (wheelAxis == StageSingleFingerAxis.Horizontal) 0f else velY
+                            finishDragScroll(
+                                ctrl = activeCtrl,
+                                snapUi = initialUi,
+                                displayId = displayId,
+                                normX = anchorX,
+                                normY = anchorY,
+                                tailX = tailX,
+                                tailY = tailY,
+                                sentBegan = sentScrollBegan,
+                                recentLift = recentLift,
+                                flingVxPxPerMs = flingVx,
+                                flingVyPxPerMs = flingVy,
+                                gainX = wheelGainX,
+                                gainY = wheelGainY,
+                            )
                         }
                         return@awaitEachGesture
                     }
@@ -6448,7 +6539,7 @@ internal fun RemoteDesktopViewport(
 
                                             pendingScrollX += safePanDx * wheelGainX
                                             pendingScrollY += safePanDy * wheelGainY
-                                            if (now - lastScrollSentMs >= 16L) {
+                                            if (now - lastScrollSentMs >= 8L) {
                                                 val sendX = pendingScrollX.roundToInt()
                                                 val sendY = pendingScrollY.roundToInt()
                                                 if (sendX != 0 || sendY != 0) {
@@ -6527,30 +6618,22 @@ internal fun RemoteDesktopViewport(
                             }
                             val tailX = pendingScrollX.roundToInt()
                             val tailY = pendingScrollY.roundToInt()
-                            val willStartInertia = SystemClock.uptimeMillis() - lastSampleMs <= 65L &&
-                                hypot(velX, velY) >= minFlingSpeedPxPerMs
-                            if (tailX != 0 || tailY != 0 || (snapshotUi.stageNegotiated && sentScrollBegan && !willStartInertia)) {
-                                val phase = if (initialUi.stageNegotiated) {
-                                    when {
-                                        !sentScrollBegan -> "began"
-                                        !willStartInertia -> "ended"
-                                        else -> "changed"
-                                    }
-                                } else {
-                                    null
-                                }
-                                activeCtrl.sendWheelScroll(
-                                    deltaX = tailX.toDouble(),
-                                    deltaY = tailY.toDouble(),
-                                    scrollPhase = phase,
-                                    normX = anchorNormX,
-                                    normY = anchorNormY,
-                                    displayId = displayId,
-                                )
-                            }
-                            if (SystemClock.uptimeMillis() - lastSampleMs <= 65L) {
-                                startScrollInertia(displayId, anchorNormX, anchorNormY, velX, velY, wheelGainX, wheelGainY)
-                            }
+                            val recentLift = SystemClock.uptimeMillis() - lastSampleMs <= 65L
+                            finishDragScroll(
+                                ctrl = activeCtrl,
+                                snapUi = snapshotUi,
+                                displayId = displayId,
+                                normX = anchorNormX,
+                                normY = anchorNormY,
+                                tailX = tailX,
+                                tailY = tailY,
+                                sentBegan = sentScrollBegan,
+                                recentLift = recentLift,
+                                flingVxPxPerMs = velX,
+                                flingVyPxPerMs = velY,
+                                gainX = wheelGainX,
+                                gainY = wheelGainY,
+                            )
                         } else if (!multiCancelled &&
                             !pinchLatched &&
                             !multiMoved &&
@@ -6740,7 +6823,7 @@ internal fun RemoteDesktopViewport(
                                     pendingScrollX += hStep.innerScrollDx * wheelGainX
                                 }
                             }
-                            if (now - lastScrollSentMs >= 16L) {
+                            if (now - lastScrollSentMs >= 8L) {
                                 val sendX = pendingScrollX.roundToInt()
                                 val sendY = pendingScrollY.roundToInt()
                                 if (sendX != 0 || sendY != 0) {
@@ -6776,35 +6859,43 @@ internal fun RemoteDesktopViewport(
                             stageAxis == StageSingleFingerAxis.Horizontal &&
                             cameraPanMovedInStroke &&
                             abs(velX) >= minFlingSpeedPxPerMs
-                        val willStartScrollInertia = recentLift &&
-                            !willStartCameraInertia &&
-                            !cameraPanMovedInStroke &&
-                            hypot(velX, velY) >= minFlingSpeedPxPerMs
-                        if (tailX != 0 || tailY != 0 || (snapshotUi.stageNegotiated && sentScrollBegan && !willStartScrollInertia)) {
-                            val phase = if (snapshotUi.stageNegotiated) {
-                                when {
-                                    !sentScrollBegan -> "began"
-                                    !willStartScrollInertia -> "ended"
-                                    else -> "changed"
+                        if (willStartCameraInertia || cameraPanMovedInStroke) {
+                            if (tailX != 0 || tailY != 0 || (snapshotUi.stageNegotiated && sentScrollBegan)) {
+                                val phase = if (snapshotUi.stageNegotiated) {
+                                    if (!sentScrollBegan) "began" else "ended"
+                                } else {
+                                    null
                                 }
-                            } else {
-                                null
+                                activeCtrl!!.sendWheelScroll(
+                                    deltaX = tailX.toDouble(),
+                                    deltaY = tailY.toDouble(),
+                                    scrollPhase = phase,
+                                    normX = anchorX,
+                                    normY = anchorY,
+                                    displayId = displayId,
+                                )
                             }
-                            activeCtrl!!.sendWheelScroll(
-                                deltaX = tailX.toDouble(),
-                                deltaY = tailY.toDouble(),
-                                scrollPhase = phase,
-                                normX = anchorX,
-                                normY = anchorY,
-                                displayId = displayId,
-                            )
-                        }
-                        if (willStartCameraInertia) {
-                            startCameraHorizontalInertia(velX)
-                        } else if (recentLift && !cameraPanMovedInStroke) {
+                            if (willStartCameraInertia) {
+                                startCameraHorizontalInertia(velX)
+                            }
+                        } else {
                             val flingVx = if (stageAxis == StageSingleFingerAxis.Vertical) 0f else velX
                             val flingVy = if (stageAxis == StageSingleFingerAxis.Horizontal) 0f else velY
-                            startScrollInertia(displayId, anchorX, anchorY, flingVx, flingVy, wheelGainX, wheelGainY)
+                            finishDragScroll(
+                                ctrl = activeCtrl!!,
+                                snapUi = snapshotUi,
+                                displayId = displayId,
+                                normX = anchorX,
+                                normY = anchorY,
+                                tailX = tailX,
+                                tailY = tailY,
+                                sentBegan = sentScrollBegan,
+                                recentLift = recentLift,
+                                flingVxPxPerMs = flingVx,
+                                flingVyPxPerMs = flingVy,
+                                gainX = wheelGainX,
+                                gainY = wheelGainY,
+                            )
                         }
                         return@awaitEachGesture
                     }

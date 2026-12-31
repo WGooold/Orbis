@@ -46,10 +46,19 @@ describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", (
     const parsed = JSON.parse(stdout.trim()) as {
       ok: boolean;
       codec: string;
+      hevcSupported?: boolean;
+      hevcConvergedBytes?: number;
+      postIdlePeakBytes?: number;
       frames: Array<{ seq: number; keyframe: boolean; nalTypes: number[]; annexBBytes: number }>;
     };
     expect(parsed.ok).toBe(true);
     expect(parsed.codec).toBe("h264");
+    if (parsed.hevcSupported) {
+      expect(parsed.hevcConvergedBytes).toBeGreaterThan(0);
+      expect(parsed.hevcConvergedBytes).toBeLessThanOrEqual(16_384);
+    }
+    expect(parsed.postIdlePeakBytes).toBeGreaterThan(0);
+    expect(parsed.postIdlePeakBytes).toBeLessThanOrEqual(960 * 1024 - 20);
     expect(parsed.frames.length).toBeGreaterThanOrEqual(3);
     // Frame 0: IDR keyframe with SPS (7), PPS (8), IDR (5)
     expect(parsed.frames[0]?.keyframe).toBe(true);
@@ -81,7 +90,7 @@ describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", (
       expect(client.isRunning).toBe(false);
       const probed = await client.probe();
       expect(client.isRunning).toBe(true);
-      expect(probed.supportedCodecs).toEqual(["h264", "jpeg"]);
+      expect([["hevc", "h264", "jpeg"], ["h264", "jpeg"]]).toContainEqual(probed.supportedCodecs);
       expect(["granted", "denied", "unknown"]).toContain(probed.permissions.screenRecording);
       expect(["granted", "denied", "unknown"]).toContain(probed.permissions.accessibility);
       expect(Array.isArray(probed.displays)).toBe(true);

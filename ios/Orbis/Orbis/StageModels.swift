@@ -11,6 +11,12 @@ let hostDesktopStageFeature = "host.desktop.stage.v1"
 /// Desktop OS notification capture & E2EE push capability token.
 let hostDesktopNotificationsFeature = "host.desktop.notifications.v1"
 
+/// ADR-0157 capability token advertising hardware HEVC (`ORBD` `codecCode = 3`) desktop video streaming.
+let hostDesktopHevcFeature = "host.desktop.hevc.v1"
+
+/// ADR-0157 capability token advertising Host-native `120 Hz` inertial scroll momentum physics (`velocityX`/`velocityY`).
+let hostDesktopMomentumFeature = "host.desktop.momentum.v1"
+
 func readyAdmitsDesktopStage(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(hostDesktopStageFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(hostDesktopStageFeature)
@@ -23,6 +29,24 @@ func readyAdmitsDesktopNotifications(_ ready: [String: Any]) -> Bool {
         deviceFeatures.contains(hostRemoteDesktopFeature) &&
         hostFeatures.contains(hostDesktopNotificationsFeature) &&
         deviceFeatures.contains(hostDesktopNotificationsFeature)
+}
+
+func readyAdmitsDesktopHevc(_ ready: [String: Any]) -> Bool {
+    let hostFeatures = ready["hostFeatures"] as? [String] ?? []
+    let deviceFeatures = ready["deviceFeatures"] as? [String] ?? []
+    return hostFeatures.contains(hostRemoteDesktopFeature) &&
+        deviceFeatures.contains(hostRemoteDesktopFeature) &&
+        hostFeatures.contains(hostDesktopHevcFeature) &&
+        deviceFeatures.contains(hostDesktopHevcFeature)
+}
+
+func readyAdmitsDesktopMomentum(_ ready: [String: Any]) -> Bool {
+    let hostFeatures = ready["hostFeatures"] as? [String] ?? []
+    let deviceFeatures = ready["deviceFeatures"] as? [String] ?? []
+    return hostFeatures.contains(hostRemoteDesktopFeature) &&
+        deviceFeatures.contains(hostRemoteDesktopFeature) &&
+        hostFeatures.contains(hostDesktopMomentumFeature) &&
+        deviceFeatures.contains(hostDesktopMomentumFeature)
 }
 
 // MARK: - Stage Core Protocol Types

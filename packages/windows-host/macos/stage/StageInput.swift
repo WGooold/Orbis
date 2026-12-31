@@ -23,13 +23,30 @@ final class StageInput: @unchecked Sendable {
             .appendingPathComponent("stage-keyboard-source.json")
     }()
 
-    // Scroll phase state (accessed exclusively on `inputQueue` under InputInjector's lock).
+    // Scroll phase & 120 Hz native momentum physics state (serialized via `scrollLock` across `inputQueue` & `momentumQueue`).
+    private let scrollLock = NSRecursiveLock()
+    private let momentumQueue = DispatchQueue(label: "com.orbis.desktop.stage.momentum", qos: .userInteractive)
     private var scrollResidualX: Double = 0.0
     private var scrollResidualY: Double = 0.0
     private var touchScrolling: Bool = false
     private var momentumScrolling: Bool = false
     private var scrollPid: pid_t? = nil
     private var scrollPoint: CGPoint? = nil
+    private var scrollIsStageActive: Bool = false
+    private var momentumTimer: DispatchSourceTimer? = nil
+    private var momentumGeneration: UInt64 = 0
+    private var momentumVelocityX: Double = 0.0
+    private var momentumVelocityY: Double = 0.0
+    private var momentumStartedAtNs: UInt64 = 0
+    private var momentumLastTickNs: UInt64 = 0
+
+    // ADR-0157 §2.4: Native 120 Hz (8 ms) trackpad exponential deceleration constants.
+    private static let nativeMomentumTickMs: Int = 8
+    private static let nativeMomentumDecayLambda: Double = 4.0
+    private static let nativeMomentumMinStartSpeed: Double = 80.0
+    private static let nativeMomentumStopSpeed: Double = 28.0
+    private static let nativeMomentumMaxVelocity: Double = 48_000.0
+    private static let nativeMomentumMaxDurationSec: Double = 2.4
 
     // Reactive frontmost PID cache so `inputQueue` never stalls on `DispatchQueue.main.sync` or AX IPC.
     private let frontPidLock = NSLock()
@@ -287,9 +304,22 @@ final class StageInput: @unchecked Sendable {
         return base
     }
 
-    // MARK: - Smooth Scroll with `scrollPhase` (`began` / `changed` / `ended` / `momentum` / `cancelled`)
+    // MARK: - Smooth Scroll with `scrollPhase` & 120 Hz Native Momentum Physics (`host.desktop.momentum.v1`)
+
+    private func cancelNativeMomentumTimerLocked() {
+        momentumGeneration &+= 1
+        momentumTimer?.cancel()
+        momentumTimer = nil
+        momentumVelocityX = 0.0
+        momentumVelocityY = 0.0
+        momentumStartedAtNs = 0
+        momentumLastTickNs = 0
+    }
 
     func endActiveScroll(source: CGEventSource?, flags: CGEventFlags = []) {
+        scrollLock.lock()
+        defer { scrollLock.unlock() }
+        cancelNativeMomentumTimerLocked()
         guard touchScrolling || momentumScrolling else { return }
         if let scrollEv = CGEvent(
             scrollWheelEvent2Source: source,
@@ -319,6 +349,154 @@ final class StageInput: @unchecked Sendable {
         scrollResidualY = 0.0
         scrollPid = nil
         scrollPoint = nil
+        scrollIsStageActive = false
+    }
+
+    private func startNativeMomentumLocked(
+        velocityX: Double,
+        velocityY: Double,
+        point: CGPoint?,
+        isStageActive: Bool,
+        targetPid: pid_t?
+    ) {
+        cancelNativeMomentumTimerLocked()
+        let clampedVx = max(-Self.nativeMomentumMaxVelocity, min(Self.nativeMomentumMaxVelocity, velocityX))
+        let clampedVy = max(-Self.nativeMomentumMaxVelocity, min(Self.nativeMomentumMaxVelocity, velocityY))
+        guard hypot(clampedVx, clampedVy) >= Self.nativeMomentumMinStartSpeed else {
+            return
+        }
+
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        momentumGeneration &+= 1
+        let expectedGen = momentumGeneration
+        momentumVelocityX = clampedVx
+        momentumVelocityY = clampedVy
+        momentumStartedAtNs = nowNs
+        momentumLastTickNs = nowNs
+        scrollPid = targetPid
+        scrollPoint = isStageActive ? point : nil
+        scrollIsStageActive = isStageActive
+        scrollResidualX = 0.0
+        scrollResidualY = 0.0
+
+        let timer = DispatchSource.makeTimerSource(queue: momentumQueue)
+        timer.schedule(
+            deadline: .now() + .milliseconds(Self.nativeMomentumTickMs),
+            repeating: .milliseconds(Self.nativeMomentumTickMs),
+            leeway: .milliseconds(1)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.tickNativeMomentum(expectedGen: expectedGen)
+        }
+        momentumTimer = timer
+        timer.resume()
+    }
+
+    private func tickNativeMomentum(expectedGen: UInt64) {
+        scrollLock.lock()
+        defer { scrollLock.unlock() }
+        guard expectedGen == momentumGeneration, momentumTimer != nil else { return }
+
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let rawDt = momentumLastTickNs > 0 && nowNs > momentumLastTickNs
+            ? Double(nowNs - momentumLastTickNs) / 1_000_000_000.0
+            : Double(Self.nativeMomentumTickMs) / 1_000.0
+        let dt = max(0.001, min(0.050, rawDt))
+        momentumLastTickNs = nowNs
+
+        let totalElapsedSec = momentumStartedAtNs > 0 && nowNs > momentumStartedAtNs
+            ? Double(nowNs - momentumStartedAtNs) / 1_000_000_000.0
+            : 0.0
+
+        // Exact analytical integration of v(t) = v0 * exp(-lambda * t) over [0, dt] so minor scheduling
+        // jitter never alters coast distance or injects velocity discontinuities.
+        let lambda = Self.nativeMomentumDecayLambda
+        let decay = exp(-lambda * dt)
+        let integralScale = (1.0 - decay) / lambda
+        let rawSx = momentumVelocityX * integralScale
+        let rawSy = momentumVelocityY * integralScale
+        momentumVelocityX *= decay
+        momentumVelocityY *= decay
+
+        let remainingSpeed = hypot(momentumVelocityX, momentumVelocityY)
+        let shouldFinish = remainingSpeed < Self.nativeMomentumStopSpeed || totalElapsedSec >= Self.nativeMomentumMaxDurationSec
+
+        let accX = rawSx + scrollResidualX
+        let accY = rawSy + scrollResidualY
+        let sx = Int32(accX.rounded())
+        let sy = Int32(accY.rounded())
+        scrollResidualX = accX - Double(sx)
+        scrollResidualY = accY - Double(sy)
+
+        let source = CGEventSource(stateID: .hidSystemState)
+        if scrollIsStageActive {
+            StageRuntime.shared.recordRemotePointerActivity()
+        }
+
+        if sx != 0 || sy != 0 || !momentumScrolling {
+            if let scrollEv = CGEvent(
+                scrollWheelEvent2Source: source,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: sy,
+                wheel2: sx,
+                wheel3: 0
+            ) {
+                let momentumPhaseVal: Int64 = momentumScrolling ? 2 : 1
+                momentumScrolling = true
+                scrollEv.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+                scrollEv.flags = []
+                scrollEv.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                scrollEv.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: rawSy)
+                scrollEv.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: rawSx)
+                scrollEv.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(sy))
+                scrollEv.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(sx))
+                scrollEv.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
+                scrollEv.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentumPhaseVal)
+                if let pt = scrollPoint {
+                    scrollEv.location = pt
+                }
+                if let pid = scrollPid, pid > 0 {
+                    scrollEv.postToPid(pid)
+                } else {
+                    scrollEv.post(tap: .cghidEventTap)
+                }
+            }
+        }
+
+        if shouldFinish {
+            cancelNativeMomentumTimerLocked()
+            if momentumScrolling {
+                if let endEv = CGEvent(
+                    scrollWheelEvent2Source: source,
+                    units: .pixel,
+                    wheelCount: 2,
+                    wheel1: 0,
+                    wheel2: 0,
+                    wheel3: 0
+                ) {
+                    endEv.setIntegerValueField(.eventSourceUserData, value: kOrbisEventUserData)
+                    endEv.flags = []
+                    endEv.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                    endEv.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
+                    endEv.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 3)
+                    if let pt = scrollPoint {
+                        endEv.location = pt
+                    }
+                    if let pid = scrollPid, pid > 0 {
+                        endEv.postToPid(pid)
+                    } else {
+                        endEv.post(tap: .cghidEventTap)
+                    }
+                }
+            }
+            momentumScrolling = false
+            scrollResidualX = 0.0
+            scrollResidualY = 0.0
+            scrollPid = nil
+            scrollPoint = nil
+            scrollIsStageActive = false
+        }
     }
 
     func postSmoothScroll(
@@ -330,6 +508,9 @@ final class StageInput: @unchecked Sendable {
         hasHeldMouseButtons: Bool = false,
         targetPid: pid_t?
     ) -> Bool {
+        scrollLock.lock()
+        defer { scrollLock.unlock() }
+
         let phase = (ev["scrollPhase"] as? String)?.lowercased()
         let moveFirst = isStageActive
             ? (phase == nil || phase == "began")
@@ -346,6 +527,12 @@ final class StageInput: @unchecked Sendable {
                 moveEv.flags = flags
                 moveEv.post(tap: .cghidEventTap)
             }
+        }
+
+        // Any incoming client scroll event cancels an active Host-driven momentum timer immediately (< 1 ms)
+        // before computing the next phase transition.
+        if phase != "momentum" && momentumTimer != nil {
+            cancelNativeMomentumTimerLocked()
         }
 
         if phase == nil || phase == "began" || phase == "ended" || phase == "cancelled" {
@@ -385,10 +572,12 @@ final class StageInput: @unchecked Sendable {
                 endActiveScroll(source: source, flags: flags)
             }
             scrollPid = targetPid
+            scrollIsStageActive = isStageActive
             let touchVal: Int64
             let momentumVal: Int64
             switch phase {
             case "momentum":
+                cancelNativeMomentumTimerLocked()
                 if touchScrolling { endActiveScroll(source: source, flags: flags) }
                 touchVal = 0
                 momentumVal = momentumScrolling ? 2 : 1
@@ -424,6 +613,22 @@ final class StageInput: @unchecked Sendable {
             scrollEv.postToPid(pid)
         } else {
             scrollEv.post(tap: .cghidEventTap)
+        }
+
+        // ADR-0157 §2.4: On touch lift (`scrollPhase == "ended"`), if the client handed off release velocity
+        // (`velocityX` / `velocityY` in logical pixel deltas/sec), drive a jitter-free local 120 Hz momentum loop.
+        if phase == "ended" {
+            let vx = (ev["velocityX"] as? NSNumber)?.doubleValue ?? 0.0
+            let vy = (ev["velocityY"] as? NSNumber)?.doubleValue ?? 0.0
+            if vx.isFinite && vy.isFinite && (vx != 0.0 || vy != 0.0) {
+                startNativeMomentumLocked(
+                    velocityX: vx,
+                    velocityY: vy,
+                    point: isStageActive ? point : nil,
+                    isStageActive: isStageActive,
+                    targetPid: targetPid
+                )
+            }
         }
         return true
     }
@@ -854,6 +1059,7 @@ final class StageInput: @unchecked Sendable {
         guard let text = params["text"] as? String, text.utf16.count <= 65_536 else {
             return .failure(HelperError(code: "text_commit_invalid"))
         }
+        endActiveScroll(source: CGEventSource(stateID: .hidSystemState))
         StageRuntime.shared.markRemoteInteraction()
         let backspacesRaw = (params["backspacesBefore"] as? NSNumber)?.intValue ?? 0
         guard (0...4096).contains(backspacesRaw) else {

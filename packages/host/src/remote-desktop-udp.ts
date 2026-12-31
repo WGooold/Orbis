@@ -78,9 +78,8 @@ export const REMOTE_DESKTOP_UDP_SAFE_MTU_DATAGRAM_BYTES =
   REMOTE_DESKTOP_UDP_TAG_BYTES; // 940 bytes tunnel/IPSec/PPPoE-VPN PMTU-safe
 export const REMOTE_DESKTOP_UDP_MAX_CHUNKS = 4095;
 export const REMOTE_DESKTOP_UDP_RETRANSMIT_CACHE_CHUNKS = 2048;
-export const REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS = 48;
+export const REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS = 16;
 export const REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS = 48;
-export const REMOTE_DESKTOP_UDP_WAN_PACER_THRESHOLD_CHUNKS = 16;
 export const REMOTE_DESKTOP_UDP_MAX_NACK_ENTRIES = 16;
 export const REMOTE_DESKTOP_UDP_MAX_CHUNK_RETRANSMITS = 4;
 export const DEFAULT_REMOTE_DESKTOP_UDP_LIVENESS_TIMEOUT_MS = 4_000;
@@ -98,6 +97,16 @@ export const REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES = 4 * 1024 * 1024;
 export interface UdpChunkRef {
   frameSeq: number;
   chunkIndex: number;
+}
+
+export interface UdpCongestionLossSample {
+  sentChunks: number;
+  sentBytes: number;
+  lostChunks: number;
+  lostBytes: number;
+  lossRatio: number;
+  burstSpanMs: number;
+  deliveredKbps?: number | undefined;
 }
 
 export interface DiscoverUdpCandidatesOptions {
@@ -2030,6 +2039,8 @@ export interface RemoteDesktopUdpTransportOptions {
   onFallback?: (reason: "liveness_timeout" | "socket_error" | "interface_removed") => void;
   /** Invoked when PMTU blackhole auto-clamp downshifts max UDP media datagrams from 1200B to 940B so caller can emit an IDR keyframe. */
   onMtuClamped?: (maxDatagramBytes: number) => void;
+  /** Invoked on real-time client NACK chunk loss so closed-loop UDP BWE can adapt bitrate within 0.5 RTT before GOP collapse. */
+  onCongestionLoss?: (sample: UdpCongestionLossSample) => void;
   /** Optional low-level outbound datagram router hook used by the packet-level Campus/ISP NAT Matrix Lab. */
   sendHook?: (socket: DgramSocket, packet: Uint8Array, port: number, address: string) => void;
   /** Optional inbound virtual receiver registration invoked immediately upon socket bind (before initial STUN probe). */
@@ -2242,9 +2253,18 @@ export class RemoteDesktopUdpTransport {
     slice: Uint8Array;
     isKeyframe: boolean;
   }> = [];
+  #pendingPacedBytes = 0;
   #paceTimer: ReturnType<typeof setTimeout> | undefined;
   #paceBatchChunks = REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS;
-  #paceIntervalMs = 1;
+  #paceChunksPerMs = REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS;
+  #paceIntervalMs = 2;
+  #lastPaceDrainAtMs = 0;
+  #lossWindowStartedAtMs = 0;
+  #lossWindowLastSentAtMs = 0;
+  #lossWindowSentChunks = 0;
+  #lossWindowSentBytes = 0;
+  #lossWindowLostChunks = 0;
+  #lossWindowLostBytes = 0;
   #retransmittedChunks = 0;
   #sentPunchPackets = 0;
 
@@ -2363,6 +2383,14 @@ export class RemoteDesktopUdpTransport {
 
   get mtuClamped(): boolean {
     return this.#mtuClamped;
+  }
+
+  get pendingPacedChunksCount(): number {
+    return this.#pendingPacedChunks.length;
+  }
+
+  get pendingPacedBytes(): number {
+    return this.#pendingPacedBytes;
   }
 
   #allIpv6SocketEntries(): Array<{ address: string; isOverlay: boolean; socket: DgramSocket }> {
@@ -2900,6 +2928,7 @@ export class RemoteDesktopUdpTransport {
     this.#maxSentMediaDatagramBytes = 0;
     this.#lastMediaProgressAt = now;
     this.#mediaExpectedAt = null;
+    this.#resetLossWindow(0);
     if (resetMtuTier) {
       this.#mtuClamped = false;
       this.#maxSliceBytes = REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES;
@@ -3004,6 +3033,7 @@ export class RemoteDesktopUdpTransport {
       this.#paceTimer = undefined;
     }
     this.#pendingPacedChunks.length = 0;
+    this.#pendingPacedBytes = 0;
   }
 
   #armUnprovenLargeUdpIfCompleted(frameSeq: number): void {
@@ -3023,66 +3053,93 @@ export class RemoteDesktopUdpTransport {
       clearTimeout(this.#paceTimer);
       this.#paceTimer = undefined;
     }
-    if (this.#pendingPacedChunks.length === 0) return true;
+    if (this.#pendingPacedChunks.length === 0) {
+      this.#pendingPacedBytes = 0;
+      return true;
+    }
     if (!this.isActive || !this.#peer) {
       this.#pendingPacedChunks.length = 0;
+      this.#pendingPacedBytes = 0;
       return false;
     }
     const peer = this.#peer;
     while (this.#pendingPacedChunks.length > 0) {
       const item = this.#pendingPacedChunks.shift()!;
+      this.#pendingPacedBytes = Math.max(0, this.#pendingPacedBytes - item.slice.byteLength);
       if (!this.#sendEncryptedMediaChunk(item.frameSeq, item.chunkIndex, item.chunkCount, item.slice, peer)) {
         this.#pendingPacedChunks.length = 0;
+        this.#pendingPacedBytes = 0;
         return false;
       }
       if (item.chunkIndex === item.chunkCount - 1) {
         this.#armUnprovenLargeUdpIfCompleted(item.frameSeq);
       }
     }
+    this.#pendingPacedBytes = 0;
     return true;
   }
 
-  #isFastLanPeer(address: string): boolean {
-    const clean = address.trim().toLowerCase();
-    if (clean === "127.0.0.1" || clean === "::1" || clean.startsWith("127.")) {
-      return true;
+  #resetLossWindow(now: number): void {
+    this.#lossWindowStartedAtMs = now;
+    this.#lossWindowLastSentAtMs = now;
+    this.#lossWindowSentChunks = 0;
+    this.#lossWindowSentBytes = 0;
+    this.#lossWindowLostChunks = 0;
+    this.#lossWindowLostBytes = 0;
+  }
+
+  #recordFirstChunkTransmit(sliceBytes: number, now: number): void {
+    if (
+      this.#lossWindowSentChunks === 0 ||
+      now - this.#lossWindowLastSentAtMs > 80 ||
+      (now - this.#lossWindowStartedAtMs >= 500 && this.#lossWindowLostChunks === 0)
+    ) {
+      this.#resetLossWindow(now);
     }
-    if (clean.includes(":")) {
-      return false;
-    }
-    const parts = clean.split(".");
-    if (parts.length !== 4) return false;
-    const a = Number(parts[0]);
-    const b = Number(parts[1]);
-    // Physical RFC1918 LAN/Campus-L3 uses fast burst pacing; WAN `srflx`, IPv6, and Tailscale CGNAT pace smoothly.
-    if (a === 192 && b === 168) return true;
-    if (a === 10) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    return false;
+    this.#lossWindowLastSentAtMs = now;
+    this.#lossWindowSentChunks += 1;
+    this.#lossWindowSentBytes += sliceBytes;
   }
 
   #scheduleNextPacedBatch(): void {
     if (this.#paceTimer !== undefined || this.#pendingPacedChunks.length === 0 || this.#closed) return;
     const delayMs = this.#paceIntervalMs;
+    if (this.#lastPaceDrainAtMs <= 0) {
+      this.#lastPaceDrainAtMs = this.#now();
+    }
     const timer = setTimeout(() => {
       this.#paceTimer = undefined;
       if (this.#closed || !this.isActive || !this.#peer) {
         this.#pendingPacedChunks.length = 0;
+        this.#pendingPacedBytes = 0;
         return;
       }
+      const now = this.#now();
+      const rawElapsedMs = this.#lastPaceDrainAtMs > 0 ? now - this.#lastPaceDrainAtMs : delayMs;
+      this.#lastPaceDrainAtMs = now;
+      const clampedElapsedMs = Math.max(delayMs, Math.min(12, rawElapsedMs));
+      const leakyBudgetChunks = Math.max(
+        this.#paceBatchChunks,
+        Math.min(48, Math.round(this.#paceChunksPerMs * clampedElapsedMs)),
+      );
       const peer = this.#peer;
-      const batch = Math.min(this.#paceBatchChunks, this.#pendingPacedChunks.length);
+      const batch = Math.min(leakyBudgetChunks, this.#pendingPacedChunks.length);
       for (let i = 0; i < batch; i += 1) {
         const item = this.#pendingPacedChunks.shift()!;
+        this.#pendingPacedBytes = Math.max(0, this.#pendingPacedBytes - item.slice.byteLength);
         if (!this.#sendEncryptedMediaChunk(item.frameSeq, item.chunkIndex, item.chunkCount, item.slice, peer)) {
           this.#pendingPacedChunks.length = 0;
+          this.#pendingPacedBytes = 0;
           return;
         }
+        this.#recordFirstChunkTransmit(item.slice.byteLength, now);
         if (item.chunkIndex === item.chunkCount - 1) {
           this.#armUnprovenLargeUdpIfCompleted(item.frameSeq);
         }
       }
-      if (this.#pendingPacedChunks.length > 0) {
+      if (this.#pendingPacedChunks.length === 0) {
+        this.#pendingPacedBytes = 0;
+      } else {
         this.#scheduleNextPacedBatch();
       }
     }, delayMs);
@@ -3173,6 +3230,8 @@ export class RemoteDesktopUdpTransport {
         rawOrbdPayload[3] === 0x44 &&
         rawOrbdPayload[5] === 1);
 
+    const peer = this.#peer!;
+
     if (isKeyframe && this.#pendingPacedChunks.length > 0) {
       // A fresh IDR keyframe supersedes any unsent paced chunks from older frames: drop them before the wire!
       const droppedSeqs = new Set<number>();
@@ -3184,11 +3243,10 @@ export class RemoteDesktopUdpTransport {
         this.#unackedUdpFrames.delete(staleSeq);
         this.#udpSentFrames.delete(staleSeq);
       }
-    } else if (!this.#flushPendingPacedChunks()) {
+    } else if (this.#options.sendHook !== undefined && !this.#flushPendingPacedChunks()) {
       return false;
     }
 
-    const peer = this.#peer!;
     const sliceLimit = this.#maxSliceBytes;
     const datagramBytes =
       REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES +
@@ -3209,25 +3267,27 @@ export class RemoteDesktopUdpTransport {
       this.#maxSentMediaDatagramBytes = maxFrameDatagramBytes;
     }
 
-    const fastLan = this.#isFastLanPeer(peer.address);
-    const thresholdChunks = fastLan
-      ? REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS
-      : REMOTE_DESKTOP_UDP_WAN_PACER_THRESHOLD_CHUNKS;
-    if (fastLan) {
-      this.#paceBatchChunks = REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS;
-      this.#paceIntervalMs = 1;
-    } else {
-      // Pace WAN / IPv6 / overlay bursts at ~1.65x target bitrate (floor 20 Mbps, cap 180 Mbps) per 2ms tick
-      // so a 200-chunk IDR drains smoothly in ~20-30ms without overflowing 32-64 KB ISP / Wi-Fi upload buffers.
-      const targetKbps = Math.max(4_000, Math.min(100_000, options?.targetBitrateKbps ?? 28_000));
-      const pacingMbps = Math.max(20, Math.min(180, (targetKbps * 1.65) / 1_000));
-      const chunksPer2Ms = Math.round(((pacingMbps * 1_000_000) / 8) * 0.002 / datagramBytes);
-      this.#paceBatchChunks = Math.max(6, Math.min(36, chunksPer2Ms));
-      this.#paceIntervalMs = 2;
-    }
+    // ADR-0157 §2.1: Continuous FIFO leaky-bucket pacer scaled directly to targetBitrateKbps (1.35x headroom,
+    // clamped [8 Mbps, 160 Mbps]). Normal <= 16-chunk (~18 KB) P-frames transmit with 0ms pacing latency when
+    // the queue is empty; larger bursts queue in strict `(frameSeq, chunkIndex)` FIFO order without ever
+    // synchronously dumping pending chunks on back-to-back delta P-frames.
+    const targetKbps = Math.max(4_000, Math.min(100_000, options?.targetBitrateKbps ?? 24_000));
+    const pacingMbps = Math.max(8, Math.min(160, (targetKbps * 1.35) / 1_000));
+    const chunksPerMs = ((pacingMbps * 1_000_000) / 8) * 0.001 / datagramBytes;
+    this.#paceChunksPerMs = Math.max(1.2, Math.min(28, chunksPerMs));
+    this.#paceBatchChunks = Math.max(3, Math.min(48, Math.round(this.#paceChunksPerMs * 2)));
+    this.#paceIntervalMs = 2;
 
-    const useMicroPacer = this.#options.sendHook === undefined && chunkCount > thresholdChunks;
-    const immediateLimit = useMicroPacer ? thresholdChunks : chunkCount;
+    const hadQueuedPacedChunks = this.#options.sendHook === undefined && this.#pendingPacedChunks.length > 0;
+    const useMicroPacer =
+      this.#options.sendHook === undefined &&
+      (hadQueuedPacedChunks || chunkCount > REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS);
+    const immediateLimit = hadQueuedPacedChunks
+      ? 0
+      : useMicroPacer
+        ? REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS
+        : chunkCount;
+    const sentNow = this.#now();
 
     for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
       const sliceStart = chunkIndex * sliceLimit;
@@ -3243,7 +3303,11 @@ export class RemoteDesktopUdpTransport {
           this.#clearPendingPacer();
           return false;
         }
+        this.#recordFirstChunkTransmit(ownedSlice.byteLength, sentNow);
       } else {
+        if (this.#pendingPacedChunks.length === 0) {
+          this.#lastPaceDrainAtMs = sentNow;
+        }
         this.#pendingPacedChunks.push({
           frameSeq,
           chunkIndex,
@@ -3251,13 +3315,13 @@ export class RemoteDesktopUdpTransport {
           slice: ownedSlice,
           isKeyframe,
         });
+        this.#pendingPacedBytes += ownedSlice.byteLength;
       }
     }
     if (this.#pendingPacedChunks.length > 0) {
       this.#scheduleNextPacedBatch();
     }
 
-    const sentNow = this.#now();
     this.#unackedUdpFrames.set(frameSeq, sentNow);
     this.#udpSentFrames.set(frameSeq, { sentAt: sentNow, maxDatagramBytes: maxFrameDatagramBytes });
     if (!useMicroPacer) {
@@ -5242,15 +5306,46 @@ export class RemoteDesktopUdpTransport {
       if (!this.#followStreamPeer(cleanAddr, rinfo.port, family, rxSocket, now)) return;
 
       let matchedCachedChunk = false;
+      let newlyLostInPacket = 0;
       for (const ref of missingRefs) {
         const entry = this.#chunkCache.get(ref.frameSeq * 4096 + ref.chunkIndex);
         if (!entry) continue;
+        if (entry.retransmits === 0) {
+          newlyLostInPacket += 1;
+          this.#lossWindowLostChunks += 1;
+          this.#lossWindowLostBytes += entry.slice.byteLength;
+        }
         if (entry.retransmits >= REMOTE_DESKTOP_UDP_MAX_CHUNK_RETRANSMITS) continue;
         matchedCachedChunk = true;
         entry.retransmits += 1;
         this.#retransmittedChunks += 1;
         if (!this.#sendEncryptedMediaChunk(entry.frameSeq, entry.chunkIndex, entry.chunkCount, entry.slice, this.#peer!)) {
           break;
+        }
+      }
+      if (
+        newlyLostInPacket > 0 &&
+        this.#lossWindowLostChunks >= 3 &&
+        this.#lossWindowSentChunks >= 12
+      ) {
+        const sentChunks = Math.max(this.#lossWindowSentChunks, this.#lossWindowLostChunks);
+        const lossRatio = this.#lossWindowLostChunks / sentChunks;
+        if (lossRatio >= 0.025) {
+          const burstSpanMs = Math.max(0, Math.max(now, this.#lossWindowLastSentAtMs) - this.#lossWindowStartedAtMs);
+          const deliveredBytes = Math.max(0, this.#lossWindowSentBytes - this.#lossWindowLostBytes);
+          const deliveredKbps =
+            burstSpanMs >= 25 && deliveredBytes > 0 ? Math.round((deliveredBytes * 8) / burstSpanMs) : undefined;
+          const sample: UdpCongestionLossSample = {
+            sentChunks,
+            sentBytes: this.#lossWindowSentBytes,
+            lostChunks: this.#lossWindowLostChunks,
+            lostBytes: this.#lossWindowLostBytes,
+            lossRatio,
+            burstSpanMs,
+            ...(deliveredKbps !== undefined ? { deliveredKbps } : {}),
+          };
+          this.#resetLossWindow(now);
+          this.#options.onCongestionLoss?.(sample);
         }
       }
       // Only refresh media delivery progress on NACK AFTER active-tier MTU (`1200B` or clamped `940B`) has been proven

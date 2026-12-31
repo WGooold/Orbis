@@ -2876,7 +2876,9 @@ struct StageCoreTests {
         client.sendDirectControl(jsonData: bhDown, requiresAck: true, onFallback: { fallbackLog.append("bh:down") })
         client.sendDirectControl(jsonData: bhUp, requiresAck: true, onFallback: { fallbackLog.append("bh:up") })
 
-        try await Task.sleep(for: .milliseconds(220))
+        for _ in 0..<40 where fallbackLog.snapshot().count < 2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         #expect(fallbackLog.snapshot() == ["bh:down", "bh:up"])
 
         // During the 2s post-timeout cooldown, new reliable packets route straight to fallback in causal order

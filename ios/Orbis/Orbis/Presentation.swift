@@ -628,6 +628,8 @@ func deviceAgentFeatures(
         hostRemoteDesktopFeature,
         hostDesktopStageFeature,
         hostDesktopNotificationsFeature,
+        hostDesktopHevcFeature,
+        hostDesktopMomentumFeature,
         hostSessionP2PFeature,
         hostP2PV2Feature,
         hostSharedWorkspaceFeature,

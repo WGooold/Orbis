@@ -275,7 +275,7 @@ class RelayClient internal constructor(
     /** 加密通道此刻是否可用（HS 走完、可以收发 data 帧）。 */
     fun hasE2eChannel(): Boolean {
         val state = e2e ?: return false
-        return (!state.disconnected && state.bootstrapReady) || lan?.isReady == true || p2p?.isReady == true
+        return (!state.disconnected && state.bootstrapReady && !relayForceReconnectPending) || lan?.isReady == true || p2p?.isReady == true
     }
 
     fun isRelayProbingForeground(): Boolean {

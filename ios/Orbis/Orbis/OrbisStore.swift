@@ -1141,7 +1141,14 @@ final class HostConnection: ObservableObject {
 
     private func renegotiateDeviceFeaturesIfNeeded() {
         let features = lastRequestedAgentFeatures.isEmpty
-            ? [hostRemoteDesktopFeature, hostDesktopStageFeature, hostDesktopNotificationsFeature, hostSessionP2PFeature]
+            ? [
+                hostRemoteDesktopFeature,
+                hostDesktopStageFeature,
+                hostDesktopNotificationsFeature,
+                hostDesktopHevcFeature,
+                hostDesktopMomentumFeature,
+                hostSessionP2PFeature,
+            ]
             : lastRequestedAgentFeatures
         declareDeviceFeatures(features, via: transport.featureControlRoute)
     }
@@ -5085,6 +5092,8 @@ final class HostConnection: ObservableObject {
                features.contains(hostRemoteDesktopFeature) && !readyAdmitsRemoteDesktop(message) ||
                features.contains(hostDesktopStageFeature) && !readyAdmitsDesktopStage(message) ||
                features.contains(hostDesktopNotificationsFeature) && !readyAdmitsDesktopNotifications(message) ||
+               features.contains(hostDesktopHevcFeature) && !readyAdmitsDesktopHevc(message) ||
+               features.contains(hostDesktopMomentumFeature) && !readyAdmitsDesktopMomentum(message) ||
                features.contains(hostSessionP2PFeature) && !readyAdmitsSessionP2P(message) ||
                features.contains(hostP2PV2Feature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostP2PV2Feature) ||
                features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature) ||
@@ -5184,6 +5193,8 @@ final class HostConnection: ObservableObject {
             let remoteDesktopAdmitted = readyAdmitsRemoteDesktop(message)
             let desktopStageAdmitted = remoteDesktopAdmitted && readyAdmitsDesktopStage(message)
             let desktopNotificationsAdmitted = remoteDesktopAdmitted && readyAdmitsDesktopNotifications(message)
+            let desktopHevcAdmitted = remoteDesktopAdmitted && readyAdmitsDesktopHevc(message)
+            let desktopMomentumAdmitted = remoteDesktopAdmitted && readyAdmitsDesktopMomentum(message)
             if !remoteDesktopAdmitted {
                 remoteDesktop.handleDisconnect()
             }
@@ -5198,6 +5209,8 @@ final class HostConnection: ObservableObject {
             supportsDesktopNotifications = desktopNotificationsAdmitted
             remoteDesktop.setSupportsDesktopStage(desktopStageAdmitted)
             remoteDesktop.setSupportsDesktopNotifications(desktopNotificationsAdmitted)
+            remoteDesktop.setSupportsDesktopHevc(desktopHevcAdmitted)
+            remoteDesktop.setSupportsDesktopMomentum(desktopMomentumAdmitted)
             if remoteDesktopAdmitted && connection == .secured {
                 remoteDesktop.handleConnectionNegotiated()
             }

@@ -48,11 +48,13 @@ func makeRemoteDesktopSessionId() -> String {
 // MARK: - Protocol Models
 
 enum RemoteDesktopCodec: String, Equatable, CaseIterable, Sendable {
+    case hevc
     case h264
     case jpeg
 
     var displayLabel: String {
         switch self {
+        case .hevc: return "HEVC"
         case .h264: return "H.264"
         case .jpeg: return "JPEG"
         }
@@ -410,7 +412,9 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
         scrollY: Double? = nil,
         scrollPhase: StageScrollPhase? = nil,
         modifiers: [RemoteDesktopModifier] = [],
-        includeEmptyModifiers: Bool = false
+        includeEmptyModifiers: Bool = false,
+        velocityX: Double? = nil,
+        velocityY: Double? = nil
     )
     case key(
         action: String,
@@ -444,7 +448,9 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
             scrollY,
             scrollPhase,
             modifiers,
-            includeEmptyModifiers
+            includeEmptyModifiers,
+            velocityX,
+            velocityY
         ):
             var out: [String: Any] = [
                 "kind": "mouse",
@@ -459,6 +465,12 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
             if let scrollX { out["scrollX"] = RemoteDesktopInputGeometry.clampDelta(scrollX) }
             if let scrollY { out["scrollY"] = RemoteDesktopInputGeometry.clampDelta(scrollY) }
             if let scrollPhase { out["scrollPhase"] = scrollPhase.rawValue }
+            if let velocityX, velocityX.isFinite {
+                out["velocityX"] = RemoteDesktopInputGeometry.clampVelocity(velocityX)
+            }
+            if let velocityY, velocityY.isFinite {
+                out["velocityY"] = RemoteDesktopInputGeometry.clampVelocity(velocityY)
+            }
             let mods = Self.orderedModifiers(modifiers)
             if !mods.isEmpty || includeEmptyModifiers { out["modifiers"] = mods }
             return out
@@ -763,6 +775,11 @@ enum RemoteDesktopInputGeometry {
     static func clampDelta(_ value: Double) -> Double {
         guard value.isFinite else { return 0 }
         return min(16_384, max(-16_384, value))
+    }
+
+    static func clampVelocity(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(131_072, max(-131_072, value))
     }
 
     enum StageSingleFingerAxis: Equatable, Sendable {
@@ -1318,7 +1335,7 @@ func buildHostDesktopStartMessage(
         msg["clientMaxFps"] = min(120, max(30, clientMaxFps))
     }
     if let preferredCodecs, !preferredCodecs.isEmpty {
-        msg["preferredCodecs"] = Array(preferredCodecs.prefix(2)).map(\.rawValue)
+        msg["preferredCodecs"] = Array(preferredCodecs.prefix(3)).map(\.rawValue)
     }
     if let clipboardSyncEnabled {
         msg["clipboardSyncEnabled"] = clipboardSyncEnabled
@@ -2095,7 +2112,13 @@ struct RemoteDesktopMediaFrame: Equatable, Sendable {
         }
         var out = Data(capacity: remoteDesktopMediaHeaderBytes + data.count)
         out.append(contentsOf: remoteDesktopMediaMagic)
-        out.append(codec == .h264 ? 1 : 2)
+        let codecCode: UInt8
+        switch codec {
+        case .h264: codecCode = 1
+        case .jpeg: codecCode = 2
+        case .hevc: codecCode = 3
+        }
+        out.append(codecCode)
         var flags: UInt8 = keyframe ? 1 : 0
         if endOfGop { flags |= 2 }
         out.append(flags)
@@ -2138,6 +2161,7 @@ struct RemoteDesktopMediaFrame: Equatable, Sendable {
             switch codecCode {
             case 1: codec = .h264
             case 2: codec = .jpeg
+            case 3: codec = .hevc
             default: throw RemoteDesktopProtocolError.invalidMediaFrame
             }
             let flags = base[5]
@@ -2848,7 +2872,7 @@ final class RemoteDesktopUdpReassembler {
                 entry.lastNackedAtNs[idx] = nowNs
                 mutated = true
                 out.append(RemoteDesktopUdpPacket.ChunkRef(frameSeq: seq, chunkIndex: idx))
-                if out.count >= RemoteDesktopUdpPacket.maxNackEntries {
+                if out.count >= RemoteDesktopUdpPacket.maxNackEntries * 3 {
                     partials[seq] = entry
                     return out
                 }
@@ -5270,11 +5294,19 @@ final class RemoteDesktopUdpClient {
     private func sendNack(to fallbackPeer: UdpEndpoint, missing: [RemoteDesktopUdpPacket.ChunkRef]) {
         guard !missing.isEmpty,
               let offer = activeOffer,
-              let key = symmetricKey,
-              let packet = try? RemoteDesktopUdpPacket.encodeNack(token: offer.token, key: key, missing: missing) else {
+              let key = symmetricKey else {
             return
         }
-        sendRaw(packet, to: verifiedPeer ?? fallbackPeer)
+        let targetPeer = verifiedPeer ?? fallbackPeer
+        var offset = 0
+        while offset < missing.count {
+            let end = min(missing.count, offset + RemoteDesktopUdpPacket.maxNackEntries)
+            let batch = Array(missing[offset..<end])
+            if let packet = try? RemoteDesktopUdpPacket.encodeNack(token: offer.token, key: key, missing: batch) {
+                sendRaw(packet, to: targetPeer)
+            }
+            offset = end
+        }
     }
 
     private func drainReadableSocket(fd: Int32) {
@@ -5643,6 +5675,14 @@ final class RemoteDesktopVideoDecoder {
         let hasIDR: Bool
     }
 
+    struct HevcAccessUnit: Equatable {
+        let vps: Data?
+        let sps: Data?
+        let pps: Data?
+        let hvccData: Data
+        let hasIDR: Bool
+    }
+
     private let queue = DispatchQueue(label: "com.orbis.remote-desktop.decode", qos: .userInteractive)
     private let stateLock = NSLock()
     private var awaitingKeyframeFlag = true
@@ -5656,6 +5696,8 @@ final class RemoteDesktopVideoDecoder {
             stateLock.unlock()
         }
     }
+    private var activeCodecType: RemoteDesktopCodec?
+    private var activeVPS: Data?
     private var activeSPS: Data?
     private var activePPS: Data?
     private var formatDescription: CMVideoFormatDescription?
@@ -5663,6 +5705,7 @@ final class RemoteDesktopVideoDecoder {
     private var backgroundSuspended = false
     private var pendingBackgroundKeyframe: (sessionId: String, frame: RemoteDesktopMediaFrame)?
     private var lastDecodedKeyframe: (sessionId: String, sps: Data, pps: Data, frame: RemoteDesktopMediaFrame)?
+    private var lastDecodedHevcKeyframe: (sessionId: String, vps: Data, sps: Data, pps: Data, frame: RemoteDesktopMediaFrame)?
 
     var isAwaitingKeyframe: Bool {
         stateLock.lock()
@@ -5754,6 +5797,39 @@ final class RemoteDesktopVideoDecoder {
         return H264AccessUnit(sps: sps, pps: pps, avccData: avcc, hasIDR: hasIDR)
     }
 
+    /// Extracts VPS (32), SPS (33), PPS (34), and converts VCL slices (0...31) to 4-byte BE length-prefixed HVCC format.
+    static func extractHevcAccessUnit(_ annexB: Data) -> HevcAccessUnit {
+        let nalus = splitAnnexBNalus(annexB)
+        var vps: Data? = nil
+        var sps: Data? = nil
+        var pps: Data? = nil
+        var hasIDR = false
+        var hvcc = Data(capacity: annexB.count)
+
+        for nalu in nalus where nalu.count >= 2 {
+            let nalType = (nalu[nalu.startIndex] >> 1) & 0x3f
+            switch nalType {
+            case 32:
+                vps = nalu
+            case 33:
+                sps = nalu
+            case 34:
+                pps = nalu
+            case 0...31:
+                if (16...21).contains(nalType) { hasIDR = true }
+                let len = UInt32(nalu.count)
+                hvcc.append(UInt8((len >> 24) & 0xff))
+                hvcc.append(UInt8((len >> 16) & 0xff))
+                hvcc.append(UInt8((len >> 8) & 0xff))
+                hvcc.append(UInt8(len & 0xff))
+                hvcc.append(nalu)
+            default:
+                break
+            }
+        }
+        return HevcAccessUnit(vps: vps, sps: sps, pps: pps, hvccData: hvcc, hasIDR: hasIDR)
+    }
+
     func reset(sessionId: String? = nil) {
         queue.async { [weak self] in
             self?.resetOnQueue(sessionId: sessionId)
@@ -5781,6 +5857,21 @@ final class RemoteDesktopVideoDecoder {
                 let hasNewerSeq = (latestSeen ?? 0) > cached.frame.seq
                 self.lastProcessedSeq = cached.frame.seq > 0 ? cached.frame.seq - 1 : nil
                 self.decodeOnQueue(cached.frame, sessionId: sid, isReplay: true, suppressErrorAck: hasNewerSeq)
+                if let latestSeen, hasNewerSeq {
+                    self.lastProcessedSeq = max(self.lastProcessedSeq ?? 0, latestSeen)
+                    self.lastDecodedSeq = nil
+                    self.awaitingKeyframe = true
+                    self.onFrameAck?(sid, Int(latestSeen), 0, true)
+                }
+            } else if let prevHevcKf = self.lastDecodedHevcKeyframe, prevHevcKf.sessionId == sid,
+                      (self.lastDecodedKeyframe == nil || prevHevcKf.frame.seq >= (self.lastDecodedKeyframe?.frame.seq ?? 0)) {
+                let latestSeen = self.lastProcessedSeq
+                let hasNewerSeq = (latestSeen ?? 0) > prevHevcKf.frame.seq
+                if self.activeVPS == nil { self.activeVPS = prevHevcKf.vps }
+                if self.activeSPS == nil { self.activeSPS = prevHevcKf.sps }
+                if self.activePPS == nil { self.activePPS = prevHevcKf.pps }
+                self.lastProcessedSeq = prevHevcKf.frame.seq > 0 ? prevHevcKf.frame.seq - 1 : nil
+                self.decodeOnQueue(prevHevcKf.frame, sessionId: sid, isReplay: true, suppressErrorAck: hasNewerSeq)
                 if let latestSeen, hasNewerSeq {
                     self.lastProcessedSeq = max(self.lastProcessedSeq ?? 0, latestSeen)
                     self.lastDecodedSeq = nil
@@ -5818,11 +5909,14 @@ final class RemoteDesktopVideoDecoder {
         lastProcessedSeq = nil
         lastDecodedSeq = nil
         awaitingKeyframe = true
+        activeCodecType = nil
+        activeVPS = nil
         activeSPS = nil
         activePPS = nil
         formatDescription = nil
         pendingBackgroundKeyframe = nil
         lastDecodedKeyframe = nil
+        lastDecodedHevcKeyframe = nil
         if let session = decompressionSession {
             VTDecompressionSessionInvalidate(session)
             decompressionSession = nil
@@ -5847,7 +5941,16 @@ final class RemoteDesktopVideoDecoder {
         if backgroundSuspended {
             lastProcessedSeq = frame.seq
             awaitingKeyframe = true
-            if frame.codec == .h264 {
+            if frame.codec == .hevc {
+                let au = Self.extractHevcAccessUnit(frame.data)
+                if let vps = au.vps { activeVPS = vps }
+                if let sps = au.sps { activeSPS = sps }
+                if let pps = au.pps { activePPS = pps }
+                if (frame.keyframe || au.hasIDR), let vps = activeVPS, let sps = activeSPS, let pps = activePPS {
+                    pendingBackgroundKeyframe = (sessionId, frame)
+                    lastDecodedHevcKeyframe = (sessionId, vps, sps, pps, frame)
+                }
+            } else if frame.codec == .h264 {
                 let au = Self.extractH264AccessUnit(frame.data)
                 if let sps = au.sps { activeSPS = sps }
                 if let pps = au.pps { activePPS = pps }
@@ -5931,7 +6034,7 @@ final class RemoteDesktopVideoDecoder {
                 return
             }
 
-            if sps != activeSPS || pps != activePPS || formatDescription == nil {
+            if activeCodecType != .h264 || sps != activeSPS || pps != activePPS || formatDescription == nil {
                 guard let newDesc = Self.makeH264FormatDescription(sps: sps, pps: pps) else {
                     awaitingKeyframe = true
                     if !suppressErrorAck {
@@ -5940,6 +6043,7 @@ final class RemoteDesktopVideoDecoder {
                     }
                     return
                 }
+                activeCodecType = .h264
                 activeSPS = sps
                 activePPS = pps
                 formatDescription = newDesc
@@ -6028,6 +6132,138 @@ final class RemoteDesktopVideoDecoder {
             if !isReplay {
                 onFrameAck?(sessionId, Int(frame.seq), decodeMs, false)
             }
+
+        case .hevc:
+            let au = Self.extractHevcAccessUnit(frame.data)
+            let isIDR = frame.keyframe || au.hasIDR
+
+            if !isIDR {
+                let hasSequenceGap: Bool
+                if let prev = lastDecodedSeq {
+                    hasSequenceGap = frame.seq != (prev &+ 1)
+                } else {
+                    hasSequenceGap = true
+                }
+                if awaitingKeyframe || hasSequenceGap {
+                    lastProcessedSeq = frame.seq
+                    awaitingKeyframe = true
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                    onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                    return
+                }
+            }
+
+            lastProcessedSeq = frame.seq
+
+            let nextVPS = au.vps ?? activeVPS
+            let nextSPS = au.sps ?? activeSPS
+            let nextPPS = au.pps ?? activePPS
+            guard let vps = nextVPS, let sps = nextSPS, let pps = nextPPS, !au.hvccData.isEmpty else {
+                awaitingKeyframe = true
+                if !suppressErrorAck {
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                    onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                }
+                return
+            }
+
+            if activeCodecType != .hevc || vps != activeVPS || sps != activeSPS || pps != activePPS || formatDescription == nil {
+                guard let newDesc = Self.makeHevcFormatDescription(vps: vps, sps: sps, pps: pps) else {
+                    awaitingKeyframe = true
+                    if !suppressErrorAck {
+                        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                        onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                    }
+                    return
+                }
+                activeCodecType = .hevc
+                activeVPS = vps
+                activeSPS = sps
+                activePPS = pps
+                formatDescription = newDesc
+                if let existing = decompressionSession,
+                   !VTDecompressionSessionCanAcceptFormatDescription(existing, formatDescription: newDesc) {
+                    VTDecompressionSessionInvalidate(existing)
+                    decompressionSession = nil
+                }
+            }
+
+            guard let fmt = formatDescription else {
+                awaitingKeyframe = true
+                if !suppressErrorAck {
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                    onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                }
+                return
+            }
+
+            if decompressionSession == nil {
+                decompressionSession = Self.makeDecompressionSession(formatDescription: fmt)
+            }
+
+            guard let session = decompressionSession,
+                  let sampleBuffer = Self.makeAVCCSampleBuffer(avccData: au.hvccData, formatDescription: fmt, timestampMs: frame.timestampMs) else {
+                awaitingKeyframe = true
+                if !suppressErrorAck {
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                    onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                }
+                return
+            }
+
+            var decodedPixelBuffer: CVPixelBuffer?
+            var callbackStatus: OSStatus = noErr
+            var infoFlags = VTDecodeInfoFlags()
+            let decodeStatus = VTDecompressionSessionDecodeFrame(
+                session,
+                sampleBuffer: sampleBuffer,
+                flags: [._1xRealTimePlayback],
+                infoFlagsOut: &infoFlags
+            ) { status, _, imageBuffer, _, _ in
+                callbackStatus = status
+                decodedPixelBuffer = imageBuffer
+            }
+            if decodeStatus == noErr && decodedPixelBuffer == nil {
+                VTDecompressionSessionWaitForAsynchronousFrames(session)
+            }
+
+            guard decodeStatus == noErr,
+                  callbackStatus == noErr,
+                  let pixelBuffer = decodedPixelBuffer else {
+                VTDecompressionSessionInvalidate(session)
+                decompressionSession = nil
+                awaitingKeyframe = true
+                if !suppressErrorAck {
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                    onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
+                }
+                return
+            }
+
+            let displaySB = Self.makeDisplaySampleBuffer(pixelBuffer: pixelBuffer, timestampMs: frame.timestampMs)
+            awaitingKeyframe = false
+            lastDecodedSeq = frame.seq
+            if isIDR {
+                lastDecodedHevcKeyframe = (sessionId, vps, sps, pps, frame)
+            }
+            let decodeMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+
+            let out = DecodedDesktopFrame(
+                sessionId: sessionId,
+                seq: frame.seq,
+                codec: .hevc,
+                keyframe: isIDR,
+                width: frame.width,
+                height: frame.height,
+                scalePercent: frame.scalePercent,
+                decodeMs: decodeMs,
+                cgImage: nil,
+                displaySampleBuffer: displaySB
+            )
+            onDecodedFrame?(out)
+            if !isReplay {
+                onFrameAck?(sessionId, Int(frame.seq), decodeMs, false)
+            }
         }
     }
 
@@ -6051,6 +6287,37 @@ final class RemoteDesktopVideoDecoder {
                             nalUnitHeaderLength: 4,
                             formatDescriptionOut: &desc
                         )
+                    }
+                }
+            }
+        }
+        return status == noErr ? desc : nil
+    }
+
+    private static func makeHevcFormatDescription(vps: Data, sps: Data, pps: Data) -> CMVideoFormatDescription? {
+        var desc: CMVideoFormatDescription?
+        let status: OSStatus = vps.withUnsafeBytes { vpsRaw in
+            sps.withUnsafeBytes { spsRaw in
+                pps.withUnsafeBytes { ppsRaw in
+                    guard let vpsPtr = vpsRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let spsPtr = spsRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let ppsPtr = ppsRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                        return kCMFormatDescriptionError_InvalidParameter
+                    }
+                    let ptrs: [UnsafePointer<UInt8>] = [vpsPtr, spsPtr, ppsPtr]
+                    let sizes: [Int] = [vps.count, sps.count, pps.count]
+                    return ptrs.withUnsafeBufferPointer { ptrBuf in
+                        sizes.withUnsafeBufferPointer { sizeBuf in
+                            CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                                allocator: kCFAllocatorDefault,
+                                parameterSetCount: 3,
+                                parameterSetPointers: ptrBuf.baseAddress!,
+                                parameterSetSizes: sizeBuf.baseAddress!,
+                                nalUnitHeaderLength: 4,
+                                extensions: nil,
+                                formatDescriptionOut: &desc
+                            )
+                        }
                     }
                 }
             }
@@ -6964,6 +7231,10 @@ final class RemoteDesktopController: ObservableObject {
 
     @Published private(set) var supportsDesktopStage = false
     @Published private(set) var supportsDesktopNotifications = false
+    @Published private(set) var supportsDesktopHevc = false
+    @Published private(set) var supportsDesktopMomentum = false
+    static let hardwareHevcDecodeSupported: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+    var hardwareHevcDecodeSupportedProvider: () -> Bool = { RemoteDesktopController.hardwareHevcDecodeSupported }
     @Published private(set) var desktopNotificationsEnabled = true
     @Published private(set) var lastDesktopNotification: HostDesktopNotificationEvent?
     @Published private(set) var desiredStageMode: RemoteDesktopStageMode = .stage
@@ -7419,7 +7690,7 @@ final class RemoteDesktopController: ObservableObject {
                 guard let self, self.activeSessionId == decoded.sessionId else { return }
                 if let cgImage = decoded.cgImage {
                     self.latestFrameImage = cgImage
-                } else if decoded.codec == .h264 {
+                } else if decoded.codec == .h264 || decoded.codec == .hevc {
                     self.latestFrameImage = nil
                 }
                 self.latestDisplaySampleBuffer = decoded.displaySampleBuffer
@@ -7729,9 +8000,10 @@ final class RemoteDesktopController: ObservableObject {
         }
     }
 
-    /// ADR-0151 §2.3: Preserves the active `sessionId` and VideoToolbox decoder across transient
-    /// E2E re-handshakes (`hs_reset`) within the Host's 60-second lease, resuming with a single
-    /// `host.desktop.configure(requestKeyframe: true)` request once transport is ready in foreground.
+    /// ADR-0151 §2.3: Preserves the active `sessionId`, VideoToolbox decoder, and lease-scoped Stage
+    /// capabilities (`supportsDesktopStage` / `supportsDesktopHevc` / `supportsDesktopMomentum`,
+    /// overwritten authoritatively on the next `device.ready`) across transient E2E re-handshakes
+    /// (`hs_reset`) within the Host's 60-second lease.
     func handleTransportRehandshaking() {
         hostSupportsP2PV2 = nil
         guard let sid = activeSessionId, startDispatchedSessionId == sid else {
@@ -7742,7 +8014,7 @@ final class RemoteDesktopController: ObservableObject {
                     preserveBackgroundSuspension: true
                 )
             } else if activeSessionId != nil || isStarting {
-                handleDisconnect()
+                stopSession(sendStop: false, preserveViewOnlyPreference: true)
             }
             return
         }
@@ -7916,7 +8188,7 @@ final class RemoteDesktopController: ObservableObject {
             maxDimension: selectedMaxDimension,
             maxFps: selectedMaxFps,
             clientMaxFps: detectClientDisplayMaxFps(),
-            preferredCodecs: [.h264, .jpeg],
+            preferredCodecs: (supportsDesktopHevc && hardwareHevcDecodeSupportedProvider()) ? [.hevc, .h264] : [.h264, .jpeg],
             controlEnabled: effectiveControl,
             audioEnabled: audioEnabled,
             udpCandidateGeneration: hostSupportsP2PV2 == true ? 1 : nil,
@@ -8064,6 +8336,8 @@ final class RemoteDesktopController: ObservableObject {
 
     func handleDisconnect() {
         hostSupportsP2PV2 = nil
+        supportsDesktopHevc = false
+        supportsDesktopMomentum = false
         let shouldAutoStartOnReconnect = screenMounted || pendingStartAfterNegotiation || activeSessionId != nil || isStarting
         stopSession(sendStop: false, preserveViewOnlyPreference: true)
         pendingStartAfterNegotiation = shouldAutoStartOnReconnect && screenMounted
@@ -9087,13 +9361,15 @@ final class RemoteDesktopController: ObservableObject {
         deltaY: Double,
         scrollPhase: StageScrollPhase? = nil,
         normX: Double? = nil,
-        normY: Double? = nil
+        normY: Double? = nil,
+        velocityX: Double? = nil,
+        velocityY: Double? = nil
     ) {
         guard controlEnabled, let sessionId = activeSessionId else { return }
         let clampedX = RemoteDesktopInputGeometry.clampDelta(deltaX)
         let clampedY = RemoteDesktopInputGeometry.clampDelta(deltaY)
-        let isTerminalPhase = scrollPhase == .ended || scrollPhase == .cancelled
-        guard isTerminalPhase || abs(clampedX) >= 0.25 || abs(clampedY) >= 0.25 else { return }
+        let isLifecyclePhase = scrollPhase == .began || scrollPhase == .ended || scrollPhase == .cancelled
+        guard isLifecyclePhase || abs(clampedX) >= 0.25 || abs(clampedY) >= 0.25 else { return }
         let targetNormX = RemoteDesktopInputGeometry.clampNorm(normX ?? localCursorNormX)
         let targetNormY = RemoteDesktopInputGeometry.clampNorm(normY ?? localCursorNormY)
         if normX != nil || normY != nil {
@@ -9101,6 +9377,8 @@ final class RemoteDesktopController: ObservableObject {
             localCursorNormY = targetNormY
             lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
         }
+        let sendVelX = (supportsDesktopMomentum && scrollPhase == .ended) ? velocityX : nil
+        let sendVelY = (supportsDesktopMomentum && scrollPhase == .ended) ? velocityY : nil
         let ev: RemoteDesktopInputEvent = .mouse(
             action: "scroll",
             displayId: activeDisplay?.id,
@@ -9109,7 +9387,9 @@ final class RemoteDesktopController: ObservableObject {
             scrollX: clampedX,
             scrollY: clampedY,
             scrollPhase: scrollPhase,
-            modifiers: stickyModifiers.orderedList
+            modifiers: stickyModifiers.orderedList,
+            velocityX: sendVelX,
+            velocityY: sendVelY
         )
         let isBoundaryPhase = scrollPhase == .began || scrollPhase == .ended || scrollPhase == .cancelled
         dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: isBoundaryPhase)
@@ -10323,6 +10603,16 @@ final class RemoteDesktopController: ObservableObject {
         guard supportsDesktopNotifications != supported else { return }
         supportsDesktopNotifications = supported
         desktopNotificationsEnabled = supported ? (stateSnapshot?.policy.forwardNotifications ?? true) : false
+    }
+
+    func setSupportsDesktopHevc(_ supported: Bool) {
+        guard supportsDesktopHevc != supported else { return }
+        supportsDesktopHevc = supported
+    }
+
+    func setSupportsDesktopMomentum(_ supported: Bool) {
+        guard supportsDesktopMomentum != supported else { return }
+        supportsDesktopMomentum = supported
     }
 
     func consumeDesktopNotification(_ event: HostDesktopNotificationEvent) {

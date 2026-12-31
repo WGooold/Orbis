@@ -178,6 +178,7 @@ internal class HostConnection(
     @Volatile private var negotiatingDeviceFeatures = false
     private val negotiatedDesktopGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var lastRequestedFeatures: List<String> = emptyList()
+    @Volatile private var lastHostAdvertisedFeatures: Set<String> = emptySet()
     @Volatile private var hostSupportsPromptSuggestions = false
 
     fun syncPromptSuggestionsPreference(enabled: Boolean) {
@@ -198,12 +199,16 @@ internal class HostConnection(
     }
 
     private fun requestDesktopFeatureRenegotiation() {
+        val advertised = lastHostAdvertisedFeatures
         val features = lastRequestedFeatures.ifEmpty {
             listOf(
                 HOST_FEATURE_REMOTE_DESKTOP,
+                HOST_FEATURE_DESKTOP_STAGE,
                 HOST_FEATURE_DESKTOP_NOTIFICATIONS,
+                HOST_FEATURE_DESKTOP_HEVC,
+                HOST_FEATURE_DESKTOP_MOMENTUM,
                 HOST_FEATURE_SESSION_P2P,
-            )
+            ).filter { advertised.isEmpty() || it in advertised }
         }
         relay.renegotiateDeviceFeatures(features)
     }
@@ -221,12 +226,12 @@ internal class HostConnection(
         sendControl = { payload ->
             relay.sendReadyDeviceMessage(payload) {
                 val cur = mutableState.value
-                cur.e2eReady && cur.supportsRemoteDesktop && !negotiatingDeviceFeatures
+                cur.e2eReady && relay.hasE2eChannel() && cur.supportsRemoteDesktop && !negotiatingDeviceFeatures
             }
         },
         isReady = {
             val cur = mutableState.value
-            cur.e2eReady && cur.supportsRemoteDesktop && !negotiatingDeviceFeatures && (cur.connection == RelayConnection.ONLINE || cur.path == "lan" || cur.path == "p2p")
+            cur.e2eReady && relay.hasE2eChannel() && cur.supportsRemoteDesktop && !negotiatingDeviceFeatures && (cur.connection == RelayConnection.ONLINE || cur.path == "lan" || cur.path == "p2p")
         },
         isTransportVerified = { relay.hasVerifiedForegroundChannel() },
         clockMs = { monotonicClockMs() },
@@ -4900,6 +4905,9 @@ internal class HostConnection(
             )
         }
         val filteredReady = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val e2eOrderLock = Any()
+        var pendingE2eStateJob: Job? = null
+        val transportResetEpoch = java.util.concurrent.atomic.AtomicLong(0L)
         var stopReconnectOnClose = false
         // Relay closes immediately after protocol.error; the async reducer may run after onClosed.
         val protocolVersionMismatch = AtomicBoolean(false)
@@ -5251,15 +5259,37 @@ internal class HostConnection(
                     }
                 }
                 if (interactiveChannel != null && incomingMessage != null && incomingMessage.get("type")?.jsonPrimitive?.contentOrNull == "device.ready") {
+                    // Ensure any preceding E2EE disconnect/reconnect transition queued from RelayClient
+                    // has finished under relayStateLock before committing new negotiated capabilities.
+                    val pendingE2eBarrier = synchronized(e2eOrderLock) { pendingE2eStateJob }
+                    pendingE2eBarrier?.join()
+                    if (currentGeneration != generation) continue
+                    val readyResetEpoch = transportResetEpoch.get()
                     // Wait for the acknowledged view without tying negotiation to whether Gateway is online.
                     val fallback = "_orbisFilteredFallback" in incomingMessage
                     if (fallback && filteredReady.get() != payload) continue
-                    remoteDesktop.hostSupportsP2pV2 = (incomingMessage["hostFeatures"] as? JsonArray)
-                        ?.contains(JsonPrimitive(HOST_FEATURE_P2P_V2)) == true
-                    hostSupportsPromptSuggestions = (incomingMessage["hostFeatures"] as? JsonArray)
-                        ?.contains(JsonPrimitive(DEVICE_FEATURE_PROMPT_SUGGESTIONS)) == true
+                    val hostFeatureList = (incomingMessage["hostFeatures"] as? JsonArray)
+                        .orEmpty()
+                        .mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull }
+                    lastHostAdvertisedFeatures = hostFeatureList.toSet()
+                    remoteDesktop.hostSupportsP2pV2 = HOST_FEATURE_P2P_V2 in lastHostAdvertisedFeatures
+                    hostSupportsPromptSuggestions = DEVICE_FEATURE_PROMPT_SUGGESTIONS in lastHostAdvertisedFeatures
                     val allRequested = requestedAgentFeatures(incomingMessage)
-                    if (allRequested.isNotEmpty()) lastRequestedFeatures = allRequested
+                    val desiredFeatures = deviceAgentFeatures(incomingMessage).let { base ->
+                        if ("device.features" in lastHostAdvertisedFeatures &&
+                            HOST_FEATURE_DESKTOP_STAGE in lastHostAdvertisedFeatures &&
+                            HOST_FEATURE_DESKTOP_STAGE !in base
+                        ) {
+                            base + HOST_FEATURE_DESKTOP_STAGE
+                        } else {
+                            base
+                        }
+                    }
+                    if (allRequested.isNotEmpty()) {
+                        lastRequestedFeatures = allRequested
+                    } else if (desiredFeatures.isNotEmpty()) {
+                        lastRequestedFeatures = desiredFeatures
+                    }
                     if (remoteDesktop.hostSupportsP2pV2 != true) lastRequestedFeatures = lastRequestedFeatures - HOST_FEATURE_P2P_V2
                     val features = if (fallback) emptyList() else allRequested
                     if (features.isNotEmpty()) {
@@ -5270,49 +5300,69 @@ internal class HostConnection(
                         if (filteredReady.getAndSet(frame) == frame) continue
                         scope.launch {
                             delay(5_000)
-                            if (currentGeneration == generation && filteredReady.get() == frame) lanes.offer(frame, interactiveChannel)
+                            if (currentGeneration == generation &&
+                                transportResetEpoch.get() == readyResetEpoch &&
+                                filteredReady.get() == frame
+                            ) {
+                                lanes.offer(frame, interactiveChannel)
+                            }
                         }
                         continue
                     }
-                    filteredReady.set(null)
-                    if (!fallback) negotiatingDeviceFeatures = false
-                    supportsCatalogScope = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive("session.catalog.scope.v1")) == true
+                    supportsCatalogScope = "session.catalog.scope.v1" in lastHostAdvertisedFeatures
                     val supportsResources = readyAdmitsHostResources(incomingMessage)
                     val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
-                    val hostOffersDesktop = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP)) == true
+                    val hostOffersDesktop = HOST_FEATURE_REMOTE_DESKTOP in lastHostAdvertisedFeatures
                     val supportsDesktop = readyAdmitsRemoteDesktop(incomingMessage)
                     val supportsDesktopStage = readyAdmitsRemoteDesktopStage(incomingMessage)
                     val supportsDesktopNotifications = readyAdmitsDesktopNotifications(incomingMessage)
-                    remoteDesktop.setStageFeatureNegotiated(supportsDesktopStage)
-                    remoteDesktop.setNotificationsFeatureNegotiated(supportsDesktopNotifications)
+                    val supportsDesktopHevc = readyAdmitsDesktopHevc(incomingMessage)
+                    val supportsDesktopMomentum = readyAdmitsDesktopMomentum(incomingMessage)
                     val desktopConfirmed = supportsDesktop || !hostOffersDesktop
-                    if (supportsDesktop) {
-                        negotiatedDesktopGeneration.set(currentGeneration)
-                        RemoteDesktopCapabilityStore.write(application, hostId, true)
-                    } else if (!hostOffersDesktop) {
-                        RemoteDesktopCapabilityStore.write(application, hostId, false)
-                    }
                     val supportsBot = readyAdmitsHostBot(incomingMessage)
                     val supportsBotConnectors = supportsBot && readyAdmitsHostBotConnectors(incomingMessage)
                     val supportsBotSchedules = supportsBot && readyAdmitsHostBotSchedules(incomingMessage)
-                    updateState {
-                        it.copy(
-                            supportsHostResources = supportsResources,
-                            supportsSharedWorkspace = supportsWorkspace,
-                            supportsRemoteDesktop = supportsDesktop,
-                            supportsDesktopNotifications = supportsDesktopNotifications,
-                            desktopCapabilitiesConfirmed = desktopConfirmed,
-                            lastConfirmedRemoteDesktop = when {
-                                supportsDesktop -> true
-                                !hostOffersDesktop -> false
-                                else -> it.lastConfirmedRemoteDesktop
-                            },
-                            supportsHostBot = supportsBot,
-                            supportsHostBotConnectors = supportsBotConnectors,
-                            supportsHostBotSchedules = supportsBotSchedules,
-                        )
+                    var staleReady = false
+                    relayStateLock.withLock {
+                        if (currentGeneration != generation || transportResetEpoch.get() != readyResetEpoch) {
+                            staleReady = true
+                            return@withLock
+                        }
+                        filteredReady.set(null)
+                        if (!fallback) negotiatingDeviceFeatures = false
+                        remoteDesktop.setStageFeatureNegotiated(supportsDesktopStage)
+                        remoteDesktop.setNotificationsFeatureNegotiated(supportsDesktopNotifications)
+                        remoteDesktop.setHevcFeatureNegotiated(supportsDesktopHevc)
+                        remoteDesktop.setMomentumFeatureNegotiated(supportsDesktopMomentum)
+                        if (supportsDesktop) {
+                            negotiatedDesktopGeneration.set(currentGeneration)
+                            RemoteDesktopCapabilityStore.write(application, hostId, true)
+                        } else if (!hostOffersDesktop) {
+                            negotiatedDesktopGeneration.set(0)
+                            RemoteDesktopCapabilityStore.write(application, hostId, false)
+                        } else {
+                            negotiatedDesktopGeneration.set(0)
+                        }
+                        updateState {
+                            it.copy(
+                                supportsHostResources = supportsResources,
+                                supportsSharedWorkspace = supportsWorkspace,
+                                supportsRemoteDesktop = supportsDesktop,
+                                supportsDesktopNotifications = supportsDesktopNotifications,
+                                desktopCapabilitiesConfirmed = desktopConfirmed,
+                                lastConfirmedRemoteDesktop = when {
+                                    supportsDesktop -> true
+                                    !hostOffersDesktop -> false
+                                    else -> it.lastConfirmedRemoteDesktop
+                                },
+                                supportsHostBot = supportsBot,
+                                supportsHostBotConnectors = supportsBotConnectors,
+                                supportsHostBotSchedules = supportsBotSchedules,
+                            )
+                        }
+                        if (!supportsDesktop) remoteDesktop.onConnectionReset()
                     }
-                    if (!supportsDesktop) remoteDesktop.onConnectionReset()
+                    if (staleReady) continue
                     if (supportsBot) refreshHostBot()
                     val management = readyAdmitsAgentEnablement(incomingMessage)
                     if (management) {
@@ -5818,62 +5868,70 @@ internal class HostConnection(
                 }
             }
         }
-        // Transport callbacks share the reducer lock so a late snapshot cannot revert readiness.
+        // Transport callbacks share the reducer lock in strict causal FIFO order so a queued
+        // re-handshake disconnect never overtakes a newer session's ready or wipes negotiated features.
         relay.onE2eStateChanged = { ready ->
-            if (!ready) {
+            val resetEpochAtEvent = if (!ready) {
+                negotiatedDesktopGeneration.set(0)
                 filteredReady.set(null)
                 negotiatingDeviceFeatures = false
                 lastRequestedFeatures = lastRequestedFeatures - HOST_FEATURE_P2P_V2
+                transportResetEpoch.incrementAndGet()
+            } else {
+                transportResetEpoch.get()
             }
-            scope.launch {
-                var transitionedToReady = false
-                relayStateLock.withLock {
-                    if (currentGeneration != generation) return@launch
-                    val wasReady = mutableState.value.e2eReady
-                    transitionedToReady = ready && !wasReady
-                    if (ready) handshakeStalled = false else {
-                        expectedMessageDisplayVersion = null
-                        browserPreview.resetConnection()
-                        imageThumbnails.resetConnection()
-                        remoteDesktop.onTransportRehandshaking()
-                        resetSharedWorkspacePending(clearActiveThumbs = true)
-                        notifier.clearLiveActivity(mutableState.value.hostId ?: hostId)
+            synchronized(e2eOrderLock) {
+                val priorJob = pendingE2eStateJob
+                val scheduledJob = scope.launch {
+                    priorJob?.join()
+                    var transitionedToReady = false
+                    relayStateLock.withLock {
+                        if (currentGeneration != generation) return@launch
+                        if (ready && transportResetEpoch.get() != resetEpochAtEvent) return@launch
+                        val wasReady = mutableState.value.e2eReady
+                        transitionedToReady = ready && !wasReady
+                        if (ready) handshakeStalled = false else {
+                            expectedMessageDisplayVersion = null
+                            browserPreview.resetConnection()
+                            imageThumbnails.resetConnection()
+                            remoteDesktop.onTransportRehandshaking()
+                            resetSharedWorkspacePending(clearActiveThumbs = true)
+                            notifier.clearLiveActivity(mutableState.value.hostId ?: hostId)
+                        }
+                        updateState { current ->
+                            if (!ready) botRequests.reset()
+                            (if (ready) current else current.markReconnecting()).copy(
+                                e2eReady = ready,
+                                botBusy = if (ready) current.botBusy else false,
+                                botFolderSave = if (ready) current.botFolderSave else null,
+                                sharedWorkspaceListReqId = if (ready) current.sharedWorkspaceListReqId else null,
+                                listedWorkspacePath = if (ready) current.listedWorkspacePath else null,
+                                sharedWorkspaceLoadingMore = if (ready) current.sharedWorkspaceLoadingMore else false,
+                                supportsHostResources = if (ready) current.supportsHostResources else false,
+                                supportsRemoteDesktop = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.supportsRemoteDesktop else false,
+                                supportsDesktopNotifications = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.supportsDesktopNotifications else false,
+                                desktopCapabilitiesConfirmed = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.desktopCapabilitiesConfirmed else false,
+                                supportsSharedWorkspace = if (ready) current.supportsSharedWorkspace else false,
+                                supportsHostBotSchedules = if (ready) current.supportsHostBotSchedules else false,
+                                sharedWorkspaceLoading = if (ready) current.sharedWorkspaceLoading else false,
+                                sharedWorkspacePreviewLoading = if (ready) current.sharedWorkspacePreviewLoading else false,
+                                sharedWorkspaceMutating = if (ready) current.sharedWorkspaceMutating else false,
+                                sharedWorkspaceDependenciesLoading = if (ready) current.sharedWorkspaceDependenciesLoading else false,
+                                hostResourcesLoading = if (ready) current.hostResourcesLoading else false,
+                                hostResourceActionBusy = if (ready) current.hostResourceActionBusy else false,
+                                hostResourceError = if (ready) current.hostResourceError else null,
+                                connection = if (!ready && current.connection == RelayConnection.ONLINE) RelayConnection.RECONNECTING else current.connection,
+                                feedback = if (ready) current.feedback
+                                    .resolve(FeedbackCondition.COMPUTER_UNAVAILABLE.name)
+                                    .resolve(FeedbackCondition.PAIRING.name)
+                                    .resolve(FeedbackCondition.VERSION.name)
+                                    .resolve(FeedbackCondition.OTHER.name)
+                                    .resolve("computer-disabled") else current.feedback,
+                                sessionListError = if (ready) null else current.sessionListError,
+                            ).let { if (ready) it.ledgerOpenConnection() else it }
+                        }
                     }
-                    updateState { current ->
-                        if (!ready) botRequests.reset()
-                        (if (ready) current else current.markReconnecting()).copy(
-                            e2eReady = ready,
-                            botBusy = if (ready) current.botBusy else false,
-                            botFolderSave = if (ready) current.botFolderSave else null,
-                            sharedWorkspaceListReqId = if (ready) current.sharedWorkspaceListReqId else null,
-                            listedWorkspacePath = if (ready) current.listedWorkspacePath else null,
-                            sharedWorkspaceLoadingMore = if (ready) current.sharedWorkspaceLoadingMore else false,
-                            supportsHostResources = if (ready) current.supportsHostResources else false,
-                            supportsRemoteDesktop = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.supportsRemoteDesktop else false,
-                            supportsDesktopNotifications = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.supportsDesktopNotifications else false,
-                            desktopCapabilitiesConfirmed = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.desktopCapabilitiesConfirmed else false,
-                            supportsSharedWorkspace = if (ready) current.supportsSharedWorkspace else false,
-                            supportsHostBotSchedules = if (ready) current.supportsHostBotSchedules else false,
-                            sharedWorkspaceLoading = if (ready) current.sharedWorkspaceLoading else false,
-                            sharedWorkspacePreviewLoading = if (ready) current.sharedWorkspacePreviewLoading else false,
-                            sharedWorkspaceMutating = if (ready) current.sharedWorkspaceMutating else false,
-                            sharedWorkspaceDependenciesLoading = if (ready) current.sharedWorkspaceDependenciesLoading else false,
-                            hostResourcesLoading = if (ready) current.hostResourcesLoading else false,
-                            hostResourceActionBusy = if (ready) current.hostResourceActionBusy else false,
-                            hostResourceError = if (ready) current.hostResourceError else null,
-                            connection = if (!ready && current.connection == RelayConnection.ONLINE) RelayConnection.RECONNECTING else current.connection,
-                            feedback = if (ready) current.feedback
-                                .resolve(FeedbackCondition.COMPUTER_UNAVAILABLE.name)
-                                .resolve(FeedbackCondition.PAIRING.name)
-                                .resolve(FeedbackCondition.VERSION.name)
-                                .resolve(FeedbackCondition.OTHER.name)
-                                .resolve("computer-disabled") else current.feedback,
-                            sessionListError = if (ready) null else current.sessionListError,
-                        ).let { if (ready) it.ledgerOpenConnection() else it }
-                    }
-                }
-                if (ready) {
-                    if (transitionedToReady) {
+                    if (ready && transitionedToReady && transportResetEpoch.get() == resetEpochAtEvent) {
                         if (!mutableState.value.agentDial.synchronized) refreshAgentEnablement()
                         if (mutableState.value.agentExtensions.available && mutableState.value.agentExtensions.snapshot == null && mutableState.value.agentExtensions.requestId == null) refreshAgentExtensions()
                         flushReadySends()
@@ -5889,6 +5947,7 @@ internal class HostConnection(
                         mutableState.value.runtimes.keys.forEach { runtimeId -> refreshAgentModel(runtimeId) }
                     }
                 }
+                pendingE2eStateJob = scheduledJob
             }
         }
         relay.connect(

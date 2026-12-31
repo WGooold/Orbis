@@ -64,9 +64,9 @@ async function waitFor<T>(fn: () => T | Promise<T>, predicate: (val: T) => boole
   throw new Error(`Timed out waiting for condition; last=${JSON.stringify(last)}`);
 }
 
-function runHookProcess(scriptPath: string, payload: unknown, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
+function runHookProcess(scriptPath: string, payload: unknown, env?: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [scriptPath], { env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [scriptPath], { ...(env ? { env } : {}), stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");

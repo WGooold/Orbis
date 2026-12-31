@@ -125,6 +125,7 @@ const SAMPLE_DISPLAYS: RemoteDesktopDisplay[] = [
 class MockDesktopHelperDriver implements DesktopHelperDriver {
   isRunning = false;
   displays: RemoteDesktopDisplay[] = structuredClone(SAMPLE_DISPLAYS);
+  supportedCodecs: Array<"hevc" | "h264" | "jpeg"> = ["h264", "jpeg"];
   permissions: RemoteDesktopPermissions = {
     screenRecording: "granted",
     accessibility: "granted",
@@ -157,7 +158,7 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
     return {
       displays: structuredClone(this.displays),
       permissions: { ...this.permissions },
-      supportedCodecs: ["h264", "jpeg"],
+      supportedCodecs: [...this.supportedCodecs],
       ...(typeof this.sessionLocked === "boolean" ? { sessionLocked: this.sessionLocked } : {}),
       ...(this.desktopBlocker ? { desktopBlocker: this.desktopBlocker } : {}),
       ...(this.micCapabilities.length > 0 ? { capabilities: [...this.micCapabilities] } : {}),
@@ -732,7 +733,31 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
     ).toEqual({
       maxDimension: 3840,
       maxFps: 120,
-      bitrateKbps: 40_000,
+      bitrateKbps: 52_800,
+    });
+    expect(
+      selectDesktopStreamProfile({
+        quality: "fluency",
+        isDirectPath: true,
+        clientMaxFps: 120,
+        hostDisplayRefreshHz: 120,
+      }),
+    ).toEqual({
+      maxDimension: 2560,
+      maxFps: 120,
+      bitrateKbps: 29_700,
+    });
+    expect(
+      selectDesktopStreamProfile({
+        quality: "auto",
+        isDirectPath: true,
+        clientMaxFps: 90,
+        hostDisplayRefreshHz: 120,
+      }),
+    ).toEqual({
+      maxDimension: 3840,
+      maxFps: 90,
+      bitrateKbps: 42_400,
     });
     expect(
       selectDesktopStreamProfile({
@@ -1842,6 +1867,101 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       await h.manager.close();
     }
   });
+
+  it("raises UDP ABR floors, avoids IdleHold starvation below 75% ceiling, and recovers rapidly during 1Hz idle keepalives", async () => {
+    const h = await createHarness({ path: "relay", enableUdp: true });
+    const sessionId = "orbis-desktop:5g-wan-stage-1";
+    try {
+      await h.manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-5g-start",
+        sessionId,
+        quality: "auto",
+        clientMaxFps: 120,
+        controlEnabled: true,
+      });
+
+      const startState = h.sentMessages.find(
+        (m) => m.message.type === "host.desktop.state" && m.message.requestId === "req-5g-start",
+      )?.message;
+      const offer = startState?.type === "host.desktop.state" ? startState.udpOffer! : undefined!;
+
+      const phoneUdp = createSocket("udp4");
+      await new Promise<void>((res) => phoneUdp.bind(0, "127.0.0.1", () => res()));
+      const targetPort = offer.candidates.find((c) => c.address === "127.0.0.1")!.port;
+      try {
+        phoneUdp.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 1), targetPort, "127.0.0.1");
+        await vi.waitFor(() => expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p"));
+        expect(h.manager.getStatus().activeDevices[0]?.targetBitrateKbps).toBe(52_800);
+
+        // Repeated congestion events must clamp at the 8,000 kbps UDP floor (never collapsing to 1,500 kbps!)
+        for (let seq = 1; seq <= 12; seq += 1) {
+          h.advanceClock(1_050);
+          h.helper.emitFrame({
+            codec: "h264",
+            keyframe: seq === 1,
+            seq,
+            timestampMs: seq * 1_050,
+            data: new Uint8Array(64),
+          });
+          h.advanceClock(20);
+          await h.manager.handleDeviceMessage("dev-1", {
+            type: "host.desktop.frame.ack",
+            protocolVersion: PROTOCOL_VERSION,
+            sessionId,
+            lastSeq: seq,
+            decodeMs: 95,
+          });
+        }
+        expect(h.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(8_000);
+
+        // Simulate 50 tiny static frames ACKed cleanly (triggering stillSmallFrameStreak >= 45 & >2s static duration):
+        // IdleHold MUST NOT trap the session at 8,000 kbps (< 75% of 52,800 kbps ceiling), and 1Hz clean ACKs must recover rapidly!
+        for (let i = 1; i <= 50; i += 1) {
+          h.advanceClock(45);
+          h.helper.emitFrame({
+            codec: "h264",
+            keyframe: false,
+            seq: 20 + i,
+            timestampMs: 15_000 + i * 55,
+            data: new Uint8Array(120),
+          });
+          h.advanceClock(10);
+          await h.manager.handleDeviceMessage("dev-1", {
+            type: "host.desktop.frame.ack",
+            protocolVersion: PROTOCOL_VERSION,
+            sessionId,
+            lastSeq: 20 + i,
+            decodeMs: 6,
+          });
+        }
+        for (let k = 1; k <= 6; k += 1) {
+          h.advanceClock(1_000);
+          h.helper.emitFrame({
+            codec: "h264",
+            keyframe: false,
+            seq: 70 + k,
+            timestampMs: 18_000 + k * 1_000,
+            data: new Uint8Array(120),
+          });
+          h.advanceClock(12);
+          await h.manager.handleDeviceMessage("dev-1", {
+            type: "host.desktop.frame.ack",
+            protocolVersion: PROTOCOL_VERSION,
+            sessionId,
+            lastSeq: 70 + k,
+            decodeMs: 6,
+          });
+        }
+        expect(h.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBeGreaterThanOrEqual(39_600);
+      } finally {
+        phoneUdp.close();
+      }
+    } finally {
+      await h.manager.close();
+    }
+  });
 });
 
 describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", () => {
@@ -2576,7 +2696,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
         clientMaxFps: 120,
       });
       expect(manager.getStatus().activeDevices[0]?.targetFps).toBe(120);
-      expect(manager.getStatus().activeDevices[0]?.targetBitrateKbps).toBe(60_000);
+      expect(manager.getStatus().activeDevices[0]?.targetBitrateKbps).toBe(72_000);
 
       mobilePackets.length = 0;
       const binariesBefore4k = sentBinaries.length;
@@ -2646,7 +2766,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     ).toEqual({
       maxDimension: 1920,
       maxFps: 120,
-      bitrateKbps: 21_600,
+      bitrateKbps: 26_400,
     });
 
     const helper = new MockDesktopHelperDriver();
@@ -4745,6 +4865,362 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       expect(stageConfigureCalls).toBeGreaterThanOrEqual(4);
     } finally {
       await manager.close();
+    }
+  });
+
+  // ADR-0157 §2.5: When UDP P2P punches and activates while `configureStage` is still bringing up
+  // a 120 Hz Stage virtual display on a 60 Hz physical monitor host, `startStream` must launch at
+  // the Stage virtual display's 120 Hz refresh rate (`52_800 kbps`) rather than remaining capped at 60 Hz.
+  it("reconciles early UDP P2P activation during Stage startup to the 120 Hz Stage virtual display profile", async () => {
+    const helper = new MockDesktopHelperDriver();
+    helper.displays = [
+      {
+        ...SAMPLE_DISPLAYS[0]!,
+        refreshHz: 60,
+      },
+    ];
+    helper.micCapabilities = ["stage_core"];
+
+    let releaseStageSetup!: () => void;
+    const stageGate = new Promise<void>((resolve) => {
+      releaseStageSetup = resolve;
+    });
+    let notifyStageEntered!: () => void;
+    const stageEntered = new Promise<void>((resolve) => {
+      notifyStageEntered = resolve;
+    });
+    (
+      helper as unknown as {
+        stageConfigure: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      }
+    ).stageConfigure = async (params) => {
+      if (params.stageMode === "desktop") {
+        return { ok: true, mode: "desktop", backend: "desktop" };
+      }
+      notifyStageEntered();
+      await stageGate;
+      return {
+        ok: true,
+        mode: "stage",
+        backend: "cg_virtual_display",
+        displayId: "9942",
+        refreshRate: 120,
+        dpiScalePercent: 200,
+      };
+    };
+
+    const sentMessages: RelayToDeviceMessage[] = [];
+    const manager = new RemoteDesktopManager({
+      platform: "darwin",
+      helper,
+      udpOptions: {
+        bindAddress: "127.0.0.1",
+        enableIpv6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+        natPmpGateway: false,
+      },
+      sendMessage: (_did, msg) => sentMessages.push(msg),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: (_did, feature) => feature === "host.desktop.stage.v1" || feature === "host.p2p.v2",
+    });
+
+    const mobileSock = createSocket("udp4");
+    await new Promise<void>((resolve) => mobileSock.bind(0, "127.0.0.1", () => resolve()));
+
+    try {
+      const startPromise = manager.handleDeviceMessage("dev-mac-stage", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-stage-early-udp",
+        sessionId: "orbis-desktop:stage-early-udp",
+        quality: "auto",
+        clientMaxFps: 120,
+        controlEnabled: true,
+        stageMode: "stage",
+      });
+
+      await stageEntered;
+      await vi.waitFor(() =>
+        expect(sentMessages.some((m) => m.type === "host.desktop.state" && m.udpOffer !== undefined)).toBe(true),
+      );
+      const earlyState = [...sentMessages]
+        .reverse()
+        .find((m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.udpOffer !== undefined,
+        )!;
+      const offer = earlyState.udpOffer!;
+      const cand = offer.candidates.find((c) => c.address === "127.0.0.1")!;
+
+      // Mobile completes UDP punch BEFORE `stageConfigure` resolves (while physical monitor is 60 Hz).
+      mobileSock.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 1), cand.port, cand.address);
+      await new Promise((r) => setTimeout(r, 25));
+
+      releaseStageSetup();
+      await startPromise;
+
+      expect(helper.startedStreams).toHaveLength(1);
+      expect(helper.startedStreams[0]).toMatchObject({
+        displayId: "9942",
+        maxDimension: 3840,
+        maxFps: 120,
+        bitrateKbps: 52_800,
+      });
+      expect(manager.getStatus().activeDevices[0]).toMatchObject({
+        transportMode: "udp_p2p",
+        targetFps: 120,
+        targetBitrateKbps: 52_800,
+      });
+    } finally {
+      releaseStageSetup();
+      mobileSock.close();
+      await manager.close();
+    }
+  });
+
+  it("runs closed-loop NACK + Goodput UDP BWE within 0.5 RTT, paces bursts in strict FIFO order, and gates HEVC strictly on host.desktop.hevc.v1 (ADR-0064)", async () => {
+    let nowMs = 10_000;
+    let deliverWanInbound!: (msg: Buffer, rinfo: { address: string; family: "IPv4" | "IPv6"; port: number; size: number }) => void;
+    const helper = new MockDesktopHelperDriver();
+    helper.supportedCodecs = ["hevc", "h264", "jpeg"];
+    const sentMessages: Array<{ deviceId: string; message: RelayToDeviceMessage }> = [];
+    const hevcDevices = new Set<string>(["dev-modern"]);
+    const manager = new RemoteDesktopManager({
+      platform: "darwin",
+      helper,
+      now: () => nowMs,
+      udpOptions: {
+        bindAddress: "127.0.0.1",
+        enableIpv6: false,
+        stunServers: false,
+        natPmpGateway: false,
+        sendHook: () => {},
+        registerVirtualReceiver: (deliver) => {
+          deliverWanInbound = deliver;
+        },
+      },
+      sendMessage: (did, msg) => sentMessages.push({ deviceId: did, message: msg }),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: (did, feature) =>
+        feature === "host.p2p.v2" || (feature === "host.desktop.hevc.v1" && hevcDevices.has(did)),
+    });
+
+    try {
+      // 1. Modern client with `host.desktop.hevc.v1` negotiates HEVC natively (`activeCodec: "hevc"`).
+      await manager.handleDeviceMessage("dev-modern", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-modern-hevc",
+        sessionId: "orbis-desktop:modern-hevc",
+        quality: "auto",
+        preferredCodecs: ["hevc", "h264"],
+        clientMaxFps: 120,
+        controlEnabled: true,
+      });
+      const startState = sentMessages.find(
+        (m): m is { deviceId: string; message: Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> } =>
+          m.deviceId === "dev-modern" && m.message.type === "host.desktop.state" && m.message.udpOffer !== undefined,
+      )!.message;
+      expect(startState.supportedCodecs).toEqual(["hevc", "h264", "jpeg"]);
+      expect(startState.activeCodec).toBe("hevc");
+
+      // Legacy v0.1.37 client reading state NEVER sees `"hevc"` or `supportedCodecs.length > 2`!
+      await manager.handleDeviceMessage("dev-legacy-v0137", {
+        type: "host.desktop.state.read",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-legacy-read",
+      });
+      const legacyReadState = sentMessages.find(
+        (m): m is { deviceId: string; message: Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> } =>
+          m.deviceId === "dev-legacy-v0137" && m.message.type === "host.desktop.state" && m.message.requestId === "req-legacy-read",
+      )!.message;
+      expect(legacyReadState.supportedCodecs).toEqual(["h264", "jpeg"]);
+
+      // 2. Closed-loop NACK + Goodput BWE: activate UDP P2P on 5G WAN peer (no hardcoded IP limit -> starts at 52.8 Mbps / 120fps),
+      // then feed active-burst frames + ORBU kind=5 NACKs simulating a ~18 Mbps 5G bottleneck -> BWE backs off immediately to ~16-18 Mbps @ 60fps!
+      deliverWanInbound(encodeUdpHandshakePing(startState.udpOffer!.sessionKey, startState.udpOffer!.token, 1, true), {
+        address: "39.144.137.85",
+        family: "IPv4",
+        port: 48466,
+        size: 62,
+      });
+      expect(manager.getStatus().activeDevices[0]).toMatchObject({
+        transportMode: "udp_p2p",
+        targetFps: 120,
+        targetBitrateKbps: 52_800,
+      });
+
+      // Emit a 56 KB burst across 26 ms (~24 slices/frame * 2 frames = 48 slices) and report 4 lost slices via ORBU NACK:
+      // deliveredBytes = 44 * 1160 = ~51,040 B over 26 ms -> ~15.7 Mbps goodput -> BWE immediately converges to ~14-24 Mbps & 60fps!
+      helper.emitFrame({
+        codec: "hevc",
+        keyframe: true,
+        seq: 1,
+        timestampMs: nowMs,
+        data: randomBytes(27_800),
+      });
+      nowMs += 26;
+      helper.emitFrame({
+        codec: "hevc",
+        keyframe: false,
+        seq: 2,
+        timestampMs: nowMs,
+        data: randomBytes(27_800),
+      });
+      nowMs += 6;
+      deliverWanInbound(
+        encodeUdpChunkNack(startState.udpOffer!.sessionKey, startState.udpOffer!.token, [
+          { frameSeq: 1, chunkIndex: 8 },
+          { frameSeq: 1, chunkIndex: 14 },
+          { frameSeq: 2, chunkIndex: 5 },
+          { frameSeq: 2, chunkIndex: 11 },
+        ]),
+        { address: "39.144.137.85", family: "IPv4", port: 48466, size: 80 },
+      );
+
+      const postLossStatus = manager.getStatus().activeDevices[0]!;
+      expect(postLossStatus.targetBitrateKbps).toBeLessThan(32_000);
+      expect(postLossStatus.targetBitrateKbps).toBeGreaterThanOrEqual(8_000);
+      expect(postLossStatus.targetFps).toBe(60);
+
+      // 2b. Post-loss hold (1.2s) + 26 Mbps FPS hysteresis: clear ACKs arriving 400ms & 800ms after loss
+      // MUST NOT prematurely ramp bitrate or sawtooth `targetFps` from 60 -> 70 while `< 26 Mbps`!
+      const configuresAfterLoss = helper.configuredStreams.length;
+      nowMs += 400;
+      helper.emitFrame({ codec: "hevc", keyframe: false, seq: 3, timestampMs: nowMs, data: randomBytes(4_000) });
+      nowMs += 18;
+      await manager.handleDeviceMessage("dev-modern", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: "orbis-desktop:modern-hevc",
+        lastSeq: 3,
+        decodeMs: 6,
+      });
+      expect(manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(postLossStatus.targetBitrateKbps);
+      expect(manager.getStatus().activeDevices[0]!.targetFps).toBe(60);
+      expect(helper.configuredStreams.length).toBe(configuresAfterLoss);
+
+      // After 1.2s post-loss hold expires, gentle near-ceiling probe (+6% / 650ms) edges upward while keeping 60 FPS locked until >= 26 Mbps!
+      nowMs += 900;
+      helper.emitFrame({ codec: "hevc", keyframe: false, seq: 4, timestampMs: nowMs, data: randomBytes(4_000) });
+      nowMs += 18;
+      await manager.handleDeviceMessage("dev-modern", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: "orbis-desktop:modern-hevc",
+        lastSeq: 4,
+        decodeMs: 6,
+      });
+      const gentleProbeStatus = manager.getStatus().activeDevices[0]!;
+      expect(gentleProbeStatus.targetBitrateKbps).toBeGreaterThan(postLossStatus.targetBitrateKbps);
+      expect(gentleProbeStatus.targetBitrateKbps).toBeLessThan(Math.round(postLossStatus.targetBitrateKbps * 1.12));
+      expect(gentleProbeStatus.targetFps).toBe(60);
+
+      // 3. When legacy v0.1.37 viewer joins the same shared physical display without `host.desktop.hevc.v1`,
+      // shared stream automatically downgrades from `"hevc"` to `"h264"` for both viewers!
+      await manager.handleDeviceMessage("dev-legacy-v0137", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-legacy-join",
+        sessionId: "orbis-desktop:legacy-join",
+        quality: "auto",
+        preferredCodecs: ["h264", "jpeg"],
+        controlEnabled: false,
+      });
+      for (const dev of manager.getStatus().activeDevices) {
+        expect(dev.codec).toBe("h264");
+      }
+    } finally {
+      await manager.close();
+    }
+
+    let deliverInbound!: (msg: Buffer, rinfo: { address: string; family: "IPv4" | "IPv6"; port: number; size: number }) => void;
+    const udp = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      enableIpv6: false,
+      stunServers: false,
+      natPmpGateway: false,
+      now: () => nowMs,
+      registerVirtualReceiver: (deliver) => {
+        deliverInbound = deliver;
+      },
+    });
+
+    // Spy on dgram Socket.prototype.send BEFORE handshake so loopback-bound socket never gets kernel EHOSTUNREACH on 39.144.137.85 PONG!
+    const sentChunks: Array<{ seq: number; idx: number; count: number }> = [];
+    const probeSock = createSocket("udp4");
+    const dgramProto = Object.getPrototypeOf(probeSock) as {
+      send: (msg: Uint8Array, port?: number, address?: string, cb?: (err: Error | null, bytes: number) => void) => void;
+    };
+    probeSock.close();
+    const sendSpy = vi.spyOn(dgramProto, "send").mockImplementation((msg, _port, addr, cb) => {
+      if (addr === "39.144.137.85" && msg[4] === 3) {
+        const idx = msg[5]! | ((msg[7]! >>> 4) << 8);
+        const count = msg[6]! | ((msg[7]! & 0x0f) << 8);
+        const seq = Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength).readUInt32BE(8);
+        sentChunks.push({ seq, idx, count });
+      }
+      cb?.(null, msg.byteLength);
+    });
+
+    try {
+      const offer = udp.offer;
+      deliverInbound(encodeUdpHandshakePing(offer.sessionKey, offer.token, 1), {
+        address: "39.144.137.85",
+        family: "IPv4",
+        port: 48466,
+        size: 62,
+      });
+      expect(udp.isActive).toBe(true);
+
+      // Frame 10: 46 KB P-frame (~40 chunks) -> sends 16 immediate chunks, queues ~24 chunks
+      const frame10 = Buffer.alloc(46_000, 0x41);
+      frame10.set([0x4f, 0x52, 0x42, 0x44, 3, 0], 0);
+      expect(udp.sendMediaFrame(10, frame10, { keyframe: false, targetBitrateKbps: 16_000 })).toBe(true);
+      expect(sentChunks.length).toBe(16);
+      expect(udp.pendingPacedChunksCount).toBeGreaterThan(20);
+      expect(udp.pendingPacedBytes).toBeGreaterThan(20_000);
+
+      // Frame 11 arrives 8ms later BEFORE `#paceTimer` fires: MUST NOT synchronously flush Frame 10's pending chunks!
+      const beforeFrame11Sent = sentChunks.length;
+      const frame11 = Buffer.alloc(35_000, 0x42);
+      frame11.set([0x4f, 0x52, 0x42, 0x44, 3, 0], 0);
+      expect(udp.sendMediaFrame(11, frame11, { keyframe: false, targetBitrateKbps: 16_000 })).toBe(true);
+      expect(sentChunks.length).toBe(beforeFrame11Sent);
+      expect(udp.pendingPacedChunksCount).toBeGreaterThan(50);
+
+      // Drain 2ms pacer ticks and verify strict FIFO `(seq=10 all chunks -> seq=11 all chunks)` without loss or reordering!
+      for (let tick = 0; tick < 25 && udp.pendingPacedChunksCount > 0; tick += 1) {
+        nowMs += 2;
+        await new Promise((r) => setTimeout(r, 4));
+      }
+      expect(udp.pendingPacedChunksCount).toBe(0);
+      expect(udp.pendingPacedBytes).toBe(0);
+
+      const firstFrame11Pos = sentChunks.findIndex((c) => c.seq === 11);
+      const lastFrame10Pos = sentChunks.map((c) => c.seq).lastIndexOf(10);
+      expect(firstFrame11Pos).toBeGreaterThan(lastFrame10Pos);
+
+      // Fresh IDR keyframe (`seq=13`) arriving while delta `seq=12` is queued immediately preempts stale delta chunks!
+      const frameStale = Buffer.alloc(50_000, 0x43);
+      frameStale.set([0x4f, 0x52, 0x42, 0x44, 3, 0], 0);
+      expect(udp.sendMediaFrame(12, frameStale, { keyframe: false, targetBitrateKbps: 16_000 })).toBe(true);
+      expect(udp.pendingPacedChunksCount).toBeGreaterThan(25);
+
+      const idrFrame = Buffer.alloc(30_000, 0x65);
+      idrFrame.set([0x4f, 0x52, 0x42, 0x44, 3, 1], 0);
+      expect(udp.sendMediaFrame(13, idrFrame, { keyframe: true, targetBitrateKbps: 16_000 })).toBe(true);
+      for (let tick = 0; tick < 15 && udp.pendingPacedChunksCount > 0; tick += 1) {
+        nowMs += 2;
+        await new Promise((r) => setTimeout(r, 4));
+      }
+      expect(sentChunks.filter((c) => c.seq === 12).length).toBe(16);
+      expect(sentChunks.filter((c) => c.seq === 13).length).toBeGreaterThan(20);
+    } finally {
+      sendSpy.mockRestore();
+      udp.close();
     }
   });
 });

@@ -2483,7 +2483,7 @@ struct RemoteDesktopTests {
 
         // Expired background grace cleanly stops Remote Desktop and puts P2P to sleep.
         store.enterBackgroundGrace(graceSeconds: 1.0)
-        for _ in 0..<60 where store.remoteDesktop.activeSessionId != nil {
+        for _ in 0..<60 where store.remoteDesktop.activeSessionId != nil || !transport.foregroundStates.contains(false) {
             try await Task.sleep(nanoseconds: 30_000_000)
         }
         #expect(store.remoteDesktop.activeSessionId == nil)
@@ -2988,5 +2988,238 @@ struct RemoteDesktopTests {
         #expect(desktop.statusError == L10n.tr(driverErr))
         #expect(desktop.stageNotice == L10n.tr(driverErr))
         #expect(desktop.clipboardFeedback == L10n.tr(driverErr))
+    }
+
+    @Test @MainActor
+    func hevcFramingMultiPacketNackAndCapabilityGatedMomentumWireCompatibility() async throws {
+        // 1. ORBD binary codec=3 (.hevc) round-trip + Annex-B VPS(32)+SPS(33)+PPS(34)+IDR_W_RADL(19) HVCC extraction
+        let annexB = Data([
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, // VPS (type 32)
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x60, // SPS (type 33)
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1,       // PPS (type 34)
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x55, // IDR_W_RADL (type 19)
+        ])
+        let au = RemoteDesktopVideoDecoder.extractHevcAccessUnit(annexB)
+        #expect(au.vps == Data([0x40, 0x01, 0x0C, 0x01]))
+        #expect(au.sps == Data([0x42, 0x01, 0x01, 0x60]))
+        #expect(au.pps == Data([0x44, 0x01, 0xC1]))
+        #expect(au.hasIDR)
+        #expect(au.hvccData == Data([0x00, 0x00, 0x00, 0x04, 0x26, 0x01, 0xAF, 0x55]))
+
+        let hevcFrame = RemoteDesktopMediaFrame(
+            codec: .hevc,
+            keyframe: true,
+            width: 1170,
+            height: 2532,
+            scalePercent: 300,
+            seq: 88,
+            timestampMs: 2_345,
+            data: annexB
+        )
+        let encoded = try hevcFrame.encode()
+        #expect(encoded[4] == 3)
+        let decoded = try RemoteDesktopMediaFrame.decode(encoded)
+        #expect(decoded == hevcFrame)
+        #expect(RemoteDesktopCodec.hevc.displayLabel == "HEVC")
+
+        // 2. Multi-packet NACK: burst drop of 28 slices (> maxNackEntries = 16) drains in one pass
+        let reassembler = RemoteDesktopUdpReassembler()
+        let totalChunks = 40
+        for idx in [0, 39] + Array(1...10) {
+            _ = reassembler.ingest(
+                RemoteDesktopUdpPacket.MediaChunk(
+                    frameSeq: 600,
+                    chunkIndex: idx,
+                    chunkCount: totalChunks,
+                    payload: idx == 0 ? encoded : Data([UInt8(idx)])
+                ),
+                nowNs: 1_000_000_000
+            )
+        }
+        let drained = reassembler.drainPendingNacks(
+            nowNs: 1_020_000_000,
+            minRetryGapNs: 20_000_000,
+            waitingForKeyframe: true
+        )
+        #expect(drained.count == 28)
+        let key = SymmetricKey(data: Data(repeating: 0x42, count: 32))
+        var batches: [[RemoteDesktopUdpPacket.ChunkRef]] = []
+        var offset = 0
+        while offset < drained.count {
+            let end = min(drained.count, offset + RemoteDesktopUdpPacket.maxNackEntries)
+            let slice = Array(drained[offset..<end])
+            let pkt = try RemoteDesktopUdpPacket.encodeNack(token: "hevc-nack-tok", key: key, missing: slice)
+            #expect(pkt.count <= RemoteDesktopUdpPacket.maxDatagramBytes)
+            let parsed = try RemoteDesktopUdpPacket.decodeNack(pkt, key: key, expectedToken: "hevc-nack-tok")
+            #expect(parsed == slice)
+            batches.append(slice)
+            offset = end
+        }
+        #expect(batches.map(\.count) == [16, 12])
+
+        // 3. ADR-0064 v0.1.37 capability gating:
+        let legacyReady: [String: Any] = [
+            "hostFeatures": ["device.features", hostRemoteDesktopFeature, hostDesktopStageFeature],
+            "deviceFeatures": [hostRemoteDesktopFeature, hostDesktopStageFeature],
+        ]
+        #expect(!deviceAgentFeatures(legacyReady).contains(hostDesktopHevcFeature))
+        #expect(!deviceAgentFeatures(legacyReady).contains(hostDesktopMomentumFeature))
+        #expect(!readyAdmitsDesktopHevc(legacyReady))
+        #expect(!readyAdmitsDesktopMomentum(legacyReady))
+
+        let modernReady: [String: Any] = [
+            "hostFeatures": [
+                "device.features",
+                hostRemoteDesktopFeature,
+                hostDesktopStageFeature,
+                hostDesktopHevcFeature,
+                hostDesktopMomentumFeature,
+            ],
+            "deviceFeatures": [
+                hostRemoteDesktopFeature,
+                hostDesktopStageFeature,
+                hostDesktopHevcFeature,
+                hostDesktopMomentumFeature,
+            ],
+        ]
+        #expect(deviceAgentFeatures(modernReady).contains(hostDesktopHevcFeature))
+        #expect(deviceAgentFeatures(modernReady).contains(hostDesktopMomentumFeature))
+        #expect(readyAdmitsDesktopHevc(modernReady))
+        #expect(readyAdmitsDesktopMomentum(modernReady))
+
+        let legacyScroll = RemoteDesktopInputEvent.mouse(
+            action: "scroll",
+            scrollX: 0,
+            scrollY: -18,
+            scrollPhase: .ended
+        ).toWireObject()
+        #expect(legacyScroll["velocityX"] == nil)
+        #expect(legacyScroll["velocityY"] == nil)
+
+        let momentumScroll = RemoteDesktopInputEvent.mouse(
+            action: "scroll",
+            scrollX: 0,
+            scrollY: -18,
+            scrollPhase: .ended,
+            velocityX: 0,
+            velocityY: -3_600
+        ).toWireObject()
+        #expect((momentumScroll["velocityX"] as? Double) == 0)
+        #expect((momentumScroll["velocityY"] as? Double) == -3_600)
+
+        let desktop = RemoteDesktopController()
+        desktop.hardwareHevcDecodeSupportedProvider = { true }
+        var sentStarts: [[String: Any]] = []
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            if (msg["type"] as? String) == "host.desktop.start" {
+                sentStarts.append(msg)
+            }
+            return true
+        }
+        #expect(desktop.startSession())
+        #expect((sentStarts.last?["preferredCodecs"] as? [String]) == ["h264", "jpeg"])
+
+        desktop.setSupportsDesktopHevc(true)
+        desktop.setSupportsDesktopMomentum(true)
+        #expect(desktop.startSession())
+        #expect((sentStarts.last?["preferredCodecs"] as? [String]) == ["hevc", "h264"])
+
+        // Transient in-lease transport rehandshake preserves lease-scoped HEVC & momentum capabilities
+        // symmetrically with supportsDesktopStage until the next authoritative device.ready arrives.
+        desktop.handleTransportRehandshaking()
+        #expect(desktop.supportsDesktopHevc)
+        #expect(desktop.supportsDesktopMomentum)
+        desktop.stopSession(sendStop: false)
+        #expect(desktop.startSession())
+        #expect((sentStarts.last?["preferredCodecs"] as? [String]) == ["hevc", "h264"])
+
+        // Authoritative legacy v0.1.37 device.ready and terminal handleDisconnect() clear both back to false.
+        desktop.setSupportsDesktopHevc(readyAdmitsDesktopHevc(legacyReady))
+        desktop.setSupportsDesktopMomentum(readyAdmitsDesktopMomentum(legacyReady))
+        #expect(!desktop.supportsDesktopHevc)
+        #expect(!desktop.supportsDesktopMomentum)
+
+        desktop.setSupportsDesktopHevc(true)
+        desktop.setSupportsDesktopMomentum(true)
+        desktop.handleDisconnect()
+        #expect(!desktop.supportsDesktopHevc)
+        #expect(!desktop.supportsDesktopMomentum)
+
+        // 4. End-to-end OrbisStore sleep/wake reconnect preserves HEVC & momentum on modern Host
+        //    and downgrades cleanly on legacy v0.1.37 Host.
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-hevc-1",
+            "runtimes": [],
+            "hostFeatures": [
+                "device.features",
+                hostRemoteDesktopFeature,
+                hostDesktopStageFeature,
+                hostDesktopHevcFeature,
+                hostDesktopMomentumFeature,
+            ],
+            "deviceFeatures": [
+                hostRemoteDesktopFeature,
+                hostDesktopStageFeature,
+                hostDesktopHevcFeature,
+                hostDesktopMomentumFeature,
+            ],
+            "dshDesktop": NSNull(),
+        ])
+        #expect(store.supportsRemoteDesktop)
+        #expect(store.remoteDesktop.supportsDesktopHevc)
+        #expect(store.remoteDesktop.supportsDesktopMomentum)
+
+        // Simulate transient transport re-handshake (preserveRemoteDesktopLease: true) + reconnect to modern Host
+        transport.state?(.connecting, nil)
+        #expect(!store.supportsRemoteDesktop)
+        #expect(store.remoteDesktop.supportsDesktopHevc)
+        #expect(store.remoteDesktop.supportsDesktopMomentum)
+
+        transport.state?(.secured, nil)
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-hevc-2",
+            "runtimes": [],
+            "hostFeatures": [
+                "device.features",
+                hostRemoteDesktopFeature,
+                hostDesktopStageFeature,
+                hostDesktopHevcFeature,
+                hostDesktopMomentumFeature,
+            ],
+            "deviceFeatures": [
+                hostRemoteDesktopFeature,
+                hostDesktopStageFeature,
+                hostDesktopHevcFeature,
+                hostDesktopMomentumFeature,
+            ],
+            "dshDesktop": NSNull(),
+        ])
+        #expect(store.supportsRemoteDesktop)
+        #expect(store.remoteDesktop.supportsDesktopHevc)
+        #expect(store.remoteDesktop.supportsDesktopMomentum)
+
+        // Reconnect to downgraded v0.1.37 Host clears both HEVC & momentum authoritatively before opening desktop
+        transport.state?(.connecting, nil)
+        transport.state?(.secured, nil)
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-legacy-3",
+            "runtimes": [],
+            "hostFeatures": ["device.features", hostRemoteDesktopFeature, hostDesktopStageFeature],
+            "deviceFeatures": [hostRemoteDesktopFeature, hostDesktopStageFeature],
+            "dshDesktop": NSNull(),
+        ])
+        #expect(store.supportsRemoteDesktop)
+        #expect(!store.remoteDesktop.supportsDesktopHevc)
+        #expect(!store.remoteDesktop.supportsDesktopMomentum)
     }
 }

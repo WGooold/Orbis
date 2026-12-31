@@ -3264,6 +3264,197 @@ class RemoteDesktopTest {
         assertEquals(3, classifyRemoteDesktopUdpIpv4("100.64.12.34"))
     }
 
+    // ADR-0157 + ADR-0064: HEVC (`codec=3`), `csd-0` VPS+SPS+PPS extraction, multi-packet NACK (>16 slices),
+    // and strict v0.1.37 Host wire gating for `preferredCodecs` and `velocityX`/`velocityY`.
+    @Test
+    fun hevcFramingMultiPacketNackAndCapabilityGatedMomentumWireCompatibility() {
+        // 1. ORBD binary codec=3 ("hevc") round-trip + Annex-B VPS(32)+SPS(33)+PPS(34) csd-0 extraction
+        val annexB = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, // VPS (type 32: 0x40 >> 1 = 32)
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x60.toByte(), // SPS (type 33: 0x42 >> 1 = 33)
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1.toByte(), // PPS (type 34: 0x44 >> 1 = 34)
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF.toByte(), 0x55, // IDR_W_RADL (type 19: 0x26 >> 1 = 19)
+        )
+        val csd0 = extractHevcCodecConfig(annexB)
+        assertNotNull(csd0)
+        assertArrayEquals(annexB.copyOfRange(0, 8 + 8 + 7), csd0)
+
+        val hevcFrame = RemoteDesktopMediaFrame(
+            codec = "hevc",
+            keyframe = true,
+            width = 1170,
+            height = 2532,
+            scalePercent = 300,
+            seq = 77L,
+            timestampMs = 1_234L,
+            data = annexB,
+        )
+        val encodedOrbd = encodeRemoteDesktopMediaFrame(hevcFrame)
+        assertEquals(3, encodedOrbd[4].toInt() and 0xFF)
+        assertEquals(hevcFrame, decodeRemoteDesktopMediaFrame(encodedOrbd))
+        assertEquals("HEVC", RemoteDesktopUiState(activeCodec = "hevc").effectiveCodecLabel)
+
+        // 2. Multi-packet NACK: burst drop of 28 slices (> ORBU_MAX_NACK_ENTRIES=16) drains in one pass
+        //    and chunks cleanly into 16 + 12 valid ORBU kind=5 NACK datagrams.
+        val reassembler = OrbuFrameReassembler()
+        val totalChunks = 40
+        for (idx in listOf(0, 39) + (1..10).toList()) {
+            reassembler.offer(
+                chunk = OrbuDecodedPacket.MediaChunk(
+                    frameSeq = 500L,
+                    chunkIdx = idx,
+                    chunkCount = totalChunks,
+                    payload = if (idx == 0) encodedOrbd else byteArrayOf(idx.toByte()),
+                ),
+                nowMs = 1_000L,
+            )
+        }
+        val drained = reassembler.drainPendingNacks(nowMs = 1_020L, minRetryGapMs = 20L, waitingForKeyframe = true)
+        assertEquals(28, drained.size)
+        val batches = drained.chunked(ORBU_MAX_NACK_ENTRIES)
+        assertEquals(listOf(16, 12), batches.map { it.size })
+        val nackKey = ByteArray(32) { 0x5A.toByte() }
+        val tok = "hevc_multi_nack_tok".toByteArray(Charsets.UTF_8)
+        for (batch in batches) {
+            val pkt = encodeOrbuNackPacket(nackKey, tok, batch)
+            assertTrue(pkt.size <= 1200)
+            assertEquals(batch, decodeOrbuNackPacket(nackKey, tok, pkt))
+        }
+
+        // 3. ADR-0064 v0.1.37 capability gating:
+        val legacyReady = buildJsonObject {
+            put("hostFeatures", buildJsonArray {
+                add("device.features")
+                add(HOST_FEATURE_REMOTE_DESKTOP)
+                add(HOST_FEATURE_DESKTOP_STAGE)
+            })
+            put("deviceFeatures", buildJsonArray {
+                add(HOST_FEATURE_REMOTE_DESKTOP)
+                add(HOST_FEATURE_DESKTOP_STAGE)
+            })
+        }
+        assertFalse(HOST_FEATURE_DESKTOP_HEVC in deviceAgentFeatures(legacyReady))
+        assertFalse(HOST_FEATURE_DESKTOP_MOMENTUM in deviceAgentFeatures(legacyReady))
+        assertFalse(readyAdmitsDesktopHevc(legacyReady))
+        assertFalse(readyAdmitsDesktopMomentum(legacyReady))
+
+        val modernReady = buildJsonObject {
+            put("hostFeatures", buildJsonArray {
+                add("device.features")
+                add(HOST_FEATURE_REMOTE_DESKTOP)
+                add(HOST_FEATURE_DESKTOP_STAGE)
+                add(HOST_FEATURE_DESKTOP_HEVC)
+                add(HOST_FEATURE_DESKTOP_MOMENTUM)
+            })
+            put("deviceFeatures", buildJsonArray {
+                add(HOST_FEATURE_REMOTE_DESKTOP)
+                add(HOST_FEATURE_DESKTOP_STAGE)
+                add(HOST_FEATURE_DESKTOP_HEVC)
+                add(HOST_FEATURE_DESKTOP_MOMENTUM)
+            })
+        }
+        assertTrue(HOST_FEATURE_DESKTOP_HEVC in deviceAgentFeatures(modernReady))
+        assertTrue(HOST_FEATURE_DESKTOP_MOMENTUM in deviceAgentFeatures(modernReady))
+        assertTrue(readyAdmitsDesktopHevc(modernReady))
+        assertTrue(readyAdmitsDesktopMomentum(modernReady))
+
+        // Mouse scroll omits velocityX/velocityY unless explicitly provided for negotiated hosts
+        val legacyScroll = RemoteDesktopInputEvent.Mouse(
+            action = "scroll",
+            scrollX = 0.0,
+            scrollY = -24.0,
+            scrollPhase = "ended",
+        ).toJsonObject()
+        assertFalse("velocityX" in legacyScroll)
+        assertFalse("velocityY" in legacyScroll)
+
+        val momentumScroll = RemoteDesktopInputEvent.Mouse(
+            action = "scroll",
+            scrollX = 0.0,
+            scrollY = -12.0,
+            scrollPhase = "ended",
+            velocityX = 0.0,
+            velocityY = -3_200.0,
+        ).toJsonObject()
+        assertEquals(0.0, momentumScroll["velocityX"]!!.jsonPrimitive.double, 0.001)
+        assertEquals(-3_200.0, momentumScroll["velocityY"]!!.jsonPrimitive.double, 0.001)
+
+        // Controller sends ["h264", "jpeg"] to legacy Host and ["hevc", "h264"] when negotiated + HW supported
+        val sentPayloads = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        val startLatch = CountDownLatch(3)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-hevc-test",
+            sendControl = { payload ->
+                sentPayloads.add(payload)
+                if (payload["type"]?.jsonPrimitive?.content == "host.desktop.start") {
+                    startLatch.countDown()
+                }
+                true
+            },
+            isReady = { true },
+            hardwareHevcDecoderSupportedProvider = { true },
+        )
+        try {
+            controller.startOrResumeSession()
+            val deadline1 = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (System.nanoTime() < deadline1 && sentPayloads.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }) {
+                Thread.sleep(10)
+            }
+            val legacyStart = sentPayloads.last { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            assertEquals(
+                listOf("h264", "jpeg"),
+                legacyStart["preferredCodecs"]!!.jsonArray.map { it.jsonPrimitive.content },
+            )
+
+            controller.setHevcFeatureNegotiated(true)
+            controller.setMomentumFeatureNegotiated(true)
+            controller.startOrResumeSession()
+            val deadline2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (
+                System.nanoTime() < deadline2 &&
+                sentPayloads.count { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } < 2
+            ) {
+                Thread.sleep(10)
+            }
+            val hevcStart = sentPayloads.last { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            assertEquals(
+                listOf("hevc", "h264"),
+                hevcStart["preferredCodecs"]!!.jsonArray.map { it.jsonPrimitive.content },
+            )
+
+            // Transient in-lease transport rehandshake (e.g. sleep/wake reconnect before fresh start) preserves
+            // lease-scoped HEVC & momentum capabilities symmetrically with stageNegotiated until device.ready updates them.
+            controller.onTransportRehandshaking()
+            assertTrue(controller.uiState.value.hevcNegotiated)
+            assertTrue(controller.uiState.value.momentumNegotiated)
+            controller.stopSession(sendStop = false, preservePreferences = true)
+            controller.startOrResumeSession()
+            assertTrue(startLatch.await(2, TimeUnit.SECONDS))
+            val wakeHevcStart = sentPayloads.last { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            assertEquals(
+                listOf("hevc", "h264"),
+                wakeHevcStart["preferredCodecs"]!!.jsonArray.map { it.jsonPrimitive.content },
+            )
+
+            // Authoritative device.ready from a legacy v0.1.37 Host or terminal connection reset clears both back to false
+            controller.setHevcFeatureNegotiated(readyAdmitsDesktopHevc(legacyReady))
+            controller.setMomentumFeatureNegotiated(readyAdmitsDesktopMomentum(legacyReady))
+            assertFalse(controller.uiState.value.hevcNegotiated)
+            assertFalse(controller.uiState.value.momentumNegotiated)
+
+            controller.setHevcFeatureNegotiated(true)
+            controller.setMomentumFeatureNegotiated(true)
+            controller.onConnectionReset()
+            assertFalse(controller.uiState.value.hevcNegotiated)
+            assertFalse(controller.uiState.value.momentumNegotiated)
+        } finally {
+            controller.stopSession(sendStop = false)
+            scope.cancel()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

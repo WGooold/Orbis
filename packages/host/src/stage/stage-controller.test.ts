@@ -2151,6 +2151,7 @@ describe("RemoteDesktopManager Stage bridge", () => {
         requestId: "req-desk-start",
         sessionId,
         quality: "auto",
+        controlEnabled: true,
         stageMode: "desktop",
       });
 
@@ -2279,6 +2280,7 @@ describe("RemoteDesktopManager Stage bridge", () => {
         requestId: "start-stage",
         sessionId: "orbis-desktop:s1",
         quality: "auto",
+        controlEnabled: true,
         stageMode: "stage",
         viewportPoints: { width: 430, height: 932, scale: 3 },
       });
@@ -2291,6 +2293,7 @@ describe("RemoteDesktopManager Stage bridge", () => {
         requestId: "start-desktop",
         sessionId: "orbis-desktop:s2",
         quality: "auto",
+        controlEnabled: true,
       });
       expect(helper.stageConfigureCalls.at(-1)).toEqual({ stageMode: "desktop" });
       const desktopState = sent.find(
@@ -2392,14 +2395,13 @@ describe("RemoteDesktopManager Stage bridge", () => {
   it("exits Device A's Stage on cross-device Desktop takeover, releases held buttons on control loss, and answers unknown_desktop_session on keyframe resume", async () => {
     const tmpDir = await mkdtemp(join(tmpdir(), "orbis-stage-cross-takeover-"));
     const helper = new MockStageHelper();
-    const inputEvents: Array<{ action?: string; button?: string }> = [];
+    const inputEvents: Array<{ action?: string | undefined; button?: string | undefined }> = [];
     helper.sendInput = async (params) => {
       for (const ev of params.events) {
         if (ev.kind === "mouse") {
           inputEvents.push({ action: ev.action, button: ev.button });
         }
       }
-      return { ok: true };
     };
     const sent: Array<{ deviceId: string; msg: RelayToDeviceMessage }> = [];
     const manager = new RemoteDesktopManager({
@@ -2421,6 +2423,7 @@ describe("RemoteDesktopManager Stage bridge", () => {
         requestId: "req-a-stage",
         sessionId: "orbis-desktop:sess-a",
         quality: "auto",
+        controlEnabled: true,
         stageMode: "stage",
         viewportPoints: { width: 393, height: 852, scale: 3 },
       });
@@ -2445,6 +2448,7 @@ describe("RemoteDesktopManager Stage bridge", () => {
         requestId: "req-b-desktop",
         sessionId: "orbis-desktop:sess-b",
         quality: "auto",
+        controlEnabled: true,
       });
       expect(helper.stageConfigureCalls.at(-1)).toEqual({ stageMode: "desktop" });
 
@@ -2477,11 +2481,10 @@ describe("RemoteDesktopManager Stage bridge", () => {
     const cancelledInputs: Array<Record<string, unknown>> = [];
     helper.sendInput = async (params) => {
       for (const ev of params.events) {
-        if (ev.action === "up" || ev.action === "cancel") {
+        if ("action" in ev && (ev.action === "up" || ev.action === "cancel")) {
           cancelledInputs.push(ev as unknown as Record<string, unknown>);
         }
       }
-      return { ok: true };
     };
     const sent: Array<{ deviceId: string; msg: RelayToDeviceMessage }> = [];
     const manager = new RemoteDesktopManager({
@@ -2502,6 +2505,8 @@ describe("RemoteDesktopManager Stage bridge", () => {
         protocolVersion: PROTOCOL_VERSION,
         requestId: "req-a-1",
         sessionId: "orbis-desktop:sess-a1",
+        quality: "auto",
+        controlEnabled: true,
         stageMode: "stage",
         viewportPoints: { width: 400, height: 800, scale: 2 },
       });
@@ -2529,6 +2534,8 @@ describe("RemoteDesktopManager Stage bridge", () => {
         protocolVersion: PROTOCOL_VERSION,
         requestId: "req-b-1",
         sessionId: "orbis-desktop:sess-b1",
+        quality: "auto",
+        controlEnabled: true,
         stageMode: "stage",
         viewportPoints: { width: 400, height: 800, scale: 2 },
       });
@@ -2592,6 +2599,8 @@ describe("RemoteDesktopManager Stage bridge", () => {
         protocolVersion: PROTOCOL_VERSION,
         requestId: "req-hl-start",
         sessionId: "orbis-desktop:hl-1",
+        quality: "auto",
+        controlEnabled: true,
         stageMode: "stage",
         viewportPoints: { width: 393, height: 852, scale: 3 },
       });

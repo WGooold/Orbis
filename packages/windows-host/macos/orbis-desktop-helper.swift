@@ -23,6 +23,7 @@ private let kPacketKindMedia: UInt8 = 2
 private let kPacketKindAudio: UInt8 = 3
 private let kCodecH264: UInt8 = 1
 private let kCodecJpeg: UInt8 = 2
+private let kCodecHevc: UInt8 = 3
 private let kAudioCodecImaAdpcm: UInt8 = 1
 private let kMaxPacketPayloadBytes = 8_388_608
 private let kOrbdHeaderBytes = 20
@@ -1497,7 +1498,31 @@ private func captureScreenshotImage(
     return resizeCGImage(img, width: outW, height: outH)
 }
 
-// MARK: - Zero-Latency VideoToolbox H.264 Annex-B Encoder
+// MARK: - Zero-Latency VideoToolbox HEVC / H.264 Annex-B Encoder (Uniform Discrete-Time Clock)
+
+private let kHardwareHevcEncoderSupported: Bool = {
+    var vtSession: VTCompressionSession?
+    let spec: [CFString: Any] = [
+        kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any,
+    ]
+    let status = VTCompressionSessionCreate(
+        allocator: kCFAllocatorDefault,
+        width: 256,
+        height: 256,
+        codecType: kCMVideoCodecType_HEVC,
+        encoderSpecification: spec as CFDictionary,
+        imageBufferAttributes: nil,
+        compressedDataAllocator: nil,
+        outputCallback: nil,
+        refcon: nil,
+        compressionSessionOut: &vtSession
+    )
+    if status == noErr, let s = vtSession {
+        VTCompressionSessionInvalidate(s)
+        return true
+    }
+    return false
+}()
 
 private struct EncodedH264Frame {
     let data: Data
@@ -1507,15 +1532,23 @@ private struct EncodedH264Frame {
     let nalTypes: [UInt8]
 }
 
+private enum H264EncodeOutcome {
+    case emitted
+    case droppedByRateControl
+    case failed
+}
+
 private final class H264AnnexBEncoder: @unchecked Sendable {
+    let codec: String
     let width: Int
     let height: Int
     private var session: VTCompressionSession?
     private var bitrateKbps: Int
     private var requestedMaxFps: Int
     private var maxFps: Int
-    private var lowLatencyEnabled: Bool = true
-    private var frameCounter: Int64 = 0
+    private var ptsCursorUs: Int64 = 0
+    private var hasIssuedFirstPts: Bool = false
+    private var hasEmittedKeyframe: Bool = false
     private var lastRebuildAtMs: UInt64 = 0
     private var consecutiveRebuildFailures: Int = 0
     private let onFrame: (EncodedH264Frame) -> Void
@@ -1524,10 +1557,11 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
         return maxFps
     }
 
-    /// Clamps `ExpectedFrameRate` to ITU-T H.264 Level 5.2 macroblock throughput (`2,073,600` MB/s) across
-    /// both Apple Silicon low-latency hardware encoders and Intel/software `VTCompressionSession` fallbacks.
-    /// Encoders reject frames with `err = -12902` (`kVTParameterErr`, `sampleBuffer == nil`) when `mbPerFrame * fps > 2,073,600`
-    /// (e.g. `3840x2160` = `32,400` MB/frame -> max `64` fps; `2560x1440` = `14,400` MB/frame -> full `120` fps).
+    var isHevc: Bool {
+        return codec == "hevc"
+    }
+
+    /// Clamps `ExpectedFrameRate` to hardware Level 5.2 throughput (`3840x2160` -> `60` fps; Stage viewports -> up to `120` fps).
     static func clampHardwareFps(width: Int, height: Int, requestedFps: Int, lowLatency _: Bool = true) -> Int {
         let base = max(1, min(120, requestedFps))
         let mbW = max(1, (width + 15) / 16)
@@ -1540,7 +1574,22 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
         return min(base, level52SafeCap)
     }
 
-    init?(width: Int, height: Int, bitrateKbps: Int, maxFps: Int, onFrame: @escaping (EncodedH264Frame) -> Void) {
+    init?(
+        codec: String = "h264",
+        width: Int,
+        height: Int,
+        bitrateKbps: Int,
+        maxFps: Int,
+        onFrame: @escaping (EncodedH264Frame) -> Void
+    ) {
+        let normalizedCodec = codec.lowercased()
+        guard normalizedCodec == "hevc" || normalizedCodec == "h264" else {
+            return nil
+        }
+        if normalizedCodec == "hevc" && !kHardwareHevcEncoderSupported {
+            return nil
+        }
+        self.codec = normalizedCodec
         self.width = max(16, (width + 1) & ~1)
         self.height = max(16, (height + 1) & ~1)
         self.bitrateKbps = max(100, min(100_000, bitrateKbps))
@@ -1548,49 +1597,43 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
         self.maxFps = H264AnnexBEncoder.clampHardwareFps(
             width: self.width,
             height: self.height,
-            requestedFps: self.requestedMaxFps,
-            lowLatency: true
+            requestedFps: self.requestedMaxFps
         )
         self.onFrame = onFrame
 
-        guard rebuildSession(preferLowLatency: true) else {
+        guard rebuildSession() else {
             return nil
         }
     }
 
     @discardableResult
-    private func rebuildSession(preferLowLatency: Bool) -> Bool {
+    private func rebuildSession() -> Bool {
         invalidate()
         var vtSession: VTCompressionSession?
-        var status: OSStatus = -1
-        var usedLowLatency = false
-
-        if preferLowLatency {
-            let spec: [CFString: Any] = [
-                kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue as Any,
-            ]
+        let codecType: CMVideoCodecType = isHevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        let encoderSpec: CFDictionary? = isHevc
+            ? ([kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any] as CFDictionary)
+            : ([kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any] as CFDictionary)
+        // ADR-0157 §2.2 & §2.3: Zero-frame-reorder real-time hardware encoding (HEVC Main / H.264 High)
+        // without FaceTime's single-frame CBR clipper, preserving VBV headroom and SpatialAdaptiveQPLevel for sharp text.
+        var status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(self.width),
+            height: Int32(self.height),
+            codecType: codecType,
+            encoderSpecification: encoderSpec,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &vtSession
+        )
+        if status != noErr && !isHevc {
             status = VTCompressionSessionCreate(
                 allocator: kCFAllocatorDefault,
                 width: Int32(self.width),
                 height: Int32(self.height),
-                codecType: kCMVideoCodecType_H264,
-                encoderSpecification: spec as CFDictionary,
-                imageBufferAttributes: nil,
-                compressedDataAllocator: nil,
-                outputCallback: nil,
-                refcon: nil,
-                compressionSessionOut: &vtSession
-            )
-            if status == noErr && vtSession != nil {
-                usedLowLatency = true
-            }
-        }
-        if status != noErr || vtSession == nil {
-            status = VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault,
-                width: Int32(self.width),
-                height: Int32(self.height),
-                codecType: kCMVideoCodecType_H264,
+                codecType: codecType,
                 encoderSpecification: nil,
                 imageBufferAttributes: nil,
                 compressedDataAllocator: nil,
@@ -1598,37 +1641,52 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
                 refcon: nil,
                 compressionSessionOut: &vtSession
             )
-            usedLowLatency = false
         }
         guard status == noErr, let s = vtSession else {
             return false
         }
         self.session = s
-        self.lowLatencyEnabled = usedLowLatency
+        self.ptsCursorUs = 0
+        self.hasIssuedFirstPts = false
+        self.hasEmittedKeyframe = false
 
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        // Prefer High profile (CABAC + 8x8 transform, 0 B-frames via AllowFrameReordering=false) for sharp desktop text
-        var profileStatus = VTSessionSetProperty(
-            s,
-            key: kVTCompressionPropertyKey_ProfileLevel,
-            value: kVTProfileLevel_H264_High_AutoLevel
-        )
-        if profileStatus != noErr {
-            profileStatus = VTSessionSetProperty(
+        if isHevc {
+            _ = VTSessionSetProperty(
                 s,
                 key: kVTCompressionPropertyKey_ProfileLevel,
-                value: kVTProfileLevel_H264_Main_AutoLevel
+                value: kVTProfileLevel_HEVC_Main_AutoLevel
             )
-        }
-        if profileStatus != noErr {
-            VTSessionSetProperty(
+        } else {
+            var profileStatus = VTSessionSetProperty(
                 s,
                 key: kVTCompressionPropertyKey_ProfileLevel,
-                value: kVTProfileLevel_H264_Baseline_AutoLevel
+                value: kVTProfileLevel_H264_High_AutoLevel
             )
+            if profileStatus != noErr {
+                profileStatus = VTSessionSetProperty(
+                    s,
+                    key: kVTCompressionPropertyKey_ProfileLevel,
+                    value: kVTProfileLevel_H264_Main_AutoLevel
+                )
+            }
+            if profileStatus != noErr {
+                VTSessionSetProperty(
+                    s,
+                    key: kVTCompressionPropertyKey_ProfileLevel,
+                    value: kVTProfileLevel_H264_Baseline_AutoLevel
+                )
+            }
         }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        if #available(macOS 15.0, *) {
+            VTSessionSetProperty(
+                s,
+                key: kVTCompressionPropertyKey_SpatialAdaptiveQPLevel,
+                value: kVTQPModulationLevel_Default as CFNumber
+            )
+        }
         let maxGop: Int = 3600
         let maxGopDur: Double = 300.0
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: maxGop as CFNumber)
@@ -1649,28 +1707,57 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
         self.maxFps = H264AnnexBEncoder.clampHardwareFps(
             width: self.width,
             height: self.height,
-            requestedFps: self.requestedMaxFps,
-            lowLatency: self.lowLatencyEnabled
+            requestedFps: self.requestedMaxFps
         )
         let bps = self.bitrateKbps * 1000
-        let mult = self.bitrateKbps <= 3_000 ? 1.25 : 1.5
-        let bytesPerSec = max(16_000, Int(Double(bps) / 8.0 * mult))
+        let bpsBytes = Double(bps) / 8.0
+        let quarterSecBytes: Int
+        let oneSecBytes: Int
+        if self.bitrateKbps <= 4_000 {
+            quarterSecBytes = max(120_000, Int((bpsBytes * 1.45 * 0.25).rounded()))
+            oneSecBytes = max(48_000, Int((bpsBytes * 1.30).rounded()))
+        } else if self.bitrateKbps <= 24_000 {
+            quarterSecBytes = max(180_000, Int((bpsBytes * 1.35 * 0.25).rounded()))
+            oneSecBytes = max(180_000, Int((bpsBytes * 1.20).rounded()))
+        } else {
+            quarterSecBytes = max(320_000, Int((bpsBytes * 1.45 * 0.25).rounded()))
+            oneSecBytes = max(320_000, Int((bpsBytes * 1.35).rounded()))
+        }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: self.maxFps as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
-        let limits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1)]
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+        // Dual-window `[0.25s, 1.0s]` hard rate limits aligned with the 1.35x Host UDP leaky-bucket pacer.
+        let dualLimits: [NSNumber] = [
+            NSNumber(value: quarterSecBytes),
+            NSNumber(value: 0.25),
+            NSNumber(value: oneSecBytes),
+            NSNumber(value: 1.0),
+        ]
+        if VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: dualLimits as CFArray) != noErr {
+            let fallbackLimits: [NSNumber] = [NSNumber(value: oneSecBytes), NSNumber(value: 1)]
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: fallbackLimits as CFArray)
+        }
     }
 
-    private func encodeOnce(pixelBuffer: CVPixelBuffer, forceKeyframe: Bool) -> Bool {
-        guard let s = session else { return false }
-        let idx = frameCounter
-        frameCounter += 1
-        let timescale = CMTimeScale(max(1, maxFps))
-        let pts = CMTime(value: idx, timescale: timescale)
-        let dur = CMTime(value: 1, timescale: timescale)
+    private func encodeOnce(pixelBuffer: CVPixelBuffer, forceKeyframe: Bool) -> H264EncodeOutcome {
+        guard let s = session else { return .failed }
+        // ADR-0157 §2.2: Strictly uniform discrete-time encoder clock (`pts += stepUs`, `dur = stepUs`),
+        // matching Windows `orbis_desktop_helper_win.cpp` and decoupling VideoToolbox's VBV rate controller
+        // completely from wall-clock idle gaps (`nowMs`) and asynchronous `SCStream` burst jitter.
+        let stepUs = Int64(max(1_000, 1_000_000 / max(1, maxFps)))
+        let ptsUs: Int64
+        if hasIssuedFirstPts {
+            ptsCursorUs += stepUs
+            ptsUs = ptsCursorUs
+        } else {
+            ptsCursorUs = 0
+            hasIssuedFirstPts = true
+            ptsUs = 0
+        }
+        let pts = CMTime(value: ptsUs, timescale: 1_000_000)
+        let dur = CMTime(value: stepUs, timescale: 1_000_000)
 
         var frameProps: CFDictionary? = nil
-        if forceKeyframe || idx == 0 {
+        if forceKeyframe || !hasEmittedKeyframe {
             let dict: [CFString: Any] = [
                 kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any,
             ]
@@ -1679,9 +1766,11 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
 
         let w = self.width
         let h = self.height
+        let hevcMode = self.isHevc
         let callback = self.onFrame
         final class EmitOutcomeBox: @unchecked Sendable {
             var emitted = false
+            var droppedByRateControl = false
         }
         let outcome = EmitOutcomeBox()
         var flagsOut = VTEncodeInfoFlags()
@@ -1692,49 +1781,62 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
             duration: dur,
             frameProperties: frameProps,
             infoFlagsOut: &flagsOut
-        ) { encodeStatus, _, sampleBuffer in
+        ) { encodeStatus, infoFlags, sampleBuffer in
+            if encodeStatus == noErr && infoFlags.contains(.frameDropped) {
+                outcome.droppedByRateControl = true
+                return
+            }
             guard encodeStatus == noErr,
                   let sb = sampleBuffer,
                   CMSampleBufferDataIsReady(sb),
-                  let converted = H264AnnexBEncoder.convertSampleBufferToAnnexB(sb, width: w, height: h) else {
+                  let converted = H264AnnexBEncoder.convertSampleBufferToAnnexB(sb, width: w, height: h, isHevc: hevcMode) else {
                 return
             }
             outcome.emitted = true
             callback(converted)
         }
         guard status == noErr else {
-            return false
+            return .failed
         }
         VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: pts)
-        return outcome.emitted
+        if outcome.emitted {
+            hasEmittedKeyframe = true
+            return .emitted
+        }
+        if outcome.droppedByRateControl || flagsOut.contains(.frameDropped) {
+            return .droppedByRateControl
+        }
+        return .failed
     }
 
-    func encode(pixelBuffer: CVPixelBuffer, forceKeyframe: Bool) -> Bool {
-        if encodeOnce(pixelBuffer: pixelBuffer, forceKeyframe: forceKeyframe) {
+    func encode(pixelBuffer: CVPixelBuffer, forceKeyframe: Bool, nowMs: UInt64 = monotonicMillis()) -> H264EncodeOutcome {
+        let initial = encodeOnce(pixelBuffer: pixelBuffer, forceKeyframe: forceKeyframe)
+        switch initial {
+        case .emitted:
             consecutiveRebuildFailures = 0
-            return true
+            return .emitted
+        case .droppedByRateControl:
+            consecutiveRebuildFailures = 0
+            return .droppedByRateControl
+        case .failed:
+            break
         }
-        // Hardware encoder rejected or dropped the frame asynchronously (e.g. kVTParameterErr -12902
-        // or kVTInvalidSessionErr -12903): self-heal with bounded exponential backoff (500ms -> 1s -> 2s -> 4s cap)
-        // so transient WindowServer/GPU sleep transitions never cause a rebuild storm OR permanent 0-FPS lockout.
-        let nowMs = monotonicMillis()
         let cooldownMs = min(UInt64(4_000), UInt64(500) << min(3, max(0, consecutiveRebuildFailures)))
         guard lastRebuildAtMs == 0 || (nowMs >= lastRebuildAtMs && nowMs - lastRebuildAtMs >= cooldownMs) else {
-            return false
+            return .failed
         }
         lastRebuildAtMs = nowMs
         consecutiveRebuildFailures += 1
         let fallbackFps = min(60, requestedMaxFps)
         self.requestedMaxFps = fallbackFps
-        guard rebuildSession(preferLowLatency: false) else {
-            return false
+        guard rebuildSession() else {
+            return .failed
         }
-        self.frameCounter = 0
-        if encodeOnce(pixelBuffer: pixelBuffer, forceKeyframe: true) {
+        let retried = encodeOnce(pixelBuffer: pixelBuffer, forceKeyframe: true)
+        if retried == .emitted {
             consecutiveRebuildFailures = 0
-            return true
         }
-        return false
+        return retried
     }
 
     func invalidate() {
@@ -1744,7 +1846,12 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
         }
     }
 
-    private static func convertSampleBufferToAnnexB(_ sampleBuffer: CMSampleBuffer, width: Int, height: Int) -> EncodedH264Frame? {
+    private static func convertSampleBufferToAnnexB(
+        _ sampleBuffer: CMSampleBuffer,
+        width: Int,
+        height: Int,
+        isHevc: Bool
+    ) -> EncodedH264Frame? {
         var isKeyframe = true
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
            let first = attachments.first,
@@ -1760,14 +1867,26 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
 
         var paramCount: Int = 0
         var nalHeaderLen: Int32 = 4
-        let paramHeaderStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-            formatDesc,
-            parameterSetIndex: 0,
-            parameterSetPointerOut: nil,
-            parameterSetSizeOut: nil,
-            parameterSetCountOut: &paramCount,
-            nalUnitHeaderLengthOut: &nalHeaderLen
-        )
+        let paramHeaderStatus: OSStatus
+        if isHevc {
+            paramHeaderStatus = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                formatDesc,
+                parameterSetIndex: 0,
+                parameterSetPointerOut: nil,
+                parameterSetSizeOut: nil,
+                parameterSetCountOut: &paramCount,
+                nalUnitHeaderLengthOut: &nalHeaderLen
+            )
+        } else {
+            paramHeaderStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                formatDesc,
+                parameterSetIndex: 0,
+                parameterSetPointerOut: nil,
+                parameterSetSizeOut: nil,
+                parameterSetCountOut: &paramCount,
+                nalUnitHeaderLengthOut: &nalHeaderLen
+            )
+        }
         let headerBytes = Int(nalHeaderLen > 0 ? nalHeaderLen : 4)
         let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
 
@@ -1777,17 +1896,31 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
             for i in 0..<paramCount {
                 var ptr: UnsafePointer<UInt8>?
                 var size: Int = 0
-                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    formatDesc,
-                    parameterSetIndex: i,
-                    parameterSetPointerOut: &ptr,
-                    parameterSetSizeOut: &size,
-                    parameterSetCountOut: nil,
-                    nalUnitHeaderLengthOut: nil
-                ) == noErr, let p = ptr, size > 0 {
+                let getStatus: OSStatus
+                if isHevc {
+                    getStatus = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                        formatDesc,
+                        parameterSetIndex: i,
+                        parameterSetPointerOut: &ptr,
+                        parameterSetSizeOut: &size,
+                        parameterSetCountOut: nil,
+                        nalUnitHeaderLengthOut: nil
+                    )
+                } else {
+                    getStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                        formatDesc,
+                        parameterSetIndex: i,
+                        parameterSetPointerOut: &ptr,
+                        parameterSetSizeOut: &size,
+                        parameterSetCountOut: nil,
+                        nalUnitHeaderLengthOut: nil
+                    )
+                }
+                if getStatus == noErr, let p = ptr, size > 0 {
                     parameterSetData.append(contentsOf: startCode)
                     parameterSetData.append(p, count: size)
-                    paramNalTypes.append(p[0] & 0x1F)
+                    let pType = isHevc ? ((p[0] >> 1) & 0x3F) : (p[0] & 0x1F)
+                    paramNalTypes.append(pType)
                 }
             }
         }
@@ -1810,17 +1943,27 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
             guard naluLen > 0, offset + naluLen <= totalLength else {
                 break
             }
-            let nalType = rawBytes[offset] & 0x1F
-            if nalType == 5 {
-                isKeyframe = true
-            }
-            // Avoid duplicating SPS/PPS if we prepend parameterSetData on keyframes
-            if (nalType == 7 || nalType == 8) && !parameterSetData.isEmpty {
-                offset += naluLen
-                continue
+            let nalType: UInt8 = isHevc
+                ? ((rawBytes[offset] >> 1) & 0x3F)
+                : (rawBytes[offset] & 0x1F)
+            if isHevc {
+                if (16...21).contains(nalType) {
+                    isKeyframe = true
+                }
+                if (nalType == 32 || nalType == 33 || nalType == 34) && !parameterSetData.isEmpty {
+                    offset += naluLen
+                    continue
+                }
+            } else {
+                if nalType == 5 {
+                    isKeyframe = true
+                }
+                if (nalType == 7 || nalType == 8) && !parameterSetData.isEmpty {
+                    offset += naluLen
+                    continue
+                }
             }
             bodyData.append(contentsOf: startCode)
-            bodyData.withUnsafeMutableBytes { _ in }
             rawBytes.withUnsafeBufferPointer { buf in
                 if let base = buf.baseAddress {
                     bodyData.append(base.advanced(by: offset), count: naluLen)
@@ -1883,11 +2026,63 @@ final class StreamController: @unchecked Sendable {
     private var active = false
     private var display: DisplayInfo?
     private var stageCapture: StageCaptureTarget? = nil
+    // ADR-0157 §2.2: Hysteresis latch keeping Stage `1:1` physical Retina pixels across the entire UDP P2P
+    // operating band (`5..72 Mbps`) so dynamic BWE backoffs never rebuild `VTCompressionSession` mid-scroll,
+    // while applying the `1.15x` viewport cap only on narrowband Relay E2EE (`<= 3.8..4.2 Mbps`).
+    private static let stageViewportCapInitMaxBitrateKbps = 4_200
+    private static let stageViewportCapEnterMaxBitrateKbps = 3_800
+    private static let stageViewportCapExitMinBitrateKbps = 6_500
+    private var stageViewportCapActive: Bool = false
+
+    private struct AppliedSCStreamConfig: Equatable {
+        let displayCgId: CGDirectDisplayID
+        let width: Int
+        let height: Int
+        let captureFps: Int
+        let capturesAudio: Bool
+        let sourceRect: CGRect?
+    }
+    private var appliedSCConfig: AppliedSCStreamConfig? = nil
+
+    static func resolveStageViewportCapActive(current: Bool?, bitrateKbps: Int) -> Bool {
+        guard let current else {
+            return bitrateKbps <= stageViewportCapInitMaxBitrateKbps
+        }
+        if current {
+            return bitrateKbps < stageViewportCapExitMinBitrateKbps
+        }
+        return bitrateKbps <= stageViewportCapEnterMaxBitrateKbps
+    }
+
+    static func resolveSCStreamCaptureFps(effectiveEncoderFps: Int, previousCaptureFps: Int?) -> Int {
+        let clamped = max(1, min(120, effectiveEncoderFps))
+        if clamped > 60 {
+            return 120
+        }
+        if clamped <= 30 {
+            return 30
+        }
+        // Keep SCStream producer at 120 Hz across active high-refresh UDP P2P motion (45..60 fps ABR floor)
+        // while `encodeTickTimer` paces encoding in-process with zero `replayd` / CoreAudio clock XPC churn.
+        if previousCaptureFps == 120 && clamped >= 45 {
+            return 120
+        }
+        return 60
+    }
+
     private var codec: String = "h264"
+    private var isVideoCodec: Bool {
+        return codec == "hevc" || codec == "h264"
+    }
     private var maxDimension: Int = 1920
     private var maxFps: Int = 24
     private var bitrateKbps: Int = 1200
+    private var oversizeBitrateScale: Double = 1.0
     private var quality: Int = 68
+
+    private var effectiveEncoderBitrateKbps: Int {
+        return max(150, min(100_000, Int((Double(bitrateKbps) * oversizeBitrateScale).rounded())))
+    }
     private var targetWidth: Int = 1920
     private var targetHeight: Int = 1080
 
@@ -1898,19 +2093,26 @@ final class StreamController: @unchecked Sendable {
     private var minFrameIntervalMs: UInt64 = 41
     private var lastEmitMs: UInt64 = 0
     private var lastEncodeFailureAtMs: UInt64 = 0
-    private var stillRefinementRemaining: Int = 0
-    private var refinementGen: UInt64 = 0
-    private var deferredFreshFramePending: Bool = false
-    private var deferredFrameGen: UInt64 = 0
+    private var latestCaptureGeneration: UInt64 = 0
+    private var encodedCaptureGeneration: UInt64 = 0
+    private var convergenceTicksRemaining: Int = 0
+    private var convergenceRefinementEmitted: Int = 0
+    private var lastEncodedFrameBytes: Int = 0
 
     private var h264Encoder: H264AnnexBEncoder?
     private var scStreamRef: AnyObject?
     private var scOutputRef: AnyObject?
     private var fallbackTimer: DispatchSourceTimer?
+    private var encodeTickTimer: DispatchSourceTimer?
+    private var encodeTickIntervalMs: UInt64 = 0
     private var h264PacerTimer: DispatchSourceTimer?
     private var cursorTimer: DispatchSourceTimer?
     private var lastCursorKey: String = ""
 
+    private let captureQueue = DispatchQueue(label: "com.orbis.desktop.helper.capture", qos: .userInteractive)
+    private let latestCaptureLock = NSLock()
+    private var pendingCapturedBuffer: CVPixelBuffer? = nil
+    private var captureDrainScheduled: Bool = false
     private let audioQueue = DispatchQueue(label: "com.orbis.desktop.helper.audio", qos: .userInteractive)
     private let snapshotQueue = DispatchQueue(label: "com.orbis.desktop.helper.snapshot", qos: .userInitiated)
     private var snapshotGeneration: UInt64 = 0
@@ -1943,7 +2145,10 @@ final class StreamController: @unchecked Sendable {
                 self?.queue.async { [weak self] in
                     guard let self = self, self.active else { return }
                     self.forceKeyframePending = true
-                    self.deferredFreshFramePending = true
+                    self.convergenceTicksRemaining = max(self.convergenceTicksRemaining, 3)
+                    if self.isVideoCodec {
+                        self.ensureEncodeTickTimerLocked()
+                    }
                 }
             }
         )
@@ -1966,10 +2171,11 @@ final class StreamController: @unchecked Sendable {
         }
 
         let reqCodec = ((params["codec"] as? String) ?? "h264").lowercased()
-        guard reqCodec == "h264" || reqCodec == "jpeg" else {
+        guard reqCodec == "hevc" || reqCodec == "h264" || reqCodec == "jpeg" else {
             return .failure(HelperError(code: "unsupported_codec"))
         }
         let preferredCodecs = (params["preferredCodecs"] as? [String])?.map { $0.lowercased() }
+        let allowH264Fallback = preferredCodecs.map { $0.contains("h264") } ?? true
         let allowJpegFallback = preferredCodecs.map { $0.contains("jpeg") } ?? true
         let reqMaxDim = max(320, min(4096, (params["maxDimension"] as? NSNumber)?.intValue ?? 1920))
         let reqMaxFps = max(1, min(120, (params["maxFps"] as? NSNumber)?.intValue ?? 24))
@@ -1996,6 +2202,8 @@ final class StreamController: @unchecked Sendable {
             self.maxDimension = reqMaxDim
             self.maxFps = reqMaxFps
             self.bitrateKbps = reqBitrate
+            self.stageViewportCapActive = Self.resolveStageViewportCapActive(current: nil, bitrateKbps: reqBitrate)
+            self.oversizeBitrateScale = 1.0
             self.quality = reqQuality
             self.audioEnabled = reqAudio
             self.resetAudioStateLocked()
@@ -2006,10 +2214,11 @@ final class StreamController: @unchecked Sendable {
             self.forceKeyframePending = true
             self.lastEmitMs = 0
             self.lastEncodeFailureAtMs = 0
-            self.stillRefinementRemaining = 0
-            self.refinementGen &+= 1
-            self.deferredFreshFramePending = false
-            self.deferredFrameGen &+= 1
+            self.latestCaptureGeneration = 0
+            self.encodedCaptureGeneration = 0
+            self.convergenceTicksRemaining = 0
+            self.convergenceRefinementEmitted = 0
+            self.lastEncodedFrameBytes = 0
             self.lastCursorKey = ""
 
             let (outW, outH) = computeOutputDimensionsLocked(display: effectiveDisplay, maxDim: reqMaxDim)
@@ -2017,8 +2226,22 @@ final class StreamController: @unchecked Sendable {
             self.targetHeight = outH
 
             var effectiveFps = reqMaxFps
-            if activeCodec == "h264" {
-                if let enc = makeEncoderLocked(width: outW, height: outH, bitrateKbps: reqBitrate, maxFps: reqMaxFps) {
+            if activeCodec == "hevc" {
+                if let enc = makeEncoderLocked(codec: "hevc", width: outW, height: outH, bitrateKbps: self.effectiveEncoderBitrateKbps, maxFps: reqMaxFps) {
+                    self.h264Encoder = enc
+                    effectiveFps = enc.effectiveMaxFps
+                } else if allowH264Fallback {
+                    activeCodec = "h264"
+                    self.codec = "h264"
+                } else if allowJpegFallback {
+                    activeCodec = "jpeg"
+                    self.codec = "jpeg"
+                } else {
+                    return .failure(HelperError(code: "hevc_encoder_init_failed"))
+                }
+            }
+            if activeCodec == "h264" && self.h264Encoder == nil {
+                if let enc = makeEncoderLocked(codec: "h264", width: outW, height: outH, bitrateKbps: self.effectiveEncoderBitrateKbps, maxFps: reqMaxFps) {
                     self.h264Encoder = enc
                     effectiveFps = enc.effectiveMaxFps
                 } else if allowJpegFallback {
@@ -2088,6 +2311,18 @@ final class StreamController: @unchecked Sendable {
 
             if let newBitrate = (params["bitrateKbps"] as? NSNumber)?.intValue {
                 bitrateKbps = max(100, min(100_000, newBitrate))
+                stageViewportCapActive = Self.resolveStageViewportCapActive(
+                    current: stageViewportCapActive,
+                    bitrateKbps: bitrateKbps
+                )
+                oversizeBitrateScale = 1.0
+            }
+
+            if !needsRestartCapture && !needsResizeStream {
+                let (checkW, checkH) = computeOutputDimensionsLocked(display: targetDisplay, maxDim: maxDimension)
+                if checkW != targetWidth || checkH != targetHeight {
+                    needsResizeStream = true
+                }
             }
 
             if let newQuality = (params["quality"] as? NSNumber)?.intValue {
@@ -2117,13 +2352,14 @@ final class StreamController: @unchecked Sendable {
                 self.lastFrameHash = nil
                 self.lastPixelBuffer = nil
                 self.forceKeyframePending = true
-                self.stillRefinementRemaining = 0
-                self.refinementGen &+= 1
+                self.convergenceTicksRemaining = 0
+                self.convergenceRefinementEmitted = 0
+                let encBitrate = self.effectiveEncoderBitrateKbps
                 var effectiveFps = maxFps
-                if codec == "h264" {
-                    guard let enc = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps) else {
+                if isVideoCodec {
+                    guard let enc = makeEncoderLocked(codec: codec, width: outW, height: outH, bitrateKbps: encBitrate, maxFps: maxFps) else {
                         stopLocked()
-                        return .failure(HelperError(code: "h264_encoder_init_failed"))
+                        return .failure(HelperError(code: "\(codec)_encoder_init_failed"))
                     }
                     self.h264Encoder = enc
                     effectiveFps = enc.effectiveMaxFps
@@ -2138,23 +2374,22 @@ final class StreamController: @unchecked Sendable {
                 self.targetHeight = outH
                 self.lastFrameHash = nil
                 self.forceKeyframePending = true
-                self.stillRefinementRemaining = 0
-                self.refinementGen &+= 1
-                self.deferredFreshFramePending = false
-                self.deferredFrameGen &+= 1
+                self.convergenceTicksRemaining = 0
+                self.convergenceRefinementEmitted = 0
+                let encBitrate = self.effectiveEncoderBitrateKbps
                 var effectiveFps = maxFps
-                if codec == "h264" {
+                if isVideoCodec {
                     if dimsChanged || h264Encoder == nil {
                         h264Encoder?.invalidate()
                         h264Encoder = nil
-                        guard let enc = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps) else {
+                        guard let enc = makeEncoderLocked(codec: codec, width: outW, height: outH, bitrateKbps: encBitrate, maxFps: maxFps) else {
                             stopLocked()
-                            return .failure(HelperError(code: "h264_encoder_init_failed"))
+                            return .failure(HelperError(code: "\(codec)_encoder_init_failed"))
                         }
                         self.h264Encoder = enc
                         effectiveFps = enc.effectiveMaxFps
                     } else if let enc = h264Encoder {
-                        enc.applyRateControl(bitrateKbps: bitrateKbps, maxFps: maxFps)
+                        enc.applyRateControl(bitrateKbps: encBitrate, maxFps: maxFps)
                         effectiveFps = enc.effectiveMaxFps
                     }
                 }
@@ -2163,7 +2398,7 @@ final class StreamController: @unchecked Sendable {
                 updateCaptureFpsLocked(fps: effectiveFps)
                 if let cachedPb = lastPixelBuffer {
                     let cachedMatchesTarget = (CVPixelBufferGetWidth(cachedPb) == outW && CVPixelBufferGetHeight(cachedPb) == outH)
-                    if codec == "h264" || cachedMatchesTarget {
+                    if isVideoCodec || cachedMatchesTarget {
                         // VideoToolbox hardware VScaler scales cachedPb to outW x outH in one pass (<35ms IDR).
                         processCapturedPixelBufferLocked(cachedPb)
                         if !cachedMatchesTarget {
@@ -2177,11 +2412,13 @@ final class StreamController: @unchecked Sendable {
                     kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: true)
                 }
             } else {
-                h264Encoder?.applyRateControl(bitrateKbps: bitrateKbps, maxFps: maxFps)
-                let effectiveFps = (codec == "h264" ? h264Encoder?.effectiveMaxFps : nil) ?? maxFps
+                h264Encoder?.applyRateControl(bitrateKbps: self.effectiveEncoderBitrateKbps, maxFps: maxFps)
+                let effectiveFps = (isVideoCodec ? h264Encoder?.effectiveMaxFps : nil) ?? maxFps
                 self.minFrameIntervalMs = UInt64(max(1, 1000 / max(1, effectiveFps)))
                 if fpsChanged || audioChanged {
                     updateCaptureFpsLocked(fps: effectiveFps)
+                } else if encodeTickTimer != nil && encodeTickIntervalMs != minFrameIntervalMs {
+                    ensureEncodeTickTimerLocked()
                 }
                 if forceKeyframePending {
                     if let cachedPb = lastPixelBuffer {
@@ -2206,11 +2443,16 @@ final class StreamController: @unchecked Sendable {
             let srcPhysW = max(16, Int((Double(st.localShownArea.width) * display.scaleFactor).rounded()))
             let srcPhysH = max(16, Int((Double(st.localShownArea.height) * display.scaleFactor).rounded()))
             var effectiveMaxDim = maxDim
-            let vpLong = Double(max(st.viewport.width, st.viewport.height))
-            if vpLong >= 100.0 {
-                let clientScale = max(1.0, min(4.0, StageRuntime.shared.currentScale()))
-                let viewportPhysCap = max(1280, Int((vpLong * clientScale * 1.15).rounded()))
-                effectiveMaxDim = min(maxDim, viewportPhysCap)
+            // ADR-0157 §2.2: Preserve 1:1 source physical pixels across all Direct / UDP P2P bitrates (`>= 5 Mbps`)
+            // so SCStream never introduces sub-pixel phase aliasing and BWE fluctuations never rebuild
+            // `VTCompressionSession` mid-scroll; apply the 1.15x viewport cap only when latched in narrowband Relay mode.
+            if stageViewportCapActive {
+                let vpLong = Double(max(st.viewport.width, st.viewport.height))
+                if vpLong >= 100.0 {
+                    let clientScale = max(1.0, min(4.0, StageRuntime.shared.currentScale()))
+                    let viewportPhysCap = max(1280, Int((vpLong * clientScale * 1.15).rounded()))
+                    effectiveMaxDim = min(maxDim, viewportPhysCap)
+                }
             }
             return computeScaledDimensions(srcWidth: srcPhysW, srcHeight: srcPhysH, maxDimension: effectiveMaxDim, forceEven: true)
         }
@@ -2220,6 +2462,41 @@ final class StreamController: @unchecked Sendable {
             maxDimension: maxDim,
             forceEven: true
         )
+    }
+
+    private func makeAppliedSCConfigLocked(
+        display: DisplayInfo,
+        width: Int,
+        height: Int,
+        captureFps: Int
+    ) -> AppliedSCStreamConfig {
+        let cropRect: CGRect? = (stageCapture?.mode == "stage" && stageCapture?.displayID == display.cgId)
+            ? stageCapture?.localShownArea
+            : nil
+        let capturesAudioNow: Bool
+        if #available(macOS 13.0, *) {
+            capturesAudioNow = audioEnabled
+        } else {
+            capturesAudioNow = false
+        }
+        return AppliedSCStreamConfig(
+            displayCgId: display.cgId,
+            width: width,
+            height: height,
+            captureFps: max(1, captureFps),
+            capturesAudio: capturesAudioNow,
+            sourceRect: cropRect
+        )
+    }
+
+    private func desiredSCStreamCaptureFpsLocked(effectiveEncoderFps: Int, resetHistory: Bool = false) -> Int {
+        if isVideoCodec {
+            return Self.resolveSCStreamCaptureFps(
+                effectiveEncoderFps: effectiveEncoderFps,
+                previousCaptureFps: resetHistory ? nil : appliedSCConfig?.captureFps
+            )
+        }
+        return max(1, min(120, effectiveEncoderFps))
     }
 
     @available(macOS 12.3, *)
@@ -2294,7 +2571,10 @@ final class StreamController: @unchecked Sendable {
                 }
             }
             self.forceKeyframePending = true
-            self.deferredFreshFramePending = true
+            self.convergenceTicksRemaining = max(self.convergenceTicksRemaining, 3)
+            if self.isVideoCodec {
+                self.ensureEncodeTickTimerLocked()
+            }
         }
     }
 
@@ -2329,30 +2609,40 @@ final class StreamController: @unchecked Sendable {
                 self.display = targetDisplay
                 self.targetWidth = outW
                 self.targetHeight = outH
+                self.clearPendingCapturedBuffer()
+                self.stopEncodeTickTimerLocked()
                 self.lastPixelBuffer = nil
                 self.lastFrameHash = nil
                 self.forceKeyframePending = true
-                self.stillRefinementRemaining = 0
-                self.refinementGen &+= 1
-                self.deferredFreshFramePending = false
-                self.deferredFrameGen &+= 1
+                self.convergenceTicksRemaining = 0
+                self.convergenceRefinementEmitted = 0
 
-                if dimsChanged && codec == "h264" {
+                if dimsChanged && isVideoCodec {
                     h264Encoder?.invalidate()
-                    h264Encoder = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps)
+                    h264Encoder = makeEncoderLocked(codec: codec, width: outW, height: outH, bitrateKbps: self.effectiveEncoderBitrateKbps, maxFps: maxFps)
                 }
 
                 let effFps = self.h264Encoder?.effectiveMaxFps ?? maxFps
                 self.minFrameIntervalMs = UInt64(max(1, 1000 / max(1, effFps)))
-                let config = buildSCConfigOnlyLocked(
+                let captureFps = self.desiredSCStreamCaptureFpsLocked(effectiveEncoderFps: effFps)
+                let nextApplied = self.makeAppliedSCConfigLocked(
                     display: targetDisplay,
                     width: outW,
                     height: outH,
-                    fps: effFps
+                    captureFps: captureFps
                 )
-                let semConfig = DispatchSemaphore(value: 0)
-                stream.updateConfiguration(config) { _ in semConfig.signal() }
-                _ = semConfig.wait(timeout: .now() + 0.5)
+                if self.appliedSCConfig != nextApplied {
+                    self.appliedSCConfig = nextApplied
+                    let config = buildSCConfigOnlyLocked(
+                        display: targetDisplay,
+                        width: outW,
+                        height: outH,
+                        fps: captureFps
+                    )
+                    let semConfig = DispatchSemaphore(value: 0)
+                    stream.updateConfiguration(config) { _ in semConfig.signal() }
+                    _ = semConfig.wait(timeout: .now() + 0.5)
+                }
                 kickImmediateInitialFrameLocked(display: targetDisplay, width: outW, height: outH, requireNativeSize: false)
                 return true
             }
@@ -2367,11 +2657,11 @@ final class StreamController: @unchecked Sendable {
             self.lastFrameHash = nil
             self.lastPixelBuffer = nil
             self.forceKeyframePending = true
-            self.stillRefinementRemaining = 0
-            self.refinementGen &+= 1
+            self.convergenceTicksRemaining = 0
+            self.convergenceRefinementEmitted = 0
             var effFps = maxFps
-            if codec == "h264" {
-                self.h264Encoder = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps)
+            if isVideoCodec {
+                self.h264Encoder = makeEncoderLocked(codec: codec, width: outW, height: outH, bitrateKbps: self.effectiveEncoderBitrateKbps, maxFps: maxFps)
                 effFps = self.h264Encoder?.effectiveMaxFps ?? maxFps
             }
             self.minFrameIntervalMs = UInt64(max(1, 1000 / max(1, effFps)))
@@ -2387,13 +2677,21 @@ final class StreamController: @unchecked Sendable {
         }
     }
 
-    private func makeEncoderLocked(width: Int, height: Int, bitrateKbps: Int, maxFps: Int) -> H264AnnexBEncoder? {
-        return H264AnnexBEncoder(width: width, height: height, bitrateKbps: bitrateKbps, maxFps: maxFps) { [weak self] frame in
+    private func makeEncoderLocked(
+        codec encoderCodec: String,
+        width: Int,
+        height: Int,
+        bitrateKbps: Int,
+        maxFps: Int
+    ) -> H264AnnexBEncoder? {
+        let wireCodec: UInt8 = encoderCodec == "hevc" ? kCodecHevc : kCodecH264
+        return H264AnnexBEncoder(codec: encoderCodec, width: width, height: height, bitrateKbps: bitrateKbps, maxFps: maxFps) { [weak self] frame in
             guard let self = self, self.active, let disp = self.display else { return }
+            self.lastEncodedFrameBytes = frame.data.count
             let ts = UInt32(truncatingIfNeeded: monotonicMillis())
             let currentSeq = self.seq
             if self.writer.sendMedia(
-                codec: kCodecH264,
+                codec: wireCodec,
                 keyframe: frame.keyframe,
                 width: frame.width,
                 height: frame.height,
@@ -2403,17 +2701,30 @@ final class StreamController: @unchecked Sendable {
                 encoded: frame.data
             ) {
                 self.seq &+= 1
+                if self.oversizeBitrateScale < 1.0 {
+                    let recovered = min(1.0, self.oversizeBitrateScale * 1.15)
+                    self.oversizeBitrateScale = recovered >= 0.995 ? 1.0 : recovered
+                    self.h264Encoder?.applyRateControl(
+                        bitrateKbps: self.effectiveEncoderBitrateKbps,
+                        maxFps: self.maxFps
+                    )
+                }
             } else {
-                // Frame exceeded 960 KiB cap; step bitrate down and force a compact IDR next frame
-                self.bitrateKbps = max(150, Int(Double(self.bitrateKbps) * 0.65))
-                self.h264Encoder?.applyRateControl(bitrateKbps: self.bitrateKbps, maxFps: self.maxFps)
+                let exceededProtocolFrameCap = (frame.data.count + kOrbdHeaderBytes > kMaxMediaFrameBytes)
+                if exceededProtocolFrameCap {
+                    self.oversizeBitrateScale = max(0.35, self.oversizeBitrateScale * 0.68)
+                    self.h264Encoder?.applyRateControl(
+                        bitrateKbps: self.effectiveEncoderBitrateKbps,
+                        maxFps: self.maxFps
+                    )
+                }
                 self.forceKeyframePending = true
             }
         }
     }
 
     private func startCaptureBackendLocked(display: DisplayInfo, width: Int, height: Int, fps: Int) {
-        if codec == "h264" {
+        if isVideoCodec {
             startH264PacerLocked(fps: fps)
         }
         if #available(macOS 12.3, *) {
@@ -2427,17 +2738,16 @@ final class StreamController: @unchecked Sendable {
     private func startH264PacerLocked(fps: Int) {
         h264PacerTimer?.cancel()
         h264PacerTimer = nil
-        guard codec == "h264" else { return }
-        // Lightweight idle recovery & 1 Hz keepalive watchdog only:
-        // live motion is 100% VSync event-driven by SCStream (up to 120 FPS) + trailing deferred flush + bounded static refinement,
-        // so this timer never competes with SCStream during scrolling or floods stdout at 60 FPS when static.
+        guard isVideoCodec else { return }
+        // Lightweight 1 Hz idle keepalive & pending-IDR recovery watchdog while `encodeTickTimer` is hibernating.
         let timer = DispatchSource.makeTimerSource(queue: queue)
         let intervalMs = 250
         timer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(30))
         timer.setEventHandler { [weak self] in
             guard let self = self,
                   self.active,
-                  self.codec == "h264",
+                  self.isVideoCodec,
+                  self.encodeTickTimer == nil,
                   let pb = self.lastPixelBuffer else {
                 return
             }
@@ -2446,10 +2756,20 @@ final class StreamController: @unchecked Sendable {
                 return
             }
             let idleElapsedMs = nowMs >= self.lastEmitMs ? (nowMs - self.lastEmitMs) : 0
-            let needsEmit = self.forceKeyframePending || self.deferredFreshFramePending || idleElapsedMs >= 1_000
+            let hasUnencodedCapture = (self.encodedCaptureGeneration != self.latestCaptureGeneration)
+            let needsEmit = self.forceKeyframePending || hasUnencodedCapture || idleElapsedMs >= 1_000
             guard needsEmit else { return }
             guard self.writer.hasMediaWriteRoom(isKeyframe: self.forceKeyframePending) else { return }
-            self.encodeH264PixelBufferLocked(pb, nowMs: nowMs, scheduleRefinement: false)
+            if self.forceKeyframePending || hasUnencodedCapture {
+                self.convergenceTicksRemaining = max(self.convergenceTicksRemaining, 3)
+                _ = self.runUniformVideoTickLocked(pb: pb, nowMs: nowMs)
+                if self.convergenceTicksRemaining > 0 {
+                    self.ensureEncodeTickTimerLocked()
+                }
+            } else {
+                // Converged 1 Hz idle keepalive tick (`P_SKIP`): keep session warm without waking multi-tick convergence.
+                _ = self.runUniformVideoTickLocked(pb: pb, nowMs: nowMs, isIdleKeepalive: true)
+            }
         }
         self.h264PacerTimer = timer
         timer.resume()
@@ -2570,12 +2890,13 @@ final class StreamController: @unchecked Sendable {
         let box = SetupBox()
         let sem = DispatchSemaphore(value: 0)
 
+        let captureFps = self.desiredSCStreamCaptureFpsLocked(effectiveEncoderFps: fps, resetHistory: true)
         guard let built = self.buildSCFilterAndConfigLocked(
             content: content,
             display: display,
             width: width,
             height: height,
-            fps: fps
+            fps: captureFps
         ) else {
             return false
         }
@@ -2586,9 +2907,21 @@ final class StreamController: @unchecked Sendable {
             onScreenSample: { [weak self] sampleBuffer in
                 guard let self = self,
                       let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-                self.queue.async {
-                    guard self.active else { return }
-                    self.processCapturedPixelBufferLocked(pb)
+                // ADR-0157 §2.8: O(1) latest-frame mailbox coalescing on dedicated `captureQueue` —
+                // recycles superseded unencoded IOSurfaces back to `SCStream` (`queueDepth = 4`) immediately
+                // and queues at most 1 drain closure onto `self.queue` so stale frames never accumulate lag.
+                var shouldSchedule = false
+                self.latestCaptureLock.lock()
+                self.pendingCapturedBuffer = pb
+                if !self.captureDrainScheduled {
+                    self.captureDrainScheduled = true
+                    shouldSchedule = true
+                }
+                self.latestCaptureLock.unlock()
+                if shouldSchedule {
+                    self.queue.async { [weak self] in
+                        self?.drainPendingCapturedBufferLocked()
+                    }
                 }
             },
             onAudioSample: { [weak self] sampleBuffer in
@@ -2597,7 +2930,7 @@ final class StreamController: @unchecked Sendable {
         )
         let stream = SCStream(filter: filter, configuration: config, delegate: bridge)
         do {
-            try stream.addStreamOutput(bridge, type: .screen, sampleHandlerQueue: self.queue)
+            try stream.addStreamOutput(bridge, type: .screen, sampleHandlerQueue: self.captureQueue)
             if #available(macOS 13.0, *) {
                 try? stream.addStreamOutput(bridge, type: .audio, sampleHandlerQueue: self.audioQueue)
             }
@@ -2616,6 +2949,12 @@ final class StreamController: @unchecked Sendable {
         if box.ok, let stream = box.stream, let bridge = box.bridge {
             self.scStreamRef = stream
             self.scOutputRef = bridge
+            self.appliedSCConfig = self.makeAppliedSCConfigLocked(
+                display: display,
+                width: width,
+                height: height,
+                captureFps: captureFps
+            )
             return true
         }
         return false
@@ -2641,32 +2980,36 @@ final class StreamController: @unchecked Sendable {
     }
 
     private func updateCaptureFpsLocked(fps: Int) {
-        if #available(macOS 12.3, *), let stream = scStreamRef as? SCStream {
-            let config = SCStreamConfiguration()
-            config.width = targetWidth
-            config.height = targetHeight
-            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-            config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.queueDepth = 4
-            config.showsCursor = false
-            if let st = stageCapture, st.mode == "stage", st.displayID == display?.cgId {
-                config.sourceRect = st.localShownArea
-                config.scalesToFit = true
+        if #available(macOS 12.3, *), let stream = scStreamRef as? SCStream, let curDisp = display {
+            let captureFps = desiredSCStreamCaptureFpsLocked(effectiveEncoderFps: fps)
+            let nextApplied = makeAppliedSCConfigLocked(
+                display: curDisp,
+                width: targetWidth,
+                height: targetHeight,
+                captureFps: captureFps
+            )
+            if appliedSCConfig != nextApplied {
+                appliedSCConfig = nextApplied
+                let config = buildSCConfigOnlyLocked(
+                    display: curDisp,
+                    width: targetWidth,
+                    height: targetHeight,
+                    fps: captureFps
+                )
+                stream.updateConfiguration(config) { _ in }
             }
-            if #available(macOS 13.0, *) {
-                config.capturesAudio = audioEnabled
-                config.sampleRate = 24_000
-                config.channelCount = 2
-                config.excludesCurrentProcessAudio = false
-            }
-            stream.updateConfiguration(config) { _ in }
         }
         if let timer = fallbackTimer {
             let intervalMs = max(16, 1000 / max(1, fps))
             timer.schedule(deadline: .now(), repeating: .milliseconds(intervalMs))
         }
-        if codec == "h264" {
-            startH264PacerLocked(fps: fps)
+        if isVideoCodec {
+            if h264PacerTimer == nil {
+                startH264PacerLocked(fps: fps)
+            }
+            if encodeTickTimer != nil && encodeTickIntervalMs != minFrameIntervalMs {
+                ensureEncodeTickTimerLocked()
+            }
         }
     }
 
@@ -2828,45 +3171,105 @@ final class StreamController: @unchecked Sendable {
         }
     }
 
-    private func encodeH264PixelBufferLocked(_ pb: CVPixelBuffer, nowMs: UInt64, scheduleRefinement: Bool) {
-        deferredFreshFramePending = false
-        deferredFrameGen &+= 1
+    private func stopEncodeTickTimerLocked() {
+        encodeTickTimer?.cancel()
+        encodeTickTimer = nil
+        encodeTickIntervalMs = 0
+    }
+
+    private func ensureEncodeTickTimerLocked() {
+        guard active, isVideoCodec else {
+            stopEncodeTickTimerLocked()
+            return
+        }
+        let targetIntervalMs = max(UInt64(4), minFrameIntervalMs)
+        if encodeTickTimer != nil && encodeTickIntervalMs == targetIntervalMs {
+            return
+        }
+        stopEncodeTickTimerLocked()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let intervalInt = Int(targetIntervalMs)
+        timer.schedule(
+            deadline: .now() + .milliseconds(intervalInt),
+            repeating: .milliseconds(intervalInt),
+            leeway: .milliseconds(1)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.handleEncodeTickTimerLocked()
+        }
+        encodeTickIntervalMs = targetIntervalMs
+        encodeTickTimer = timer
+        timer.resume()
+    }
+
+    @discardableResult
+    private func runUniformVideoTickLocked(
+        pb: CVPixelBuffer,
+        nowMs: UInt64,
+        isIdleKeepalive: Bool = false
+    ) -> H264EncodeOutcome {
         let forceIdr = forceKeyframePending
+        let isFreshCapture = (encodedCaptureGeneration != latestCaptureGeneration) || forceIdr
         forceKeyframePending = false
         lastEmitMs = nowMs
-        let ok = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr) ?? false
-        if ok {
+        lastEncodedFrameBytes = 0
+        let outcome = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr, nowMs: nowMs) ?? .failed
+        switch outcome {
+        case .emitted:
             lastEncodeFailureAtMs = 0
-            if scheduleRefinement {
-                stillRefinementRemaining = forceIdr ? 1 : 2
-                scheduleStaticRefinementLocked()
+            if isIdleKeepalive {
+                return .emitted
             }
-        } else {
+            if isFreshCapture {
+                encodedCaptureGeneration = latestCaptureGeneration
+                convergenceTicksRemaining = 6
+                convergenceRefinementEmitted = 0
+            } else {
+                convergenceTicksRemaining = max(0, convergenceTicksRemaining - 1)
+                convergenceRefinementEmitted += 1
+                if (convergenceRefinementEmitted >= 2 && lastEncodedFrameBytes <= 2_048) || convergenceTicksRemaining <= 0 {
+                    convergenceTicksRemaining = 0
+                    stopEncodeTickTimerLocked()
+                }
+            }
+        case .droppedByRateControl:
+            lastEncodeFailureAtMs = 0
+            if forceIdr {
+                forceKeyframePending = true
+            }
+        case .failed:
             lastEncodeFailureAtMs = nowMs
             if forceIdr {
                 forceKeyframePending = true
             }
         }
+        return outcome
     }
 
-    private func scheduleDeferredFreshFrameLocked(delayMs: Int) {
-        deferredFrameGen &+= 1
-        let expectedGen = deferredFrameGen
-        let clampedMs = max(2, min(50, delayMs))
-        queue.asyncAfter(deadline: .now() + .milliseconds(clampedMs)) { [weak self] in
-            guard let self = self,
-                  self.active,
-                  self.deferredFrameGen == expectedGen else {
-                return
-            }
-            self.flushDeferredFreshFrameLocked()
+    private func handleEncodeTickTimerLocked() {
+        guard active, isVideoCodec, let pb = lastPixelBuffer else {
+            stopEncodeTickTimerLocked()
+            return
         }
+        let hasWork = forceKeyframePending || (encodedCaptureGeneration != latestCaptureGeneration) || convergenceTicksRemaining > 0
+        guard hasWork else {
+            stopEncodeTickTimerLocked()
+            return
+        }
+        let nowMs = monotonicMillis()
+        if lastEncodeFailureAtMs > 0 && nowMs >= lastEncodeFailureAtMs && (nowMs - lastEncodeFailureAtMs) < 250 {
+            return
+        }
+        guard writer.hasMediaWriteRoom(isKeyframe: forceKeyframePending) else {
+            return
+        }
+        _ = runUniformVideoTickLocked(pb: pb, nowMs: nowMs)
     }
 
     private func flushDeferredFreshFrameLocked() {
         guard active,
-              codec == "h264",
-              (deferredFreshFramePending || forceKeyframePending),
+              isVideoCodec,
+              (forceKeyframePending || encodedCaptureGeneration != latestCaptureGeneration || convergenceTicksRemaining > 0),
               let pb = lastPixelBuffer else {
             return
         }
@@ -2874,85 +3277,45 @@ final class StreamController: @unchecked Sendable {
         if lastEncodeFailureAtMs > 0 && nowMs >= lastEncodeFailureAtMs && (nowMs - lastEncodeFailureAtMs) < 250 {
             return
         }
-        let jitterSlackMs = max(UInt64(2), minFrameIntervalMs / 4)
-        if !forceKeyframePending && nowMs >= lastEmitMs && (nowMs - lastEmitMs + jitterSlackMs < minFrameIntervalMs) {
-            let remaining = Int(minFrameIntervalMs - (nowMs - lastEmitMs))
-            scheduleDeferredFreshFrameLocked(delayMs: remaining)
-            return
+        if forceKeyframePending || lastEmitMs == 0 || (nowMs >= lastEmitMs && nowMs - lastEmitMs >= minFrameIntervalMs) {
+            if writer.hasMediaWriteRoom(isKeyframe: forceKeyframePending) {
+                _ = runUniformVideoTickLocked(pb: pb, nowMs: nowMs)
+            }
         }
-        guard writer.hasMediaWriteRoom(isKeyframe: forceKeyframePending) else {
-            return
-        }
-        encodeH264PixelBufferLocked(pb, nowMs: nowMs, scheduleRefinement: true)
-    }
-
-    private func scheduleStaticRefinementLocked() {
-        guard active, codec == "h264", stillRefinementRemaining > 0 else { return }
-        refinementGen &+= 1
-        let expectedGen = refinementGen
-        let delayMs = Int(max(28, min(60, minFrameIntervalMs * 2)))
-        queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
-            guard let self = self,
-                  self.active,
-                  self.refinementGen == expectedGen,
-                  self.codec == "h264",
-                  !self.deferredFreshFramePending,
-                  self.stillRefinementRemaining > 0,
-                  let pb = self.lastPixelBuffer else {
-                return
-            }
-            let nowMs = monotonicMillis()
-            if self.lastEncodeFailureAtMs > 0 && nowMs >= self.lastEncodeFailureAtMs && (nowMs - self.lastEncodeFailureAtMs) < 250 {
-                return
-            }
-            guard self.writer.hasMediaWriteRoom(isKeyframe: false) else {
-                return
-            }
-            let ok = self.h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: false) ?? false
-            if ok {
-                self.lastEncodeFailureAtMs = 0
-                self.lastEmitMs = nowMs
-                self.stillRefinementRemaining -= 1
-                if self.stillRefinementRemaining > 0 {
-                    self.scheduleStaticRefinementLocked()
-                }
-            } else {
-                self.lastEncodeFailureAtMs = nowMs
-                self.stillRefinementRemaining = 0
-            }
+        if forceKeyframePending || encodedCaptureGeneration != latestCaptureGeneration || convergenceTicksRemaining > 0 {
+            ensureEncodeTickTimerLocked()
         }
     }
 
     private func processCapturedPixelBufferLocked(_ pb: CVPixelBuffer) {
         guard active, let disp = display else { return }
         let nowMs = monotonicMillis()
-        // Any newly captured frame supersedes pending static refinement passes.
-        stillRefinementRemaining = 0
-        refinementGen &+= 1
-        let jitterSlackMs = max(UInt64(2), minFrameIntervalMs / 4)
-        if !forceKeyframePending && nowMs >= lastEmitMs && (nowMs - lastEmitMs + jitterSlackMs < minFrameIntervalMs) {
+
+        if isVideoCodec {
             lastPixelBuffer = pb
-            if codec == "h264" {
-                deferredFreshFramePending = true
-                let remaining = Int(minFrameIntervalMs - (nowMs - lastEmitMs))
-                scheduleDeferredFreshFrameLocked(delayMs: remaining)
+            latestCaptureGeneration &+= 1
+            convergenceTicksRemaining = 6
+            convergenceRefinementEmitted = 0
+
+            let wasIdleHibernating = (encodeTickTimer == nil)
+            let canEmitImmediately = forceKeyframePending
+                || lastEmitMs == 0
+                || (wasIdleHibernating && nowMs >= lastEmitMs && (nowMs - lastEmitMs >= minFrameIntervalMs))
+            let coolingDown = (lastEncodeFailureAtMs > 0 && nowMs >= lastEncodeFailureAtMs && (nowMs - lastEncodeFailureAtMs) < 250)
+
+            if canEmitImmediately && !coolingDown && writer.hasMediaWriteRoom(isKeyframe: forceKeyframePending) {
+                // Zero-delay wake from idle hibernation (or immediate IDR emission) followed by uniform active/convergence clock!
+                _ = runUniformVideoTickLocked(pb: pb, nowMs: nowMs)
+            }
+            if forceKeyframePending || encodedCaptureGeneration != latestCaptureGeneration || convergenceTicksRemaining > 0 {
+                ensureEncodeTickTimerLocked()
             }
             return
         }
 
-        if codec == "h264" {
+        let jitterSlackMs = max(UInt64(2), minFrameIntervalMs / 4)
+        if !forceKeyframePending && nowMs >= lastEmitMs && (nowMs - lastEmitMs + jitterSlackMs < minFrameIntervalMs) {
             lastPixelBuffer = pb
-            if lastEncodeFailureAtMs > 0 && nowMs >= lastEncodeFailureAtMs && (nowMs - lastEncodeFailureAtMs) < 250 {
-                deferredFreshFramePending = true
-                return
-            }
-            guard writer.hasMediaWriteRoom(isKeyframe: forceKeyframePending) else {
-                // Stdout pipe currently has >= 2 frames in flight; keep latest IOSurface without stalling VT or breaking P-frame seq!
-                deferredFreshFramePending = true
-                return
-            }
-            // Pure IOSurface -> VideoToolbox zero-copy path (no CPU CVPixelBufferLockBaseAddress readback!)
-            encodeH264PixelBufferLocked(pb, nowMs: nowMs, scheduleRefinement: true)
             return
         }
 
@@ -3039,7 +3402,26 @@ final class StreamController: @unchecked Sendable {
         ])
     }
 
+    private func clearPendingCapturedBuffer() {
+        latestCaptureLock.lock()
+        pendingCapturedBuffer = nil
+        captureDrainScheduled = false
+        latestCaptureLock.unlock()
+    }
+
+    private func drainPendingCapturedBufferLocked() {
+        latestCaptureLock.lock()
+        let pb = pendingCapturedBuffer
+        pendingCapturedBuffer = nil
+        captureDrainScheduled = false
+        latestCaptureLock.unlock()
+        guard active, let pb else { return }
+        processCapturedPixelBufferLocked(pb)
+    }
+
     private func stopCaptureBackendLocked() {
+        clearPendingCapturedBuffer()
+        stopEncodeTickTimerLocked()
         if let pt = h264PacerTimer {
             pt.cancel()
             h264PacerTimer = nil
@@ -3053,15 +3435,14 @@ final class StreamController: @unchecked Sendable {
         }
         scStreamRef = nil
         scOutputRef = nil
+        appliedSCConfig = nil
     }
 
     private func stopLocked() {
         active = false
         snapshotGeneration &+= 1
-        refinementGen &+= 1
-        deferredFrameGen &+= 1
-        stillRefinementRemaining = 0
-        deferredFreshFramePending = false
+        convergenceTicksRemaining = 0
+        convergenceRefinementEmitted = 0
         lastEncodeFailureAtMs = 0
         if let ct = cursorTimer {
             ct.cancel()
@@ -3662,6 +4043,10 @@ private final class InputInjector: @unchecked Sendable {
             }
         }
 
+        if action != "scroll" && action != "move" {
+            StageInput.shared.endActiveScroll(source: source, flags: flags)
+        }
+
         switch action {
         case "move":
             let spec = activeMoveEventSpec(fallbackButton: btn)
@@ -3792,6 +4177,7 @@ private final class InputInjector: @unchecked Sendable {
               !key.isEmpty else {
             return false
         }
+        StageInput.shared.endActiveScroll(source: source)
         let explicitFlags = modifierFlags(from: ev["modifiers"])
         let priorFlags = (targetPid == nil) ? activeModifierFlagsLocked() : CGEventFlags()
 
@@ -3910,6 +4296,7 @@ private final class InputInjector: @unchecked Sendable {
     private func applyUnicodeText(_ text: String, source: CGEventSource?, targetPid: pid_t? = nil) {
         let utf16 = Array(text.utf16)
         guard !utf16.isEmpty else { return }
+        StageInput.shared.endActiveScroll(source: source)
         let textFlags: CGEventFlags = (targetPid == nil) ? activeModifierFlagsLocked() : []
         var idx = 0
         while idx < utf16.count {
@@ -4957,9 +5344,9 @@ private func runSelfTestEncode() -> Int32 {
         return 2
     }
 
-    guard encoder.encode(pixelBuffer: pb0, forceKeyframe: true),
-          encoder.encode(pixelBuffer: pb1, forceKeyframe: false),
-          encoder.encode(pixelBuffer: pb0, forceKeyframe: true) else {
+    guard encoder.encode(pixelBuffer: pb0, forceKeyframe: true, nowMs: 1_000) == .emitted,
+          encoder.encode(pixelBuffer: pb1, forceKeyframe: false, nowMs: 1_042) == .emitted,
+          encoder.encode(pixelBuffer: pb0, forceKeyframe: true, nowMs: 1_084) == .emitted else {
         fputs("VideoToolbox encode call failed\n", stderr)
         return 3
     }
@@ -5058,31 +5445,221 @@ private func runSelfTestEncode() -> Int32 {
         return 10
     }
 
-    // Verify 4K high-refresh (3840x2160 @ 120fps requested) low-latency H.264 Level 5.2 clamping & VScaler IDR
+    // Verify 4K high-refresh (3840x2160 @ 120fps requested) H.264 Level 5.2 clamping, VScaler IDR,
+    // and ADR-0157 5-second idle bounded-PTS safety (< 960 KiB after long static pause).
     var uhdEmitted: [EncodedH264Frame] = []
-    guard let uhdEncoder = H264AnnexBEncoder(width: 3840, height: 2160, bitrateKbps: 40_000, maxFps: 120, onFrame: { frame in
+    guard let uhdEncoder = H264AnnexBEncoder(width: 3840, height: 2160, bitrateKbps: 52_800, maxFps: 120, onFrame: { frame in
         uhdEmitted.append(frame)
     }),
     uhdEncoder.effectiveMaxFps <= 60,
-    uhdEncoder.encode(pixelBuffer: pb0, forceKeyframe: true),
-    uhdEncoder.encode(pixelBuffer: pb1, forceKeyframe: false) else {
-        fputs("4K@120 low-latency H.264 Level 5.2 self-test failed (err=-12902 regression)\n", stderr)
+    uhdEncoder.encode(pixelBuffer: pb0, forceKeyframe: true, nowMs: 1_000) == .emitted,
+    uhdEncoder.encode(pixelBuffer: pb1, forceKeyframe: false, nowMs: 6_000) == .emitted else {
+        fputs("4K@120 H.264 Level 5.2 self-test failed (err=-12902 regression)\n", stderr)
         return 11
     }
     uhdEncoder.invalidate()
     guard uhdEmitted.count == 2,
           uhdEmitted[0].keyframe,
           uhdEmitted[0].nalTypes.contains(5),
-          !uhdEmitted[1].keyframe else {
-        fputs("4K@120 emitted frame count/keyframe check failed: \(uhdEmitted.count)\n", stderr)
+          !uhdEmitted[1].keyframe,
+          uhdEmitted[1].data.count + kOrbdHeaderBytes <= kMaxMediaFrameBytes else {
+        fputs("4K@120 emitted frame count/keyframe/960KiB check failed: \(uhdEmitted.count)\n", stderr)
         return 12
+    }
+
+    // ADR-0157: Verify Stage fast-scroll high-contrast text clarity & zero frame-drop after 5s reading idle
+    let stageW = 960
+    let stageH = 1600
+    var scrollEmitted: [EncodedH264Frame] = []
+    guard let stageEncoder = H264AnnexBEncoder(width: stageW, height: stageH, bitrateKbps: 52_800, maxFps: 120, onFrame: { frame in
+        scrollEmitted.append(frame)
+    }) else {
+        fputs("Stage fast-scroll encoder init failed\n", stderr)
+        return 13
+    }
+    let scrollTimesMs: [UInt64] = [1_000, 1_030, 6_030, 6_041, 6_052, 6_063, 6_074]
+    var maxPostIdleBytes = 0
+    for (idx, tMs) in scrollTimesMs.enumerated() {
+        guard let scrollPb = synthesizeTestPixelBuffer(width: stageW, height: stageH, variant: idx * 37) else {
+            stageEncoder.invalidate()
+            return 14
+        }
+        guard stageEncoder.encode(pixelBuffer: scrollPb, forceKeyframe: idx == 0, nowMs: tMs) == .emitted else {
+            fputs("Stage fast-scroll frame \(idx) dropped or failed\n", stderr)
+            stageEncoder.invalidate()
+            return 15
+        }
+    }
+    stageEncoder.invalidate()
+    guard scrollEmitted.count == scrollTimesMs.count else {
+        fputs("Expected \(scrollTimesMs.count) Stage scroll frames, got \(scrollEmitted.count)\n", stderr)
+        return 16
+    }
+    for f in scrollEmitted {
+        if f.data.count > maxPostIdleBytes {
+            maxPostIdleBytes = f.data.count
+        }
+        guard f.data.count + kOrbdHeaderBytes <= kMaxMediaFrameBytes else {
+            fputs("Stage fast-scroll frame exceeded 960KiB protocol cap: \(f.data.count)\n", stderr)
+            return 17
+        }
+    }
+
+    // ADR-0157 §2.1 & §2.5: Verify WAN 16 Mbps @ 60fps dual-window DataRateLimits clamps short-term wire bursts
+    var wanEmitted: [EncodedH264Frame] = []
+    guard let wanEncoder = H264AnnexBEncoder(width: 860, height: 1864, bitrateKbps: 16_000, maxFps: 60, onFrame: { frame in
+        wanEmitted.append(frame)
+    }) else {
+        fputs("WAN 60fps Stage encoder init failed\n", stderr)
+        return 18
+    }
+    var wanScrollBytes = 0
+    for idx in 0..<18 {
+        let tMs: UInt64 = idx == 0 ? 1_000 : (idx == 1 ? 1_032 : UInt64(5_000 + (idx - 2) * 16))
+        guard let wanPb = synthesizeTestPixelBuffer(width: 860, height: 1864, variant: idx * 29) else {
+            wanEncoder.invalidate()
+            return 19
+        }
+        guard wanEncoder.encode(pixelBuffer: wanPb, forceKeyframe: idx == 0, nowMs: tMs) == .emitted else {
+            fputs("WAN 60fps Stage frame \(idx) dropped or failed\n", stderr)
+            wanEncoder.invalidate()
+            return 20
+        }
+        if idx >= 2 {
+            wanScrollBytes += wanEmitted.last?.data.count ?? 0
+        }
+    }
+    wanEncoder.invalidate()
+    // 16 frames @ 60fps (~0.267s) at 16 Mbps target with 1.35x quarter-second dual-window limit (< 1.15 MiB)
+    guard wanEmitted.count == 18, wanScrollBytes <= 1_150_000 else {
+        fputs("WAN 60fps dual-window DataRateLimits burst check failed: bytes=\(wanScrollBytes)\n", stderr)
+        return 21
+    }
+
+    // ADR-0157 §2.2 & §2.3: Verify hardware HEVC (`ORBD` codec=3, VPS=32/SPS=33/PPS=34 + IRAP 16..21)
+    // and uniform-clock fast-scroll -> static convergence (`P_SKIP` collapse) when hardware HEVC is supported.
+    var hevcConvergedBytes = 0
+    if kHardwareHevcEncoderSupported {
+        func synthesizeScrollingUiBuffer(width: Int, height: Int, scrollY: Int) -> CVPixelBuffer? {
+            guard let pb = createBgraPixelBuffer(width: width, height: height) else { return nil }
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<height {
+                let row = ptr.advanced(by: y * bpr)
+                let docY = y + scrollY
+                let lineBand = (docY % 28)
+                let isGlyphRow = lineBand >= 6 && lineBand < 19
+                for x in 0..<width {
+                    let off = x * 4
+                    let inMargin = x < 48 || x >= width - 48
+                    let glyphBit = isGlyphRow && !inMargin && (((x / 7 + docY / 28 * 13) % 5) != 0) && ((x % 7) < 5)
+                    let luma: UInt8 = glyphBit ? 0x18 : (inMargin ? 0xF2 : 0xFC)
+                    row[off + 0] = luma
+                    row[off + 1] = luma
+                    row[off + 2] = luma
+                    row[off + 3] = 0xFF
+                }
+            }
+            return pb
+        }
+
+        var hevcEmitted: [EncodedH264Frame] = []
+        guard let hevcEncoder = H264AnnexBEncoder(codec: "hevc", width: 860, height: 1864, bitrateKbps: 16_000, maxFps: 60, onFrame: { frame in
+            hevcEmitted.append(frame)
+        }) else {
+            fputs("Hardware HEVC encoder init failed despite kHardwareHevcEncoderSupported=true\n", stderr)
+            return 22
+        }
+        var lastStaticPb: CVPixelBuffer? = nil
+        for idx in 0..<10 {
+            let pb: CVPixelBuffer
+            if idx < 4 {
+                guard let nextPb = synthesizeScrollingUiBuffer(width: 860, height: 1864, scrollY: idx * 64) else {
+                    hevcEncoder.invalidate()
+                    return 23
+                }
+                pb = nextPb
+                lastStaticPb = nextPb
+            } else if let sPb = lastStaticPb {
+                pb = sPb
+            } else {
+                hevcEncoder.invalidate()
+                return 23
+            }
+            guard hevcEncoder.encode(pixelBuffer: pb, forceKeyframe: idx == 0, nowMs: UInt64(1_000 + idx * 16)) == .emitted else {
+                fputs("Hardware HEVC frame \(idx) failed or dropped\n", stderr)
+                hevcEncoder.invalidate()
+                return 24
+            }
+        }
+        hevcEncoder.invalidate()
+        guard hevcEmitted.count == 10,
+              hevcEmitted[0].keyframe,
+              hevcEmitted[0].nalTypes.contains(32),
+              hevcEmitted[0].nalTypes.contains(33),
+              hevcEmitted[0].nalTypes.contains(34),
+              hevcEmitted[0].nalTypes.contains(where: { (16...21).contains($0) }),
+              !hevcEmitted[1].keyframe else {
+            fputs("Hardware HEVC VPS/SPS/PPS/IRAP check failed: \(hevcEmitted.first?.nalTypes ?? [])\n", stderr)
+            return 25
+        }
+        guard let hevcOrbd = buildOrbdFrame(
+            codec: kCodecHevc,
+            keyframe: true,
+            width: 860,
+            height: 1864,
+            scalePercent: 200,
+            seq: 0,
+            timestampMs: 1_000,
+            encoded: hevcEmitted[0].data
+        ),
+        hevcOrbd[4] == kCodecHevc else {
+            fputs("ORBD kCodecHevc header validation failed\n", stderr)
+            return 26
+        }
+        hevcConvergedBytes = hevcEmitted.last?.data.count ?? 0
+        guard hevcConvergedBytes > 0, hevcConvergedBytes <= 8_192 else {
+            fputs("Hardware HEVC static convergence residual unexpectedly large: \(hevcConvergedBytes)\n", stderr)
+            return 27
+        }
+    }
+
+    // ADR-0157 §2.2: Verify Stage 1:1 viewport-cap hysteresis & SCStream capture-tier deduplication invariants:
+    // - Narrowband Relay E2EE (`2.5 Mbps`) starts capped (`true`), upgrades to `1:1` (`false`) once UDP activates (`>= 6.5 Mbps`),
+    //   stays strictly `false` (`1:1`) across 5G/Wi-Fi UDP BWE dips down to `5..10 Mbps`, and only re-enters cap at `<= 3.8 Mbps`.
+    // - High-refresh `120 Hz` SCStream stays at `120` across `45..120 fps` ABR encoder pacing, dropping to `30` only on E2EE fallback.
+    let initRelayCap = StreamController.resolveStageViewportCapActive(current: nil, bitrateKbps: 2_500)
+    let afterUdpUpgradeCap = StreamController.resolveStageViewportCapActive(current: initRelayCap, bitrateKbps: 16_000)
+    let during5gDipCap = StreamController.resolveStageViewportCapActive(current: afterUdpUpgradeCap, bitrateKbps: 8_000)
+    let duringFluencyFloorCap = StreamController.resolveStageViewportCapActive(current: during5gDipCap, bitrateKbps: 5_000)
+    let afterRelayFallbackCap = StreamController.resolveStageViewportCapActive(current: duringFluencyFloorCap, bitrateKbps: 2_500)
+    guard initRelayCap == true,
+          afterUdpUpgradeCap == false,
+          during5gDipCap == false,
+          duringFluencyFloorCap == false,
+          afterRelayFallbackCap == true,
+          StreamController.resolveSCStreamCaptureFps(effectiveEncoderFps: 30, previousCaptureFps: nil) == 30,
+          StreamController.resolveSCStreamCaptureFps(effectiveEncoderFps: 60, previousCaptureFps: 30) == 60,
+          StreamController.resolveSCStreamCaptureFps(effectiveEncoderFps: 120, previousCaptureFps: 30) == 120,
+          StreamController.resolveSCStreamCaptureFps(effectiveEncoderFps: 60, previousCaptureFps: 120) == 120,
+          StreamController.resolveSCStreamCaptureFps(effectiveEncoderFps: 48, previousCaptureFps: 120) == 120,
+          StreamController.resolveSCStreamCaptureFps(effectiveEncoderFps: 30, previousCaptureFps: 120) == 30 else {
+        fputs("Stage viewport-cap hysteresis or SCStream capture-tier invariant failed\n", stderr)
+        return 28
     }
 
     let report: [String: Any] = [
         "ok": true,
         "platform": "darwin",
         "codec": "h264",
+        "hevcSupported": kHardwareHevcEncoderSupported,
+        "hevcConvergedBytes": hevcConvergedBytes,
         "uhdEffectiveMaxFps": uhdEncoder.effectiveMaxFps,
+        "postIdlePeakBytes": maxPostIdleBytes,
+        "wanQuarterSecScrollBytes": wanScrollBytes,
         "audioOrbaBytes": orba.count,
         "width": w,
         "height": h,
@@ -5488,7 +6065,7 @@ private final class HelperServer: @unchecked Sendable {
                 "screenRecording": screenGranted ? "granted" : "denied",
                 "accessibility": axGranted ? "granted" : "denied",
             ],
-            "supportedCodecs": ["h264", "jpeg"],
+            "supportedCodecs": kHardwareHevcEncoderSupported ? ["hevc", "h264", "jpeg"] : ["h264", "jpeg"],
             "displays": displays,
             "sessionLocked": isMacSessionLocked(),
             "lastPhysicalInputAgeMs": inputInjector.physicalInputIdleMs(),
@@ -6397,23 +6974,22 @@ enum OrbisDesktopHelperMain {
         // Pre-warm VideoToolbox trust/CMIO anchors and ShareableContentCache asynchronously on boot so the
         // first stream.start never blocks 750-1100ms on cold SecTrustCopyAppleTrustAnchors / SCShareableContent IPC.
         DispatchQueue.global(qos: .utility).async {
-            var warmSession: VTCompressionSession?
-            let spec: [CFString: Any] = [
-                kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue as Any,
-            ]
-            if VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault,
-                width: 128,
-                height: 128,
-                codecType: kCMVideoCodecType_H264,
-                encoderSpecification: spec as CFDictionary,
-                imageBufferAttributes: nil,
-                compressedDataAllocator: nil,
-                outputCallback: nil,
-                refcon: nil,
-                compressionSessionOut: &warmSession
-            ) == noErr, let s = warmSession {
-                VTCompressionSessionInvalidate(s)
+            for warmCodec in [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC] {
+                var warmSession: VTCompressionSession?
+                if VTCompressionSessionCreate(
+                    allocator: kCFAllocatorDefault,
+                    width: 128,
+                    height: 128,
+                    codecType: warmCodec,
+                    encoderSpecification: nil,
+                    imageBufferAttributes: nil,
+                    compressedDataAllocator: nil,
+                    outputCallback: nil,
+                    refcon: nil,
+                    compressionSessionOut: &warmSession
+                ) == noErr, let s = warmSession {
+                    VTCompressionSessionInvalidate(s)
+                }
             }
             if #available(macOS 12.3, *), CGPreflightScreenCaptureAccess() {
                 _ = ShareableContentCache.shared.fetch(forceRefresh: true)

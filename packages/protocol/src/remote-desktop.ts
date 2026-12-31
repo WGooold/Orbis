@@ -12,6 +12,12 @@ export const HOST_FEATURE_REMOTE_DESKTOP = "host.desktop.v1";
 /** Capability token advertising OS desktop notification capture & E2EE mobile push support. */
 export const HOST_FEATURE_DESKTOP_NOTIFICATIONS = "host.desktop.notifications.v1";
 
+/** ADR-0157 capability token advertising hardware HEVC (H.265) remote desktop codec negotiation. */
+export const HOST_FEATURE_DESKTOP_HEVC = "host.desktop.hevc.v1";
+
+/** ADR-0157 capability token advertising Host-native 120 Hz scroll momentum handoff. */
+export const HOST_FEATURE_DESKTOP_MOMENTUM = "host.desktop.momentum.v1";
+
 /** Runtime identifier embedded in ArtifactChunkFrame envelopes carrying desktop video frames. */
 export const REMOTE_DESKTOP_BINARY_RUNTIME_ID = "host:desktop";
 /** Prefix for transferId values identifying active remote desktop stream sessions. */
@@ -28,7 +34,7 @@ export const REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES = 16 * 1024;
 export const RemoteDesktopAudioCodecSchema = z.enum(["adpcm_ima", "pcm16le"]);
 export type RemoteDesktopAudioCodec = z.infer<typeof RemoteDesktopAudioCodecSchema>;
 
-export const RemoteDesktopCodecSchema = z.enum(["h264", "jpeg"]);
+export const RemoteDesktopCodecSchema = z.enum(["hevc", "h264", "jpeg"]);
 export type RemoteDesktopCodec = z.infer<typeof RemoteDesktopCodecSchema>;
 
 export const RemoteDesktopQualityPresetSchema = z.enum(["auto", "sharp", "fluency"]);
@@ -126,6 +132,9 @@ export const RemoteDesktopInputEventSchema = z.discriminatedUnion("kind", [
     scrollX: z.number().min(-16_384).max(16_384).optional(),
     scrollY: z.number().min(-16_384).max(16_384).optional(),
     scrollPhase: z.enum(["began", "changed", "ended", "momentum", "cancelled"]).optional(),
+    /** Optional finger-lift scroll velocity in logical points/sec (`HOST_FEATURE_DESKTOP_MOMENTUM`). */
+    velocityX: z.number().min(-131_072).max(131_072).optional(),
+    velocityY: z.number().min(-131_072).max(131_072).optional(),
     modifiers: z.array(z.enum(["shift", "ctrl", "alt", "meta"])).max(4).optional(),
   }),
   z
@@ -180,7 +189,7 @@ export const HostDesktopStartRequestSchema = z.strictObject({
   maxDimension: z.number().int().min(320).max(4096).optional(),
   maxFps: z.number().int().min(1).max(120).optional(),
   clientMaxFps: z.number().int().min(30).max(120).optional(),
-  preferredCodecs: z.array(RemoteDesktopCodecSchema).min(1).max(2).optional(),
+  preferredCodecs: z.array(RemoteDesktopCodecSchema).min(1).max(3).optional(),
   controlEnabled: z.boolean().default(true),
   audioEnabled: z.boolean().optional(),
   micEnabled: z.boolean().optional(),
@@ -300,7 +309,7 @@ export const HostDesktopStateMessageSchema = z.strictObject({
   policy: RemoteDesktopPolicySchema,
   permissions: RemoteDesktopPermissionsSchema,
   displays: z.array(RemoteDesktopDisplaySchema).max(16),
-  supportedCodecs: z.array(RemoteDesktopCodecSchema).min(1).max(2),
+  supportedCodecs: z.array(RemoteDesktopCodecSchema).min(1).max(3),
   activeSessionId: z.string().min(16).max(128).nullable().optional(),
   activeDisplayId: z.string().min(1).max(128).nullable().optional(),
   activeCodec: RemoteDesktopCodecSchema.nullable().optional(),
@@ -367,7 +376,7 @@ export type HostDesktopNotificationEventMessage = z.infer<typeof HostDesktopNoti
 
 // ── Binary Media Frame Header ("ORBD", 20 bytes) ──
 // Byte 0..3 : "ORBD" (0x4f 0x52 0x42 0x44)
-// Byte 4    : codec (1 = h264 Annex-B, 2 = jpeg)
+// Byte 4    : codec (1 = h264 Annex-B, 2 = jpeg, 3 = hevc Annex-B)
 // Byte 5    : flags (bit 0 = keyframe, bit 1 = end_of_gop)
 // Byte 6..7 : frame width (uint16 BE)
 // Byte 8..9 : frame height (uint16 BE)
@@ -405,7 +414,7 @@ export function encodeRemoteDesktopMediaFrame(frame: RemoteDesktopMediaFrame): U
   const out = new Uint8Array(REMOTE_DESKTOP_MEDIA_HEADER_BYTES + frame.data.byteLength);
   out.set(REMOTE_DESKTOP_MEDIA_MAGIC, 0);
   const view = new DataView(out.buffer);
-  view.setUint8(4, frame.codec === "h264" ? 1 : 2);
+  view.setUint8(4, frame.codec === "h264" ? 1 : frame.codec === "jpeg" ? 2 : 3);
   view.setUint8(5, frame.keyframe ? 1 : 0);
   view.setUint16(6, frame.width);
   view.setUint16(8, frame.height);
@@ -427,7 +436,7 @@ export function decodeRemoteDesktopMediaFrame(input: Uint8Array): RemoteDesktopM
   }
   const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
   const codecCode = view.getUint8(4);
-  if (codecCode !== 1 && codecCode !== 2) {
+  if (codecCode !== 1 && codecCode !== 2 && codecCode !== 3) {
     throw new Error("invalid_remote_desktop_media_frame");
   }
   const flags = view.getUint8(5);
@@ -440,7 +449,7 @@ export function decodeRemoteDesktopMediaFrame(input: Uint8Array): RemoteDesktopM
   const seq = view.getUint32(12);
   const timestampMs = view.getUint32(16);
   return {
-    codec: codecCode === 1 ? "h264" : "jpeg",
+    codec: codecCode === 1 ? "h264" : codecCode === 2 ? "jpeg" : "hevc",
     keyframe: (flags & 1) === 1,
     width,
     height,

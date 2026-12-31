@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   DeviceE2ePayloadSchema,
+  HOST_FEATURE_DESKTOP_HEVC,
+  HOST_FEATURE_DESKTOP_MOMENTUM,
   HOST_FEATURE_DESKTOP_NOTIFICATIONS,
   HOST_FEATURE_REMOTE_DESKTOP,
   PROTOCOL_VERSION,
@@ -585,5 +587,71 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
       createdAt: 1_798_372_000_000,
     });
     expect(notifEvent.type === "host.desktop.notification" && notifEvent.appName).toBe("微信");
+  });
+
+  it("validates ADR-0157 HEVC codec (ORBD codecCode=3) and scroll momentum velocity handoff schemas", () => {
+    expect(HOST_FEATURE_DESKTOP_HEVC).toBe("host.desktop.hevc.v1");
+    expect(HOST_FEATURE_DESKTOP_MOMENTUM).toBe("host.desktop.momentum.v1");
+
+    const hevcPayload = Uint8Array.from([0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x26, 0x01]);
+    const encoded = encodeRemoteDesktopMediaFrame({
+      codec: "hevc",
+      keyframe: true,
+      width: 860,
+      height: 1864,
+      scalePercent: 200,
+      seq: 42,
+      timestampMs: 12_345,
+      data: hevcPayload,
+    });
+    expect(encoded[4]).toBe(3);
+    const decoded = decodeRemoteDesktopMediaFrame(encoded);
+    expect(decoded.codec).toBe("hevc");
+    expect(decoded.keyframe).toBe(true);
+    expect(decoded.width).toBe(860);
+    expect(decoded.height).toBe(1864);
+    expect(decoded.seq).toBe(42);
+    expect(Array.from(decoded.data)).toEqual(Array.from(hevcPayload));
+
+    const startHevc = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-hevc-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      preferredCodecs: ["hevc", "h264", "jpeg"],
+    });
+    expect(startHevc.type === "host.desktop.start" && startHevc.preferredCodecs).toEqual(["hevc", "h264", "jpeg"]);
+
+    const stateHevc = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.state",
+      protocolVersion: PROTOCOL_VERSION,
+      platform: "darwin",
+      policy: { enabled: true, allowInput: true },
+      permissions: { screenRecording: "granted", accessibility: "granted" },
+      displays: [],
+      supportedCodecs: ["hevc", "h264", "jpeg"],
+      activeCodec: "hevc",
+    });
+    expect(stateHevc.type === "host.desktop.state" && stateHevc.activeCodec).toBe("hevc");
+
+    const momentumInput = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.input",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      events: [
+        {
+          kind: "mouse",
+          action: "scroll",
+          normX: 500,
+          normY: 600,
+          scrollX: 0,
+          scrollY: 0,
+          scrollPhase: "ended",
+          velocityX: 0,
+          velocityY: -3200,
+        },
+      ],
+    });
+    expect(momentumInput.type).toBe("host.desktop.input");
   });
 });
