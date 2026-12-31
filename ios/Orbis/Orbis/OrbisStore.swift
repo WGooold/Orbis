@@ -88,7 +88,15 @@ final class HostConnection: ObservableObject {
     }
     /// Nil is the legacy/unknown view; an empty set means the Host disabled every source.
     var enabledAgentKinds: Set<String>? {
-        agentEnablementRevision.map { _ in Set(agentEnablementRows.filter(\.enabled).map(\.id)) }
+        agentEnablementRevision.map { _ in
+            var kinds = Set(agentEnablementRows.filter(\.enabled).map(\.id))
+            if extAgentsNegotiated {
+                kinds.formUnion(customAgents.map(\.kind))
+                kinds.formUnion((supportedAgents ?? []).filter(AgentCatalog.isExtKind))
+                kinds.formUnion((launchableAgents ?? []).filter(AgentCatalog.isExtKind))
+            }
+            return kinds
+        }
     }
     struct AgentDialReview: Decodable, Equatable, Hashable {
         let kind: String
@@ -554,6 +562,16 @@ final class HostConnection: ObservableObject {
     @Published private(set) var agyDesktopNegotiated = false
     @Published private(set) var agyDesktopArchiveNegotiated = false
     @Published private(set) var geminiWebNegotiated = false
+    @Published private(set) var extAgentsNegotiated = false
+    @Published private(set) var customAgents: [AgentCatalog.CustomAgentSpec] = [] {
+        didSet { if oldValue != customAgents { directoryInputRevision &+= 1; directoryMetadataRevision &+= 1; directoryViewRevision &+= 1 } }
+    }
+    var didUpdateCustomAgents: (([AgentCatalog.CustomAgentSpec]) -> Void)?
+    private func applyCustomAgents(_ specs: [AgentCatalog.CustomAgentSpec]) {
+        customAgents = specs
+        if let didUpdateCustomAgents { didUpdateCustomAgents(specs) }
+        else { AgentCatalog.updateCustomAgents(specs) }
+    }
     // ADR-0090: only an authenticated Host that advertises `session.spawn.auto` changes the legacy default.
     private var defaultSessionSpawnMode = "tui"
     @Published private(set) var sessionConfiguration: SessionConfigurationSnapshot?
@@ -611,7 +629,7 @@ final class HostConnection: ObservableObject {
     var sessionConfigurationValues: SessionConfigurationValues { proposedSessionConfiguration ?? sessionConfiguration?.values ?? SessionConfigurationValues() }
 
     func supportsSessionConfiguration(for agent: String) -> Bool {
-        enabledAgentKinds?.contains(agent) != false && sessionConfigurationSupported && (agent != "openclaw" || openClawNegotiated) && (agent != "agy" || agyNegotiated) && (agent != "agyDesktop" || agyDesktopNegotiated) && (agent != "geminiWeb" || geminiWebNegotiated) &&
+        enabledAgentKinds?.contains(agent) != false && sessionConfigurationSupported && (agent != "openclaw" || openClawNegotiated) && (agent != "agy" || agyNegotiated) && (agent != "agyDesktop" || agyDesktopNegotiated) && (agent != "geminiWeb" || geminiWebNegotiated) && (!AgentCatalog.isExtKind(agent) || extAgentsNegotiated) &&
             supportsKimiCode(kind: agent, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported)
     }
 
@@ -638,7 +656,7 @@ final class HostConnection: ObservableObject {
     }
 
     private func canReadConfiguredLaunch(_ agent: String) -> Bool {
-        sessionConfigurationSupported && connection == .secured && supportsGeminiWeb(kind: agent, negotiated: geminiWebNegotiated) && supportsKimiCode(kind: agent, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported)
+        sessionConfigurationSupported && connection == .secured && (!AgentCatalog.isExtKind(agent) || extAgentsNegotiated) && supportsGeminiWeb(kind: agent, negotiated: geminiWebNegotiated) && supportsKimiCode(kind: agent, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported)
     }
 
     private func recoverConfiguredLaunch(_ targetId: String? = nil) {
@@ -696,14 +714,14 @@ final class HostConnection: ObservableObject {
 
     private func createConfiguredSession(agent: String, cwd: String, firstMessage: String) -> Bool {
         guard enabledAgentKinds?.contains(agent) != false, connection == .secured, let config = sessionConfiguration,
-              config.agentKind == agent, config.cwd == cwd, sessionConfigurationError == nil, supportsGeminiWeb(kind: agent, negotiated: geminiWebNegotiated), supportsKimiCode(kind: agent, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return false }
+              config.agentKind == agent, config.cwd == cwd, sessionConfigurationError == nil, (!AgentCatalog.isExtKind(agent) || extAgentsNegotiated), supportsGeminiWeb(kind: agent, negotiated: geminiWebNegotiated), supportsKimiCode(kind: agent, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return false }
         let id = UUID().uuidString, placeholder = "launch:" + id
         let creation = ledger.create(opId: id, kind: OperationKinds.launch, target: placeholder, policy: OperationKinds.launchPolicy,
             basis: ledgerBasis(OperationKinds.runtimesDomain), payload: .launch(requestId: id, placeholder: placeholder), written: false, now: Date())
         guard creation == .created else { return false }
         var payload: [String: Any] = ["type": "session.launch", "protocolVersion": orbisProtocolVersion, "requestId": id, "launchId": id,
             "agentKind": agent, "cwd": cwd, "binding": config.binding, "revision": config.revision, "values": agent == "openclaw" ? SessionConfigurationValues().payload : sessionConfigurationValues.payload,
-            "spawnMode": agent == "openclaw" || agent == "agyDesktop" || agent == "geminiWeb" ? "headless" : kimiSpawnMode(agent, otherwise: defaultSessionSpawnMode)]
+            "spawnMode": agent == "openclaw" || agent == "agyDesktop" || agent == "geminiWeb" || AgentCatalog.isExtKind(agent) ? "headless" : kimiSpawnMode(agent, otherwise: defaultSessionSpawnMode)]
         if unifiedCodexHistory, ["codex", "codexDesktop"].contains(agent) {
             payload["codexLaunchMode"] = agent == "codexDesktop" ? "desktop" : "terminal"
         }
@@ -2366,7 +2384,7 @@ final class HostConnection: ObservableObject {
         interactions = [:]; interactionErrors = [:]; queuedMessages = [:]; interactionOutcomes = [:]
         workingBranches = [:]; dismissPreview()
         actionTimeouts.values.forEach { $0.cancel() }; actionTimeouts = [:]; runtimeActions = [:]; composerActionDrafts = [:]; pendingActionIds = []; setActionFeedback(nil)
-        pathRTT = nil; commands = [:]; supportedAgents = nil; launchableAgents = nil; codexDesktop = nil; agyDesktop = nil; geminiWeb = nil; kimiCodeSupported = false; kimiCodeDesktopSupported = false; openCodeAvailability = nil; openClawBackendAdvice = nil
+        pathRTT = nil; commands = [:]; supportedAgents = nil; launchableAgents = nil; codexDesktop = nil; agyDesktop = nil; geminiWeb = nil; kimiCodeSupported = false; kimiCodeDesktopSupported = false; extAgentsNegotiated = false; applyCustomAgents([]); openCodeAvailability = nil; openClawBackendAdvice = nil
         dismissBrowse(); clearActivation()
         clearSyncs()
         transport.connect(pairing: pairing, identity: identity, receive: { [weak self] message, channel in
@@ -2394,7 +2412,7 @@ final class HostConnection: ObservableObject {
             self.recordConnectionEvent(L10n.tr("连接：{0}", state.rawValue))
             self.transfers.setConnection(self.selectedHost, connected: state == .secured)
             if state != .secured {
-                self.openClawNegotiated = false; self.openClawBackendAdvice = nil; self.agyNegotiated = false; self.agyDesktopNegotiated = false; self.agyDesktopArchiveNegotiated = false; self.geminiWebNegotiated = false
+                self.openClawNegotiated = false; self.openClawBackendAdvice = nil; self.agyNegotiated = false; self.agyDesktopNegotiated = false; self.agyDesktopArchiveNegotiated = false; self.geminiWebNegotiated = false; self.extAgentsNegotiated = false; self.applyCustomAgents([])
                 self.kimiCodeSupported = false; self.kimiCodeDesktopSupported = false
                 self.hostState.setConnection(self.selectedHost, connected: false); self.agentState.setConnection(self.selectedHost, connected: false); self.notifications.setConnection(self.selectedHost, connected: false)
             }
@@ -3419,6 +3437,7 @@ final class HostConnection: ObservableObject {
         if session.sessionId.hasPrefix("agy:"), !agyNegotiated { return }
         if session.agentKind == "agyDesktop" || session.sessionId.hasPrefix("agy-desktop:"), !agyDesktopNegotiated { return }
         if !supportsGeminiWeb(kind: session.agentKind, runtimeId: session.sessionId, negotiated: geminiWebNegotiated) { return }
+        if (AgentCatalog.isExtKind(session.agentKind) || session.sessionId.hasPrefix("ext.")), !extAgentsNegotiated { return }
         if let mismatch = providerMismatch(session) { sessionOperationErrors[session.sessionId] = mismatch; return }
         if codexLaunchMode == nil, let runtime = runtimes.first(where: { (unified ? $0.codexCatalogId : $0.sessionId) == session.sessionId }) {
             selectRuntime(runtime.runtimeId)
@@ -3432,7 +3451,8 @@ final class HostConnection: ObservableObject {
         if unified && (mode == nil || !modes.contains(mode!)) { return }
         let headlessResume = kimi != nil ||
             kind == "agyDesktop" || session.sessionId.hasPrefix("agy-desktop:") ||
-            kind == "openclaw" || session.sessionId.hasPrefix("openclaw:")
+            kind == "openclaw" || session.sessionId.hasPrefix("openclaw:") ||
+            AgentCatalog.isExtKind(kind) || session.sessionId.hasPrefix("ext.")
         activateTarget(target, sessionId: session.sessionId, spawnMode: headlessResume ? "headless" : nil, codexLaunchMode: mode)
     }
 
@@ -3450,7 +3470,7 @@ final class HostConnection: ObservableObject {
     func createSession(agentKind: String, cwd: String, firstMessage: String) -> Bool {
         reconcilePendingSends()
         guard !cwd.isEmpty, connection == .secured else { return false }
-        if ["openclaw", "agy", "agyDesktop", "geminiWeb", kimiCodeKind, kimiCodeDesktopKind].contains(agentKind) {
+        if ["openclaw", "agy", "agyDesktop", "geminiWeb", kimiCodeKind, kimiCodeDesktopKind].contains(agentKind) || AgentCatalog.isExtKind(agentKind) {
             guard supportsSessionConfiguration(for: agentKind), (launchableAgents ?? supportedAgents ?? []).contains(agentKind) else { return false }
             if firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
                 composerFeedback(L10n.tr("请从命令菜单选择斜杠命令。"), newSession: true); return false
@@ -5084,6 +5104,7 @@ final class HostConnection: ObservableObject {
                features.contains(agyDesktopFeature) && !readyAdmitsAgyDesktop(message) ||
                features.contains(agyDesktopArchiveFeature) && !readyAdmitsAgyDesktopArchive(message) ||
                features.contains(geminiWebFeature) && !readyAdmitsGeminiWeb(message) ||
+               features.contains(extAgentsFeature) && !readyAdmitsExtAgents(message) ||
                features.contains("agent.kimiCode") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCode") ||
                features.contains("agent.kimiCodeDesktop") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCodeDesktop") ||
                features.contains(codexUnifiedHistoryFeature) && !admittedCodex || features.contains(runtimeCloseFeature) && !admittedClose ||
@@ -5150,12 +5171,16 @@ final class HostConnection: ObservableObject {
             let admittedAgyDesktop = readyAdmitsAgyDesktop(message)
             let admittedAgyDesktopArchive = readyAdmitsAgyDesktopArchive(message)
             let admittedGeminiWeb = readyAdmitsGeminiWeb(message)
-            let projectionChanged = agyNegotiated != admittedAgy || agyDesktopNegotiated != admittedAgyDesktop || agyDesktopArchiveNegotiated != admittedAgyDesktopArchive || geminiWebNegotiated != admittedGeminiWeb || openClawNegotiated != admittedOpenClaw || unifiedCodexHistory != admittedCodex
+            let admittedExtAgents = readyAdmitsExtAgents(message)
+            let nextCustomAgents = admittedExtAgents ? parseCustomAgentSpecs(message["customAgents"]) : []
+            let projectionChanged = agyNegotiated != admittedAgy || agyDesktopNegotiated != admittedAgyDesktop || agyDesktopArchiveNegotiated != admittedAgyDesktopArchive || geminiWebNegotiated != admittedGeminiWeb || extAgentsNegotiated != admittedExtAgents || customAgents != nextCustomAgents || openClawNegotiated != admittedOpenClaw || unifiedCodexHistory != admittedCodex
             openClawNegotiated = admittedOpenClaw
             agyNegotiated = admittedAgy
             agyDesktopNegotiated = admittedAgyDesktop
             agyDesktopArchiveNegotiated = admittedAgyDesktopArchive
             geminiWebNegotiated = admittedGeminiWeb
+            extAgentsNegotiated = admittedExtAgents
+            applyCustomAgents(nextCustomAgents)
             unifiedCodexHistory = admittedCodex
             if projectionChanged { openClawBackendAdvice = nil; hostState.invalidateBackendProjection() }
             let catalogWasConnected = hostState.connected

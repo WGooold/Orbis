@@ -159,8 +159,25 @@ internal fun effectiveDrawerAgentFilterKey(
             it == KIMI_CODE_DESKTOP_KIND && !state.kimiCodeDesktopSupported ||
             it == "openclaw" && !state.openClawNegotiated ||
             it == AGY_DESKTOP_KIND && !state.agyDesktopNegotiated ||
-            it == GEMINI_WEB_KIND && !state.geminiWebNegotiated
+            it == GEMINI_WEB_KIND && !state.geminiWebNegotiated ||
+            AgentCatalog.isExtKind(it) && (!state.extAgentsNegotiated || it !in visibleExtDrawerFilterKinds(state, enabledAgentKinds = enabledAgentKinds))
     } ?: DrawerAgentFilter.All.key
+}
+
+internal fun visibleExtDrawerFilterKinds(
+    state: RemoteState,
+    @Suppress("UNUSED_PARAMETER") selectedKey: String = DrawerAgentFilter.All.key,
+    enabledAgentKinds: Set<String>? = state.drawerEnabledAgentKinds(),
+): List<String> {
+    if (!state.extAgentsNegotiated) return emptyList()
+    val candidates = buildList {
+        addAll(state.customAgents.map { it.kind })
+        state.supportedAgents?.filterTo(this, AgentCatalog::isExtKind)
+        state.launchableAgents?.filterTo(this, AgentCatalog::isExtKind)
+        state.sessions.values.mapNotNullTo(this) { it.agentKind?.takeIf(AgentCatalog::isExtKind) }
+        state.runtimes.values.mapNotNullTo(this) { it.agentKind?.takeIf(AgentCatalog::isExtKind) }
+    }
+    return candidates.distinct().filter { enabledAgentKinds?.contains(it) != false }
 }
 
 internal fun visibleDrawerAgentFilters(
@@ -227,26 +244,33 @@ internal fun visibleDrawerAgentFilters(
 @Composable
 private fun DrawerAgentFilterMenu(
     selected: DrawerAgentFilter,
-    onSelect: (DrawerAgentFilter) -> Unit,
+    selectedKey: String,
+    onSelectKey: (String) -> Unit,
     providerOptions: List<CodexProviderOption>,
     providerFilterKey: String,
     onSelectProvider: (String) -> Unit,
     onRequestProviders: () -> Unit,
     visibleFilters: List<DrawerAgentFilter>,
+    visibleExtKinds: List<String> = emptyList(),
     unifiedCodex: Boolean = false,
 ) {
     var expanded by remember { mutableStateOf(false) }
     var showProviders by remember { mutableStateOf(false) }
-    val selectedLabel = if (unifiedCodex && selected == DrawerAgentFilter.Codex) "Codex" else selected.label
-    val filterLabel = if (selected.hasProviderFilter) {
+    val isExtSelected = AgentCatalog.isExtKind(selectedKey)
+    val selectedLabel = when {
+        isExtSelected -> AgentCatalog.drawerFilterTitle(selectedKey) ?: agentTitle(selectedKey)
+        unifiedCodex && selected == DrawerAgentFilter.Codex -> "Codex"
+        else -> selected.label
+    }
+    val filterLabel = if (!isExtSelected && selected.hasProviderFilter) {
         L10n.tr("{0}，{1}", selectedLabel, providerOptions.firstOrNull { it.key == providerFilterKey }?.label.orEmpty())
     } else selectedLabel
     Box {
         NeumorphIconButton(
-            onClick = { showProviders = false; expanded = true; if (selected.hasProviderFilter) onRequestProviders() },
+            onClick = { showProviders = false; expanded = true; if (!isExtSelected && selected.hasProviderFilter) onRequestProviders() },
             icon = OrbisSymbols.FilterList,
             contentDescription = L10n.tr("筛选会话：{0}", filterLabel),
-            tint = if (selected == DrawerAgentFilter.All) {
+            tint = if (!isExtSelected && selected == DrawerAgentFilter.All) {
                 MaterialTheme.colorScheme.onSurfaceVariant
             } else {
                 MaterialTheme.colorScheme.primary
@@ -276,7 +300,7 @@ private fun DrawerAgentFilterMenu(
                 NeumorphMenuItem(
                     text = { Text(if (unifiedCodex && filter == DrawerAgentFilter.Codex) "Codex" else filter.label) },
                     onClick = {
-                        onSelect(filter)
+                        onSelectKey(filter.key)
                         if (filter.hasProviderFilter) { showProviders = true; onRequestProviders() } else expanded = false
                     },
                     leadingIcon = {
@@ -288,10 +312,21 @@ private fun DrawerAgentFilterMenu(
                     },
                     trailingIcon = {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (filter == selected) Icon(OrbisSymbols.Check, contentDescription = L10n.tr("当前筛选"), tint = MaterialTheme.colorScheme.primary)
+                            if (!isExtSelected && filter == selected) Icon(OrbisSymbols.Check, contentDescription = L10n.tr("当前筛选"), tint = MaterialTheme.colorScheme.primary)
                             if (filter.hasProviderFilter) Icon(OrbisSymbols.ChevronRight, contentDescription = L10n.tr("{0}：按 provider 筛选", filter.label))
                         }
                     },
+                )
+            }
+            visibleExtKinds.forEach { extKind ->
+                val extLabel = AgentCatalog.drawerFilterTitle(extKind) ?: agentTitle(extKind)
+                NeumorphMenuItem(
+                    text = { Text(extLabel) },
+                    onClick = { onSelectKey(extKind); expanded = false },
+                    leadingIcon = { AgentKindIcon(extKind, Modifier.size(18.dp)) },
+                    trailingIcon = if (selectedKey == extKind) {
+                        { Icon(OrbisSymbols.Check, contentDescription = L10n.tr("当前筛选"), tint = MaterialTheme.colorScheme.primary) }
+                    } else null,
                 )
             }
             }
@@ -362,8 +397,13 @@ internal fun SessionDrawer(
     val unifiedCodex = state.unifiedCodexHistory
     val enabledAgentKinds = state.drawerEnabledAgentKinds()
     val agentFilterKey = effectiveDrawerAgentFilterKey(savedAgentFilterKey, state, enabledAgentKinds)
+    val isExtFilter = AgentCatalog.isExtKind(agentFilterKey)
     val agentFilter = drawerAgentFilter(agentFilterKey)
-    val agentLabel = if (unifiedCodex && agentFilter == DrawerAgentFilter.Codex) "Codex" else agentFilter.label
+    val agentLabel = when {
+        isExtFilter -> AgentCatalog.drawerFilterTitle(agentFilterKey) ?: agentTitle(agentFilterKey)
+        unifiedCodex && agentFilter == DrawerAgentFilter.Codex -> "Codex"
+        else -> agentFilter.label
+    }
     val openCodeUnavailable = state.openCodeAvailability
         ?.takeIf { state.e2eReady && agentFilter == DrawerAgentFilter.OpenCode }?.message()
     val currentProvider = state.currentProviders[agentFilter.key]
@@ -611,12 +651,14 @@ internal fun SessionDrawer(
                 )
                 DrawerAgentFilterMenu(
                     selected = agentFilter,
-                    onSelect = { savedAgentFilterKey = it.key },
+                    selectedKey = agentFilterKey,
+                    onSelectKey = { savedAgentFilterKey = it },
                     providerOptions = providerOptions,
                     providerFilterKey = providerKey,
                     onSelectProvider = { requestedProviderKey = it },
                     onRequestProviders = onRequestProviders,
                     visibleFilters = visibleDrawerAgentFilters(state, agentFilter, enabledAgentKinds),
+                    visibleExtKinds = visibleExtDrawerFilterKinds(state, agentFilterKey, enabledAgentKinds),
                     unifiedCodex = unifiedCodex,
                 )
             }
@@ -704,8 +746,8 @@ internal fun SessionDrawer(
                             Text(
                                 openCodeUnavailable ?: if (searchTerm.isEmpty()) {
                                     if (showArchived) L10n.tr("没有已归档的会话")
-                                    else if (agentFilter.hasProviderFilter && providerKey == CURRENT_CODEX_PROVIDER && currentProvider == null) L10n.tr("尚未获取当前 provider")
-                                    else if (agentFilter == DrawerAgentFilter.All) L10n.tr("还没有可显示的会话")
+                                    else if (!isExtFilter && agentFilter.hasProviderFilter && providerKey == CURRENT_CODEX_PROVIDER && currentProvider == null) L10n.tr("尚未获取当前 provider")
+                                    else if (!isExtFilter && agentFilter == DrawerAgentFilter.All) L10n.tr("还没有可显示的会话")
                                     else L10n.tr("没有{0}会话", agentLabel)
                                 } else L10n.tr("没有找到匹配的目录或会话"),
                                 style = MaterialTheme.typography.bodyMedium,
@@ -1065,7 +1107,7 @@ private fun DrawerSessionRow(row: CachedSessionRow, runtimeStatus: String?, runt
         Column(Modifier.fillMaxWidth()) {
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AgentIcon(agentBrand(row.agentKind), Modifier.size(16.dp))
+                AgentKindIcon(row.agentKind, Modifier.size(16.dp))
                 Text(row.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelMedium)
                 if (selecting && archiveUnavailableReason != null) Text(archiveUnavailableReason,
@@ -1091,6 +1133,7 @@ private fun DrawerSessionRow(row: CachedSessionRow, runtimeStatus: String?, runt
 internal fun RemoteState.canArchiveSessionKind(agentKind: String?, sessionId: String): Boolean {
     if (agentKind == null) return false
     if (agentKind == "hermes") return false
+    if (AgentCatalog.isExtKind(agentKind) || sessionId.startsWith("ext.")) return false
     if (agentKind == AGY_KIND || sessionId.startsWith("$AGY_KIND:")) return agyNegotiated
     if (agentKind == AGY_DESKTOP_KIND || sessionId.startsWith("agy-desktop:")) {
         return agyDesktopNegotiated && agyDesktopArchiveNegotiated

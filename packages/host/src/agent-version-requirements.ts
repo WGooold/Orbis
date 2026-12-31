@@ -1,4 +1,4 @@
-import type { AgentKind } from "@orbis/protocol";
+import type { BuiltInAgentKind } from "@orbis/protocol";
 import { AGY_HUB_MIN_VERSION } from "./agy-client.js";
 import { CLAUDE_MIN_VERSION } from "./claude-version.js";
 import { KIMI_DESKTOP_MIN_VERSION, KIMI_WEB_MIN_VERSION } from "./kimi-web-client.js";
@@ -28,4 +28,4 @@ export const agentVersionRequirements = {
   agy: { kind: "minimum", version: AGY_HUB_MIN_VERSION }, // Shared cli-server + Terminal TUI real-time sync minimum.
   agyDesktop: { kind: "unknown" }, // ADR-0121: platform-dependent Antigravity Desktop app and Sidecar/Hooks plugin.
   geminiWeb: { kind: "unknown" }, // ADR-0135: logged-in Chrome Gemini Web bridge; service version is not a CLI baseline.
-} as const satisfies Record<AgentKind, AgentVersionRequirement>;
+} as const satisfies Record<BuiltInAgentKind, AgentVersionRequirement>;

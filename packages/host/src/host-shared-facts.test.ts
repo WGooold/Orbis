@@ -48,6 +48,6 @@ describe("Host shared model services", () => {
     facts.identity({ hostId: "h", hostName: "Host", protocolVersion: 13 });
     expect(facts.identity({ hostId: "h", hostName: "Host", protocolVersion: 13, privateRaw: "secret" } as never)).toMatchObject({ ok: false, code: "invalid_fact" });
     expect(facts.readDomain("identity")).toEqual({ hostId: "h", hostName: "Host", protocolVersion: 13 });
-    expect(facts.backends({ backends: Array.from({ length: 17 }, () => ({ kind: "pi", ready: true, launchable: true, runtimeCount: 0, reason: null })) })).toMatchObject({ ok: false, code: "invalid_fact" });
+    expect(facts.backends({ backends: Array.from({ length: 129 }, () => ({ kind: "pi", ready: true, launchable: true, runtimeCount: 0, reason: null })) })).toMatchObject({ ok: false, code: "invalid_fact" });
   });
 });

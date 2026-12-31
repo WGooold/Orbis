@@ -697,6 +697,8 @@ data class RemoteState(
     val agyDesktopNegotiated: Boolean = false,
     val agyDesktopArchiveNegotiated: Boolean = false,
     val geminiWebNegotiated: Boolean = false,
+    val extAgentsNegotiated: Boolean = false,
+    val customAgents: List<CustomAgentSpec> = emptyList(),
     val prefersAutoSessionSpawn: Boolean = false,
     val sessionConfiguration: SessionConfigurationState = SessionConfigurationState(),
     /**
@@ -1623,7 +1625,13 @@ internal val RemoteState.canOperateSessions: Boolean
 
 /** Null means no policy has been received (including legacy Hosts); an empty set is authoritative. */
 internal fun RemoteState.enabledAgentKinds(): Set<String>? = agentEnablementRevision?.let {
-    agentEnablementRows.filter { row -> row.enabled }.mapTo(mutableSetOf()) { row -> row.kind }
+    val base = agentEnablementRows.filter { row -> row.enabled }.mapTo(mutableSetOf()) { row -> row.kind }
+    if (extAgentsNegotiated) {
+        customAgents.mapTo(base) { it.kind }
+        supportedAgents?.filterTo(base, AgentCatalog::isExtKind)
+        launchableAgents?.filterTo(base, AgentCatalog::isExtKind)
+    }
+    base
 }
 
 internal fun RemoteState.canCreateSessionOn(expectedHostId: String?): Boolean =
@@ -2621,9 +2629,12 @@ class RelayReducer(
                 val agyNegotiated = readyAdmitsAgy(message)
                 val agyDesktopNegotiated = readyAdmitsAgyDesktop(message)
                 val agyDesktopArchiveNegotiated = readyAdmitsAgyDesktopArchive(message)
+                val extAgentsNegotiated = readyAdmitsExtAgents(message)
+                val customAgents = if (extAgentsNegotiated) parseCustomAgentSpecs(message["customAgents"]) else emptyList()
                 val unifiedCodexHistory = readyAdmitsCodexHistory(message)
                 val projectionChanged = state.agyNegotiated != agyNegotiated || state.agyDesktopNegotiated != agyDesktopNegotiated ||
                     state.agyDesktopArchiveNegotiated != agyDesktopArchiveNegotiated ||
+                    state.extAgentsNegotiated != extAgentsNegotiated || state.customAgents != customAgents ||
                     state.geminiWebNegotiated != geminiWebNegotiated || state.openClawNegotiated != openClawNegotiated || state.unifiedCodexHistory != unifiedCodexHistory
                 // 「这台电脑支持哪些 agent」只有 Host 说得准。中继那条种子 device.ready 发的是
                 // 显式 `null`（它不知道装没装 codex）；任何一种"不知道"都保持原判（未知 = 不限制）。
@@ -2737,6 +2748,8 @@ class RelayReducer(
                     agyDesktopNegotiated = agyDesktopNegotiated,
                     agyDesktopArchiveNegotiated = agyDesktopArchiveNegotiated,
                     geminiWebNegotiated = geminiWebNegotiated,
+                    extAgentsNegotiated = extAgentsNegotiated,
+                    customAgents = customAgents,
                     unifiedCodexHistory = unifiedCodexHistory,
                     runtimeCloseNegotiated = readyAdmitsRuntimeClose(message),
                     runtimeViewCloseNegotiated = readyAdmitsRuntimeViewClose(message),
@@ -4478,10 +4491,12 @@ internal fun runtimeStatusText(status: String): String = when (status) {
 }
 
 internal fun RemoteState.allowsAgentSource(kind: String): Boolean =
-    agentEnablementRevision == null || agentEnablementRows.any { it.kind == kind && it.enabled }
+    agentEnablementRevision == null ||
+        agentEnablementRows.any { it.kind == kind && it.enabled } ||
+        (extAgentsNegotiated && AgentCatalog.isExtKind(kind) && (customAgents.any { it.kind == kind } || supportedAgents?.contains(kind) == true || launchableAgents?.contains(kind) == true))
 
 internal fun RemoteState.supportsSessionConfiguration(agentKind: String): Boolean =
-    allowsAgentSource(agentKind) && sessionConfigurationSupported && (agentKind != "openclaw" || openClawNegotiated) && (agentKind != AGY_KIND || agyNegotiated) && (agentKind != AGY_DESKTOP_KIND || agyDesktopNegotiated) && (agentKind != GEMINI_WEB_KIND || geminiWebNegotiated) && supportsKimiCode(agentKind)
+    allowsAgentSource(agentKind) && sessionConfigurationSupported && (agentKind != "openclaw" || openClawNegotiated) && (agentKind != AGY_KIND || agyNegotiated) && (agentKind != AGY_DESKTOP_KIND || agyDesktopNegotiated) && (agentKind != GEMINI_WEB_KIND || geminiWebNegotiated) && (!AgentCatalog.isExtKind(agentKind) || extAgentsNegotiated) && supportsKimiCode(agentKind)
 
 internal fun RemoteState.canLaunchAgy(): Boolean =
     e2eReady && supportsSessionConfiguration(AGY_KIND) && (launchableAgents ?: supportedAgents)?.contains(AGY_KIND) == true
@@ -4504,5 +4519,6 @@ internal fun RuntimeSummary.withNamespacedAgentKind(): RuntimeSummary = when {
     runtimeId.startsWith("$AGY_KIND:") -> copy(agentKind = AGY_KIND)
     runtimeId.startsWith("agy-desktop:") -> copy(agentKind = AGY_DESKTOP_KIND)
     runtimeId.startsWith("gemini-web:") -> copy(agentKind = GEMINI_WEB_KIND)
+    runtimeId.startsWith("ext.") -> AgentCatalog.runtimeAgentKind(runtimeId)?.let { copy(agentKind = it) } ?: this
     else -> this
 }

@@ -42,10 +42,11 @@ const MAX_SERVICES_PER_AGENT = 8;
 const MAX_SESSIONS_PER_WORKSPACE = 64;
 const MAX_PROCESSES_PER_WORKSPACE = 64;
 const MAX_FLAT_PROCESSES = 128;
-const MAX_SHARED_SERVICES = 24;
+const MAX_SHARED_SERVICES = 88;
 
 function agentDisplayLabel(kind: AgentKind): string {
-  return AGENT_CATALOG_ENTRIES[kind]?.hostDisplayLabel ?? kind;
+  const entries = AGENT_CATALOG_ENTRIES as Readonly<Record<string, { readonly hostDisplayLabel: string } | undefined>>;
+  return entries[kind]?.hostDisplayLabel ?? kind;
 }
 
 function alwaysLocalAgentKind(kind: AgentKind): boolean {
@@ -271,28 +272,46 @@ export class HostResourceManager {
     return this.#buildSnapshot(sample, serviceSources);
   }
 
-  async executeAction(requestId: string, action: HostResourceAction): Promise<HostResourcesActionResultMessage> {
+  async executeAction(
+    requestId: string,
+    action: HostResourceAction,
+    allowAgent?: (kind: AgentKind) => boolean,
+  ): Promise<HostResourcesActionResultMessage> {
     try {
       let terminatedCount = 0;
+      const agentAllowed = (kind: AgentKind | null | undefined): boolean =>
+        !allowAgent || !kind || allowAgent(kind);
       // Ensure `#ownedRoots` is reconciled against the current live system before acting.
       const currentSnapshot = await this.readSnapshot(false);
 
       switch (action.kind) {
         case "terminate_process": {
+          const proc = currentSnapshot.processes.find(p => p.id === action.targetId || p.pid === action.pid);
+          if (proc && !agentAllowed(proc.agentKind)) throw new Error("该进程不属于当前客户端可见范围");
           terminatedCount = await this.#terminateProcessTargets(currentSnapshot, [{ targetId: action.targetId, pid: action.pid }]);
           break;
         }
         case "terminate_processes": {
-          terminatedCount = await this.#terminateProcessTargets(currentSnapshot, action.targets);
+          const allowedTargets = action.targets.filter(t => {
+            const proc = currentSnapshot.processes.find(p => p.id === t.targetId || p.pid === t.pid);
+            return !proc || agentAllowed(proc.agentKind);
+          });
+          terminatedCount = await this.#terminateProcessTargets(currentSnapshot, allowedTargets);
           break;
         }
         case "terminate_session": {
+          const targetSess = currentSnapshot.workspaces
+            .flatMap(w => w.sessions)
+            .find(s => s.id === action.sessionItemId || (action.runtimeId != null && s.runtimeId === action.runtimeId));
+          if (targetSess && !agentAllowed(targetSess.agentKind)) {
+            throw new Error("该会话不属于当前客户端可见范围");
+          }
           terminatedCount = await this.#terminateSessionItem(currentSnapshot, action);
           break;
         }
         case "cleanup_orphans": {
           const orphanTargets = currentSnapshot.processes
-            .filter(item => item.isOrphan && item.canTerminate)
+            .filter(item => item.isOrphan && item.canTerminate && agentAllowed(item.agentKind))
             .map(item => ({ targetId: item.id, pid: item.pid }));
           terminatedCount = orphanTargets.length > 0
             ? await this.#terminateOwnedTargets(orphanTargets, { preserveDesktop: true })
@@ -301,7 +320,7 @@ export class HostResourceManager {
         }
         case "terminate_all_managed": {
           const processTargets = currentSnapshot.processes
-            .filter(item => item.canTerminate && item.kind !== "service" && Boolean(this.#ownedRoots.get(item.pid)?.ownedByOrbis))
+            .filter(item => item.canTerminate && item.kind !== "service" && agentAllowed(item.agentKind) && Boolean(this.#ownedRoots.get(item.pid)?.ownedByOrbis))
             .map(item => ({ targetId: item.id, pid: item.pid }));
           if (processTargets.length > 0) {
             terminatedCount += await this.#terminateOwnedTargets(processTargets, { preserveDesktop: true });
@@ -309,7 +328,7 @@ export class HostResourceManager {
           if (this.#closeSession) {
             for (const ws of currentSnapshot.workspaces) {
               for (const session of ws.sessions) {
-                if (session.canTerminate && session.terminateMode === "session" && session.runtimeId) {
+                if (session.canTerminate && session.terminateMode === "session" && session.runtimeId && agentAllowed(session.agentKind)) {
                   const closed = await this.#closeSession({
                     runtimeId: session.runtimeId,
                     sessionId: session.sessionId,
@@ -323,6 +342,8 @@ export class HostResourceManager {
           break;
         }
         case "restart_service": {
+          const svc = currentSnapshot.sharedServices.find(item => item.id === action.serviceId);
+          if (svc && !agentAllowed(svc.agentKind)) throw new Error("该后台服务不属于当前客户端可见范围");
           if (!this.#restartService) throw new Error("当前运行模式不支持重启该后台服务");
           const ok = await this.#restartService(action.serviceId);
           if (!ok) throw new Error("重启后台服务未完成，请稍后重试");
@@ -331,6 +352,7 @@ export class HostResourceManager {
         }
         case "terminate_service": {
           const svc = currentSnapshot.sharedServices.find(item => item.id === action.serviceId);
+          if (svc && !agentAllowed(svc.agentKind)) throw new Error("该后台服务不属于当前客户端可见范围");
           if (!svc || !svc.canTerminate) {
             throw new Error(svc?.locality === "remote" ? "远程后台服务不在当前电脑上，无法直接结束" : "该后台服务当前无法直接结束");
           }

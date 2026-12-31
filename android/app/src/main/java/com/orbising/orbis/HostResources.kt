@@ -1302,6 +1302,8 @@ private fun ResourceGroupIcon(group: AgentResourceGroupUi, palette: OrbisPalette
             val brand = knownAgentBrand(group.agentKind)
             if (brand != null) {
                 AgentIcon(brand, Modifier.size(18.dp))
+            } else if (AgentCatalog.isExtKind(group.agentKind)) {
+                AgentKindIcon(group.agentKind, Modifier.size(18.dp))
             } else {
                 Icon(
                     OrbisSymbols.Computer,

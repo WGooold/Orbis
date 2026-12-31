@@ -19,28 +19,104 @@ var extensionTargetLabels = {"claude": "Claude Code", "codex": "Codex", "dsh": "
 var nativeAdditiveKinds = ["opencode", "openclaw", "hermes", "kimiCode"]
 var nativeConfigFiles = {"opencode": "opencode.json", "openclaw": "openclaw.json", "hermes": "config.yaml", "kimiCode": "config.toml", "pi": "models.json"}
 var providerModelDefaults = {"dsh": {"contextWindow": 262144, "maxTokens": 32768}, "kimiCode": {"contextWindow": 131072, "maxTokens": null}}
+var extPalettes = [
+    { light: "#2b5b84", dark: "#8cc4f7" },
+    { light: "#2e6b5e", dark: "#84d9c5" },
+    { light: "#6b4c8c", dark: "#c5a8f0" },
+    { light: "#8a4f2a", dark: "#f0b68c" },
+    { light: "#7a3b5e", dark: "#eca3ca" },
+    { light: "#3f5e78", dark: "#9ec2e0" }
+]
+var customAgentsByKind = {}
+var customAgentOrder = []
+
+function isExtKind(kind) {
+    return typeof kind === "string" && /^ext\.[a-z0-9][a-z0-9-]{0,30}$/.test(kind)
+}
+
+function extSlugHash(slug) {
+    var h = 0
+    for (var i = 0; i < slug.length; i++) h = ((h * 31) + slug.charCodeAt(i)) >>> 0
+    return h
+}
+
+function extFallbackTitle(kind) {
+    var slug = kind.slice(4)
+    return slug.split("-").filter(Boolean).map(function (w) { return w.charAt(0).toUpperCase() + w.slice(1) }).join(" ") || kind
+}
+
+function extFallbackMonogram(slug) {
+    var parts = slug.split("-").filter(Boolean)
+    if (parts.length >= 2) return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase()
+    var clean = slug.replace(/[^a-z0-9]/g, "").toUpperCase()
+    return clean.length >= 2 ? clean.slice(0, 2) : (clean + "X").slice(0, 2)
+}
+
+function updateCustomAgents(list) {
+    var nextMap = {}
+    var nextOrder = []
+    if (Array.isArray(list)) {
+        for (var i = 0; i < list.length; i++) {
+            var item = list[i]
+            if (!item || !isExtKind(item.kind)) continue
+            nextMap[item.kind] = item
+            nextOrder.push(item.kind)
+        }
+    }
+    customAgentsByKind = nextMap
+    customAgentOrder = nextOrder
+}
+
+function customAgent(kind) {
+    return kind && Object.prototype.hasOwnProperty.call(customAgentsByKind, kind) ? customAgentsByKind[kind] : null
+}
+
+function monogram(kind) {
+    if (!isExtKind(kind)) return ""
+    var c = customAgent(kind)
+    return (c && c.monogram) ? String(c.monogram).toUpperCase().slice(0, 3) : extFallbackMonogram(kind.slice(4))
+}
 
 function brandColor(kind, dark, fallback) {
+    if (isExtKind(kind)) {
+        var c = customAgent(kind)
+        if (c && c.lightHex && c.darkHex) return dark ? String(c.darkHex).toLowerCase() : String(c.lightHex).toLowerCase()
+        var pal = extPalettes[extSlugHash(kind.slice(4)) % extPalettes.length]
+        return dark ? pal.dark : pal.light
+    }
     var brand = Object.prototype.hasOwnProperty.call(agentBrands, kind) ? agentBrands[kind] : ""
     if (!brand) return fallback
     return dark ? brandDarkColors[brand] : brandLightColors[brand]
 }
 
 function qmlMarkSpec(kind) {
+    if (isExtKind(kind)) return { type: "monogram", text: monogram(kind) }
     var brand = Object.prototype.hasOwnProperty.call(agentBrands, kind) ? agentBrands[kind] : ""
     return brand ? brandQmlMarks[brand] : null
 }
 
 function hostDisplayLabel(kind, wireLabel) {
+    if (isExtKind(kind)) {
+        var c = customAgent(kind)
+        return (c && c.title) ? c.title : (wireLabel || extFallbackTitle(kind))
+    }
     return Object.prototype.hasOwnProperty.call(hostDisplayLabelOverrides, kind) ? hostDisplayLabelOverrides[kind] : wireLabel
 }
 
 function hostAgentName(kind) {
+    if (isExtKind(kind)) {
+        var c = customAgent(kind)
+        return (c && c.title) ? c.title : extFallbackTitle(kind)
+    }
     return Object.prototype.hasOwnProperty.call(hostAgentNames, kind) ? hostAgentNames[kind] : kind
 }
 
 function botDisplayName(kind) {
     if (!kind) return "Agent"
+    if (isExtKind(kind)) {
+        var c = customAgent(kind)
+        return (c && (c.shortTitle || c.title)) ? (c.shortTitle || c.title) : extFallbackTitle(kind)
+    }
     return Object.prototype.hasOwnProperty.call(botAgentNames, kind) ? botAgentNames[kind] : kind
 }
 
@@ -57,6 +133,10 @@ function isPrimaryTwin(kind) {
 }
 
 function variantBadge(kind) {
+    if (isExtKind(kind)) {
+        var c = customAgent(kind)
+        return (c && c.variantBadge) ? c.variantBadge : ""
+    }
     return Object.prototype.hasOwnProperty.call(variantBadges, kind) ? variantBadges[kind] : ""
 }
 

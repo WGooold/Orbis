@@ -616,6 +616,7 @@ func deviceAgentFeatures(
         agyDesktopFeature,
         agyDesktopArchiveFeature,
         geminiWebFeature,
+        extAgentsFeature,
         "agent.enablement.v1",
         agentDialReviewFeature,
         "state.compact-bootstrap.v1",
@@ -675,6 +676,37 @@ let geminiWebFeature = "agent.geminiWeb"
 func readyAdmitsGeminiWeb(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(geminiWebFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(geminiWebFeature)
+}
+
+let extAgentsFeature = "agent.ext.v1"
+func readyAdmitsExtAgents(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(extAgentsFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(extAgentsFeature)
+}
+
+func parseCustomAgentSpecs(_ raw: Any?) -> [AgentCatalog.CustomAgentSpec] {
+    guard let list = raw as? [[String: Any]] else { return [] }
+    return list.compactMap { item in
+        guard let kind = item["kind"] as? String, AgentCatalog.isExtKind(kind),
+              let slug = item["slug"] as? String,
+              let title = item["title"] as? String, !title.isEmpty else { return nil }
+        let shortTitle = (item["shortTitle"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? String(title.prefix(32))
+        let lightHex = AgentCatalog.parseHexUInt24(item["lightHex"] as? String, fallback: 0x2B5B84)
+        let darkHex = AgentCatalog.parseHexUInt24(item["darkHex"] as? String, fallback: 0x8CC4F7)
+        let monogram = (item["monogram"] as? String).flatMap { $0.isEmpty ? nil : String($0.uppercased().prefix(3)) } ?? (AgentCatalog.monogram(for: kind) ?? "EX")
+        return AgentCatalog.CustomAgentSpec(
+            kind: kind,
+            slug: slug,
+            title: title,
+            shortTitle: shortTitle,
+            lightHex: lightHex,
+            darkHex: darkHex,
+            monogram: monogram,
+            variantBadge: item["variantBadge"] as? String,
+            transport: (item["transport"] as? String) ?? "acp-ws",
+            viewOnlyClose: (item["viewOnlyClose"] as? Bool) ?? false
+        )
+    }
 }
 
 func isGeminiWebAgent(kind: String?, runtimeId: String?) -> Bool {

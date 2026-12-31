@@ -1,13 +1,17 @@
 package com.orbising.orbis
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import com.orbising.orbis.OrbisActionIcon as Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -19,9 +23,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -56,18 +65,39 @@ internal fun knownAgentBrand(kind: String?): AgentBrand? =
 /** Desktop entries are the app window on the computer; "headless" describes only terminal Agents (ADR-0022, ADR-0076). */
 internal fun ownsComputerWindow(kind: String?) = AgentCatalog.ownsComputerWindow(kind)
 internal val LocalAgentBrand = staticCompositionLocalOf { AgentBrand.Pi }
+internal val LocalAgentKind = staticCompositionLocalOf<String?> { null }
 internal val LocalBotChatIdentity = staticCompositionLocalOf<BotChatIdentity?> { null }
 
 @Composable
 internal fun AgentBrand.accent(): Color =
     Color(if (LocalOrbisDarkTheme.current) AgentCatalog.brandDarkArgb(key) else AgentCatalog.brandLightArgb(key))
 
+@Composable
+internal fun agentKindAccent(kind: String?): Color =
+    if (AgentCatalog.isExtKind(kind)) {
+        Color(if (LocalOrbisDarkTheme.current) AgentCatalog.kindDarkArgb(kind) else AgentCatalog.kindLightArgb(kind))
+    } else {
+        agentBrand(kind).accent()
+    }
+
+@Composable
+internal fun currentAgentDisplayTitle(): String {
+    val activeKind = LocalAgentKind.current
+    return if (AgentCatalog.isExtKind(activeKind)) agentTitle(activeKind) else LocalAgentBrand.current.title
+}
+
+@Composable
+internal fun currentAgentAccent(): Color {
+    val activeKind = LocalAgentKind.current
+    return if (AgentCatalog.isExtKind(activeKind)) agentKindAccent(activeKind) else LocalAgentBrand.current.accent()
+}
+
 /** Keep the shared soft base; focus rings, actions and selection inherit the agent accent. */
 @Composable
 internal fun AgentTheme(brand: AgentBrand, content: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val accent = brand.accent()
-    CompositionLocalProvider(LocalAgentBrand provides brand) {
+    CompositionLocalProvider(LocalAgentBrand provides brand, LocalAgentKind provides null) {
         MaterialTheme(
             colorScheme = colors.copy(
                 primary = accent,
@@ -81,7 +111,33 @@ internal fun AgentTheme(brand: AgentBrand, content: @Composable () -> Unit) {
 }
 
 @Composable
-internal fun AgentIcon(brand: AgentBrand, modifier: Modifier = Modifier, description: String? = null, tintOverride: Color? = null) {
+internal fun AgentTheme(kind: String?, content: @Composable () -> Unit) {
+    if (!AgentCatalog.isExtKind(kind)) {
+        AgentTheme(agentBrand(kind), content)
+        return
+    }
+    val colors = MaterialTheme.colorScheme
+    val accent = agentKindAccent(kind)
+    CompositionLocalProvider(LocalAgentBrand provides AgentBrand.Pi, LocalAgentKind provides kind) {
+        MaterialTheme(
+            colorScheme = colors.copy(
+                primary = accent,
+                onPrimary = if (LocalOrbisDarkTheme.current) Color(0xFF192326) else Color.White,
+                primaryContainer = lerp(colors.surface, accent, 0.14f),
+                onPrimaryContainer = accent,
+            ),
+            content = content,
+        )
+    }
+}
+
+@Composable
+private fun AgentBrandIcon(
+    brand: AgentBrand,
+    modifier: Modifier = Modifier,
+    description: String? = null,
+    tintOverride: Color? = null,
+) {
     Icon(
         painter = painterResource(if (LocalOrbisDarkTheme.current) brand.darkIcon else brand.icon),
         contentDescription = description,
@@ -95,12 +151,81 @@ internal fun AgentIcon(brand: AgentBrand, modifier: Modifier = Modifier, descrip
     )
 }
 
+@Composable
+internal fun AgentKindIcon(
+    kind: String?,
+    modifier: Modifier = Modifier,
+    description: String? = null,
+    tintOverride: Color? = null,
+    badgeChrome: Boolean = true,
+) {
+    if (!AgentCatalog.isExtKind(kind)) {
+        AgentBrandIcon(agentBrand(kind), modifier, description, tintOverride)
+        return
+    }
+    val monogram = AgentCatalog.monogram(kind) ?: "EX"
+    val tone = tintOverride ?: agentKindAccent(kind)
+    val dark = LocalOrbisDarkTheme.current
+    val density = LocalDensity.current
+    BoxWithConstraints(
+        modifier = modifier
+            .size(22.dp)
+            .then(
+                if (badgeChrome) {
+                    val shape = RoundedCornerShape(percent = 28)
+                    Modifier
+                        .background(tone.copy(alpha = if (dark) 0.16f else 0.11f), shape)
+                        .border(1.dp, tone.copy(alpha = if (dark) 0.36f else 0.28f), shape)
+                } else Modifier,
+            )
+            .then(if (description != null) Modifier.semantics { contentDescription = description } else Modifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        val side = minOf(maxWidth, maxHeight)
+        val fontSize = with(density) { (side * (if (monogram.length >= 3) 0.42f else 0.50f)).toSp() }
+        Text(
+            text = monogram,
+            color = tone,
+            fontSize = fontSize,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+internal fun AgentIcon(brand: AgentBrand, modifier: Modifier = Modifier, description: String? = null, tintOverride: Color? = null) {
+    val activeExtKind = LocalAgentKind.current?.takeIf { AgentCatalog.isExtKind(it) && brand == AgentBrand.Pi }
+    if (activeExtKind != null) {
+        AgentKindIcon(activeExtKind, modifier, description, tintOverride)
+        return
+    }
+    AgentBrandIcon(brand, modifier, description, tintOverride)
+}
+
 /** A recessed identity medallion, never an extra click target. */
 @Composable
 internal fun AgentEmblem(brand: AgentBrand, size: Dp = 40.dp) {
     Box(Modifier.size(size), contentAlignment = Alignment.Center) {
         AgentIconRecess(Modifier.fillMaxSize())
         AgentIcon(brand, Modifier.size(size * 0.56f))
+    }
+}
+
+@Composable
+internal fun AgentKindEmblem(kind: String?, size: Dp = 40.dp) {
+    if (!AgentCatalog.isExtKind(kind)) {
+        Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+            AgentIconRecess(Modifier.fillMaxSize())
+            AgentBrandIcon(agentBrand(kind), Modifier.size(size * 0.56f))
+        }
+        return
+    }
+    Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+        AgentIconRecess(Modifier.fillMaxSize())
+        AgentKindIcon(kind, Modifier.size(size * 0.62f), badgeChrome = false)
     }
 }
 
@@ -125,11 +250,18 @@ internal fun AgentLabel(brand: AgentBrand, modifier: Modifier = Modifier, suffix
         }
         return
     }
+    val activeExtKind = LocalAgentKind.current?.takeIf { AgentCatalog.isExtKind(it) && brand == AgentBrand.Pi }
+    val displayTitle = if (activeExtKind != null) agentTitle(activeExtKind) else brand.title
+    val accent = if (activeExtKind != null) agentKindAccent(activeExtKind) else brand.accent()
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        AgentIcon(brand, Modifier.size(16.dp).orbisIconBaseline(MaterialTheme.typography.labelMedium.fontSize))
+        if (activeExtKind != null) {
+            AgentKindIcon(activeExtKind, Modifier.size(16.dp).orbisIconBaseline(MaterialTheme.typography.labelMedium.fontSize))
+        } else {
+            AgentIcon(brand, Modifier.size(16.dp).orbisIconBaseline(MaterialTheme.typography.labelMedium.fontSize))
+        }
         Text(
-            if (suffix == null) brand.title else L10n.tr("{0}，{1}", brand.title, suffix),
-            color = brand.accent(),
+            if (suffix == null) displayTitle else L10n.tr("{0}，{1}", displayTitle, suffix),
+            color = accent,
             style = MaterialTheme.typography.labelMedium,
         )
     }

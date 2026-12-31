@@ -7,6 +7,7 @@ import {
   ALL_AGENT_EXTENSION_TARGETS,
   AgentExtensionTargetSchema,
   AgentKindSchema,
+  BuiltInAgentKindSchema,
   DIAL_PROVIDER_GROUPS,
   LIVE_ACTIVITY_AGENT_KINDS,
   LIVE_ACTIVITY_V1_WIRE_AGENT_KINDS,
@@ -20,7 +21,9 @@ import {
 
 describe("unified cross-platform agent catalog (ADR-0106)", () => {
   it("preserves released wire enum ordering and legacy enablement labels", () => {
-    expect(AgentKindSchema.options).toEqual(WIRE_AGENT_KINDS);
+    expect(BuiltInAgentKindSchema.options).toEqual(WIRE_AGENT_KINDS);
+    expect(AgentKindSchema.parse("ext.demo-agent")).toBe("ext.demo-agent");
+    expect(AgentKindSchema.safeParse("ext:colon-disallowed").success).toBe(false);
     expect(WIRE_AGENT_KINDS).toEqual([
       "pi",
       "codex",

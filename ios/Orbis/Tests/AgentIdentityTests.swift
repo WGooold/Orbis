@@ -51,4 +51,56 @@ final class AgentIdentityTests: XCTestCase {
         XCTAssertEqual(SlashCommand.viewCloseCapability, "orbis-exit-view")
     }
 
+    func testCustomExtAgentsHydrateMonogramBrandAndCloseSemantics() {
+        defer { AgentCatalog.updateCustomAgents([]) }
+        XCTAssertEqual(AgentIdentity(kind: "ext.cursor-agent")?.monogram, "CA")
+        XCTAssertEqual(AgentIdentity(kind: "ext.cursor-agent")?.title, "Cursor Agent")
+        XCTAssertEqual(AgentCatalog.runtimeAgentKind("ext.cursor-agent:sess-1"), "ext.cursor-agent")
+        XCTAssertNil(AgentCatalog.runtimeAgentKind("ext.cursor-agent"))
+        XCTAssertNil(AgentCatalog.runtimeAgentKind("ext.cursor-agent:"))
+
+        let specs = parseCustomAgentSpecs([
+            [
+                "kind": "ext.cursor-agent",
+                "slug": "cursor-agent",
+                "title": "Cursor Agent",
+                "shortTitle": "Cursor",
+                "lightHex": "#2B5B84",
+                "darkHex": "#8CC4F7",
+                "monogram": "CR",
+                "variantBadge": "desktop",
+                "transport": "acp-ws",
+                "viewOnlyClose": false,
+            ],
+            [
+                "kind": "ext.aider-tui",
+                "slug": "aider-tui",
+                "title": "Aider TUI",
+                "shortTitle": "Aider",
+                "lightHex": "#2E6B5E",
+                "darkHex": "#84D9C5",
+                "monogram": "AI",
+                "transport": "loopback",
+                "viewOnlyClose": true,
+            ],
+        ])
+        AgentCatalog.updateCustomAgents(specs)
+        XCTAssertEqual(AgentIdentity(kind: "ext.cursor-agent")?.monogram, "CR")
+        XCTAssertEqual(AgentCatalog.drawerFilterTitle(for: "ext.cursor-agent"), "Cursor Agent")
+        XCTAssertEqual(AgentCatalog.botDisplayName(for: "ext.cursor-agent"), "Cursor")
+        XCTAssertEqual(AgentCatalog.accentHex(for: "ext.cursor-agent", dark: false), 0x2B5B84)
+        XCTAssertEqual(AgentCatalog.accentHex(for: "ext.cursor-agent", dark: true), 0x8CC4F7)
+        XCTAssertFalse(AgentCatalog.isViewOnlyClose("ext.cursor-agent"))
+        XCTAssertTrue(AgentCatalog.isViewOnlyClose("ext.aider-tui"))
+
+        let readyOffer: [String: Any] = ["hostFeatures": ["device.features", "agent.ext.v1"]]
+        XCTAssertTrue(deviceAgentFeatures(readyOffer).contains("agent.ext.v1"))
+
+        let closeCmd = SlashCommand(name: SlashCommand.closeCapability, description: "close", source: "builtin", closeGeneration: "gen-1")
+        let viewCloseCmd = SlashCommand(name: SlashCommand.viewCloseCapability, description: "view-close", source: "builtin", closeGeneration: "gen-2")
+        let acpRuntime = RuntimeSummary(runtimeId: "ext.cursor-agent:s1", name: "S1", cwd: "/tmp", status: "idle", sessionId: "ext.cursor-agent:s1", agentKind: "ext.cursor-agent")
+        let tuiRuntime = RuntimeSummary(runtimeId: "ext.aider-tui:s2", name: "S2", cwd: "/tmp", status: "idle", sessionId: "ext.aider-tui:s2", agentKind: "ext.aider-tui")
+        XCTAssertEqual(acpRuntime.remoteCloseCommand([closeCmd, viewCloseCmd], negotiated: true)?.name, SlashCommand.closeCapability)
+        XCTAssertEqual(tuiRuntime.remoteCloseCommand([closeCmd, viewCloseCmd], negotiated: true)?.name, SlashCommand.viewCloseCapability)
+    }
 }

@@ -43,7 +43,7 @@ export type HostLoopbackServerOptions = {
   hostId: string;
   log?: (line: string) => void;
   /** 本机 runtime 注册（含 `/reload` 之后带着同一个 runtimeId 重新注册）。 */
-  admitRuntime?: () => boolean;
+  admitRuntime?: (metadata?: RuntimeMetadata) => boolean;
   onRuntimeOnline?: (runtime: RuntimeMetadata) => void;
   onRuntimeOffline?: (runtimeId: string, reason: string) => void;
   onRuntimeEvent?: (runtimeId: string, sequence: number, event: RuntimeEvent) => void;
@@ -110,6 +110,10 @@ export class HostLoopbackServer {
 
   get descriptor(): LoopbackDescriptor | undefined {
     return this.#descriptor;
+  }
+
+  get descriptorPath(): string | undefined {
+    return this.#descriptorPath;
   }
 
   /** 当前在线（已注册且 socket 未关）的本机 runtime。 */
@@ -269,7 +273,13 @@ export class HostLoopbackServer {
 
   /** Retire the registration before closing the sockets; in-flight frames cannot reattach it. */
   disconnectRuntimes(reason: string): void {
-    for (const [runtimeId, entry] of this.#runtimes) {
+    this.disconnectMatching(() => true, reason);
+  }
+
+  /** Retire matching runtime registrations synchronously and close their loopback sockets. */
+  disconnectMatching(predicate: (runtimeId: string) => boolean, reason: string): void {
+    for (const [runtimeId, entry] of [...this.#runtimes.entries()]) {
+      if (!predicate(runtimeId)) continue;
       this.#runtimes.delete(runtimeId);
       entry.socket.close(1000, reason);
       this.#options.onRuntimeOffline?.(runtimeId, reason);
@@ -540,7 +550,8 @@ export class HostLoopbackServer {
     let protocolVersion: DeviceProtocolVersion | undefined;
 
     socket.on("message", (raw, isBinary) => {
-      if (authenticated && (this.#options.admitRuntime?.() === false || (runtimeId !== undefined && this.#runtimes.get(runtimeId)?.socket !== socket))) return;
+      const currentEntry = runtimeId !== undefined ? this.#runtimes.get(runtimeId) : undefined;
+      if (authenticated && (this.#options.admitRuntime?.(currentEntry?.metadata) === false || (runtimeId !== undefined && currentEntry?.socket !== socket))) return;
       if (isBinary) {
         if (!authenticated || runtimeId === undefined) return;
         const bytes = Buffer.from(raw as ArrayBuffer);
@@ -595,7 +606,7 @@ export class HostLoopbackServer {
           socket.close(1008, "loopback token 不匹配");
           return;
         }
-        if (this.#options.admitRuntime?.() === false) {
+        if (this.#options.admitRuntime?.(message.runtime) === false) {
           socket.close(1008, "Agent disabled");
           return;
         }

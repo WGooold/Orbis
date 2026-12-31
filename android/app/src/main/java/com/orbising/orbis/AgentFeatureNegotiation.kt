@@ -1,8 +1,10 @@
 package com.orbising.orbis
 
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 
 internal const val AGENT_ENABLEMENT_FEATURE = "agent.enablement.v1"
@@ -30,6 +32,7 @@ internal const val AGY_DESKTOP_FEATURE = "agent.agyDesktop"
 internal const val AGY_DESKTOP_ARCHIVE_FEATURE = "agent.agyDesktop.archive"
 internal const val GEMINI_WEB_KIND = "geminiWeb"
 internal const val GEMINI_WEB_FEATURE = "agent.geminiWeb"
+internal const val EXT_AGENTS_FEATURE = "agent.ext.v1"
 private const val KIMI_CODE_FEATURE = "agent.kimiCode"
 private const val KIMI_CODE_DESKTOP_FEATURE = "agent.kimiCodeDesktop"
 internal fun readyAdmitsCodexHistory(ready: JsonObject): Boolean =
@@ -97,6 +100,41 @@ internal fun readyAdmitsAgyDesktopArchive(ready: JsonObject): Boolean =
 internal fun readyAdmitsGeminiWeb(ready: JsonObject): Boolean =
     GEMINI_WEB_FEATURE in ready.features("hostFeatures") && GEMINI_WEB_FEATURE in ready.features("deviceFeatures")
 
+internal fun readyAdmitsExtAgents(ready: JsonObject): Boolean =
+    EXT_AGENTS_FEATURE in ready.features("hostFeatures") && EXT_AGENTS_FEATURE in ready.features("deviceFeatures")
+
+internal fun parseCustomAgentSpecs(raw: JsonElement?): List<CustomAgentSpec> {
+    val list = raw as? JsonArray ?: return emptyList()
+    return list.mapNotNull { entry ->
+        val obj = entry as? JsonObject ?: return@mapNotNull null
+        val kind = (obj["kind"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull ?: return@mapNotNull null
+        if (!AgentCatalog.isExtKind(kind)) return@mapNotNull null
+        val slug = (obj["slug"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull ?: return@mapNotNull null
+        val title = (obj["title"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+        val shortTitle = (obj["shortTitle"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.takeIf(String::isNotBlank)
+            ?: title.take(32)
+        val lightArgb = AgentCatalog.parseHexArgb((obj["lightHex"] as? JsonPrimitive)?.contentOrNull, 0xFF2B5B84)
+        val darkArgb = AgentCatalog.parseHexArgb((obj["darkHex"] as? JsonPrimitive)?.contentOrNull, 0xFF8CC4F7)
+        val monogram = (obj["monogram"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull
+            ?.takeIf(String::isNotBlank)?.uppercase()?.take(3) ?: (AgentCatalog.monogram(kind) ?: "EX")
+        val variantBadge = (obj["variantBadge"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull
+        val transport = (obj["transport"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull ?: "acp-ws"
+        val viewOnlyClose = (obj["viewOnlyClose"] as? JsonPrimitive)?.booleanOrNull ?: false
+        CustomAgentSpec(
+            kind = kind,
+            slug = slug,
+            title = title,
+            shortTitle = shortTitle,
+            lightArgb = lightArgb,
+            darkArgb = darkArgb,
+            monogram = monogram,
+            variantBadge = variantBadge,
+            transport = transport,
+            viewOnlyClose = viewOnlyClose,
+        )
+    }
+}
+
 internal fun readyAdmitsOpenClaw(ready: JsonObject): Boolean =
     "agent.openclaw" in ready.features("hostFeatures") && "agent.openclaw" in ready.features("deviceFeatures")
 
@@ -122,6 +160,7 @@ internal fun requestedAgentFeatures(
         (AGY_DESKTOP_FEATURE !in features || readyAdmitsAgyDesktop(ready)) &&
         (AGY_DESKTOP_ARCHIVE_FEATURE !in features || readyAdmitsAgyDesktopArchive(ready)) &&
         (GEMINI_WEB_FEATURE !in features || readyAdmitsGeminiWeb(ready)) &&
+        (EXT_AGENTS_FEATURE !in features || readyAdmitsExtAgents(ready)) &&
         (KIMI_CODE_FEATURE !in features || KIMI_CODE_FEATURE in ready.features("deviceFeatures")) &&
         (KIMI_CODE_DESKTOP_FEATURE !in features || KIMI_CODE_DESKTOP_FEATURE in ready.features("deviceFeatures")) &&
         (CODEX_UNIFIED_HISTORY !in features || readyAdmitsCodexHistory(ready)) &&

@@ -45,7 +45,13 @@ QtObject {
     readonly property color agentHermes: AgentCatalog.brandColor("hermes", dark, ink)
     readonly property color agentAgy: AgentCatalog.brandColor("agy", dark, ink)
     readonly property color agentOpencode: AgentCatalog.brandColor("opencode", dark, ink)
+    property int customAgentsRevision: 0
+    function syncCustomAgents(list) {
+        AgentCatalog.updateCustomAgents(list)
+        customAgentsRevision += 1
+    }
     function agent(kind) {
+        void customAgentsRevision
         if (kind === "orbisBot") return accent
         return AgentCatalog.brandColor(kind, dark, ink)
     }

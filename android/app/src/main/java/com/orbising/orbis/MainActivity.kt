@@ -615,6 +615,10 @@ internal fun RemoteApp(
         }
     }
     var handledOpenBotToken by remember { mutableIntStateOf(0) }
+    remember(state.hostId, state.customAgents) {
+        AgentCatalog.updateCustomAgents(state.customAgents)
+        true
+    }
     var requestedWorkbench by rememberSaveable { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(openBotRequestToken, botTabAvailable) {
         // Wait for capabilities on cold start, and consume each navigation intent only once.
@@ -1169,11 +1173,11 @@ internal fun RemoteApp(
                                         clearError = { model.clearPairingError(); model.clearError() },
                                         onCancel = { addingHost = false; model.clearPairingError() },
                                     )
-                                    HomeOverlay.OfflineHistory -> AgentTheme(agentBrand(state.sessions[state.selectedOfflineSessionId]?.agentKind)) {
+                                    HomeOverlay.OfflineHistory -> AgentTheme(state.sessions[state.selectedOfflineSessionId]?.agentKind) {
                                         OfflineHistoryScreen(state, state.selectedOfflineSessionId, model, onBack = { model.selectOfflineSession(null) })
                                     }
-                                    HomeOverlay.Chat -> AgentTheme(agentBrand(state.runtimes[state.selectedRuntimeId]?.agentKind ?: state.launchPage?.agentKind ?:
-                                        state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
+                                    HomeOverlay.Chat -> AgentTheme(state.runtimes[state.selectedRuntimeId]?.agentKind ?: state.launchPage?.agentKind ?:
+                                        state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind) {
                                         ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = { firstDraftSend = null },
                                             onAbandonLaunch = { openNewSessionDraft(it) },
                                             onOpenRemoteDesktop = if (miniWindowHostedInRemoteDesktop) null else ({ openRemoteDesktop(fromChat = true) }),
@@ -2352,7 +2356,7 @@ internal fun RuntimeListScreen(
                                             verticalAlignment = Alignment.Top,
                                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         ) {
-                                            AgentEmblem(agentBrand(runtime.agentKind), 40.dp)
+                                            AgentKindEmblem(runtime.agentKind, 40.dp)
                                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                                 MotionText(row.card.title, style = MaterialTheme.typography.titleMedium,
                                                     fontWeight = FontWeight.SemiBold, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -2364,7 +2368,7 @@ internal fun RuntimeListScreen(
                                                     Text(runtime.model?.let(::modelLabel)?.takeIf(String::isNotBlank)
                                                         ?: agentTitle(runtime.agentKind),
                                                         modifier = Modifier.weight(1f),
-                                                        style = MaterialTheme.typography.labelSmall, color = agentBrand(runtime.agentKind).accent(),
+                                                        style = MaterialTheme.typography.labelSmall, color = agentKindAccent(runtime.agentKind),
                                                         maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                                     if (row.card.hasPendingInteraction) {
                                                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -3711,7 +3715,7 @@ internal fun ChatScreen(
                                 if (!compactConfiguration) Text(botChatIdentity.name, style = MaterialTheme.typography.labelLarge, color = LocalOrbisPalette.current.accent)
                             } else {
                                 AgentIcon(LocalAgentBrand.current, Modifier.size(MetaLineLeadingSlot))
-                                if (!compactConfiguration) Text(LocalAgentBrand.current.title, style = MaterialTheme.typography.labelLarge, color = LocalAgentBrand.current.accent())
+                                if (!compactConfiguration) Text(currentAgentDisplayTitle(), style = MaterialTheme.typography.labelLarge, color = currentAgentAccent())
                             }
                             Text(
                                 launch?.title ?: state.sessionDisplayName(sessionId, runtime),
@@ -5162,7 +5166,7 @@ internal fun ChatScreen(
                                     placeholder = {
                                         val ghostText = activePromptSuggestion?.text
                                         Text(
-                                            text = ghostText ?: L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title),
+                                            text = ghostText ?: L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", currentAgentDisplayTitle()),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             color = if (ghostText != null) {
@@ -5798,7 +5802,7 @@ private fun ChatSharedWorkspacePanel(
         previewLoading = state.sharedWorkspacePreviewLoading,
         hostId = state.hostId,
         downloads = state.downloads,
-        agentDisplayTitle = if (isBotMainChat) (state.botSnapshot?.name ?: "Orbis Bot") else LocalAgentBrand.current.title,
+        agentDisplayTitle = if (isBotMainChat) (state.botSnapshot?.name ?: "Orbis Bot") else currentAgentDisplayTitle(),
         runtimeStatus = runtime?.status,
         messageCount = messageCount,
         fullScreen = fullScreen,
@@ -6003,7 +6007,7 @@ private fun SlashOptionList(
     onSelect: (RuntimeSlashCommandOption) -> Unit,
 ) {
     if (options.isEmpty()) {
-        val displayTitle = LocalBotChatIdentity.current?.name ?: LocalAgentBrand.current.title
+        val displayTitle = LocalBotChatIdentity.current?.name ?: currentAgentDisplayTitle()
         Text(
             L10n.tr("当前 {0} 没有匹配的可选项", displayTitle),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),

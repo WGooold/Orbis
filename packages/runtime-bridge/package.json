@@ -13,7 +13,8 @@
     }
   },
   "dependencies": {
-    "@orbis/protocol": "0.1.0"
+    "@orbis/protocol": "0.1.0",
+    "ws": "^8.18.3"
   },
   "license": "MIT",
   "repository": {

@@ -20,6 +20,104 @@ enum AgentCatalog {
         let mark: String
     }
 
+    struct CustomAgentSpec: Equatable, Sendable, Identifiable {
+        var id: String { kind }
+        let kind: String
+        let slug: String
+        let title: String
+        let shortTitle: String
+        let lightHex: UInt32
+        let darkHex: UInt32
+        let monogram: String
+        let variantBadge: String?
+        let transport: String
+        let viewOnlyClose: Bool
+    }
+
+    private final class CustomRegistryBox: @unchecked Sendable {
+        let lock = NSLock()
+        var map: [String: CustomAgentSpec] = [:]
+        var order: [String] = []
+    }
+    private static let customBox = CustomRegistryBox()
+    private static let extFallbackLightPalette: [UInt32] = [0x2B5B84, 0x2E6B5E, 0x6B4C8C, 0x8A4F2A, 0x7A3B5E, 0x3F5E78]
+    private static let extFallbackDarkPalette: [UInt32] = [0x8CC4F7, 0x84D9C5, 0xC5A8F0, 0xF0B68C, 0xECA3CA, 0x9EC2E0]
+
+    static func isExtKind(_ kind: String?) -> Bool {
+        guard let kind, kind.hasPrefix("ext.") else { return false }
+        let slug = kind.dropFirst(4)
+        guard let first = slug.first, slug.count <= 31,
+              (first >= "a" && first <= "z") || (first >= "0" && first <= "9") else { return false }
+        return slug.allSatisfy { ($0 >= "a" && $0 <= "z") || ($0 >= "0" && $0 <= "9") || $0 == "-" }
+    }
+
+    static func isKnownWireKind(_ kind: String?) -> Bool {
+        guard let kind else { return false }
+        return wireAgentKindSet.contains(kind) || isExtKind(kind)
+    }
+
+    static func parseHexUInt24(_ hex: String?, fallback: UInt32) -> UInt32 {
+        guard let hex, hex.count == 7, hex.first == "#",
+              let value = UInt32(hex.dropFirst(), radix: 16) else { return fallback }
+        return value
+    }
+
+    static func updateCustomAgents(_ specs: [CustomAgentSpec]) {
+        let filtered = specs.filter { isExtKind($0.kind) }
+        customBox.lock.lock()
+        defer { customBox.lock.unlock() }
+        customBox.map = Dictionary(uniqueKeysWithValues: filtered.map { ($0.kind, $0) })
+        customBox.order = filtered.map(\.kind)
+    }
+
+    static func customAgent(for kind: String?) -> CustomAgentSpec? {
+        guard let kind else { return nil }
+        customBox.lock.lock()
+        defer { customBox.lock.unlock() }
+        return customBox.map[kind]
+    }
+
+    static func customAgentKinds() -> [String] {
+        customBox.lock.lock()
+        defer { customBox.lock.unlock() }
+        return customBox.order
+    }
+
+    private static func extSlugHash(_ slug: Substring) -> Int {
+        var h: UInt32 = 0
+        for scalar in slug.unicodeScalars { h = h &* 31 &+ scalar.value }
+        return Int(h & 0x7FFF_FFFF)
+    }
+
+    private static func extFallbackTitle(_ kind: String) -> String {
+        let words = kind.dropFirst(4).split(separator: "-").map { $0.prefix(1).uppercased() + $0.dropFirst() }
+        return words.isEmpty ? kind : words.joined(separator: " ")
+    }
+
+    static func monogram(for kind: String?) -> String? {
+        guard isExtKind(kind), let kind else { return nil }
+        if let custom = customAgent(for: kind), !custom.monogram.isEmpty {
+            return String(custom.monogram.uppercased().prefix(3))
+        }
+        let slug = kind.dropFirst(4)
+        let parts = slug.split(separator: "-")
+        if parts.count >= 2, let a = parts[0].first, let b = parts[1].first {
+            return "\(a)\(b)".uppercased()
+        }
+        let clean = String(slug.filter { $0.isLetter || $0.isNumber }).uppercased()
+        return clean.count >= 2 ? String(clean.prefix(2)) : String((clean + "X").prefix(2))
+    }
+
+    static func isViewOnlyClose(_ kind: String?) -> Bool {
+        guard let kind else { return false }
+        return isExtKind(kind) ? (customAgent(for: kind)?.viewOnlyClose == true) : viewOnlyCloseKinds.contains(kind)
+    }
+
+    static func usesSharedRemoteView(_ kind: String?) -> Bool {
+        guard let kind else { return false }
+        return isExtKind(kind) ? (customAgent(for: kind)?.viewOnlyClose == true) : sharedRemoteViewKinds.contains(kind)
+    }
+
     static let wireAgentKinds: [String] = ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", "hermes", "kimiCode", "kimiCodeDesktop", "openclaw", "opencode", "agy", "agyDesktop", "geminiWeb"]
     static let wireAgentKindSet: Set<String> = Set(wireAgentKinds)
     static let enablementOrder: [String] = ["codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "kimiCode", "kimiCodeDesktop", "opencode", "agy", "agyDesktop", "hermes", "openclaw", "geminiWeb"]
@@ -87,6 +185,11 @@ enum AgentCatalog {
     }
 
     static func accentHex(for kind: String?, dark: Bool) -> UInt32 {
+        if isExtKind(kind), let kind {
+            if let custom = customAgent(for: kind) { return dark ? custom.darkHex : custom.lightHex }
+            let idx = extSlugHash(kind.dropFirst(4)) % extFallbackLightPalette.count
+            return dark ? extFallbackDarkPalette[idx] : extFallbackLightPalette[idx]
+        }
         let resolved = brand(for: kind) ?? piBrand
         return dark ? resolved.darkHex : resolved.lightHex
     }
@@ -130,7 +233,7 @@ enum AgentCatalog {
         case "agyDesktop": return "Antigravity Desktop"
         case "geminiWeb": return "Gemini Web"
         case "kimi": return "Kimi Code"
-        default: return kind
+        default: return isExtKind(kind) ? (customAgent(for: kind)?.shortTitle ?? extFallbackTitle(kind)) : kind
         }
     }
 
@@ -150,7 +253,9 @@ enum AgentCatalog {
         case "agy": return "Antigravity CLI"
         case "agyDesktop": return "Antigravity"
         case "geminiWeb": return "Gemini Web"
-        default: return nil
+        default:
+            guard let kind, isExtKind(kind) else { return nil }
+            return customAgent(for: kind)?.title ?? extFallbackTitle(kind)
         }
     }
 
@@ -170,7 +275,7 @@ enum AgentCatalog {
         case "agy": return "Antigravity CLI"
         case "agyDesktop": return "Antigravity Desktop"
         case "geminiWeb": return "Gemini Web"
-        default: return nil
+        default: return isExtKind(kind) ? (customAgent(for: kind)?.title ?? extFallbackTitle(kind)) : nil
         }
     }
 
@@ -190,7 +295,7 @@ enum AgentCatalog {
         case "agy": return "Antigravity CLI"
         case "agyDesktop": return "Antigravity Desktop"
         case "geminiWeb": return "Gemini Web"
-        default: return nil
+        default: return isExtKind(kind) ? (customAgent(for: kind)?.title ?? extFallbackTitle(kind)) : nil
         }
     }
 
@@ -210,7 +315,7 @@ enum AgentCatalog {
         case "codex", "agy": return "terminal"
         case "dsh", "kimiCode", "geminiWeb": return "web"
         case "codexDesktop", "dshDesktop", "kimiCodeDesktop", "agyDesktop": return "desktop"
-        default: return nil
+        default: return isExtKind(kind) ? customAgent(for: kind)?.variantBadge : nil
         }
     }
 
@@ -259,7 +364,7 @@ enum AgentCatalog {
         case "codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop", "geminiWeb": return "只退出手机视图，不会停止电脑端的工作。"
         case "dsh", "dshDesktop": return "关闭会尝试停止当前回合；不能确认所有后台任务都会停止。"
         case "claude": return "将结束电脑上的 Claude Code 进程；不能确认所有后台任务都会停止。"
-        default: return "关闭可能中断电脑端的工作；不能确认所有后台任务都会停止。"
+        default: return isViewOnlyClose(kind) ? "只退出手机视图，不会停止电脑端的工作。" : "关闭可能中断电脑端的工作；不能确认所有后台任务都会停止。"
         }
     }
 
@@ -279,6 +384,11 @@ enum AgentCatalog {
         if runtimeId.hasPrefix("hermes:") { return "hermes" }
         if runtimeId.hasPrefix("agy:") { return "agy" }
         if runtimeId.hasPrefix("dsh:") { return "dsh" }
+        if runtimeId.hasPrefix("ext."), let colon = runtimeId.firstIndex(of: ":"),
+           runtimeId.index(after: colon) < runtimeId.endIndex {
+            let candidate = String(runtimeId[..<colon])
+            if isExtKind(candidate) { return candidate }
+        }
         return nil
     }
 }

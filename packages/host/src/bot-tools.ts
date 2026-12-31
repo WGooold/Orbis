@@ -3,12 +3,15 @@ import type { SubscriptionQuotaAgentKind } from "./bot-quota-awareness.js";
 import type { PermissionChoice, WorkerSettings } from "./bot-worker-controls.js";
 import type { WorkerSelection } from "./bot-worker-selection.js";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type {
-  AgentKind,
-  BotScheduleActionKind,
-  BotSchedulePreset,
-  BotScheduleTriggerKind,
-  BotScheduleWorktreeMode,
+import {
+  BUILT_IN_AGENT_KINDS,
+  EXT_AGENT_KIND_REGEX,
+  type AgentKind,
+  type BotScheduleActionKind,
+  type BotSchedulePreset,
+  type BotScheduleTriggerKind,
+  type BotScheduleWorktreeMode,
+  type ExtAgentKind,
 } from "@orbis/protocol";
 import Type from "typebox";
 import type { ProposeAsyncDecisionInput } from "./bot-async-decisions.js";
@@ -277,20 +280,10 @@ function makeTool<TArgs>(
 }
 
 const AgentKindUnion = Type.Union([
-  Type.Literal("claude"),
-  Type.Literal("codex"),
-  Type.Literal("codexDesktop"),
-  Type.Literal("pi"),
-  Type.Literal("dsh"),
-  Type.Literal("dshDesktop"),
-  Type.Literal("kimiCode"),
-  Type.Literal("kimiCodeDesktop"),
-  Type.Literal("opencode"),
-  Type.Literal("hermes"),
-  Type.Literal("openclaw"),
-  Type.Literal("agy"),
-  Type.Literal("agyDesktop"),
-  Type.Literal("geminiWeb"),
+  ...BUILT_IN_AGENT_KINDS.map((kind) => Type.Literal(kind)),
+  Type.Unsafe<ExtAgentKind>(
+    Type.String({ pattern: EXT_AGENT_KIND_REGEX.source, minLength: 5, maxLength: 35 }),
+  ),
 ]);
 
 const SubscriptionQuotaAgentKindUnion = Type.Union([

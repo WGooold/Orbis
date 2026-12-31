@@ -113,7 +113,9 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     /** What the selected Host last published. */
     val state: StateFlow<RemoteState> = combine(hostStates, activeHostId) { states, active ->
-        states[active] ?: RemoteState()
+        (states[active] ?: RemoteState()).also { selected ->
+            AgentCatalog.updateCustomAgents(selected.customAgents)
+        }
     }.stateIn(publicationScope, SharingStarted.Eagerly, RemoteState())
 
     /** Every paired computer with its live state, in pairing order. */

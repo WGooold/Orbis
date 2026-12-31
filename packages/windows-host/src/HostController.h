@@ -164,6 +164,7 @@ class HostController : public QObject {
     Q_PROPERTY(bool resourceActionBusy READ resourceActionBusy NOTIFY resourcesChanged)
     Q_PROPERTY(QString resourceError READ resourceError NOTIFY resourcesChanged)
     Q_PROPERTY(QVariantMap agentExtensions READ agentExtensions NOTIFY agentExtensionsChanged)
+    Q_PROPERTY(QVariantMap customAgents READ customAgents NOTIFY customAgentsChanged)
     Q_PROPERTY(QVariantMap hostBot READ hostBot NOTIFY hostBotChanged)
     Q_PROPERTY(QString selectedBotId READ selectedBotId NOTIFY selectedBotIdChanged)
     Q_PROPERTY(bool botConnectorTestBusy READ botConnectorTestBusy NOTIFY botConnectorTestChanged)
@@ -321,6 +322,7 @@ public:
     bool resourceActionBusy() const { return m_resourceActionPending > 0; }
     QString resourceError() const { return m_resourceError; }
     QVariantMap agentExtensions() const { return m_agentExtensions; }
+    QVariantMap customAgents() const { return m_customAgents; }
     QVariantMap hostBot() const { return m_hostBot; }
     QString selectedBotId() const { return m_selectedBotId; }
     bool botConnectorTestBusy() const { return m_botConnectorTestBusy; }
@@ -427,6 +429,12 @@ public:
     Q_INVOKABLE void importExtensions(const QStringList &sources = {});
     Q_INVOKABLE void resyncExtensions(const QString &target = {});
     Q_INVOKABLE QString pickSkillDirectory();
+    Q_INVOKABLE void refreshCustomAgents();
+    Q_INVOKABLE void upsertCustomAgent(const QVariantMap &agent, bool allowOverwrite = true);
+    Q_INVOKABLE void setCustomAgentEnabled(const QString &slug, bool enabled);
+    Q_INVOKABLE void removeCustomAgent(const QString &slug);
+    Q_INVOKABLE void importCustomAgentServers(const QString &jsonText);
+    Q_INVOKABLE void reconnectCustomAgent(const QString &slug);
     Q_INVOKABLE void loadBot(const QString &botId = {});
     Q_INVOKABLE void selectBot(const QString &botId);
     Q_INVOKABLE void createBot(const QString &name = {}, const QString &templateId = {}, const QString &soul = {}, const QString &avatarColor = {}, const QString &avatarId = {}, const QVariantList &projectDirs = {}, const QString &engineKind = {});
@@ -551,6 +559,8 @@ signals:
     void agentExtensionsChanged();
     void extensionMcpLoaded(const QVariantMap &detail);
     void extensionSaved(const QString &kind);
+    void customAgentsChanged();
+    void customAgentsSaved(const QString &action);
     void hostBotChanged();
     void botItemPreviewReady(int generation, const QString &itemId, const QVariantMap &preview);
     void selectedBotIdChanged();
@@ -630,6 +640,7 @@ private:
     bool canEditAgySetup() const;
     void applyAgentEnablement(const QJsonObject &snapshot, bool announce = false);
     void applyAgentExtensions(const QJsonObject &snapshot);
+    void applyCustomAgents(const QJsonObject &snapshot);
     void applyHostBot(const QJsonObject &snapshot, bool forceSwitch = false);
     void enqueueAgentChoices(const QStringList &kinds, bool enabled, double expectedRevision, bool batch);
     void pumpAgentChoices();
@@ -754,6 +765,7 @@ private:
     QString m_providerKind = "codex";
     QString m_piDefaultProvider;
     QVariantMap m_agentExtensions;
+    QVariantMap m_customAgents;
     QVariantMap m_hostBot;
     QHash<QString, QVariantMap> m_botSnapshots;
     QSet<QString> m_prefetchedBotIds;

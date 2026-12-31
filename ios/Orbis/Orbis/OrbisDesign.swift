@@ -2417,14 +2417,26 @@ struct AgentEmblem: View {
             } else { mark.frame(width: size, height: size) }
         }.accessibilityLabel(agentTitle(kind))
     }
+    @ViewBuilder
     private var mark: some View {
         let identity = AgentIdentity(kind: kind) ?? .pi
         let glyphSize = size * (recessed ? 0.56 : 0.9)
-        return Image(identity.assetName(dark: scheme == .dark))
-            .renderingMode(identity.original ? .original : .template)
-            .resizable().scaledToFit().foregroundStyle(OrbisPalette(scheme).agent(kind))
-            .frame(width: glyphSize, height: glyphSize)
-            .frame(width: size, height: size).modifier(OrbisActionPulse())
+        let tone = OrbisPalette(scheme).agent(kind)
+        if let monogram = identity.monogram {
+            Text(monogram)
+                .font(.system(size: glyphSize * (monogram.count >= 3 ? 0.52 : 0.62), weight: .bold, design: .rounded))
+                .minimumScaleFactor(0.7)
+                .lineLimit(1)
+                .foregroundStyle(tone)
+                .frame(width: size, height: size)
+                .modifier(OrbisActionPulse())
+        } else {
+            Image(identity.assetName(dark: scheme == .dark))
+                .renderingMode(identity.original ? .original : .template)
+                .resizable().scaledToFit().foregroundStyle(tone)
+                .frame(width: glyphSize, height: glyphSize)
+                .frame(width: size, height: size).modifier(OrbisActionPulse())
+        }
     }
 }
 

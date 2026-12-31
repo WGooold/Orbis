@@ -19,6 +19,7 @@ internal class HomeUiWorker {
     private var active = 0
 
     fun resolve(source: RemoteState, hosts: List<HostSnapshot>, language: AppLanguage): HomeUiSnapshot {
+        AgentCatalog.updateCustomAgents(source.customAgents)
         val old = syncInput
         if (old == null || old.language != language || old.state.hostId != source.hostId ||
             old.state.connection != source.connection || old.state.e2eReady != source.e2eReady ||
@@ -53,7 +54,8 @@ internal class HomeUiWorker {
             kimiCodeSupported = source.kimiCodeSupported, kimiCodeDesktopSupported = source.kimiCodeDesktopSupported,
             openClawNegotiated = source.openClawNegotiated, agyNegotiated = source.agyNegotiated, agyDesktopNegotiated = source.agyDesktopNegotiated,
             agyDesktopArchiveNegotiated = source.agyDesktopArchiveNegotiated,
-            geminiWebNegotiated = source.geminiWebNegotiated, codexDesktop = source.codexDesktop, agyDesktop = source.agyDesktop, geminiWeb = source.geminiWeb,
+            geminiWebNegotiated = source.geminiWebNegotiated, extAgentsNegotiated = source.extAgentsNegotiated, customAgents = source.customAgents,
+            codexDesktop = source.codexDesktop, agyDesktop = source.agyDesktop, geminiWeb = source.geminiWeb,
             openCodeAvailability = source.openCodeAvailability, openClawBackendAdvice = source.openClawBackendAdvice,
             agentEnablementRevision = source.agentEnablementRevision, agentEnablementRows = source.agentEnablementRows,
             capabilities = source.capabilities, currentProviders = source.currentProviders,

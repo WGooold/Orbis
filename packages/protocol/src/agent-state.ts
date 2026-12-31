@@ -1,5 +1,5 @@
-import { AgentKindSchema } from "./agent-kind.js";
-export { AgentKindSchema, type AgentKind } from "./agent-kind.js";
+import { AgentKindSchema, isExtAgentKind, resolveExtRuntimeAgentKind, type AgentKind } from "./agent-kind.js";
+export * from "./agent-kind.js";
 import { z } from "zod";
 import { ModelSelectionValuesSchema, TurnConfigurationSchema } from "./turn-configuration.js";
 import { HostProviderAuthenticationSchema, HostProviderUsageSchema, HostProviderHealthSchema, HostProviderRoutingSchema } from "./host-model-domains.js";
@@ -282,7 +282,7 @@ export const HostCatalogBackendSchema = z.strictObject({
 });
 export type HostCatalogBackend = z.infer<typeof HostCatalogBackendSchema>;
 
-export const AgentCatalogSessionSchema = z.strictObject({
+const BaseAgentCatalogSessionSchema = z.strictObject({
   // An empty name is an explicit clear marker only for Agent sources whose
   // native catalog can distinguish clear from omission; omission is unknown.
   sessionId: identity, name: z.string().max(256).optional(), cwd: z.string().max(4096),
@@ -294,6 +294,13 @@ export const AgentCatalogSessionSchema = z.strictObject({
   /** Only in the negotiated catalog; an empty list is a retained, presently offline row. */
   codexLaunchModes: z.array(CodexLaunchModeSchema).max(2).optional(),
 });
+const hasValidExtCatalogSessionNamespace = (
+  row: { readonly agentKind: AgentKind; readonly sessionId: string },
+): boolean => !isExtAgentKind(row.agentKind) || resolveExtRuntimeAgentKind(row.sessionId) === row.agentKind;
+export const AgentCatalogSessionSchema = BaseAgentCatalogSessionSchema.refine(
+  hasValidExtCatalogSessionNamespace,
+  { message: "Extension catalog sessionId must be namespaced as ext.<slug>:<sessionId> matching agentKind" },
+);
 export type AgentCatalogSession = z.infer<typeof AgentCatalogSessionSchema>;
 
 /** Host 聚合目录的逐后端完整性（HostState.catalog）。 */
@@ -301,10 +308,10 @@ export const HostCatalogStateSchema = z.strictObject({
   totalSessions: z.number().int().nonnegative(),
   /** 聚合结果被上限截断：客户端不能把总数当成全部。 */
   truncated: z.boolean(),
-  backends: z.array(HostCatalogBackendSchema).max(16),
+  backends: z.array(HostCatalogBackendSchema).max(128),
   checkedAt: z.number().int().nonnegative(),
   sessions: z.array(AgentCatalogSessionSchema).max(2_000).optional(),
-  currentProviders: z.array(z.strictObject({ agentKind: AgentKindSchema, provider: z.string().min(1).max(128) })).max(16).optional(),
+  currentProviders: z.array(z.strictObject({ agentKind: AgentKindSchema, provider: z.string().min(1).max(128) })).max(128).optional(),
   snapshotId: identity.optional(),
   nextCursor: z.string().min(1).max(512).nullable().optional(),
 });
@@ -346,8 +353,10 @@ export const CatalogQueryRequestSchema = z.strictObject({
 export type CatalogQueryRequest = z.infer<typeof CatalogQueryRequestSchema>;
 export const CatalogQueryPageSchema = z.strictObject({
   type: z.literal("session.catalog.page"), requestId: identity, format: z.literal("v1"), query: CatalogQuerySchema,
-  page: HostCatalogRangeSchema.safeExtend({ sessions: z.array(AgentCatalogSessionSchema.safeExtend({
+  page: HostCatalogRangeSchema.safeExtend({ sessions: z.array(BaseAgentCatalogSessionSchema.safeExtend({
     directoryTotal: z.number().int().nonnegative().optional(),
+  }).refine(hasValidExtCatalogSessionNamespace, {
+    message: "Extension catalog sessionId must be namespaced as ext.<slug>:<sessionId> matching agentKind",
   })).max(200) }), directoryCount: z.number().int().nonnegative(),
   previewsComplete: z.boolean(),
   providers: z.array(z.string().min(1).max(128)).max(64).optional(), unknownProvider: z.boolean().optional(), providersTruncated: z.boolean().optional(),
