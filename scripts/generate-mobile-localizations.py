@@ -76,10 +76,21 @@ def outputs():
     for directory, suffix in [('ios/Orbis/Orbis', '*.swift'), ('android/app/src/main/java/com/orbising/orbis', '*.kt')]:
         for path in (ROOT / directory).glob(suffix):
             if path.name.startswith('LocalizationCatalog'): continue
-            for match in re.finditer(r'L10n\.tr\(("(?:\\.|[^"\\])*")', path.read_text()):
+            text = path.read_text()
+            for match in re.finditer(r'L10n\.tr\(("(?:\\.|[^"\\])*")', text):
                 key = json.loads(match[1].replace(r'\$', '$'))
                 if key not in catalog:
                     raise ValueError(f'Missing translation in {path.relative_to(ROOT)}: {key!r}')
+            for match in re.finditer(
+                r'L10n\.tr\(\s*(?:if\s*\([^)]*\)\s*|[^,;\n?]+\?\s*)("(?:\\.|[^"\\])*")\s*(?:else|:)\s*("(?:\\.|[^"\\])*")',
+                text,
+            ):
+                for group in (match[1], match[2]):
+                    if r'\(' in group:
+                        continue
+                    key = json.loads(group.replace(r'\$', '$'))
+                    if re.search(r'[\u4e00-\u9fff]', key) and key not in catalog:
+                        raise ValueError(f'Missing translation in {path.relative_to(ROOT)}: {key!r}')
     return {SWIFT: swift, KOTLIN: kotlin}, len(catalog)
 
 

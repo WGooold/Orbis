@@ -205,14 +205,20 @@ enum OrbisTextSize {
 }
 
 extension Font {
-    /// Digits are tabular everywhere so counts, sizes and timers never shift their neighbours.
+    /// CJK uses tabular digits everywhere; English uses proportional kerning in prose/labels
+    /// while explicit `.monospacedDigit()` call sites preserve stable counters and timers.
     static func orbisDisplay() -> Font { orbis(OrbisTextSize.display, .semibold) }
     static func orbisTitle(_ weight: Font.Weight = .semibold) -> Font { orbis(OrbisTextSize.title, weight) }
     static func orbisBody(_ weight: Font.Weight = .regular, mono: Bool = false) -> Font { orbis(OrbisTextSize.body, weight, mono) }
     static func orbisLabel(_ weight: Font.Weight = .regular, mono: Bool = false) -> Font { orbis(OrbisTextSize.label, weight, mono) }
     static func orbisCaption(_ weight: Font.Weight = .regular, mono: Bool = false) -> Font { orbis(OrbisTextSize.caption, weight, mono) }
     private static func orbis(_ size: CGFloat, _ weight: Font.Weight, _ mono: Bool = false) -> Font {
-        .system(size: size, weight: weight, design: mono ? .monospaced : .default).monospacedDigit()
+        let english = AppLocalization.shared.language == .english
+        let resolvedWeight: Font.Weight = (english && !mono && weight == .regular && size <= OrbisTextSize.label)
+            ? .medium
+            : weight
+        let base = Font.system(size: size, weight: resolvedWeight, design: mono ? .monospaced : .default)
+        return english && !mono ? base : base.monospacedDigit()
     }
 }
 

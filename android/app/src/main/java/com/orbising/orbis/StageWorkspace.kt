@@ -7073,8 +7073,13 @@ private fun StageAndroidPorcelainKeyCap(
                         }
                     }
                 } else {
+                    val keyLabel = when {
+                        AppLocalization.language == AppLanguage.English && spec.id == "r5_lclick" -> "LMB"
+                        AppLocalization.language == AppLanguage.English && spec.id == "r5_rclick" -> "RMB"
+                        else -> L10n.tr(spec.primary)
+                    }
                     Text(
-                        text = spec.primary,
+                        text = keyLabel,
                         style = (if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium).copy(
                             fontWeight = if (armed || spec.isAccent) FontWeight.SemiBold else FontWeight.Medium,
                         ),
@@ -7084,6 +7089,7 @@ private fun StageAndroidPorcelainKeyCap(
                             else -> palette.ink
                         },
                         maxLines = 1,
+                        softWrap = false,
                     )
                 }
                 if (locked) {

@@ -6083,12 +6083,19 @@ private struct StagePorcelainKeyCapView: View {
                         }
                     }
                 } else {
-                    let isSingleGlyph = spec.primary.count <= 2
+                    let keyLabel: String = {
+                        if AppLocalization.shared.language == .english {
+                            if spec.id == "r5_lclick" { return "LMB" }
+                            if spec.id == "r5_rclick" { return "RMB" }
+                        }
+                        return L10n.tr(spec.primary)
+                    }()
+                    let isSingleGlyph = keyLabel.count <= 2
                     let fontSize: CGFloat = {
                         if compact { return isSingleGlyph ? 12 : 10.5 }
                         return isSingleGlyph ? 14.5 : 12
                     }()
-                    Text(spec.primary)
+                    Text(keyLabel)
                         .font(.system(size: fontSize, weight: highlightText ? .semibold : .medium))
                         .foregroundStyle(
                             !isEnabled

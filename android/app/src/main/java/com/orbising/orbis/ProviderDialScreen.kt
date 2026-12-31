@@ -152,15 +152,15 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
             }
             val activeSessionCount = if (connected && on) state.runtimes.values.count { it.agentKind == kind } else 0
             val externalSubtitle = visibleNotice?.takeIf { it.kind == kind && (it.status == "externalOn" || it.status == "externalOff") }
-                ?.let { if (it.status == "externalOn") "其他设备已启用" else "其他设备已停用" }
+                ?.let { L10n.tr(if (it.status == "externalOn") "其他设备已启用" else "其他设备已停用") }
             val unauthenticatedReason = if (on && connected && group != null && state.providerAuthenticated[group] == false) {
                 val activeProfile = state.currentProviderForKind(group)
                 L10n.tr(if (activeProfile == null || activeProfile.official) "未登录，请在电脑上登录" else "缺少凭据，请在电脑端配置")
             } else null
             val errorReason = when {
-                kind == "codexDesktop" && on && connected && sourceStatus.tone == "error" -> state.codexDesktop?.reason
-                kind == AGY_DESKTOP_KIND && on && connected && (sourceStatus.tone == "error" || state.agyDesktop?.reason?.contains("首次启用插件") == true) -> state.agyDesktop?.reason
-                kind == GEMINI_WEB_KIND && on && connected && (state.geminiWeb?.state in setOf("waitingExtension", "blocked", "error") || state.geminiWeb?.extensionOutdated == true) -> state.geminiWeb?.reason
+                kind == "codexDesktop" && on && connected && sourceStatus.tone == "error" -> state.codexDesktop?.reason?.let(L10n::hostText)
+                kind == AGY_DESKTOP_KIND && on && connected && (sourceStatus.tone == "error" || state.agyDesktop?.reason?.contains("首次启用插件") == true) -> state.agyDesktop?.reason?.let(L10n::hostText)
+                kind == GEMINI_WEB_KIND && on && connected && (state.geminiWeb?.state in setOf("waitingExtension", "blocked", "error") || state.geminiWeb?.extensionOutdated == true) -> state.geminiWeb?.reason?.let(L10n::hostText)
                 unauthenticatedReason != null -> unauthenticatedReason
                 else -> null
             }

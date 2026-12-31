@@ -194,7 +194,27 @@
     "会话模式：聊天模式。": "Session mode: Chat mode.",
     "会话模式：PTC 模式。": "Session mode: PTC mode.",
     "会话模式：极简模式。": "Session mode: Minimal mode.",
-    "会话模式：创造模式。": "Session mode: Creator mode."
+    "会话模式：创造模式。": "Session mode: Creator mode.",
+    "Gemini Web 未启用": "Gemini Web is disabled.",
+    "待连接浏览器扩展（点击「连接浏览器」，开启扩展页右上角「开发者模式」后拖入文件夹）": "Browser extension not connected. Click Connect Browser in Orbis Host, enable Developer mode on the extensions page, and drag in the folder.",
+    "Antigravity Desktop 接入已停用": "Antigravity Desktop integration is disabled.",
+    "Sidecar 已连接，但未在环境中检测到 agentapi": "Sidecar is connected, but agentapi was not found in the environment.",
+    "Sidecar 已连接": "Sidecar connected.",
+    "正在启动 Antigravity Desktop…": "Starting Antigravity Desktop…",
+    "检测到 Antigravity Desktop 已在运行，首次启用插件请重启一次 Antigravity App": "Antigravity Desktop was already running. Restart the Antigravity app once to finish enabling the plugin.",
+    "检测到 Antigravity Desktop 在首次启用插件前已打开，请关闭并重新打开一次 Antigravity App 后再试": "Antigravity Desktop was opened before enabling the plugin. Quit and reopen the Antigravity app once, then try again.",
+    "等待 Antigravity Desktop Sidecar 连接超时，请确认已打开 Antigravity App（首次启用插件需重启一次 App）": "Timed out waiting for Antigravity Desktop Sidecar. Make sure the Antigravity app is open (restart it once on first plugin setup).",
+    "未检测到本机 Antigravity Desktop 应用（仅保留本地历史记录）": "Antigravity Desktop was not found on this computer (local history only).",
+    "未检测到本机 Antigravity Desktop 应用": "Antigravity Desktop was not found on this computer.",
+    "Antigravity Desktop 未运行（发起对话时将自动启动）": "Antigravity Desktop is not running (it starts automatically when you begin a chat).",
+    "Codex Desktop 正在启动 Orbis 接入，请稍候。": "Codex Desktop is starting Orbis integration. Wait a moment.",
+    "Codex Desktop 只支持 Windows 与 macOS": "Codex Desktop is only supported on Windows and macOS.",
+    "无法查询 Codex Desktop 安装位置": "Unable to check the Codex Desktop installation path.",
+    "未找到 Codex Desktop 安装包": "Codex Desktop installation was not found.",
+    "无法查询 Codex Desktop 进程": "Unable to query the Codex Desktop process.",
+    "Codex Desktop 未运行": "Codex Desktop is not running.",
+    "Codex Desktop 未打开可见窗口": "Codex Desktop has no visible window open.",
+    "Codex Desktop 已就绪": "Codex Desktop is ready."
   },
   "templates": {
     "未知（{0}）": "Unknown ({0})",
@@ -212,6 +232,9 @@
     "设置附带 MCP（当前 {0}）": "Set attached MCP (current: {0})",
     "当前电脑 ({0})": "Current computer ({0})",
     "全部已接入 MCP ({0})": "All connected MCPs ({0})",
-    "会话模式：{0}。": "Session mode: {0}."
+    "会话模式：{0}。": "Session mode: {0}.",
+    "Sidecar 已连接（PID {0}）": "Sidecar connected (PID {0}).",
+    "已连接 {0} Gemini 网页": "Connected to Gemini Web in {0}.",
+    "{0} 桥已在线，发送消息时将自动打开 Gemini 标签页": "{0} bridge is online. Sending a message opens a Gemini tab automatically."
   }
 }

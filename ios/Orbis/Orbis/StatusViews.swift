@@ -43,8 +43,12 @@ struct ConnectionStatusView: View {
                     }
                     StatusSection(title: L10n.tr("连接"), verticalPadding: 8) {
                         OrbisMotionButton { connectionOpen = true } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(palette.accent)
+                                    .frame(width: 20)
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text(store.selectedHost?.hostName ?? L10n.tr("电脑")).font(.orbisBody(.semibold)).lineLimit(1)
                                     Text(pathTitle(store.activePath))
                                         .font(.orbisLabel()).foregroundStyle(palette.secondary).lineLimit(1)
@@ -55,6 +59,7 @@ struct ConnectionStatusView: View {
                         settingsRowDivider(palette)
                         settingsListRow(
                             title: L10n.tr("资源管理"),
+                            symbol: "memorychip",
                             value: store.resourceSnapshot.map { formatResourceBytes($0.summary.trackedBytes) },
                             palette: palette,
                             identifier: "settings-resources",
@@ -64,6 +69,7 @@ struct ConnectionStatusView: View {
                             settingsRowDivider(palette)
                             settingsListRow(
                                 title: L10n.tr("远程桌面"),
+                                symbol: "display",
                                 value: nil,
                                 palette: palette,
                                 identifier: "settings-remote-desktop",
@@ -82,10 +88,14 @@ struct ConnectionStatusView: View {
                     StatusSection(title: L10n.tr("隐私"), verticalPadding: 8) {
                         let telemetryTitle = L10n.tr("设备使用统计")
                         let statusText = relayTelemetryBusy ? L10n.tr("正在保存设置…") : relayTelemetryStatus
-                        HStack(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.shield")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(palette.accent)
+                                .frame(width: 20)
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text(telemetryTitle)
-                                    .font(.orbisBody(.semibold))
+                                    .font(.orbisBody(.medium))
                                     .accessibilityHidden(true)
                                 if !statusText.isEmpty {
                                     Text(statusText)
@@ -111,9 +121,13 @@ struct ConnectionStatusView: View {
                     StatusSection(title: L10n.tr("云纹"), verticalPadding: 16) { OrbisCloudStylePanel() }
                     StatusSection(title: L10n.tr("对话"), verticalPadding: 8) {
                         let showToolOutputTitle = L10n.tr("显示思考与工具调用")
-                        HStack(spacing: 12) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(palette.accent)
+                                .frame(width: 20)
                             Text(showToolOutputTitle)
-                                .font(.orbisBody(.semibold))
+                                .font(.orbisBody(.medium))
                                 .foregroundStyle(palette.text)
                                 .accessibilityHidden(true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -126,9 +140,13 @@ struct ConnectionStatusView: View {
                         }.frame(minHeight: 48).padding(.vertical, 4)
                         settingsRowDivider(palette)
                         let showPromptSuggestionsTitle = L10n.tr("输入提示")
-                        HStack(spacing: 12) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(palette.accent)
+                                .frame(width: 20)
                             Text(showPromptSuggestionsTitle)
-                                .font(.orbisBody(.semibold))
+                                .font(.orbisBody(.medium))
                                 .foregroundStyle(palette.text)
                                 .accessibilityHidden(true)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -142,6 +160,7 @@ struct ConnectionStatusView: View {
                         settingsRowDivider(palette)
                         settingsListRow(
                             title: L10n.tr("语音输入"),
+                            symbol: "mic",
                             value: voiceInputSummary,
                             palette: palette,
                             identifier: "settings-voice-input"
@@ -155,6 +174,7 @@ struct ConnectionStatusView: View {
                         }
                         settingsListRow(
                             title: L10n.tr("语言"),
+                            symbol: "globe",
                             value: languageValue,
                             palette: palette,
                             identifier: "settings-language"
@@ -266,11 +286,17 @@ struct ConnectionStatusView: View {
             .accessibilityHidden(true)
     }
 
-    private func settingsListRow(title: String, value: String? = nil, palette: OrbisPalette, identifier: String, action: @escaping () -> Void) -> some View {
+    private func settingsListRow(title: String, symbol: String? = nil, value: String? = nil, palette: OrbisPalette, identifier: String, action: @escaping () -> Void) -> some View {
         OrbisMotionButton(action: action) {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(palette.accent)
+                        .frame(width: 20)
+                }
                 Text(title)
-                    .font(.orbisBody(.semibold))
+                    .font(.orbisBody(.medium))
                     .foregroundStyle(palette.text)
                     .lineLimit(1)
                 Spacer(minLength: 8)
@@ -281,7 +307,7 @@ struct ConnectionStatusView: View {
                         .lineLimit(1)
                 }
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.secondary)
             }.frame(minHeight: 48).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityIdentifier(identifier)
@@ -302,7 +328,7 @@ struct ConnectionStatusView: View {
                         .frame(width: 24, height: 24)
                         .neuSurface(inset: true, radius: 12, intensity: 0.4, concentric: false)
                     Text(L10n.tr("跟随系统"))
-                        .font(.orbisBody(.semibold))
+                        .font(.orbisBody(systemSelected ? .semibold : .medium))
                         .foregroundStyle(systemSelected ? palette.accent : palette.text)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if systemSelected {
@@ -315,7 +341,7 @@ struct ConnectionStatusView: View {
                 .accessibilityIdentifier("appearance-system")
                 .accessibilityAddTraits(systemSelected ? .isSelected : [])
             HStack(spacing: 12) {
-                Text(L10n.tr("材质")).font(.orbisBody(.semibold))
+                Text(L10n.tr("材质")).font(.orbisBody(.medium))
                 Spacer(minLength: 8)
                 ForEach(OrbisAppearance.allCases, id: \.rawValue) { material in
                     let selected = appearance == material.rawValue
@@ -327,7 +353,7 @@ struct ConnectionStatusView: View {
                                 .frame(width: 28, height: 28)
                                 .neuSurface(inset: selected, radius: 14, intensity: 0.4, concentric: false)
                             Text(material == .mist ? L10n.tr("雾蓝") : L10n.tr("灰绿"))
-                                .font(.orbisLabel(selected ? .semibold : .regular))
+                                .font(.orbisLabel(selected ? .semibold : .medium))
                         }.foregroundStyle(selected ? palette.accent : palette.secondary).frame(minHeight: 48)
                     }.buttonStyle(.plain).accessibilityIdentifier("appearance-" + material.rawValue)
                         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -938,18 +964,19 @@ struct AgentProvidersView: View {
         let statuses = Dictionary(uniqueKeysWithValues: kinds.map { ($0, statusForKind($0)) })
         let activeSessionCount = online && powered ? owner.runtimes.filter { $0.agentKind == kind }.count : 0
         let externalSubtitle: String? = if displayedNotice?.kind == kind, let s = displayedNotice?.status, s == "externalOn" || s == "externalOff" {
-            s == "externalOn" ? "其他设备已启用" : "其他设备已停用"
+            L10n.tr(s == "externalOn" ? "其他设备已启用" : "其他设备已停用")
         } else { nil }
         let unauthenticatedReason: String? = if powered && online, let group, host.providerAuthenticated(for: group) == false {
             L10n.tr((host.currentProvider(for: group)?.official ?? true) ? "未登录，请在电脑上登录" : "缺少凭据，请在电脑端配置")
         } else { nil }
-        let errorReason: String? = if kind == "codexDesktop" && powered && online && sourceStatus.1 == palette.error {
+        let rawHostReason: String? = if kind == "codexDesktop" && powered && online && sourceStatus.1 == palette.error {
             owner.codexDesktop?.reason
         } else if kind == "agyDesktop" && powered && online && (sourceStatus.1 == palette.error || owner.agyDesktop?.reason.contains("首次启用插件") == true) {
             owner.agyDesktop?.reason
         } else if kind == "geminiWeb" && powered && online && (["waitingExtension", "blocked", "error"].contains(owner.geminiWeb?.state) || owner.geminiWeb?.extensionOutdated == true) {
             owner.geminiWeb?.reason
-        } else { unauthenticatedReason }
+        } else { nil }
+        let errorReason: String? = rawHostReason.map { L10n.hostText($0) } ?? unauthenticatedReason
         let pinRests = Dictionary(uniqueKeysWithValues: kinds.map { k in
             (k, ProviderDialGeometry.pinRest(pendingTarget: owner.agentDialChoice(k)?.target, enabled: rows.first { $0.id == k }?.enabled == true))
         })
@@ -1031,10 +1058,10 @@ struct AgentProvidersView: View {
                             .accessibilityIdentifier("provider-quota-error")
                     }
                     if kind == "codexDesktop", powered, online, let reason = owner.codexDesktop?.reason, sourceStatus.1 == palette.error {
-                        Text(reason).font(.orbisCaption()).foregroundStyle(palette.error)
+                        Text(L10n.hostText(reason)).font(.orbisCaption()).foregroundStyle(palette.error)
                     }
                     if kind == "agyDesktop", powered, online, let reason = owner.agyDesktop?.reason, sourceStatus.1 == palette.error || reason.contains("首次启用插件") {
-                        Text(reason).font(.orbisCaption()).foregroundStyle(sourceStatus.1 == palette.error ? palette.error : palette.warning)
+                        Text(L10n.hostText(reason)).font(.orbisCaption()).foregroundStyle(sourceStatus.1 == palette.error ? palette.error : palette.warning)
                     }
                     if !online {
                         Text(owner.agentDialLastSync.map { L10n.tr("等待电脑连接 · 上次同步 {0}", $0.formatted(date: .omitted, time: .shortened)) } ?? L10n.tr("等待电脑连接"))

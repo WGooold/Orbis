@@ -13,7 +13,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.intl.LocaleList
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -26,8 +28,11 @@ internal fun OrbisWordmark(modifier: Modifier = Modifier) {
     val dark = LocalOrbisDarkTheme.current
     val relief = 1.8.dp
     val type = MaterialTheme.typography.titleLarge.copy(
+        fontFamily = OrbisEnglishFontFamily,
         fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.sp,
+        letterSpacing = (-0.35).sp,
+        localeList = LocaleList("en"),
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
     )
     // The face carries the contrast (about 6:1 on the base); the walls stay a soft relief around it.
     val face = MaterialTheme.colorScheme.onSurface
@@ -69,10 +74,13 @@ internal fun OrbisBrandTagline(
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val baseStyle = MaterialTheme.typography.labelSmall.copy(
-        fontSize = 11.5.sp,
-        lineHeight = 15.sp,
+        fontFamily = OrbisEnglishFontFamily,
+        fontSize = 10.5.sp,
+        lineHeight = 13.5.sp,
         fontWeight = FontWeight.Medium,
-        letterSpacing = 0.2.sp,
+        letterSpacing = 0.12.sp,
+        localeList = LocaleList("en"),
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
     )
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         val maxPx = with(density) { maxWidth.roundToPx() }.coerceAtLeast(1)
@@ -87,7 +95,7 @@ internal fun OrbisBrandTagline(
                     tightStyle
                 } else {
                     val ratio = (maxPx.toFloat() / (tightWidth + 2f)).coerceIn(0.62f, 1f)
-                    val scaledSp = (11.5f * ratio).coerceAtLeast(7.5f)
+                    val scaledSp = (10.5f * ratio).coerceAtLeast(7.5f)
                     tightStyle.copy(
                         fontSize = scaledSp.sp,
                         lineHeight = (scaledSp * 1.28f).sp,

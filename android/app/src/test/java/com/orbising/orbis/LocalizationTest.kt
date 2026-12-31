@@ -82,4 +82,34 @@ class LocalizationTest {
         assertEquals("设置", L10n.hostText("设置", AppLanguage.English))
         assertEquals("Vendor custom 工作区可写 label", L10n.hostText("Vendor custom 工作区可写 label", AppLanguage.English))
     }
+
+    @Test fun englishMicrocopyAndDesktopBridgeStatusesStayConciseAndLocalized() {
+        mapOf(
+            "审查通过" to "Approved",
+            "需要修改" to "Changes requested",
+            "桥已就绪" to "Bridge ready",
+            "待加载扩展" to "Load extension",
+            "需重启桌面端" to "Restart desktop",
+            "其他设备已启用" to "Enabled on another device",
+            "青花" to "Cobalt",
+            "黛金" to "Gilt",
+            "资源管理" to "Resource manager",
+            "中/英" to "IME",
+            "搜索目录或会话" to "Search sessions…",
+            "工作目录" to "Workspace",
+            "跟随手机" to "System",
+            "点右上角 + 新建会话" to "Tap + above to start a new session",
+        ).forEach { (key, expected) ->
+            assertEquals(expected, L10n.format(key, language = AppLanguage.English))
+            assertEquals(key, L10n.format(key, language = AppLanguage.Chinese))
+        }
+        assertEquals("Show all 26 folders", L10n.format("查看全部 {0} 个工作目录", listOf("26"), AppLanguage.English))
+        assertEquals("26 folders", L10n.format("{0} 个目录", listOf("26"), AppLanguage.English))
+        assertEquals(
+            "Antigravity Desktop was already running. Restart the Antigravity app once to finish enabling the plugin.",
+            L10n.hostText("检测到 Antigravity Desktop 已在运行，首次启用插件请重启一次 Antigravity App", AppLanguage.English),
+        )
+        assertEquals("Sidecar connected (PID 4821).", L10n.hostText("Sidecar 已连接（PID 4821）", AppLanguage.English))
+        assertEquals("Connected to Gemini Web in Chrome.", L10n.hostText("已连接 Chrome Gemini 网页", AppLanguage.English))
+    }
 }

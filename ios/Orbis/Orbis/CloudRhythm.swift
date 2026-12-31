@@ -1214,7 +1214,9 @@ struct OrbisCloudStylePanel: View {
                                 .font(.system(size: 13, weight: .semibold))
                             Text(L10n.tr("重置"))
                                 .font(.orbisLabel(.semibold))
+                                .lineLimit(1)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(style == .defaults ? palette.faint : palette.accent)
                         .frame(minHeight: 36)
                         .padding(.horizontal, 8)
@@ -1418,6 +1420,7 @@ struct OrbisCloudStylePanel: View {
                 Text(inkLabel(choice))
                     .font(.orbisLabel(selected ? .semibold : .regular))
                     .foregroundStyle(selected ? palette.accent : palette.secondary)
+                    .lineLimit(1)
             }
             .frame(minWidth: 56, minHeight: 68)
         }

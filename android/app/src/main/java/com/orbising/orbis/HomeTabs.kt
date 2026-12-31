@@ -22,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -45,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.orbising.orbis.OrbisActionIcon as Icon
 import kotlin.math.PI
 import kotlin.math.pow
@@ -85,81 +87,102 @@ internal fun HomeTabBar(
             animationSpec = InteractionMotion.keycapSpring(),
             label = "home-tab-recess-slide",
         )
-        BoxWithConstraints(
+        Box(
             modifier.fillMaxWidth()
                 .then(if (reportFeedbackAnchor) Modifier.onGloballyPositioned { feedbackGeometry.tabsTop = it.boundsInWindow().top } else Modifier)
-                .background(MaterialTheme.colorScheme.background)
-                .navigationBarsPadding().padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 12.dp),
+                .navigationBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 10.dp),
         ) {
-            val count = visibleTabs.size.coerceAtLeast(1)
-            val gap = 12.dp
-            val itemWidth = ((maxWidth - gap * (count - 1)) / count).coerceAtLeast(0.dp)
-            if (motionEnabled && itemWidth > 0.dp) {
-                NeumorphSurface(
-                    modifier = Modifier.matchParentSize().wrapContentWidth(Alignment.Start).width(itemWidth)
-                        .offset { IntOffset(((itemWidth + gap) * animatedIndex).roundToPx(), 0) },
-                    shape = RoundedCornerShape(16.dp),
-                    style = NeumorphStyle.Pressed,
-                    shadowScale = 0.4f,
-                ) {}
-            }
-            Row(
-                Modifier.fillMaxWidth().selectableGroup().testTag("home-tabs"),
-                horizontalArrangement = Arrangement.spacedBy(gap),
+            OrbisFrostedFloaterSurface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(26.dp),
+                shadowScale = 0.72f,
             ) {
-                visibleTabs.forEach { tab -> key(tab) {
-                    val label = when (tab) {
-                        HomeTab.Chat -> L10n.tr("聊天")
-                        HomeTab.Bot -> "Bot"
-                        HomeTab.Providers -> "Agent"
-                        HomeTab.Settings -> L10n.tr("设置")
-                    }
-                    val active = selected == tab
-                    val interaction = remember { MutableInteractionSource() }
-                    val color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    NeumorphSurface(
-                        modifier = Modifier.weight(1f).heightIn(min = 56.dp)
-                            .testTag("home-tab-${tab.key}")
-                            .selectable(selected = active, role = Role.Tab, interactionSource = interaction, indication = null) {
-                                if (!active) { haptic(); onSelect(tab) }
-                            }.semantics { contentDescription = label },
-                        shape = RoundedCornerShape(16.dp),
-                        style = if (active && !motionEnabled) NeumorphStyle.Pressed else NeumorphStyle.Raised,
-                        flat = active && motionEnabled,
-                        recessBelow = true,
-                        shadowScale = 0.4f,
-                        interactionSource = interaction,
+                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                    BoxWithConstraints(
+                        Modifier.fillMaxWidth().padding(5.dp),
                     ) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box {
-                            HomeTabGlyph(tab, active, color, motionEnabled)
-                            if (tab == HomeTab.Bot && botBadgeTone != null) {
-                                val dotColor = if (botBadgeTone == "warning") LocalOrbisPalette.current.warning else MaterialTheme.colorScheme.primary
-                                Box(
-                                    Modifier.align(Alignment.TopEnd)
-                                        .size(8.dp)
-                                        .background(dotColor, CircleShape)
-                                        .testTag("home-tab-bot-dot"),
-                                )
-                            }
-                            if (tab == HomeTab.Settings && settingsHasBadge) {
-                                Box(
-                                    Modifier.align(Alignment.TopEnd)
-                                        .size(8.dp)
-                                        .background(LocalOrbisPalette.current.warning, CircleShape)
-                                        .testTag("home-tab-settings-update-dot"),
-                                )
-                            }
+                        val count = visibleTabs.size.coerceAtLeast(1)
+                        val gap = 4.dp
+                        val itemWidth = ((maxWidth - gap * (count - 1)) / count).coerceAtLeast(0.dp)
+                        if (motionEnabled && itemWidth > 0.dp) {
+                            NeumorphSurface(
+                                modifier = Modifier.matchParentSize().wrapContentWidth(Alignment.Start).width(itemWidth)
+                                    .offset { IntOffset(((itemWidth + gap) * animatedIndex).roundToPx(), 0) },
+                                shape = RoundedCornerShape(21.dp),
+                                style = NeumorphStyle.Raised,
+                                shadowScale = 0.36f,
+                            ) {}
                         }
-                        Text(label, modifier = Modifier.fillMaxWidth(), color = color,
-                            style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
+                        Row(
+                            Modifier.fillMaxWidth().selectableGroup().testTag("home-tabs"),
+                            horizontalArrangement = Arrangement.spacedBy(gap),
+                        ) {
+                            visibleTabs.forEach { tab -> key(tab) {
+                                val label = when (tab) {
+                                    HomeTab.Chat -> L10n.tr("聊天")
+                                    HomeTab.Bot -> "Bot"
+                                    HomeTab.Providers -> "Agent"
+                                    HomeTab.Settings -> L10n.tr("设置")
+                                }
+                                val active = selected == tab
+                                val interaction = remember { MutableInteractionSource() }
+                                val color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                NeumorphSurface(
+                                    modifier = Modifier.weight(1f).heightIn(min = 50.dp)
+                                        .testTag("home-tab-${tab.key}")
+                                        .selectable(selected = active, role = Role.Tab, interactionSource = interaction, indication = null) {
+                                            if (!active) { haptic(); onSelect(tab) }
+                                        }.semantics { contentDescription = label },
+                                    shape = RoundedCornerShape(21.dp),
+                                    style = NeumorphStyle.Raised,
+                                    flat = motionEnabled || !active,
+                                    shadowScale = 0.36f,
+                                    interactionSource = interaction,
+                                ) {
+                                    Column(
+                                        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Box {
+                                            HomeTabGlyph(tab, active, color, motionEnabled)
+                                            if (tab == HomeTab.Bot && botBadgeTone != null) {
+                                                val dotColor = if (botBadgeTone == "warning") LocalOrbisPalette.current.warning else MaterialTheme.colorScheme.primary
+                                                Box(
+                                                    Modifier.align(Alignment.TopEnd)
+                                                        .size(8.dp)
+                                                        .background(dotColor, CircleShape)
+                                                        .testTag("home-tab-bot-dot"),
+                                                )
+                                            }
+                                            if (tab == HomeTab.Settings && settingsHasBadge) {
+                                                Box(
+                                                    Modifier.align(Alignment.TopEnd)
+                                                        .size(8.dp)
+                                                        .background(LocalOrbisPalette.current.warning, CircleShape)
+                                                        .testTag("home-tab-settings-update-dot"),
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            label,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            color = color,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 12.5.sp,
+                                                lineHeight = 16.sp,
+                                            ),
+                                            textAlign = TextAlign.Center,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                        )
+                                    }
+                                }
+                            } }
+                        }
                     }
                 }
-            } }
-        }
+            }
         }
     }
 }
