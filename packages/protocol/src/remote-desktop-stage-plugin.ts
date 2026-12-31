@@ -42,7 +42,7 @@ export const StagePluginSegmentedControlSchema = z.strictObject({
   id: StagePluginIdentifierSchema,
   label: z.string().min(1).max(64).optional(),
   labelEn: z.string().min(1).max(64).optional(),
-  options: z.array(StagePluginSegmentOptionSchema).min(2).max(5),
+  options: z.array(StagePluginSegmentOptionSchema).min(2).max(6),
 });
 export type StagePluginSegmentedControl = z.infer<typeof StagePluginSegmentedControlSchema>;
 
@@ -119,7 +119,7 @@ export const StagePluginSectionSchema = z.strictObject({
   id: StagePluginIdentifierSchema,
   title: z.string().min(1).max(64).optional(),
   titleEn: z.string().min(1).max(64).optional(),
-  controls: z.array(StagePluginControlSchema).min(1).max(8),
+  controls: z.array(StagePluginControlSchema).min(1).max(12),
 });
 export type StagePluginSection = z.infer<typeof StagePluginSectionSchema>;
 
@@ -131,7 +131,7 @@ export const StagePluginSurfaceSchema = z.strictObject({
   shortTitleEn: z.string().min(1).max(32).optional(),
   icon: z.string().min(1).max(64).optional(),
   status: StagePluginStatusBarSchema.optional(),
-  sections: z.array(StagePluginSectionSchema).min(1).max(4),
+  sections: z.array(StagePluginSectionSchema).min(1).max(6),
   pinnedIds: z.array(StagePluginIdentifierSchema).max(5).optional(),
 });
 export type StagePluginSurface = z.infer<typeof StagePluginSurfaceSchema>;

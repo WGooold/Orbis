@@ -1,5 +1,15 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import {
@@ -8,20 +18,23 @@ import {
 } from "./blender-stdio-pack.js";
 import {
   DAVINCI_STUDIO_STARTER_PACK,
+  FINALCUT_PRO_STARTER_PACK,
+  JIANYING_CUT_STARTER_PACK,
   PREMIERE_STUDIO_STARTER_PACK,
-  VIDEO_CUT_STARTER_PACK,
+  RETIRED_STARTER_STAGE_PLUGIN_IDS,
   type StarterPackFileMap,
 } from "./nle-declarative-packs.js";
 
 export const OFFICIAL_STARTER_STAGE_PLUGIN_PACKS: readonly StarterPackFileMap[] = [
-  VIDEO_CUT_STARTER_PACK,
+  JIANYING_CUT_STARTER_PACK,
+  FINALCUT_PRO_STARTER_PACK,
   DAVINCI_STUDIO_STARTER_PACK,
   PREMIERE_STUDIO_STARTER_PACK,
   BLENDER_STUDIO_STARTER_PACK,
 ];
 
 const STARTER_META_FILENAME = ".orbis-starter.json";
-const STARTER_PACK_GENERATION = 1;
+const STARTER_PACK_GENERATION = 2;
 
 interface StarterMetaRecord {
   generation: number;
@@ -114,6 +127,32 @@ export function readStagePluginTrustLedger(
   }
 }
 
+/**
+ * Returns true iff `packDir` is a seeded starter pack directory whose tracked payload files ALL
+ * exist and match their `.orbis-starter.json` SHA-256 hashes (ignoring benign OS metadata such as
+ * `.DS_Store` or unrelated user notes placed alongside the manifest).
+ */
+export function isUnmodifiedStarterPackPayload(packDir: string): boolean {
+  const metaPath = join(packDir, STARTER_META_FILENAME);
+  if (!existsSync(metaPath)) return false;
+  try {
+    const meta = JSON.parse(readFileSync(metaPath, "utf8")) as StarterMetaRecord;
+    const hashes = meta?.hashes;
+    if (!hashes || typeof hashes !== "object") return false;
+    const trackedEntries = Object.entries(hashes);
+    if (trackedEntries.length === 0) return false;
+    for (const [rel, expectedHash] of trackedEntries) {
+      if (typeof expectedHash !== "string") return false;
+      const p = join(packDir, rel);
+      if (!existsSync(p) || !statSync(p).isFile()) return false;
+      if (sha256Text(readFileSync(p, "utf8")) !== expectedHash) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function atomicWriteText(targetPath: string, content: string): void {
   mkdirSync(dirname(targetPath), { recursive: true });
   const tmpPath = `${targetPath}.${process.pid}.tmp`;
@@ -122,9 +161,10 @@ function atomicWriteText(targetPath: string, content: string): void {
 }
 
 /**
- * Seeds official starter Stage plugins (`video-cut`, `davinci-studio`, `premiere-studio`, `blender-studio`)
- * as standard standalone plugin directories inside `<stateDir>/stage-plugins/<id>/` so they run 100%
- * through the same open `declarative` and `stdio` plugin engines as third-party plugins.
+ * Seeds official starter Stage plugins (`jianying-cut`, `finalcut-pro`, `davinci-studio`,
+ * `premiere-studio`, `blender-studio`) as standard standalone plugin directories inside
+ * `<stateDir>/stage-plugins/<id>/` so they run 100% through the same open `declarative`
+ * and `stdio` plugin engines as third-party plugins.
  *
  * Non-clobbering guarantee: if a user edits `<stateDir>/stage-plugins/<id>/plugin.json`, its SHA-256
  * diverges from `.orbis-starter.json` and is never overwritten on subsequent startups.
@@ -140,6 +180,38 @@ export function seedStarterStagePluginPacks(options: {
 
   const { trustedStdioIds, disabledIds, corrupted: trustLedgerCorrupted } =
     readStagePluginTrustLedger(options.stateDir, options.log);
+
+  // Cleanly retire superseded starter packs (e.g. legacy combined `video-cut` split into
+  // `jianying-cut` + `finalcut-pro`) ONLY if every tracked payload file matches untouched starter
+  // hashes. Never recursively delete user files: unlink only verified starter files (plus solitary
+  // `.DS_Store`), leaving any user-added files intact in the directory while retiring the old manifest.
+  for (const retiredId of RETIRED_STARTER_STAGE_PLUGIN_IDS) {
+    const retiredDir = join(pluginsRoot, retiredId);
+    if (!isUnmodifiedStarterPackPayload(retiredDir)) continue;
+    try {
+      const retiredMetaPath = join(retiredDir, STARTER_META_FILENAME);
+      const meta = JSON.parse(readFileSync(retiredMetaPath, "utf8")) as StarterMetaRecord;
+      for (const rel of Object.keys(meta.hashes ?? {})) {
+        unlinkSync(join(retiredDir, rel));
+      }
+      unlinkSync(retiredMetaPath);
+      const remaining = readdirSync(retiredDir);
+      if (remaining.length === 1 && remaining[0] === ".DS_Store") {
+        try {
+          unlinkSync(join(retiredDir, ".DS_Store"));
+        } catch {
+          // Ignore unreadable OS metadata file.
+        }
+      }
+      try {
+        rmdirSync(retiredDir);
+      } catch {
+        // Directory still holds user-added files (e.g. backup notes); leave them untouched.
+      }
+    } catch {
+      // Never force-remove a directory on unexpected FS errors.
+    }
+  }
 
   for (const pack of OFFICIAL_STARTER_STAGE_PLUGIN_PACKS) {
     const packDir = join(pluginsRoot, pack.id);

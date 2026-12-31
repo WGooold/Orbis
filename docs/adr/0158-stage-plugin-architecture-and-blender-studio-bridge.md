@@ -1,8 +1,7 @@
-# ADR 0158：Stage 原生模式双向插件宿主架构与双标杆展示插件（视频飞梭快剪台 + Blender 3D 体感导演台）
+# ADR 0158：Stage 原生模式双向插件宿主架构与重度桌面专业软件移动端生产力套件（非线性剪辑 + Blender 3D 工作台）
 
 - **日期**：2026-12-31
-- **状态**：Proposed
-- **分支 / 工作树**：`feat/stage-plugins`（`/Volumes/WD1TB/Orbis/worktrees/feat-stage-plugins`）
+- **状态**：Accepted
 - **关联 ADR**：
   - [ADR 0051：UI 风格、动效与视觉稳定性基线](./0051-ui-style-motion-and-visual-stability-freeze.md)
   - [ADR 0064：协议与发布兼容不变量](./0064-protocol-compatibility.md)
@@ -10,148 +9,145 @@
   - [ADR 0125：触感白瓷与活墨灵动设计规范](./0125-tactile-porcelain-and-living-ink-vitality.md)
   - [ADR 0139：Orbis Stage Core（一窗一屏 + 远端唤起器）架构](./0139-orbis-stage-core-architecture.md)
   - [ADR 0141：Windows Super-Stage（IddCx 动态高刷虚拟屏与原生触控）架构](./0141-windows-super-stage-architecture.md)
-  - [ADR 0143：Windows Stage 应用菜单高覆盖零副作用双层适配架构](./0143-windows-stage-app-menu-resilient-dual-layer-adaptation.md)
   - [ADR 0149：Stage 多设备姿态矩阵与多场景仲裁](./0149-stage-multidevice-posture-matrix-and-scene-arbitration.md)
   - [ADR 0156：Stage 原生模式独立三键长按、物理滚轮搓动与多键组合架构](./0156-stage-multi-button-mouse-hold-and-chording.md)
   - [ADR 0157：macOS Stage 原生模式高速滑动端到端闭环根治架构](./0157-macos-stage-high-velocity-scroll-clarity.md)
 
 ---
 
-## 1. 背景与第一性原理分析
+## 1. 背景与第一性原理：为什么重度 PC 生产力软件需要原生模式插件系统
 
-经过 [ADR 0139](./0139-orbis-stage-core-architecture.md)、[ADR 0141](./0141-windows-super-stage-architecture.md)、[ADR 0149](./0149-stage-multidevice-posture-matrix-and-scene-arbitration.md)、[ADR 0156](./0156-stage-multi-button-mouse-hold-and-chording.md) 与 [ADR 0157](./0157-macos-stage-high-velocity-scroll-clarity.md) 的演进，Orbis Stage（原生模式）已经打通了 `1:1` 虚拟屏无黑边窗口重排、`60/120 Hz` 硬件 HEVC/H.264 视频传输、独立三键鼠标微动长按与通用系统快捷键抽屉。
+经过 [ADR 0139](./0139-orbis-stage-core-architecture.md)、[ADR 0141](./0141-windows-super-stage-architecture.md)、[ADR 0149](./0149-stage-multidevice-posture-matrix-and-scene-arbitration.md)、[ADR 0156](./0156-stage-multi-button-mouse-hold-and-chording.md) 与 [ADR 0157](./0157-macos-stage-high-velocity-scroll-clarity.md) 的演进，Orbis Stage（原生模式）已经解决了窗口 `1:1` 无黑边重排与高帧率低延迟像素流。
 
-当用户在手机、折叠屏或平板上操作 **视频剪辑调色（剪映专业版、CapCut、DaVinci Resolve、Premiere Pro、Final Cut Pro）、3D 创作（Blender）、直播导播（OBS）、数字绘画与工业 CAD 等桌面重型专业软件** 时，仅靠「像素流搬运 + 模拟键鼠输入」面临两道物理天花板：
+然而，当专业用户真正在手机、折叠屏或平板上打开**自己正在干活的桌面生产力软件**（如 Premiere Pro、DaVinci Resolve、Final Cut Pro、剪映专业版、Blender、CAD、音频宿主 DAW）时，纯像素流远控依然卡在三道物理鸿沟上：
 
-1. **大屏多栏 UI 对手机视口的挤压与微小热区误触**：
-   桌面专业软件默认面向 27 寸显示器排布四面常驻面板，在手机视口中吃掉 `45%–65%` 面积；同时时间线播放头与参数滑块热区仅 `8–14 px`，手指直点极易滑偏。
-2. **单向静态快捷键失明与手机物理硬件闲置**：
-   静态快捷键条无法感知桌面软件内部真实状态（当前着色档位、焦距、光圈景深、几何修改器参数、当前帧号与渲染进度），也无法调用手机独有的**线性马达棘轮旋钮手感**与**陀螺仪空间姿态传感器（IMU）**。
+1. **缺失键鼠双手的组合输入（No MMB / Numpad / Left-Hand Modifier Chords）**：
+   - Blender 等三维软件重度依赖**鼠标中键环绕（`MMB`）、`Shift+MMB` 平移、`Ctrl+MMB`/滚轮推拉、小键盘 `1/3/7/0/.` 切视角，以及 `G/R/S` 配合 `X/Y/Z` 轴锁定微调**；在纯触屏上单指划动只是框选或自由拖拽，根本无法精准操控三维空间。
+   - 专业剪辑软件重度依赖 **`J/K/L` 变速审片、方向键逐帧步进与上下跳切剪辑点（`Up/Down`）、`I/O` 三点剪辑、波纹裁头裁尾与轨道高频缩放**；在 6 寸屏幕上用手指直接去抠 `2 px` 宽的时间线播放头和片段边缘几乎必然滑偏。
+2. **微缩菜单与工作区状态盲区**：
+   桌面软件的顶部模式下拉框（如 Blender `Object / Edit / Sculpt / Pose`、视口着色四球、Premiere 工具栏）在手机上仅 `8–12 px`，点按极易误触；单向静态快捷键条又无法回显软件内部当前真实状态（当前模式、当前选中物体及其修改器/相机/灯光真实参数、当前帧号等）。
+3. **手机原生触感与空间传感器未被利用**：
+   手机拥有线性马达棘轮刻度震动与 60Hz 陀螺仪空间姿态传感器，天然适合作为高精度逐帧飞梭拨盘、轴向数值微调轮与免中键三维视口导航板。
 
-因此，Stage **插件系统（Stage Plugin System）** 的核心定位不是堆砌个别软件的特化补丁，而是打造一套**通用、正交、零侵入的双向原生硬件面板宿主底座（SPP v1）**：
+### 核心产品红线（Anti-Gimmick Productivity Principle）
 
-- **底座第一（Foundation First）**：Orbis Stage Core 与移动端（iOS / Android）永远保持应用无关，仅实现 **6 种有状态 `Mist Porcelain` 硬件级交互原语（`button`、`segmented`、`slider`、`scrub`、`dial` 机械飞梭转盘、`imu` 按需空间体感板）+ 顶部 `status` 遥测条**，以及统一的插件注册表、`declarative` 跨平台声明式引擎与受信任 `stdio` JSON-RPC 2.0 双向进程 SDK；
-- **体验升维（Clean Viewport + Native Hardware Deck）**：把反触屏的桌面重软件拆解为 **「上半屏 `100%` 纯净实时主视口（桌面侧栏按需自动隐身、退出无损归位）+ 下半屏双向同步的白瓷物理控制台」**；
-- **双旗舰标杆验证（Dual-Flagship Showcase）**：在完全不触碰核心底座特化代码的前提下，纯粹基于底座原语构建两个互补的官方标杆展示插件——
-  1. **`video-studio`（视频飞梭快剪台）**：自动适配剪映专业版 / CapCut / DaVinci Resolve / Premiere Pro / Final Cut Pro，提供带棘轮刻度震动的**机械飞梭大转盘（内圈逐帧微调 + 外圈变速穿梭）**与单手波纹快剪矩阵，直击大众最直观的高频痛点；
-  2. **`blender-studio`（Blender 3D 体感导演与几何生长台）**：零手动配置直连 Blender 4.2+/5.x `bpy` 运行时，支持一键生成程序化虹彩钛金水晶大场景、**按住手机陀螺仪体感摇臂运镜（支持实拍录制关键帧）**、**`f-stop` 实时大光圈景深推焦**、**选中物体修改器/几何节点动态几何生长滑轨**与**触屏雕刻双态联动**，在切窗瞬间展现面板自动变形的原生插件生态张力。
+Stage 插件系统的唯一使命是：**让专业桌面软件的专业用户打开自己真实的工程文件，即使只拿着一台手机，也能顺手、精准、高效地把真活干完。**
+
+- **严禁预置假演示场景或塞入具体特效**：任何官方或标准生产力插件**严禁**向用户工程中注入任何写死的演示模型、假相机、假灯光或罐头特效（如“一键生成某雕塑展台”），**严禁**在激活瞬间强行篡改或全屏覆盖用户原有工作区布局（净空视口必须是由用户主动开关且无损归位的辅助选项），**严禁**劫持用户场景中的既有灯光或相机位置。
+- **底座与插件严格分层（Zero Internal Backdoors）**：Orbis 官方不可能穷尽世上所有专业软件。Host 核心（`StagePluginManager`）与移动端 UI 必须保持 **100% 应用无关且零内部 `builtin` 特权后门**；官方首发的非线性剪辑插件组与 Blender 3D 工作台插件必须 100% 运行在公开磁盘目录 `<stateDir>/stage-plugins/<id>/plugin.json` 与两套公开协议（`declarative` 零代码 JSON、`stdio` 外部子进程 JSON-RPC 2.0）之上，作为吸引社区为 CAD、PS、DAW、IDE 编写生产力插件的真实标杆。
 
 ---
 
 ## 2. 核心工程不变量
 
-1. **闲置零开销与传感器零后台耗电（Zero-Idle Tax）**：
-   - 未进入 Stage 会话或焦点窗口未命中已启用插件时，Host `0` 常驻子进程、`0` 轮询定时器；`<stateDir>/stage-plugins/` 用户插件清单按目录 `mtimeMs` 增量缓存并在修改后自动热加载。
-   - Blender 端启动钩子未连接时仅单条守护线程阻塞于 `127.0.0.1:0` `socket.accept()`，`0` `bpy.app.timers`、`0.00%` 空闲 CPU。
-   - 移动端陀螺仪（iOS `CMMotionManager` / Android `SensorManager` `TYPE_GAME_ROTATION_VECTOR`）**仅在手指按住 `imu` 控件期间开启采样**，抬手、切后台或切窗瞬间立即 `stopDeviceMotionUpdates()` / `unregisterListener()`，平时 `0%` 传感器电量消耗。
-2. **输入快路径物理隔离、零漂移体感与按类合并（Zero Primary-Path Regression & Zero-Drift Coalescing）**：
-   - 画布直触、三键鼠标微动与 `120 Hz` 惯性滚动继续直通原生 Helper 输入快路径，绝不经过 `StagePluginManager`。
-   - 高频连续事件实行 `30 Hz`（`33 ms`）分层合并：
-     - **累加型（`scrub` / `dial` 的 `change` 刻度增量）**：窗口期内所有整数刻度 `±N` 无损求和，绝不丢帧漏格；
-     - **最新值覆盖型（`slider` 的 `change`、`dial` 的 `shuttle` 档位、`imu` 的相对姿态角）**：单在途最新值覆盖旧值，零积压延迟；其中 `imu` 上报相对于按下瞬间的锚点姿态角增量 `{ pitch, yaw, roll }`（度），天然具备**最新值覆盖幂等零漂移**特性（无陀螺仪设备或桌面平放时自动平滑回退为触控板二维拖拽映射）。
-3. **桌面面板与按键状态无损归位（Lossless Restoration）**：
-   - 插件激活期间折叠的桌面侧边栏（如 Blender `screen_full_area`）、按住的修饰键（`key_hold`）或穿梭播放态（`shuttle`），在焦点切换、退出 Stage 或断连时必须幂等归位，绝不弄乱电脑物理屏原有工作区。
+1. **闲置零开销与传感器按需唤醒（Zero-Idle Tax）**：
+   - 未进入可控 Stage 会话或焦点未命中插件时，Host `0` 常驻子进程、`0` 文件监听器、`0` 轮询定时器；仅在激活插件驻留期间对当前插件目录开启 `80 ms` 防抖 `fs.watch` 实时热重载（即使中途保存了语法未写完的 JSON，修正再保存亦能自动恢复）。
+   - Blender 启动桥未连接时仅单条守护线程阻塞于 `127.0.0.1:0` `socket.accept()`，`0` `bpy.app.timers`、`0.00%` 空闲 CPU。
+   - iOS `CMMotionManager` / Android `SensorManager` 陀螺仪**仅在手指按住 `imu` 控件期间开启**，抬手瞬间立即关闭传感器。
+2. **主输入快路径零退化与 30Hz 分层合并保序**：
+   - 画布直触、三键微动与 `120 Hz` 惯性滚动继续直通原生 Helper 快路径，不经过 `StagePluginManager`。
+   - 插件连续事件按 `${controlId}:${event}` 正交合并（`33 ms`）：`scrub` / `dial` 旋转刻度无损累加（`±N`）；`slider`、`shuttle`、`imu` 最新值覆盖旧值；`shuttle=0` 与 `up` 作为终止边界严格保序（既防止飞梭松手后残留旧倍速复播，又保证快速跨零反向推飞梭 `+1 -> 0 -> -1` 不被旧归零截断）。
+3. **无损工作区归位与软件原生 Undo 历史栈对齐**：
+   - 用户主动开启的 `restoreOnExit` 视图开关（如剪辑全屏监看、Blender 净空视口）、按住的修饰键（`key_hold`）与飞梭播放态，在切窗、撤权、断网或退出 Stage 时自动定向归位。
+   - `blender-studio` 对场景数据（变换、修改器、建模操作、相机/灯光属性）的所有写操作均接入 Blender 原生撤销栈（离散动作与连续手势起点执行 `bpy.ops.ed.undo_push`），确保电脑键盘 `Cmd/Ctrl+Z` 与手机面板「撤销 / 重做」100% 一致可逆。
 4. **严格跨版本协议兼容（[ADR 0064](./0064-protocol-compatibility.md)，`PROTOCOL_VERSION = 19`）**：
-   - 绝不向已发布 `v0.1.37` / `v0.1.38` 的 `z.strictObject` `RemoteDesktopStageStateSchema` 或 `HostDesktopStageEventMessageSchema` 添加任何字段。
-   - 全部插件流量收拢在 `HOST_FEATURE_DESKTOP_STAGE_PLUGINS = "host.desktop.stage.plugins.v1"` 双向协商门控的 3 条新消息内，并在 `60 s` 重握手租约中对称保留。
-5. **分层安全信任与本地回环鉴权（对齐 [ADR 0101](./0101-unified-skill-and-mcp-management.md) 与 App Store 合规）**：
-   - 第三方 `declarative` 纯 JSON 插件沙箱安全直接可用；第三方可执行 `stdio` 插件必须在桌面端 `<stateDir>/stage-plugins-trust.json` 显式列入 `trustedStdioPluginIds` 方可拉起，且其反向 `host.*` 输入能力严格锁死在当前激活窗口 `target.pid`。
-   - 本地软件回环桥强制 `127.0.0.1:0` + `0600` 单进程 256-bit 随机令牌 + 首包 HTTP 动词拒绝（防本地网页 CSRF / DNS Rebinding）。
-   - 移动端 100% 原生 SwiftUI / Jetpack Compose 渲染，零动态脚本或 WebView。
+   - `RemoteDesktopStageStateSchema`（`z.strictObject`）零新增字段；`HostService.#visibleTo` 严格校验当前连接已确认的 `host.desktop.stage.plugins.v1` 能力，60s 断线重连租约窗口内绝不向 `v0.1.37` / `v0.1.38` 对端泄漏任何插件报文。
+5. **插件安全边界与防冒名信任模型**：
+   - 强制插件目录名与清单 `id` 严格一致（`folderName === manifest.id`）；`StagePluginTrustLedgerSchema` 解析失败时保留用户原文件并 fail-closed。
+   - 第三方 `stdio` 插件须经 `<stateDir>/stage-plugins-trust.json` 显式授信；官方 `blender-studio` 免弹窗授信在每次加载时校验全文件 SHA-256，一旦脚本被替换或篡改立即退回显式授信要求。
+   - 子进程 `stdin`/`stdout`/`readline` 管道异常统一收口并执行 `SIGTERM -> 500ms SIGKILL` 兜底回收，绝不崩溃 Host 或残留孤儿进程。
 
 ---
 
-## 3. Stage 插件系统底座架构（SPP v1）
+## 3. Stage 插件系统底座（SPP v1）
 
-### 3.1 端到端分层拓扑
+### 3.1 开放双运行时与目录结构（`<stateDir>/stage-plugins/<id>/plugin.json`）
 
-```mermaid
-flowchart LR
-    APP["目标桌面专业软件 (NLE / Blender / CAD / DAW)"] <-->|"127.0.0.1:0 Token 桥 或 PID 精准输入"| RUN["开放插件运行时 (Declarative JSON / Stdio JSON-RPC)"]
-    REG["<stateDir>/stage-plugins/<id>/plugin.json (实时热加载 + 信任/启停台账)"] --> MGR["Host StagePluginManager (焦点仲裁 + 30Hz 累加/覆盖合并)"]
-    RUN <-->|"activate / invoke / state.patch / surface.updated"| MGR
-    STAGE["Host StageController"] -->|"焦点身份 (pid, bundleId, exe, appName, title)"| MGR
-    MGR <-->|"E2EE: stage.plugin.surface / state / action"| UI["iOS & Android 白瓷硬件台 (6 原语 + CoreMotion/SensorManager)"]
-```
+1. **`declarative`（零代码跨平台 JSON 运行时）**：
+   - 支持 `"primary"` 跨平台修饰键（macOS 自动映射 `meta`、Windows/Linux 自动映射 `ctrl`）。
+   - 支持 7 类声明式动作绑定：`hotkey`（含 `toggleState`、`restoreOnExit`）、`key_hold`、`segmented_hotkeys`、`scrub_keys`、`shuttle_jkl`（同一 `dial` 兼顾内圈逐帧步进与外圈 `-3..+3` `J/K/L` 变速穿梭）、`text_commit`、`menu_invoke`。
+2. **`stdio`（外部子进程双向 JSON-RPC 2.0 运行时）**：
+   - 支持 `command: "$node"` 复用 OrbisHost 内置 Node 运行时；提供 `activate`、`invoke`、`interrupt`、`deactivate` 生命周期及 `state.patch` / `surface.updated` 实时反向推送。
+   - 提供严格限定 `target.pid` 的反向主机能力：`host.send_keys`、`host.text_commit`、`host.menu_invoke`、`host.clipboard_write_files`、`host.relaunch_target`（发送标准 `Cmd+Q`/`Ctrl+Q` 让软件走原生保存提示并在退出后由 `StageController` 重新拉起接管）。
 
-### 3.2 纯开放双档运行时与外部插件包目录（`<stateDir>/stage-plugins/<id>/plugin.json`）
+### 3.2 6 种 `Mist Porcelain` 原生触感控件原语 + `status` 顶栏
 
-为彻底守住「底座第一、零内部特权耦合」原则，`@orbis/host` **不设任何内部 `builtin` 特权插件接口**：官方首发标杆包（`video-cut`、`davinci-studio`、`premiere-studio`、`blender-studio`）与第三方社区插件完全同权，首次进入可控 Stage 会话时以标准独立目录形态幂等释放至 `<stateDir>/stage-plugins/<id>/`（若用户修改了 `plugin.json`，通过 `.orbis-starter.json` 哈希校验永久保留用户改动，并在活跃会话中通过目录监听秒级热更新面板；用户亦可在 `<stateDir>/stage-plugins-trust.json` 中配置 `trustedStdioPluginIds` 与 `disabledPluginIds`）：
-
-- **焦点匹配规则 `StagePluginMatchRule`**：
-  - `bundleIds`: 支持精确匹配与尾部 `*` 前缀通配（如 `"com.adobe.PremierePro*"`）；
-  - `exeStems`: 自动剥离路径、`.exe` 后缀与 `-launcher` 包装词干（如 `"jianyingpro"`、`"resolve"`、`"blender"`）；
-  - `appNames`: 大小写不敏感的应用名精确/前缀/子串匹配（如 `"剪映专业版"`、`"CapCut"`、`"DaVinci Resolve"`）；
-  - `titleSubstrings`: 可选窗口标题特征词匹配（支持特定 Web/PWA 工作台适配）。
-- **两档开放标准运行时 `StagePluginRuntimeSpec`**：
-  1. **`"declarative"`（零代码跨平台声明式引擎）**：无需编写任何代码，直接绑定 7 类跨平台安全动作（修饰键支持 `"primary"` 自动映射 macOS `meta` / Windows `ctrl`）：
-     - `hotkey`（单击快捷键 + 可选 `toggleState` 状态翻转与 `restoreOnExit` 退场自动复原）、`key_hold`（长按微动，失焦必释放）、`segmented_hotkeys`（分段模式切换并同步选中态）、`scrub_keys`（搓槽刻度转 `±N` 次方向步进键）、`shuttle_jkl`（同一 `dial` 转盘同时驱动内圈逐帧步进 `decrementKey`/`incrementKey` 与外圈 `-3..+3` `J/K/L` 变速穿梭，失权或松手归零自动定向刹停）、`text_commit`、`menu_invoke`。
-  2. **`"stdio"`（独立子进程双向 JSON-RPC 2.0 SDK）**：支持 `command: "$node"` 自动绑定宿主内置 Node 运行时，通过 NDJSON JSON-RPC 2.0 接收 `activate`、`invoke`（含 `value` 与 `imu` 姿态角）、`interrupt`、`deactivate`，支持向 Host 推送 `state.patch` / `surface.updated`，并可反向调用受当前 `target.pid` 严格约束的 `host.send_keys`、`host.text_commit`、`host.menu_invoke`、`host.clipboard_write_files` 与 `host.relaunch_target`（标准快捷键安全退出并经 `StageController` 重新接管窗口）能力。
-
-### 3.3 6 种有状态 `Mist Porcelain` 硬件级控件原语 + `status` 遥测条
-
-严格遵循 [ADR 0051](./0051-ui-style-motion-and-visual-stability-freeze.md) 与 [ADR 0125](./0125-tactile-porcelain-and-living-ink-vitality.md) 视觉规范（禁止插件下发任意颜色、字体或坐标，锁死高质感白瓷工业设计）：
-
-| 控件 `kind` | 核心 Schema 字段 | 状态值类型 (`state[id]`) | 触屏物理交互与线协议事件 |
-|---|---|---|---|
-| **`button`** | `id`, `label`, `icon?`, `behavior?: "tap" \| "hold" \| "toggle"`, `tone?: "default" \| "accent" \| "danger"`, `wide?: boolean` | `boolean` | `tap` 瞬发；`hold` 按下 `down` / 抬手 `up`；`toggle` 双向回显激活指示灯 |
-| **`segmented`** | `id`, `label?`, `options: [{ id, label, icon? }]` (`2..5` 项) | `string` | 白瓷滑动凹槽切换器，电脑与手机双向同步选中槽位 |
-| **`slider`** | `id`, `label`, `min`, `max`, `step`, `unit?`, `precision?: 0..2` | `number` | 大热区凹槽滑轨 + 等宽数值回显，`30 Hz` 最新值覆盖上报 `event: "change"` + `180 ms` 本地手势防回弹保护 |
-| **`scrub`** | `id`, `label`, `unit?` | `number \| string` | 无界横向棘轮搓动槽，每划过固定步幅触发刻度触觉并上报累加增量 `event: "change", value: ±N` |
-| **`dial`** | `id`, `label`, `unit?`, `shuttle?: boolean`, `stepLabel?` | `string \| number` | **白瓷机械飞梭大转盘**：内圈圆周旋转（`24` 格/圈棘轮震动）上报逐帧累加 `event: "change", value: ±N`；`shuttle: true` 时外圈或横向拉拽开启弹簧回中变速环（`-3..+3` 档），上报 `event: "shuttle", value: speed`，松手自动回弹发送 `0` |
-| **`imu`** | `id`, `label`, `icon?`, `tone?`, `wide?`, `hint?` | `boolean` | **按住触发 60Hz 空间体感触控板**：按下发送 `down` 并锁定当前握持姿态基准；按住期间倾斜手机（或无陀螺仪时直接在板面划动）以 `30 Hz` 最新值上报零漂移相对姿态角 `event: "imu", imu: { pitch, yaw, roll }`；松手立即关闭硬件传感器并发送 `up` |
-| **`status`** *(顶栏)* | `id`, `actionId?`, `actionLabel?`, `actionIcon?` | `{ text, tone?, progress?, actionLabel? }` | 顶部活墨遥测胶囊条（支持 `0..1` 细进度条与右侧快捷动作按钮） |
-
-### 3.4 线协议契约（`@orbis/protocol`）
-
-能力常量：`export const HOST_FEATURE_DESKTOP_STAGE_PLUGINS = "host.desktop.stage.plugins.v1";`
-
-1. **`host.desktop.stage.plugin.surface`（Host $\to$ Device）**：
-   `{ type: "host.desktop.stage.plugin.surface", sessionId, revision, surface: StagePluginSurface | null, state: Record<string, StagePluginValue> }`
-2. **`host.desktop.stage.plugin.state`（Host $\to$ Device）**：
-   `{ type: "host.desktop.stage.plugin.state", sessionId, pluginId, revision, patch: Record<string, StagePluginValue>, notice?: string, noticeEn?: string }`
-3. **`host.desktop.stage.plugin.action`（Device $\to$ Host）**：
-   `{ type: "host.desktop.stage.plugin.action", requestId, sessionId, pluginId, controlId, event: "tap" | "down" | "up" | "change" | "shuttle" | "imu", value?: boolean | number | string, imu?: { pitch: number, yaw: number, roll: number } }`
-
-### 3.5 移动端零拥挤三容器自适应布局（对齐 [ADR 0149](./0149-stage-multidevice-posture-matrix-and-scene-arbitration.md)）
-
-- **竖屏手机（`chromeMode == .bottomBar`）**：底栏**零新增按钮**。命中插件时在 `1:1` 纯净画布下方与底栏之间平滑展开内联分屏白瓷控制台（`StagePluginSplitConsolePanel`，高度上限约可用区 `44%`，上半屏保留完整无遮挡视口；唤起软键盘/PC 键盘时自动临时避让）；点击面板顶栏「收起控制台」即折叠为画布边缘可拖移的毛玻璃迷你悬浮舱（`StagePluginMiniPod`）。
-- **折叠屏 `Tabletop` 与大屏半屏模式（`chromeMode == .tabletopDeck`）**：`C-Deck` 顶部分段栏自动在首项插入插件短标题 `**[<插件短标题> | 键盘 | 触控板]**` 并默认切入插件页。
-- **横屏侧栏与 `[应用菜单]` 首栏直达**：横屏默认以迷你悬浮舱驻留不挤占宽画幅视口；点击底栏或侧栏既有 `[应用菜单]` 弹层时，首栏即可直接切换展开完整插件控制台。
+| 原语 `kind` | 状态类型 | 生产力职责 |
+|---|---|---|
+| **`status`** *(顶栏)* | `{ text, textEn?, tone?, progress?, actionLabel? }` | 实时回显工程文件名/脏标记、选中对象、当前模式与帧号，右侧常驻高频一键动作（如全局撤销） |
+| **`button`** | `boolean` | `tap` 单击命令、`hold` 长按修饰键/微动、`toggle` 双向同步开关 |
+| **`segmented`** (`2..6` 项) | `string` | 模式切换（`物体|编辑|雕刻|姿态`）、工作区切换（达芬奇五页签）、视口着色、变换通道与轴向锁 |
+| **`slider`** | `number` | 具名连续参数精准调节（修改器参数、几何节点输入、笔刷半径/力度、真实相机焦距/光圈、灯光功率） |
+| **`scrub`** | `number \| string` | 无界横向棘轮搓条（时间线无级缩放、相对数值微调） |
+| **`dial`** | `string \| number` | 24 齿棘轮旋转拨盘（逐帧定位 / 三维轴向精密变换微调）+ 可选 `-3..+3` 弹簧归中 `J·K·L` 变速飞梭 |
+| **`imu`** | `boolean` | 按住唤醒的 60Hz 陀螺仪空间姿态 + 二维触控拖拽二合一导航板（用于免中键三维视口环绕/平移/推拉） |
 
 ---
 
-## 4. 首发标杆外部插件包（100% 走公开 `declarative` 与 `stdio` 协议）
+## 4. 两大官方标杆专业生产力插件套件
 
-### 4.1 标杆声明式剪辑插件包：`video-cut` / `davinci-studio` / `premiere-studio`（零代码纯 `plugin.json`）
+### 4.1 专业非线性剪辑套件（4 套按软件精确键位独立的零代码 `declarative` 包）
 
-- **100% 零代码 `declarative` 清单驱动**：剪映专业版 / CapCut / Final Cut Pro（`video-cut`）、DaVinci Resolve（`davinci-studio`）与 Premiere Pro（`premiere-studio`）均以纯 `plugin.json` 独立包形态运行，用户直接修改 `plugin.json` 保存即可在手机端秒级热重载。
-- **核心交互布局**：
-  1. **白瓷机械飞梭大转盘（`transport_dial`, `kind: "dial", shuttle: true`）**：内圈圆周拨动逐帧精准卡点（`ArrowLeft` / `ArrowRight` + 棘轮触觉反馈），外圈变速环触发 `-3x .. +3x` `J/K/L` 检片，松手或撤权自动定向刹停（`K`）；`davinci-studio` 额外挂载 `快编 | 剪辑 | 调色 | 交付` 工作区切换槽；
-  2. **单手波纹快剪矩阵与时间线缩放**：`播放/暂停`、`一刀分割`、`波纹裁头 (Q)`、`波纹裁尾 (W)`、`拍点打标 (M)`、`纯净影院监看`（退出 Stage 自动复原）与 `timeline_zoom` 无级轨道缩放搓槽。
+之前将剪映与 Final Cut Pro 混入同一清单会导致严重键位冲突（例如 `Q` / `W` 在剪映与 Premiere 中是波纹裁头/裁尾，而在 Final Cut Pro 中却是连接片段/插入片段，FCP 真实波纹修剪键位为 `Option+[` / `Option+]`）。现按真实剪辑师肌肉记忆拆分为 **4 套独立精准配置包**（同时在首次升级时自动清理旧未修改的 `video-cut` 模板）：
 
-### 4.2 标杆 `stdio` 进程插件包：`blender-studio`（Blender 4.2+/5.x 3D 体感导演台）
+1. **`jianying-cut`（剪映专业版 / CapCut Desktop）**：
+   - **检片与切点定位**：24 齿逐帧飞梭拨盘（`Left/Right` + `J/K/L`）、`播放/暂停 (Space)`、`上一切点 (Up)`、`下一切点 (Down)`；
+   - **三点剪辑与波纹精修**：`打入点 (I)`、`打出点 (O)`、`一刀分割 (Primary+B)`、`波纹裁头 (Q)`、`波纹裁尾 (W)`、`删除片段 (Backspace)`、`标记点 (M)`；
+   - **时间线与安全网**：`时间线无级缩放 (Primary -/=)`、`全局缩放适配 (Shift+Z)`、`磁吸开关 (N)`、`撤销 (Primary+Z)`、`重做 (Primary+Shift+Z)`、`全屏预览 (Primary+Shift+F, restoreOnExit)`。
+2. **`finalcut-pro`（Apple Final Cut Pro 磁性时间线专版）**：
+   - 精准对齐 FCP 原生键位：`刀片切割 (Cmd+B)`、**`波纹裁头 (Option+[)`**、**`波纹裁尾 (Option+])`**、`范围入点/出点 (I/O)`、`波纹删除 (Backspace)`、`上一切点/下一切点 (Up/Down)`、`时间线全览 (Shift+Z)`、`吸附开关 (N)`、`撤销/重做`、`全屏检片 (Cmd+Shift+F)` 与 `退出全屏 (Esc)`。
+3. **`davinci-studio`（DaVinci Resolve 剪辑与调色工作台）**：
+   - 顶部 **五页签工作区秒切（`快编 Cut | 剪辑 Edit | 调色 Color | 混音 Fairlight | 交付 Deliver` $\to$ `Shift+3/4/6/7/8`）**；
+   - 24 齿逐帧 `J/K/L` 飞梭拨盘、`上一切点/下一切点 (Up/Down)`、`入点/出点 (I/O)`、`刀片分割 (Primary+\)`、`波纹裁头/裁尾 (Primary+Shift+[/])`、`波纹删除 (Shift+Backspace)`、`时间线缩放 (Primary -/=)`、`全览时间线 (Shift+Z)`、`吸附 (N)`、`撤销/重做`、`纯净影院监看 (Primary+F)`。
+4. **`premiere-studio`（Adobe Premiere Pro 专版）**：
+   - 顶部 **核心工具秒切（`选择 V | 前向选轨 A | 剃刀 C | 波纹修剪 B`）**，免去在手机上瞄准 `10 px` 工具图标；
+   - 24 齿逐帧 `J/K/L` 飞梭拨盘、`上一切点/下一切点 (Up/Down)`、`入点/出点 (I/O)`、`添加编辑点 (Primary+K)`、`波纹裁头/裁尾 (Q/W)`、`波纹删除 (Shift+Delete)`、`轨道缩放 (-/=)`、`全览序列 (\)`、`吸附 (S)`、`撤销/重做`、`全屏节目监看 (Primary+\`)`。
 
-- **纯外部 `stdio` 插件包（`plugin.json` + `worker.mjs` + `orbis_stage_bridge.py`）**：通过 `command: "$node"` 运行标准 `stdio` 协议连接本地 `blender-bridge-<pid>.json`（`0600` 权限 + `127.0.0.1:0` 随机端口 + 256-bit 令牌 + HTTP 首包拦截）；激活自动净空全画幅 3D 视口（保留用户原有全屏，退出/断连 `100%` 还原）。
-- **聚焦零门槛直观震撼的四大核心能力**：
-  1. **一键程序化「虹彩星盘 3D 体感展台」（`showcase_action`）**：`< 300 ms` 在独立归属标记 `Scene` 生成高折射刻面晶核、240 帧动态环绕的三轴虹彩钛金星环、暗瓷舞台与三点柔光摄影棚，一键返回原工程毫发无损；
-  2. **60Hz 手机陀螺仪摇臂虚拟摄影机 + 实拍关键帧录制（`director_imu` + `rec_cam_toggle`）**：按住并在空中倾斜手机，摄影机围绕主体做零万向节锁球面摇臂推拉与微倾，开启录帧后实时将手持轨迹写入时间轴；
-  3. **光学 `f-stop` 奶油虚化、主光环绕与星环几何生长（`dof_fstop` / `light_angle` / `lens_mm` / `geo_morph`）**：手指一推背景星环立即化作浅景深散景、高光绕场流转、三维星环实时展开扭转；
-  4. **24 刻度环形时间轴拨盘与 1080p 高清出图（`timeline_dial` + `render_hq`）**：圆周搓帧 + 外圈播放穿梭，一键渲染 1080p PNG 并通过 `host.clipboard_write_files` 直推剪贴板。
+### 4.2 Blender 4.2+/5.x 专业三维生产力工作台（`blender-studio` v5，零场景污染 `stdio` 包）
+
+`blender-studio` 彻底移除一切假演示展台与自动全屏劫持，100% 服务于用户打开的任意真实 `.blend` 工程：
+
+1. **顶栏工程实时遥测 + 常驻一键撤销（`workspace_status`）**：
+   - 实时显示 `<工程名.blend[*]> · <当前活动物体名> [<模式>] · F<当前帧>/<结束帧>`，右侧常驻 **`撤销 (Undo)`** 按钮。
+2. **第一区：免中键 3D 视口导航舱（解决手机无鼠标中键与无小键盘痛点）**：
+   - **`nav_mode` (`[环绕 Orbit | 平移 Pan | 推拉 Dolly]`) + `viewport_nav_pad` (`imu` 60Hz 陀螺仪 / 触控拖拽板)**：
+     - 自由视口下直接驱动 `RegionView3D`（`view_rotation` 球面转盘环绕、`view_location` 按视距自适应平移、`view_distance` 指数平滑推拉），零万向节死锁、绝不乱建相机；
+     - 当处于摄像机视角且用户开启了 **`锁定相机跟随视口 (Lock Cam to View)`** 时，实时操控当前场景激活摄像机（若开启自动录帧则同步写入相机关键帧）。
+   - **小键盘标准视角直达**：`view_preset`（`[透视 Persp | 正视 Front | 右视 Right | 顶视 Top | 正交 Ortho]`）、**`聚焦选中 (Frame Selected ·)`**、**`摄像机视角开关 (Cam 0)`**。
+3. **第二区：双向同步工作模式与视口显示控制**：
+   - **`object_mode`**：根据当前活动物体类型动态生成真实可用模式（如网格 `物体 | 编辑 | 雕刻`、骨骼 `物体 | 编辑 | 姿态`），双向实时同步；
+   - **`shading_mode`**：`[线框 Wire | 实体 Solid | 材质 Mat | 渲染 Render]` 双向同步 + **`透显 X-Ray`** + **`叠加层 Overlays`** + **`净空视口 Clean View`（默认关闭，用户按需开启，离开无损还原）**。
+4. **第三区：按当前模式动态变形的精密作业面板（Context-Sensitive Pro Deck）**：
+   - **`OBJECT` / `POSE` 模式**：
+     - 大纲快捷选物：`上一物体` / `下一物体`（在小屏免点大纲快速循环切换可见物体）+ **`独显选中 (Local View /)`**；
+     - **轴向锁定 24 齿精密变换轮**：`transform_channel`（`[位移 Move | 旋转 Rotate | 缩放 Scale]`）+ `transform_axis`（`[X 轴 | Y 轴 | Z 轴 | 全轴 XYZ]`）+ `transform_dial`（24 齿棘轮微调轮）+ `fine_mode`（`0.1x 精调` 开关），彻底替代电脑上的 `G/R/S + X/Y/Z + 鼠标微移`；
+     - **当前选中物体真实属性检查器（Inspector）**：
+       - 选中 **`CAMERA`** 时：动态展开该相机的真实 `焦距 (mm)`、`景深开关 (DOF)`、`光圈 (f-stop)` 与 `锁定相机到视口`；
+       - 选中 **`LIGHT`** 时：动态展开该灯光的真实 `功率 (Energy W)` 与 `柔光尺寸/半径`；
+       - 选中带 **修改器 / 几何节点（Modifiers / Geometry Nodes）** 的物体时：自动提取前序核心修改器（如 `Subdivision` 细分级别、`Bevel` 倒角宽度/段数、`Array` 数量、`Solidify` 厚度，以及 Geometry Nodes 数值/布尔公开输入端口）生成实时滑块。
+   - **`EDIT`（网格建模）模式**：
+     - **`edit_select_mode`（`[顶点 Vert | 边 Edge | 面 Face]`）** 双向同步；
+     - 高频非模态网格建模指令：**`挤出选区 (Extrude)`**、**`内插面 (Inset)`**、**`倒角 (Bevel)`**、**`细分 (Subdivide)`**、**`全选/取消`**、**`删除选中`**（基于 `bmesh` 非模态执行，绝不锁死鼠标光标）；
+     - 同一套 24 齿轴向精密变换轮直接沿 `X / Y / Z / 法向 Normal` 精准移动、旋转或缩放当前选中的顶点/边/面。
+   - **`SCULPT`（触屏/手写笔雕刻）模式**：
+     - 常用雕刻笔刷秒切（`[绘制 Draw | 黏土条 Clay | 折痕 Crease | 抓移 Grab | 平滑 Smooth]`，兼容 Blender 4.2 与 5.x 笔刷资产系统）；
+     - 笔刷半径（`px`）与笔刷力度滑块（兼容 `unified_paint_settings`）、`X 轴镜像对称`、`体素重构网格 (Voxel Remesh)`。
+5. **第四区：动画时间轴、关键帧与工程交付**：
+   - 24 齿逐帧时间轴飞梭拨盘（`timeline_dial`）、`打关键帧 (Insert Loc/Rot/Scale)`、`自动录帧 (Auto Keying)`、`重做 (Redo)`、`保存工程 (Save .blend)`、`渲染当前帧至剪贴板`（有相机走 `F12` 正式渲染，无相机自动走当前 3D 视口渲染，零场景污染）。
 
 ---
 
-## 5. 代码落点与验收矩阵（`SPP-01` – `SPP-10`）
+## 5. 验收矩阵（`SPP-01` – `SPP-10`）
 
 | 编号 | 验收项 | 通过标准 |
 |---|---|---|
-| `SPP-01` | `v0.1.37` / `v0.1.38` 严格跨版本兼容 | `RemoteDesktopStageStateSchema` 零字段变更；未双向协商 `host.desktop.stage.plugins.v1` 时零插件报文泄漏 |
-| `SPP-02` | 闲置零开销与传感器零常驻耗电 | 非插件焦点时 `0` 子进程、`0` 轮询；iOS/Android 陀螺仪仅在 `imu` 按住期间激活，抬手/切后台立即释放 |
-| `SPP-03` | 插件底座扩展性（`declarative` + `stdio` + 热加载） | `<stateDir>/stage-plugins/` 下声明式 JSON 插件（含 `primary` 跨平台修饰键、`dial` `shuttle_jkl`）与受信任 `stdio` 插件（含反向 PID 作用域 `host.send_keys`）全链路单测通过，修改 `plugin.json` 按 `mtimeMs` 自动热更新 |
-| `SPP-04` | 切窗即换脑（`video-studio` $\leftrightarrow$ `blender-studio`） | Stage 焦点在剪辑软件与 Blender 间切换时，手机面板在 `< 60 ms` 内在【飞梭快剪台】与【3D 体感导演台】间平滑变形切换，切回普通应用自动收起 |
-| `SPP-05` | `video-studio` 机械飞梭与自适应多剪辑档案 | 剪映专业版/CapCut/PR/达芬奇/FCP 自动命中对应档案；飞梭内圈逐帧无损累加、外圈 `-3..+3` 变速穿梭松手刹停、分割与波纹快剪指令精准投递至目标 `PID` |
-| `SPP-06` | Blender 零配置 `PID` 回环鉴权与纯净视口无损归位 | 自动部署 `orbis_stage_bridge.py`，拒绝 HTTP CSRF 首包；激活净空侧栏，退出 Stage / 切窗 / 断连 `100%` 恢复原多面板工作区 |
-| `SPP-07` | 手机陀螺仪体感运镜与实拍关键帧录制 | `director_imu` 按住上报相对 `{ pitch, yaw, roll }` 驱动 Blender 摄影机丝滑球面摇臂运镜且零累积漂移；开启 `rec_cam_toggle` 时将运镜轨迹写入 Blender 时间轴关键帧 |
-| `SPP-08` | `f-stop` 景深推焦与动态几何生长/修改器自适应 | `dof_fstop` 实时控制相机景深光圈；展台 `geo_morph` 实时变形生长，自定义网格自动映射修改器/几何节点数值滑轨 |
-| `SPP-09` | 导演光影 $\leftrightarrow$ 触屏雕刻双态动态面板 | 切换 `SCULPT` 模式时面板自动重排为笔刷类型/大小/力度/X对称控制，并在 Blender 5.x `sculpt.unified_paint_settings` 上实测生效 |
-| `SPP-10` | 双端（iOS + Android）全姿态零拥挤与 `S09` 规范 | 竖屏内联分屏台、全屏迷你悬浮舱、折叠屏 `C-Deck` 首栏、`[应用菜单]` 首栏在双端编译与单测全绿；受限文件名展示遵守 `S09` 中间省略保后缀 |
+| `SPP-01` | `v0.1.37` / `v0.1.38` 严格跨版本兼容 | `RemoteDesktopStageStateSchema` 零字段变更；重握手租约期间未确认能力前零插件报文泄漏 |
+| `SPP-02` | 零假特效与零破坏性接管 | 代码库零预置假场景/假相机/假灯光生成逻辑；激活 Blender 默认保留用户原工作区，不篡改任何既有物体位置或属性 |
+| `SPP-03` | 开放双运行时与容错热重载 | 100% 磁盘 `<stateDir>/stage-plugins/<id>/plugin.json` 加载；支持 `80ms` 热重载与写错 JSON 后保存自动恢复 |
+| `SPP-04` | 四大剪辑软件独立精准键位 | `jianying-cut`、`finalcut-pro`（`Option+[/]`）、`davinci-studio`（五页签）、`premiere-studio`（四工具）键位各自精准无串扰 |
+| `SPP-05` | 飞梭保序与跨零手感 | `1 -> 2 -> 0` 松手必停于 `0x`；`+1 -> 0 -> -1` 快速跨零反向拉动精准落于 `-1x` |
+| `SPP-06` | Blender 免中键 3D 视口导航 | `Orbit / Pan / Dolly` 在自由透视下直接平滑驱动 `RegionView3D`，三视图/透交/聚焦选中/相机视角切换无损准确 |
+| `SPP-07` | Blender 多模式自适应工作流 | `OBJECT`（轴向变换轮 + 真实相机/灯光/修改器检查器）、`EDIT`（点边面 + 非模态挤出/内插/倒角/轴向微调）、`SCULPT`（笔刷/半径/力度/X对称）在 Blender 5.3 真机实测全通 |
+| `SPP-08` | 原生 Undo/Redo 历史栈一致性 | 通过插件执行的物体变换、修改器调节与网格编辑均可通过 `Undo` / `Redo` 完整回退与重做 |
+| `SPP-09` | 信任沙箱与子进程生命周期收口 | 目录同名校验、官方包全文件哈希核验、损坏台账 fail-closed、`EPIPE` 隔离与 `SIGTERM -> 500ms SIGKILL` 零残留 |
+| `SPP-10` | 全平台真实编译与单测门禁 | `@orbis/protocol` + `@orbis/host`、iOS（`StageCoreTests` + `xcodebuild`）、Android（`StageCoreTest` + Release APK）全绿通过 |

@@ -170,6 +170,8 @@ export class StdioStagePluginInstance implements StagePluginInstance {
         bundleId: target.bundleId,
         windowTitle: target.windowTitle,
         activeDocumentPath: target.activeDocumentPath,
+        windowRect: target.windowRect,
+        dpiScalePercent: target.dpiScalePercent,
         platform,
       },
       this.#activateTimeoutMs,

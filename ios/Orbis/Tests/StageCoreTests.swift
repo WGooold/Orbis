@@ -3005,34 +3005,34 @@ struct StageCoreTests {
             "revision": 1,
             "surface": [
                 "pluginId": "blender-studio",
-                "title": "Blender 3D 体感导演台",
-                "titleEn": "Blender 3D Director",
-                "shortTitle": "导演台",
-                "shortTitleEn": "Director",
-                "status": ["id": "studio_status", "actionId": "showcase_action", "actionLabel": "光影展台"],
+                "title": "Blender 3D 专业工作台",
+                "titleEn": "Blender 3D Workstation",
+                "shortTitle": "Blender 台",
+                "shortTitleEn": "Blender",
+                "status": ["id": "workspace_status", "actionId": "undo_action", "actionLabel": "撤销"],
                 "sections": [
                     [
                         "id": "main",
                         "controls": [
-                            ["kind": "imu", "id": "director_imu", "label": "体感运镜", "tone": "accent"],
+                            ["kind": "imu", "id": "viewport_nav_pad", "label": "3D 视口导航", "tone": "accent"],
                             ["kind": "dial", "id": "transport_dial", "label": "飞梭", "shuttle": true, "unit": "f"],
                             ["kind": "slider", "id": "dof_fstop", "label": "景深", "min": 0.8, "max": 16.0, "step": 0.2, "unit": "f/", "precision": 1],
-                            ["kind": "slider", "id": "geo_morph", "label": "几何生长", "min": 0, "max": 100, "step": 1, "unit": "%", "precision": 0],
-                            ["kind": "segmented", "id": "work_mode", "options": [["id": "OBJECT", "label": "导演"], ["id": "SCULPT", "label": "雕刻"]]],
+                            ["kind": "slider", "id": "subsurf_levels", "label": "视口细分", "min": 0, "max": 6, "step": 1, "unit": "lv", "precision": 0],
+                            ["kind": "segmented", "id": "object_mode", "options": [["id": "OBJECT", "label": "物体"], ["id": "EDIT", "label": "编辑"], ["id": "SCULPT", "label": "雕刻"]]],
                             ["kind": "scrub", "id": "timeline_scrub", "label": "搓帧"],
-                            ["kind": "button", "id": "rec_cam_toggle", "label": "录帧", "behavior": "toggle"],
+                            ["kind": "button", "id": "auto_key_toggle", "label": "自动录帧", "behavior": "toggle"],
                         ],
                     ],
                 ],
-                "pinnedIds": ["rec_cam_toggle"],
+                "pinnedIds": ["auto_key_toggle"],
             ],
             "state": [
-                "studio_status": ["text": "就绪", "tone": "live"],
+                "workspace_status": ["text": "Project.blend · Cube [物体] · F1/250", "tone": "neutral"],
                 "dof_fstop": 2.4,
-                "geo_morph": 0,
+                "subsurf_levels": 0,
                 "transport_dial": 1,
-                "rec_cam_toggle": true,
-                "work_mode": "OBJECT",
+                "auto_key_toggle": true,
+                "object_mode": "OBJECT",
             ],
         ]
         // Round-trip through real JSONSerialization (where JSON 0 and 1 become NSNumber that can bridge to Bool)
@@ -3047,16 +3047,16 @@ struct StageCoreTests {
         } else {
             Issue.record("Expected dof_fstop slider at index 2")
         }
-        if case .slider(let geoCtrl) = surf.sections[0].controls[3] {
-            #expect(geoCtrl.min == 0.0)
-            #expect(geoCtrl.step == 1.0)
-            #expect(geoCtrl.formattedValue(0) == "0%")
+        if case .slider(let subCtrl) = surf.sections[0].controls[3] {
+            #expect(subCtrl.min == 0.0)
+            #expect(subCtrl.step == 1.0)
+            #expect(subCtrl.formattedValue(0) == "0 lv")
         } else {
-            Issue.record("Expected geo_morph slider with min=0, step=1 to survive JSONSerialization")
+            Issue.record("Expected subsurf_levels slider with min=0, step=1 to survive JSONSerialization")
         }
-        #expect(desktop.stagePluginState["geo_morph"] == .number(0))
+        #expect(desktop.stagePluginState["subsurf_levels"] == .number(0))
         #expect(desktop.stagePluginState["transport_dial"] == .number(1))
-        #expect(desktop.stagePluginState["rec_cam_toggle"] == .bool(true))
+        #expect(desktop.stagePluginState["auto_key_toggle"] == .bool(true))
 
         // Local slider drag sets optimistic value & guards against stale server patch within 220ms
         sent.removeAll()
@@ -3067,12 +3067,12 @@ struct StageCoreTests {
             "sessionId": sid,
             "pluginId": "blender-studio",
             "revision": 2,
-            "patch": ["dof_fstop": 2.4, "rec_cam_toggle": true],
-            "notice": "已开启录帧",
+            "patch": ["dof_fstop": 2.4, "auto_key_toggle": true],
+            "notice": "已开启自动录帧",
         ])
         #expect(desktop.stagePluginState["dof_fstop"]?.numberValue == 1.2)
-        #expect(desktop.stagePluginState["rec_cam_toggle"]?.boolValue == true)
-        #expect(desktop.stageNotice == "已开启录帧")
+        #expect(desktop.stagePluginState["auto_key_toggle"]?.boolValue == true)
+        #expect(desktop.stageNotice == "已开启自动录帧")
 
         // IMU down -> imu sample -> up & shuttle brake=0 serialize properly
         sent.removeAll()

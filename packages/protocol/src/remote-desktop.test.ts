@@ -663,83 +663,102 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
       revision: 1,
       surface: {
         pluginId: "blender-studio",
-        title: "Blender 体感导演台",
-        titleEn: "Blender Director",
-        shortTitle: "导演台",
-        shortTitleEn: "Director",
-        icon: "cube.transparent",
+        title: "Blender 3D 专业工作台",
+        titleEn: "Blender 3D Workstation",
+        shortTitle: "Blender 台",
+        shortTitleEn: "Blender",
+        icon: "cube.transparent.fill",
         status: {
-          id: "studio_status",
-          actionId: "showcase_action",
-          actionLabel: "光影展台",
-          actionLabelEn: "Showcase",
+          id: "workspace_status",
+          actionId: "undo_action",
+          actionLabel: "撤销",
+          actionLabelEn: "Undo",
         },
-        sections: [
-          {
-            id: "director",
-            title: "体感运镜与飞梭",
-            controls: [
-              {
-                kind: "imu",
-                id: "director_imu",
-                label: "按住体感运镜",
-                labelEn: "Hold to Aim Camera",
-                icon: "gyroscope",
-                tone: "accent",
-                wide: true,
-                hint: "倾斜手机摇臂运镜",
-              },
-              {
-                kind: "dial",
-                id: "transport_dial",
-                label: "机械飞梭",
-                labelEn: "Jog / Shuttle",
-                shuttle: true,
-                unit: "f",
-              },
-              {
-                kind: "slider",
-                id: "dof_fstop",
-                label: "光圈虚化",
-                min: 0.8,
-                max: 16,
-                step: 0.2,
-                unit: "f/",
-                precision: 1,
-              },
-              {
-                kind: "segmented",
-                id: "work_mode",
-                options: [
-                  { id: "OBJECT", label: "导演光影" },
-                  { id: "SCULPT", label: "触屏雕刻" },
+        sections: Array.from({ length: 6 }, (_, sIdx) =>
+          sIdx === 0
+            ? {
+                id: "viewport_nav",
+                title: "免中键 3D 视口导航与视角",
+                controls: [
+                  {
+                    kind: "imu" as const,
+                    id: "viewport_nav_pad",
+                    label: "按住环绕 / 平移 / 推拉 3D 视口",
+                    labelEn: "Hold to Orbit / Pan / Dolly 3D View",
+                    icon: "move.3d",
+                    tone: "accent" as const,
+                    wide: true,
+                    hint: "按住划动或倾斜手机实时操控 3D 视口",
+                  },
+                  {
+                    kind: "dial" as const,
+                    id: "timeline_dial",
+                    label: "逐帧时间轴",
+                    labelEn: "Frame Jog / Shuttle",
+                    shuttle: true,
+                    unit: "f",
+                  },
+                  {
+                    kind: "slider" as const,
+                    id: "insp_cam_fstop",
+                    label: "光圈 f-stop",
+                    min: 0.8,
+                    max: 22,
+                    step: 0.1,
+                    unit: "f/",
+                    precision: 1,
+                  },
+                  {
+                    kind: "segmented" as const,
+                    id: "workspace_page",
+                    options: [
+                      { id: "MEDIA", label: "媒体" },
+                      { id: "CUT", label: "快编" },
+                      { id: "EDIT", label: "剪辑" },
+                      { id: "COLOR", label: "调色" },
+                      { id: "FAIRLIGHT", label: "音频" },
+                      { id: "DELIVER", label: "交付" },
+                    ],
+                  },
+                  {
+                    kind: "scrub" as const,
+                    id: "timeline_zoom",
+                    label: "轨道缩放",
+                  },
+                  ...Array.from({ length: 7 }, (__, bIdx) => ({
+                    kind: "button" as const,
+                    id: `pro_btn_${bIdx}`,
+                    label: `工具 ${bIdx}`,
+                    behavior: "tap" as const,
+                  })),
+                ],
+              }
+            : {
+                id: `sec_${sIdx}`,
+                controls: [
+                  {
+                    kind: "button" as const,
+                    id: `sec_btn_${sIdx}`,
+                    label: `操作 ${sIdx}`,
+                  },
                 ],
               },
-              {
-                kind: "scrub",
-                id: "timeline_zoom",
-                label: "轨道缩放",
-              },
-              {
-                kind: "button",
-                id: "rec_cam_toggle",
-                label: "实拍录帧",
-                behavior: "toggle",
-              },
-            ],
-          },
-        ],
-        pinnedIds: ["rec_cam_toggle"],
+        ),
+        pinnedIds: ["pro_btn_0"],
       },
       state: {
-        studio_status: { text: "实时光影 · 帧 12/240", tone: "live" },
-        transport_dial: "00:00:02:12",
-        dof_fstop: 1.4,
-        work_mode: "OBJECT",
-        rec_cam_toggle: false,
+        workspace_status: { text: "Scene.blend · Cube [物体] · F12/240", tone: "neutral" },
+        timeline_dial: "F12",
+        insp_cam_fstop: 1.4,
+        workspace_page: "COLOR",
+        pro_btn_0: false,
       },
     });
-    expect(surfaceMsg.type === "host.desktop.stage.plugin.surface" && surfaceMsg.surface?.sections[0]?.controls.length).toBe(6);
+    expect(
+      surfaceMsg.type === "host.desktop.stage.plugin.surface" &&
+        surfaceMsg.surface?.sections.length === 6 &&
+        surfaceMsg.surface.sections[0]?.controls.length === 12,
+    ).toBe(true);
 
     const imuAction = DeviceE2ePayloadSchema.parse({
       type: "host.desktop.stage.plugin.action",
@@ -747,7 +766,7 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
       requestId: "req-imu-1",
       sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
       pluginId: "blender-studio",
-      controlId: "director_imu",
+      controlId: "viewport_nav_pad",
       event: "imu",
       imu: { pitch: 12.5, yaw: -24.2, roll: 3.1 },
     });

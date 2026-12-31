@@ -37,25 +37,31 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.LastPage
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Brush
+import androidx.compose.material.icons.rounded.CenterFocusStrong
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.FirstPage
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.LastPage
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.ViewInAr
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -107,7 +113,7 @@ import kotlinx.coroutines.launch
 internal fun stagePluginIconVector(raw: String?): ImageVector {
     return when (raw?.trim()?.lowercase(Locale.ROOT)) {
         "film", "film.stack", "video.badge.waveform" -> Icons.Rounded.Movie
-        "cube.transparent", "cube", "cube.fill", "arkit" -> Icons.Rounded.ViewInAr
+        "cube.transparent", "cube.transparent.fill", "cube", "cube.fill", "arkit" -> Icons.Rounded.ViewInAr
         "play.fill", "play" -> Icons.Rounded.PlayArrow
         "pause.fill", "pause" -> Icons.Rounded.Pause
         "playpause.fill", "playpause" -> Icons.Rounded.PlayArrow
@@ -115,17 +121,24 @@ internal fun stagePluginIconVector(raw: String?): ImageVector {
         "bookmark.fill", "bookmark" -> Icons.Rounded.Bookmark
         "arrow.uturn.backward" -> Icons.AutoMirrored.Rounded.Undo
         "arrow.uturn.forward" -> Icons.AutoMirrored.Rounded.Redo
-        "arrow.up.left.and.arrow.down.right" -> Icons.Rounded.OpenInFull
-        "arrow.left.to.line", "backward.frame.fill" -> Icons.Rounded.FirstPage
-        "arrow.right.to.line", "forward.frame.fill" -> Icons.Rounded.LastPage
+        "arrow.up.left.and.arrow.down.right", "arrow.up.left.and.arrow.down.right.and.arrow.up.right.and.arrow.down.left" -> Icons.Rounded.OpenInFull
+        "arrow.left.to.line", "backward.frame.fill", "backward.end.fill" -> Icons.Rounded.FirstPage
+        "arrow.right.to.line", "forward.frame.fill", "forward.end.fill" -> Icons.AutoMirrored.Rounded.LastPage
         "dial.medium.fill", "dial.low.fill", "slider.horizontal.3" -> OrbisSymbols.Tune
-        "gyroscope", "safari", "location.north.line.fill" -> Icons.Rounded.Explore
+        "gyroscope", "safari", "location.north.line.fill", "move.3d" -> Icons.Rounded.Explore
         "video.fill", "video.badge.plus", "record.circle" -> Icons.Rounded.Videocam
-        "camera.fill", "camera.aperture" -> Icons.Rounded.PhotoCamera
+        "camera.fill", "camera.aperture", "camera.shutter.button.fill" -> Icons.Rounded.PhotoCamera
         "sparkles", "wand.and.stars", "wand.and.rays" -> Icons.Rounded.AutoAwesome
         "paintbrush.pointed.fill", "paintbrush.fill", "scribble.variable" -> Icons.Rounded.Brush
         "circle.dashed", "circle.lefthalf.filled", "sun.max.fill" -> OrbisSymbols.LightMode
         "plus.magnifyingglass", "magnifyingglass", "minus.magnifyingglass" -> Icons.Rounded.ZoomIn
+        "delete.left", "delete.left.fill", "trash", "trash.fill" -> Icons.AutoMirrored.Rounded.Backspace
+        "scope", "dot.scope", "viewfinder", "Selection" -> Icons.Rounded.CenterFocusStrong
+        "eye", "eye.fill", "eye.slash" -> Icons.Rounded.Visibility
+        "arrow.clockwise", "arrow.clockwise.circle.fill", "rotate.3d" -> Icons.Rounded.Refresh
+        "square.and.arrow.down", "externaldrive.fill" -> Icons.Rounded.CheckCircle
+        "diamond.fill", "diamond", "key.fill" -> Icons.Rounded.Star
+        "link", "personalhotspot" -> OrbisSymbols.Tune
         else -> Icons.Rounded.ViewInAr
     }
 }

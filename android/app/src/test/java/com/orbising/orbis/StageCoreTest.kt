@@ -3669,19 +3669,19 @@ class StageCoreTest {
               "revision": 1,
               "surface": {
                 "pluginId": "blender-studio",
-                "title": "Blender 导演台",
-                "shortTitle": "导演台",
-                "status": { "id": "st", "actionId": "showcase", "actionLabel": "灯光展台" },
+                "title": "Blender 3D 专业工作台",
+                "shortTitle": "Blender 台",
+                "status": { "id": "workspace_status", "actionId": "undo_action", "actionLabel": "撤销" },
                 "pinnedIds": ["play"],
                 "sections": [{
                   "id": "main",
                   "controls": [
                     { "kind": "button", "id": "play", "label": "播放", "behavior": "toggle" },
-                    { "kind": "segmented", "id": "mode", "options": [{"id": "OBJECT", "label": "工作室"}, {"id": "SCULPT", "label": "雕刻"}] },
+                    { "kind": "segmented", "id": "mode", "options": [{"id": "OBJECT", "label": "物体"}, {"id": "EDIT", "label": "编辑"}, {"id": "SCULPT", "label": "雕刻"}] },
                     { "kind": "slider", "id": "dof", "label": "光圈", "min": 0.5, "max": 8.0, "step": 0.1, "unit": "f/", "precision": 1 },
                     { "kind": "scrub", "id": "frame", "label": "帧步进", "unit": "f" },
                     { "kind": "dial", "id": "jog", "label": "飞梭", "shuttle": true },
-                    { "kind": "imu", "id": "cam_imu", "label": "体感运镜", "tone": "accent" }
+                    { "kind": "imu", "id": "viewport_nav_pad", "label": "3D 视口导航", "tone": "accent" }
                   ]
                 }]
               },
@@ -3740,13 +3740,13 @@ class StageCoreTest {
 
             // IMU down -> sample -> up flushes cleanly
             sent.clear()
-            controller.sendStagePluginAction(controlId = "cam_imu", event = StagePluginActionEvent.Down)
+            controller.sendStagePluginAction(controlId = "viewport_nav_pad", event = StagePluginActionEvent.Down)
             controller.sendStagePluginAction(
-                controlId = "cam_imu",
+                controlId = "viewport_nav_pad",
                 event = StagePluginActionEvent.Imu,
                 imu = StagePluginImuSampleUi(pitch = 12.5, yaw = -24.0, roll = 0.0),
             )
-            controller.sendStagePluginAction(controlId = "cam_imu", event = StagePluginActionEvent.Up)
+            controller.sendStagePluginAction(controlId = "viewport_nav_pad", event = StagePluginActionEvent.Up)
             val imuEvents = synchronized(sent) {
                 sent.filter { it["type"]?.jsonPrimitive?.content == "host.desktop.stage.plugin.action" }
                     .mapNotNull { it["event"]?.jsonPrimitive?.content }

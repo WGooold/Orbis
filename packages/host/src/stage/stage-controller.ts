@@ -546,6 +546,8 @@ export class StageController {
       ...(this.#activeDocumentPath !== undefined
         ? { activeDocumentPath: this.#activeDocumentPath }
         : {}),
+      ...(this.#shownArea !== undefined ? { windowRect: this.#shownArea } : {}),
+      ...(this.#dpiScalePercent !== undefined ? { dpiScalePercent: this.#dpiScalePercent } : {}),
     };
   }
 

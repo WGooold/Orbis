@@ -1,4 +1,5 @@
 import type {
+  RemoteDesktopStageRect,
   StagePluginActionEvent,
   StagePluginImuSample,
   StagePluginScalarValue,
@@ -16,6 +17,8 @@ export interface StagePluginFocusTarget {
   bundleId?: string | undefined;
   windowTitle?: string | undefined;
   activeDocumentPath?: string | undefined;
+  windowRect?: RemoteDesktopStageRect | undefined;
+  dpiScalePercent?: number | undefined;
 }
 
 export interface StagePluginMatchRule {

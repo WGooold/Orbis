@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import {
   existsSync,
@@ -25,9 +26,14 @@ import {
   ORBIS_BLENDER_BRIDGE_MANAGED_MARKER,
   ORBIS_BLENDER_STAGE_BRIDGE_PY,
 } from "./starter-packs/blender-stdio-pack.js";
+import { seedStarterStagePluginPacks } from "./starter-packs/seed-starter-packs.js";
 import { StagePluginManager, stagePluginMatchesFocus } from "./stage-plugin-manager.js";
 
 const LOCAL_BLENDER_BIN = "/Volumes/WD1TB/Applications/Blender.app/Contents/MacOS/Blender";
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
 
 function createFakeHelper(): {
   helper: DesktopHelperDriver;
@@ -108,7 +114,7 @@ function createFakeHelper(): {
   return { helper, inputs, clipboards, windowActions };
 }
 
-describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-0158)", () => {
+describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Packs (ADR-0158)", () => {
   const tempDirs: string[] = [];
 
   function makeTempDir(): string {
@@ -133,7 +139,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       requestId: "req-1",
       sessionId: "orbis-desktop:1234567890",
       pluginId: "blender-studio",
-      controlId: "director_imu",
+      controlId: "viewport_nav_pad",
       event: "imu",
       imu: { pitch: 15.2, yaw: -32.4, roll: 2.0 },
     });
@@ -145,9 +151,9 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       sessionId: "orbis-desktop:1234567890",
       revision: 1,
       surface: {
-        pluginId: "video-cut",
-        title: "视频飞梭快剪台",
-        shortTitle: "快剪台",
+        pluginId: "jianying-cut",
+        title: "剪映 / CapCut 专业剪辑台",
+        shortTitle: "剪映剪辑台",
         sections: [
           {
             id: "s1",
@@ -194,12 +200,12 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
     ).toBe(true);
   });
 
-  it("provisions & upgrades managed Blender startup hook without overwriting non-Orbis user scripts", () => {
+  it("provisions & upgrades managed Blender startup hook to v5 without overwriting non-Orbis user scripts", () => {
     const userBase = makeTempDir();
     mkdirSync(join(userBase, "5.3", "scripts", "startup"), { recursive: true });
     writeFileSync(
       join(userBase, "5.3", "scripts", "startup", "orbis_stage_bridge.py"),
-      "# orbis-managed-blender-stage-bridge: v1\n# old\n",
+      "# orbis-managed-blender-stage-bridge: v4\n# old\n",
       "utf8",
     );
     mkdirSync(join(userBase, "4.5", "scripts", "startup"), { recursive: true });
@@ -216,8 +222,129 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
     expect(readFileSync(unmanagedFile, "utf8")).toContain("keep me");
   });
 
-  it("seeds pure external declarative NLE packs on disk, morphs between 剪映 and DaVinci Resolve, and live-hot-reloads edited plugin.json without clobbering user edits", async () => {
+  it("retires untouched legacy video-cut pack while preserving user-modified video-cut, seeds 4 accurate per-NLE declarative packs, and live-hot-reloads edited plugin.json", async () => {
+    // 1. User-modified legacy `video-cut` (or untouched `video-cut` containing extra user files) is NEVER deleted,
+    // AND a user-customized `video-cut` takes precedence over unmodified `jianying-cut` despite alphabetical order!
+    const customLegacyDir = makeTempDir();
+    const customVcDir = join(customLegacyDir, "stage-plugins", "video-cut");
+    mkdirSync(customVcDir, { recursive: true });
+    const originalVc = '{"id":"video-cut"}\n';
+    writeFileSync(
+      join(customVcDir, ".orbis-starter.json"),
+      JSON.stringify({ generation: 1, hashes: { "plugin.json": sha256Text(originalVc) } }),
+      "utf8",
+    );
+    writeFileSync(
+      join(customVcDir, "plugin.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "video-cut",
+        match: { bundleIds: ["com.lemon.lvpro"] },
+        runtime: {
+          kind: "declarative",
+          surface: {
+            pluginId: "video-cut",
+            title: "用户保留版快剪",
+            shortTitle: "旧自定义台",
+            sections: [{ id: "s", controls: [{ kind: "button", id: "play", label: "Play" }] }],
+          },
+          bindings: { play: { kind: "hotkey", key: "Space" } },
+        },
+      }),
+      "utf8",
+    );
+    seedStarterStagePluginPacks({ stateDir: customLegacyDir, platform: "darwin", provisionBlenderHook: false });
+    expect(existsSync(join(customVcDir, "plugin.json"))).toBe(true);
+    const { helper: hCustom } = createFakeHelper();
+    const mgrCustom = new StagePluginManager({
+      helper: hCustom,
+      stateDir: customLegacyDir,
+      platform: "darwin",
+      provisionBlenderHook: false,
+      callbacks: {
+        deviceSupportsStagePlugins: () => true,
+        deviceCanControlStagePlugins: () => true,
+        sendPluginSurface: () => {},
+        sendPluginState: () => {},
+      },
+    });
+    await mgrCustom.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-jy-custom",
+      pid: 499,
+      bundleId: "com.lemon.lvpro",
+      appName: "剪映专业版",
+    });
+    expect(mgrCustom.currentSurface?.pluginId).toBe("video-cut");
+    await mgrCustom.deactivateAll("shutdown");
+
+    // 1b. Untouched `video-cut` that also contains an extra user backup file or `.DS_Store`
+    //     preserves the user backup file while retiring the untouched manifest so it NEVER shadows `finalcut-pro`!
+    const extraFileDir = makeTempDir();
+    const extraVcDir = join(extraFileDir, "stage-plugins", "video-cut");
+    mkdirSync(extraVcDir, { recursive: true });
+    const legacyFcpManifest = `${JSON.stringify({
+      schemaVersion: 1,
+      id: "video-cut",
+      match: { bundleIds: ["com.lemon.lvpro", "com.apple.FinalCut"] },
+      runtime: {
+        kind: "declarative",
+        surface: {
+          pluginId: "video-cut",
+          title: "旧混合快剪",
+          shortTitle: "旧快剪",
+          sections: [{ id: "s", controls: [{ kind: "button", id: "ripple_trim_start", label: "Trim" }] }],
+        },
+        bindings: { ripple_trim_start: { kind: "hotkey", key: "q" } },
+      },
+    })}\n`;
+    writeFileSync(join(extraVcDir, "plugin.json"), legacyFcpManifest, "utf8");
+    writeFileSync(
+      join(extraVcDir, ".orbis-starter.json"),
+      JSON.stringify({ generation: 1, hashes: { "plugin.json": sha256Text(legacyFcpManifest) } }),
+      "utf8",
+    );
+    writeFileSync(join(extraVcDir, "my-notes.txt"), "keep user notes", "utf8");
+    writeFileSync(join(extraVcDir, ".DS_Store"), "finder-meta", "utf8");
+    seedStarterStagePluginPacks({ stateDir: extraFileDir, platform: "darwin", provisionBlenderHook: false });
+    expect(existsSync(join(extraVcDir, "my-notes.txt"))).toBe(true);
+    expect(existsSync(join(extraVcDir, "plugin.json"))).toBe(false);
+    const { helper: hExtra } = createFakeHelper();
+    const mgrExtra = new StagePluginManager({
+      helper: hExtra,
+      stateDir: extraFileDir,
+      platform: "darwin",
+      provisionBlenderHook: false,
+      callbacks: {
+        deviceSupportsStagePlugins: () => true,
+        deviceCanControlStagePlugins: () => true,
+        sendPluginSurface: () => {},
+        sendPluginState: () => {},
+      },
+    });
+    await mgrExtra.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-fcp-extra",
+      pid: 500,
+      bundleId: "com.apple.FinalCut",
+      appName: "Final Cut Pro",
+    });
+    expect(mgrExtra.currentSurface?.pluginId).toBe("finalcut-pro");
+    await mgrExtra.deactivateAll("shutdown");
+
+    // 2. Untouched legacy `video-cut` IS cleanly retired when upgrading to the 4 dedicated NLE packs
     const stateDir = makeTempDir();
+    const untouchedVcDir = join(stateDir, "stage-plugins", "video-cut");
+    mkdirSync(untouchedVcDir, { recursive: true });
+    writeFileSync(join(untouchedVcDir, "plugin.json"), originalVc, "utf8");
+    writeFileSync(
+      join(untouchedVcDir, ".orbis-starter.json"),
+      JSON.stringify({ generation: 1, hashes: { "plugin.json": sha256Text(originalVc) } }),
+      "utf8",
+    );
+
     const { helper, inputs } = createFakeHelper();
     const surfaces: HostDesktopStagePluginSurfaceMessage[] = [];
     const patches: HostDesktopStagePluginStateMessage[] = [];
@@ -247,21 +374,26 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       appName: "剪映专业版",
     });
 
-    // Verify starter packs materialized as real standalone plugin.json files on disk!
-    const videoCutManifestPath = join(stateDir, "stage-plugins", "video-cut", "plugin.json");
+    // Legacy untouched `video-cut` is retired, and all 5 dedicated packs exist on disk!
+    expect(existsSync(untouchedVcDir)).toBe(false);
+    const jianyingManifestPath = join(stateDir, "stage-plugins", "jianying-cut", "plugin.json");
+    const finalcutManifestPath = join(stateDir, "stage-plugins", "finalcut-pro", "plugin.json");
     const davinciManifestPath = join(stateDir, "stage-plugins", "davinci-studio", "plugin.json");
+    const premiereManifestPath = join(stateDir, "stage-plugins", "premiere-studio", "plugin.json");
     const blenderManifestPath = join(stateDir, "stage-plugins", "blender-studio", "plugin.json");
-    expect(existsSync(videoCutManifestPath)).toBe(true);
+    expect(existsSync(jianyingManifestPath)).toBe(true);
+    expect(existsSync(finalcutManifestPath)).toBe(true);
     expect(existsSync(davinciManifestPath)).toBe(true);
+    expect(existsSync(premiereManifestPath)).toBe(true);
     expect(existsSync(blenderManifestPath)).toBe(true);
-    expect(mgr.currentSurface?.pluginId).toBe("video-cut");
+    expect(mgr.currentSurface?.pluginId).toBe("jianying-cut");
 
-    // Rotary dial jog + split hotkey in pure zero-code declarative runtime
+    // 剪映: Rotary dial jog + Cmd+B split + Q ripple trim start
     await mgr.handleAction("dev1", {
       type: "host.desktop.stage.plugin.action",
       requestId: "jog-1",
       sessionId: "sess1",
-      pluginId: "video-cut",
+      pluginId: "jianying-cut",
       controlId: "transport_dial",
       event: "change",
       value: 2,
@@ -275,7 +407,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       type: "host.desktop.stage.plugin.action",
       requestId: "split-1",
       sessionId: "sess1",
-      pluginId: "video-cut",
+      pluginId: "jianying-cut",
       controlId: "split_clip",
       event: "tap",
     });
@@ -283,42 +415,169 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       { kind: "key", action: "press", key: "b", modifiers: ["meta"], targetPid: 501 },
     ]);
 
-    // Live edit `video-cut/plugin.json` while active -> phone console hot-reloads automatically!
-    const editedRaw = JSON.parse(readFileSync(videoCutManifestPath, "utf8"));
-    editedRaw.runtime.surface.shortTitle = "自定义快剪";
-    writeFileSync(videoCutManifestPath, JSON.stringify(editedRaw, null, 2), "utf8");
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "trim-jy",
+      sessionId: "sess1",
+      pluginId: "jianying-cut",
+      controlId: "ripple_trim_start",
+      event: "tap",
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "q", targetPid: 501 },
+    ]);
 
+    // Live edit `jianying-cut/plugin.json` while active -> phone console hot-reloads automatically!
+    const editedRaw = JSON.parse(readFileSync(jianyingManifestPath, "utf8"));
+    editedRaw.runtime.surface.shortTitle = "自定义剪映台";
+    writeFileSync(jianyingManifestPath, JSON.stringify(editedRaw, null, 2), "utf8");
     await vi.waitFor(() => {
-      expect(mgr.currentSurface?.shortTitle).toBe("自定义快剪");
+      expect(mgr.currentSurface?.shortTitle).toBe("自定义剪映台");
     });
 
-    // Switch window focus to DaVinci Resolve -> morphs into `davinci-studio` declarative pack
+    // Switch focus to Final Cut Pro -> uses Option+[ / Option+] magnetic ripple trim (NOT Q/W!) + 1-shot Fullscreen/Esc
     livePid = 502;
     await mgr.syncFocus({
       deviceId: "dev1",
       sessionId: "sess1",
-      windowId: "win-dr",
+      windowId: "win-fcp",
       pid: 502,
+      bundleId: "com.apple.FinalCut",
+      appName: "Final Cut Pro",
+    });
+    expect(mgr.currentSurface?.pluginId).toBe("finalcut-pro");
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "trim-fcp-s",
+      sessionId: "sess1",
+      pluginId: "finalcut-pro",
+      controlId: "ripple_trim_start",
+      event: "tap",
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "[", modifiers: ["alt"], targetPid: 502 },
+    ]);
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "trim-fcp-e",
+      sessionId: "sess1",
+      pluginId: "finalcut-pro",
+      controlId: "ripple_trim_end",
+      event: "tap",
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "]", modifiers: ["alt"], targetPid: 502 },
+    ]);
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "fcp-fs",
+      sessionId: "sess1",
+      pluginId: "finalcut-pro",
+      controlId: "fullscreen_play",
+      event: "tap",
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "f", modifiers: ["meta", "shift"], targetPid: 502 },
+    ]);
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "fcp-esc",
+      sessionId: "sess1",
+      pluginId: "finalcut-pro",
+      controlId: "exit_fullscreen",
+      event: "tap",
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "Escape", targetPid: 502 },
+    ]);
+
+    // Switch focus to DaVinci Resolve -> 5-page workspace (CUT=Shift+3, FAIRLIGHT=Shift+7) + Cmd+\ Razor
+    livePid = 503;
+    inputs.length = 0;
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-dr",
+      pid: 503,
       bundleId: "com.blackmagic-design.DaVinciResolve",
       appName: "DaVinci Resolve",
     });
+    // Leaving FCP must NOT re-fire Cmd+Shift+F!
+    expect(inputs.some((i) => i.events.some((e) => e.targetPid === 502 && e.key === "f"))).toBe(false);
     expect(mgr.currentSurface?.pluginId).toBe("davinci-studio");
-
     await mgr.handleAction("dev1", {
       type: "host.desktop.stage.plugin.action",
-      requestId: "page-color",
+      requestId: "page-cut",
       sessionId: "sess1",
       pluginId: "davinci-studio",
       controlId: "workspace_page",
       event: "change",
-      value: "COLOR",
+      value: "CUT",
     });
     expect(inputs.at(-1)?.events).toEqual([
-      { kind: "key", action: "press", key: "6", modifiers: ["shift"], targetPid: 502 },
+      { kind: "key", action: "press", key: "3", modifiers: ["shift"], targetPid: 503 },
     ]);
-    expect(patches.at(-1)?.patch.workspace_page).toBe("COLOR");
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "page-fairlight",
+      sessionId: "sess1",
+      pluginId: "davinci-studio",
+      controlId: "workspace_page",
+      event: "change",
+      value: "FAIRLIGHT",
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "7", modifiers: ["shift"], targetPid: 503 },
+    ]);
+    expect(patches.at(-1)?.patch.workspace_page).toBe("FAIRLIGHT");
 
-    // Re-seeding on another manager startup must NEVER overwrite user's customized `video-cut/plugin.json`
+    // Switch focus to Premiere Pro -> tool_mode RAZOR ('c') + Cmd+K Add Edit + Shift+Delete Ripple Delete
+    livePid = 504;
+    await mgr.syncFocus({
+      deviceId: "dev1",
+      sessionId: "sess1",
+      windowId: "win-pr",
+      pid: 504,
+      bundleId: "com.adobe.PremierePro.25",
+      appName: "Adobe Premiere Pro 2025",
+    });
+    expect(mgr.currentSurface?.pluginId).toBe("premiere-studio");
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "pr-tool",
+      sessionId: "sess1",
+      pluginId: "premiere-studio",
+      controlId: "tool_mode",
+      event: "change",
+      value: "RAZOR",
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "c", targetPid: 504 },
+    ]);
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "pr-rdel",
+      sessionId: "sess1",
+      pluginId: "premiere-studio",
+      controlId: "ripple_delete",
+      event: "tap",
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "Delete", modifiers: ["shift"], targetPid: 504 },
+    ]);
+    await mgr.handleAction("dev1", {
+      type: "host.desktop.stage.plugin.action",
+      requestId: "pr-split",
+      sessionId: "sess1",
+      pluginId: "premiere-studio",
+      controlId: "split_clip",
+      event: "tap",
+    });
+    expect(inputs.at(-1)?.events).toEqual([
+      { kind: "key", action: "press", key: "k", modifiers: ["meta"], targetPid: 504 },
+    ]);
+
+    // Re-seeding on another manager startup must NEVER overwrite user's customized `jianying-cut/plugin.json`
     const mgr2 = new StagePluginManager({
       helper,
       stateDir,
@@ -332,8 +591,8 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       },
     });
     mgr2.prepareForActiveStage();
-    expect(JSON.parse(readFileSync(videoCutManifestPath, "utf8")).runtime.surface.shortTitle).toBe(
-      "自定义快剪",
+    expect(JSON.parse(readFileSync(jianyingManifestPath, "utf8")).runtime.surface.shortTitle).toBe(
+      "自定义剪映台",
     );
 
     await mgr.deactivateAll("shutdown");
@@ -385,7 +644,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       windowId: null,
     });
     expect(starterPreparedCalls).toBe(1);
-    expect(existsSync(join(stateDir, "stage-plugins", "video-cut", "plugin.json"))).toBe(true);
+    expect(existsSync(join(stateDir, "stage-plugins", "jianying-cut", "plugin.json"))).toBe(true);
 
     // 3. Shuttle +2x then revoke control -> targeted background brake "k" is delivered cleanly
     liveStagePid = 710;
@@ -397,12 +656,12 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       bundleId: "com.lemon.lvpro",
       appName: "剪映专业版",
     });
-    expect(mgr.currentSurface?.pluginId).toBe("video-cut");
+    expect(mgr.currentSurface?.pluginId).toBe("jianying-cut");
     await mgr.handleAction("dev1", {
       type: "host.desktop.stage.plugin.action",
       requestId: "sh-1",
       sessionId: "sess1",
-      pluginId: "video-cut",
+      pluginId: "jianying-cut",
       controlId: "transport_dial",
       event: "shuttle",
       value: 2,
@@ -527,7 +786,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
   });
 
   it.skipIf(!existsSync(LOCAL_BLENDER_BIN))(
-    "runs external stdio blender-studio end-to-end against live Blender 5.3 (CSRF drop, isolated Showcase, 60Hz IMU crane + keyframe record, optical f-stop bokeh, geometric morph, and rotary timeline dial)",
+    "runs external stdio blender-studio v5 workstation end-to-end against live Blender 5.3 on a real user scene (zero scene pollution, 3D viewport nav, Object/Edit/Sculpt mode morphing, live modifiers/Geometry Nodes/Camera/Light inspector, bmesh modeling, and keyframes)",
     async () => {
       const stateDir = makeTempDir();
       const bridgeScriptPath = join(stateDir, "orbis_stage_bridge.py");
@@ -538,19 +797,100 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       writeFileSync(
         keepAliveScript,
         [
-          "import bpy, json, os, time",
-          "user_sc = bpy.data.scenes.new('Orbis Studio')",
-          "user_obj = bpy.data.objects.new('UserProtectedEmpty', None)",
-          "user_sc.collection.objects.link(user_obj)",
+          "import bpy, bmesh, json, os, time",
+          "sc = bpy.context.scene",
+          "for o in list(sc.objects):",
+          "    bpy.data.objects.remove(o, do_unlink=True)",
+          "",
+          "# Build a realistic user project: 1 Mesh (SUBSURF + Geometry Nodes), 1 Key Light, 1 Shot Camera",
+          "me = bpy.data.meshes.new('UserHeroMeshData')",
+          "bm_init = bmesh.new()",
+          "bmesh.ops.create_cube(bm_init, size=2.0)",
+          "bm_init.to_mesh(me)",
+          "bm_init.free()",
+          "hero = bpy.data.objects.new('UserHeroMesh', me)",
+          "hero.scale = (-1.0, 1.0, 1.0)",
+          "sc.collection.objects.link(hero)",
+          "sc.render.resolution_x = 64",
+          "sc.render.resolution_y = 64",
+          "sc.render.image_settings.file_format = 'OPEN_EXR'",
+          "sc.render.image_settings.color_depth = '32'",
+          "sc.render.image_settings.exr_codec = 'ZIP'",
+          "sub = hero.modifiers.new('HeroSubsurf', 'SUBSURF')",
+          "sub.levels = 1",
+          "",
+          "gn_tree = bpy.data.node_groups.new('UserGeoTree', 'GeometryNodeTree')",
+          "gn_tree.interface.new_socket(name='Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')",
+          "gn_tree.interface.new_socket(name='Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')",
+          "amp_sock = gn_tree.interface.new_socket(name='波幅高度', in_out='INPUT', socket_type='NodeSocketFloat')",
+          "amp_sock.default_value = 1.5",
+          "amp_sock.min_value = 0.0",
+          "amp_sock.max_value = 10.0",
+          "gn_in = gn_tree.nodes.new('NodeGroupInput')",
+          "gn_out = gn_tree.nodes.new('NodeGroupOutput')",
+          "gn_tree.links.new(gn_in.outputs['Geometry'], gn_out.inputs['Geometry'])",
+          "gn_mod = hero.modifiers.new('HeroGeoNodes', 'NODES')",
+          "gn_mod.node_group = gn_tree",
+          "if hasattr(gn_mod, 'properties') and hasattr(gn_mod.properties, 'inputs') and hasattr(gn_mod.properties.inputs, amp_sock.identifier):",
+          "    getattr(gn_mod.properties.inputs, amp_sock.identifier).value = 1.5",
+          "else:",
+          "    gn_mod[amp_sock.identifier] = 1.5",
+          "",
+          "ldata = bpy.data.lights.new('UserKeyLightData', 'AREA')",
+          "ldata.energy = 120.0",
+          "ldata.size = 1.2",
+          "light_obj = bpy.data.objects.new('UserKeyLight', ldata)",
+          "light_obj.location = (3.0, -2.0, 4.0)",
+          "sc.collection.objects.link(light_obj)",
+          "",
+          "cdata = bpy.data.cameras.new('UserShotCamData')",
+          "cdata.lens = 35.0",
+          "cam_obj = bpy.data.objects.new('UserShotCam', cdata)",
+          "cam_obj.location = (0.0, -6.0, 2.5)",
+          "sc.collection.objects.link(cam_obj)",
+          "sc.camera = cam_obj",
+          "",
+          "for o in sc.objects:",
+          "    o.select_set(o is hero)",
+          "bpy.context.view_layer.objects.active = hero",
+          "",
+          "initial_scenes = sorted(s.name for s in bpy.data.scenes)",
+          "initial_objects = sorted(o.name for o in sc.objects)",
           `exec(compile(open(${JSON.stringify(bridgeScriptPath)}).read(), ${JSON.stringify(bridgeScriptPath)}, 'exec'))`,
-          "deadline = time.monotonic() + 22.0",
+          "deadline = time.monotonic() + 24.0",
           `while time.monotonic() < deadline and not os.path.exists(${JSON.stringify(stopFlagPath)}):`,
           "    if _ORBIS_BRIDGE_SINGLETON is not None:",
           "        _ORBIS_BRIDGE_SINGLETON._drain_main_queue()",
           "    time.sleep(0.015)",
-          `open(${JSON.stringify(verifyOutPath)}, 'w').write(json.dumps({`,
-          "    'protectedSurvived': 'UserProtectedEmpty' in bpy.data.scenes['Orbis Studio'].objects,",
-          "}))",
+          "",
+          "_ups = getattr(sc.tool_settings.sculpt, 'unified_paint_settings', None) or getattr(sc.tool_settings, 'unified_paint_settings', None)",
+          "from pathlib import Path",
+          "_tmp_v = " + JSON.stringify(`${verifyOutPath}.tmp`),
+          "Path(_tmp_v).write_text(json.dumps({",
+          "    'initialScenes': initial_scenes,",
+          "    'finalScenes': sorted(s.name for s in bpy.data.scenes),",
+          "    'initialObjects': initial_objects,",
+          "    'finalObjects': sorted(o.name for o in sc.objects),",
+          "    'heroX': round(float(hero.location.x), 4),",
+          "    'heroZ': round(float(hero.location.z), 4),",
+          "    'heroScaleX': round(float(hero.scale.x), 4),",
+          "    'renderFormat': str(sc.render.image_settings.file_format),",
+          "    'renderDepth': str(sc.render.image_settings.color_depth),",
+          "    'subsurfLevels': int(sub.levels),",
+          "    'gnAmp': round(float(getattr(gn_mod.properties.inputs, amp_sock.identifier).value if (hasattr(gn_mod, 'properties') and hasattr(gn_mod.properties, 'inputs') and hasattr(gn_mod.properties.inputs, amp_sock.identifier)) else gn_mod[amp_sock.identifier]), 3),",
+          "    'heroPolys': len(hero.data.polygons),",
+          "    'heroVerts': len(hero.data.vertices),",
+          "    'lightEnergy': round(float(light_obj.data.energy), 2),",
+          "    'lightLocation': [round(float(c), 3) for c in light_obj.location],",
+          "    'camLens': round(float(cam_obj.data.lens), 2),",
+          "    'camDof': bool(cam_obj.data.dof.use_dof),",
+          "    'camFstop': round(float(cam_obj.data.dof.aperture_fstop), 2),",
+          "    'frameCurrent': int(sc.frame_current),",
+          "    'hasHeroAction': bool(hero.animation_data is not None and hero.animation_data.action is not None),",
+          "    'sculptSize': int(round(float(_ups.size))),",
+          "    'sculptStrength': round(float(_ups.strength), 2),",
+          "}), encoding='utf-8')",
+          `os.replace(_tmp_v, ${JSON.stringify(verifyOutPath)})`,
         ].join("\n"),
         "utf8",
       );
@@ -575,7 +915,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
         );
         const ep = JSON.parse(readFileSync(endpointFile, "utf8")) as { port: number; token: string };
 
-        // Verify local HTTP POST CSRF request is dropped immediately before auth
+        // Local HTTP POST CSRF request is dropped immediately before auth
         const csrfDropped = await new Promise<boolean>((resolve) => {
           const s = createConnection({ host: "127.0.0.1", port: ep.port }, () => {
             s.write("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
@@ -613,86 +953,101 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
           appName: "Blender",
         });
         expect(mgr.currentSurface?.pluginId).toBe("blender-studio");
-
-        // 1. Trigger 1-tap Kinetic Iridescent Studio Showcase via real external stdio worker.mjs!
-        await mgr.handleAction("dev1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "sc-1",
-          sessionId: "sess-bl",
-          pluginId: "blender-studio",
-          controlId: "showcase_action",
-          event: "tap",
-        });
+        // Clean viewport is opt-in ONLY (never forced on startup), and zero showcase buttons exist
+        expect(mgr.currentState.clean_viewport).toBe(false);
         expect(
-          mgr.currentSurface?.sections.some((sec) => sec.controls.some((c) => c.id === "geo_morph")),
-        ).toBe(true);
+          mgr.currentSurface?.sections.some((s) => s.controls.some((c) => c.id === "showcase_action" || c.id === "geo_morph")),
+        ).toBe(false);
 
-        // 2. Drive Geometric Morph, Optical f-stop Bokeh, Rotary Timeline Dial, and 60Hz IMU Camera + Live Keyframe Record
-        await mgr.handleAction("dev1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "gm-1",
-          sessionId: "sess-bl",
-          pluginId: "blender-studio",
-          controlId: "geo_morph",
-          event: "change",
-          value: 80,
-        });
-        await mgr.handleAction("dev1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "dof-1",
-          sessionId: "sess-bl",
-          pluginId: "blender-studio",
-          controlId: "dof_fstop",
-          event: "change",
-          value: 1.4,
-        });
-        await mgr.handleAction("dev1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "dial-1",
-          sessionId: "sess-bl",
-          pluginId: "blender-studio",
-          controlId: "timeline_dial",
-          event: "change",
-          value: 12,
-        });
-        await mgr.handleAction("dev1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "rec-1",
-          sessionId: "sess-bl",
-          pluginId: "blender-studio",
-          controlId: "rec_cam_toggle",
-          event: "tap",
-        });
-        await mgr.handleAction("dev1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "imu-down",
-          sessionId: "sess-bl",
-          pluginId: "blender-studio",
-          controlId: "director_imu",
-          event: "down",
-        });
-        await mgr.handleAction("dev1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "imu-move",
-          sessionId: "sess-bl",
-          pluginId: "blender-studio",
-          controlId: "director_imu",
-          event: "imu",
-          imu: { pitch: 18, yaw: -28, roll: 4 },
-        });
-        await mgr.handleAction("dev1", {
-          type: "host.desktop.stage.plugin.action",
-          requestId: "imu-up",
-          sessionId: "sess-bl",
-          pluginId: "blender-studio",
-          controlId: "director_imu",
-          event: "up",
-        });
+        const sendBl = async (
+          controlId: string,
+          event: "tap" | "down" | "up" | "change" | "shuttle" | "imu",
+          extra: { value?: string | number | boolean; imu?: { pitch: number; yaw: number; roll: number } } = {},
+        ) => {
+          await mgr.handleAction("dev1", {
+            type: "host.desktop.stage.plugin.action",
+            requestId: `bl-${controlId}-${Date.now()}-${Math.random()}`,
+            sessionId: "sess-bl",
+            pluginId: "blender-studio",
+            controlId,
+            event,
+            ...extra,
+          });
+        };
 
-        expect(mgr.currentState.dof_fstop).toBe(1.4);
-        expect(mgr.currentState.geo_morph).toBe(80);
-        expect(mgr.currentState.timeline_dial).toBe("F13");
-        expect(mgr.currentState.rec_cam_toggle).toBe(true);
+        // 1. 3D Viewport Navigation (Orbit + Top View preset)
+        await sendBl("viewport_nav_pad", "down");
+        await sendBl("viewport_nav_pad", "imu", { imu: { pitch: 14, yaw: -26, roll: 0 } });
+        await sendBl("viewport_nav_pad", "up");
+        await sendBl("view_preset", "change", { value: "TOP" });
+        expect(mgr.currentState.view_preset).toBe("TOP");
+
+        // 2. Object Mode Axis-Locked Transform (Move Z +5 ticks = +0.5m, then 0.1x Fine +2 ticks = +0.02m -> +0.52m)
+        await sendBl("transform_channel", "change", { value: "LOC" });
+        await sendBl("transform_axis", "change", { value: "Z" });
+        await sendBl("transform_dial", "change", { value: 5 });
+        await sendBl("fine_mode", "tap");
+        await sendBl("transform_dial", "change", { value: 2 });
+        await sendBl("fine_mode", "tap");
+
+        // 3. Real Modifier (`mod.0.levels`) & Geometry Nodes (`gn.1.*`) live inspector on UserHeroMesh
+        const inspSec = mgr.currentSurface?.sections.find((s) => s.id === "active_inspector");
+        expect(inspSec).toBeDefined();
+        const gnCtrl = inspSec?.controls.find((c) => c.id.startsWith("gn.1."));
+        expect(gnCtrl).toBeDefined();
+        await sendBl("mod.0.levels", "change", { value: 3 });
+        await sendBl(gnCtrl!.id, "change", { value: 4.25 });
+
+        // 4. Outliner object cycling -> UserKeyLight & UserShotCam inspectors (zero light position hijack, stable slider range!)
+        await sendBl("select_next_obj", "tap");
+        const lightCtrlBefore = mgr.currentSurface?.sections
+          .flatMap((s) => s.controls)
+          .find((c) => c.id === "insp_light_energy");
+        expect(lightCtrlBefore?.kind === "slider" && lightCtrlBefore.max).toBe(500);
+        const surfCountBeforeLightDrag = surfaces.length;
+        await sendBl("insp_light_energy", "change", { value: 260 });
+        await sendBl("insp_light_energy", "change", { value: 420 });
+        await sendBl("insp_light_energy", "change", { value: 260 });
+        // Slider range must NOT rebuild or explode during drag!
+        expect(surfaces.length).toBe(surfCountBeforeLightDrag);
+
+        await sendBl("select_next_obj", "tap");
+        expect(mgr.currentSurface?.sections.some((s) => s.controls.some((c) => c.id === "insp_cam_lens"))).toBe(true);
+        await sendBl("insp_cam_lens", "change", { value: 85 });
+        await sendBl("insp_cam_fstop", "change", { value: 1.8 });
+
+        // Cycle back to UserHeroMesh
+        await sendBl("select_next_obj", "tap");
+        expect(String((mgr.currentState.workspace_status as { text?: string })?.text ?? "")).toContain("UserHeroMesh");
+
+        // 5. Switch to EDIT mode -> surface morphs to `edit_modeling_deck` -> Select All + Face Extrude (sets NORMAL axis) + Normal dial + Inset + Bevel
+        await sendBl("object_mode", "change", { value: "EDIT" });
+        expect(mgr.currentSurface?.sections.some((s) => s.id === "edit_modeling_deck")).toBe(true);
+        await sendBl("edit_select_mode", "change", { value: "FACE" });
+        await sendBl("mesh_select_all", "tap");
+        await sendBl("mesh_extrude", "tap");
+        await sendBl("transform_dial", "change", { value: 2 });
+        await sendBl("mesh_inset", "tap");
+        await sendBl("mesh_bevel", "tap");
+
+        // 6. Switch to SCULPT mode -> surface morphs to `sculpt_deck` -> Radius & Strength update unified_paint_settings
+        await sendBl("object_mode", "change", { value: "SCULPT" });
+        expect(mgr.currentSurface?.sections.some((s) => s.id === "sculpt_deck")).toBe(true);
+        await sendBl("sculpt_radius", "change", { value: 96 });
+        await sendBl("sculpt_strength", "change", { value: 0.75 });
+
+        // 7. Return to OBJECT mode after EDIT NORMAL -> displayed Z axis must genuinely move Z (+0.2m -> 0.72m), NOT X!
+        //    Also test negative mirror scale (-1.0 * 1.10 -> -1.10) AND render_still preserving 32-bit OPEN_EXR!
+        await sendBl("object_mode", "change", { value: "OBJECT" });
+        expect(mgr.currentState.transform_axis).toBe("Z");
+        await sendBl("transform_dial", "change", { value: 2 });
+        await sendBl("transform_channel", "change", { value: "SCALE" });
+        await sendBl("transform_axis", "change", { value: "X" });
+        await sendBl("transform_dial", "change", { value: 2 });
+        await sendBl("timeline_dial", "change", { value: 11 });
+        expect(mgr.currentState.timeline_dial).toBe("F12");
+        await sendBl("insert_keyframe", "tap");
+        await sendBl("render_still", "tap");
         expect(patches.length).toBeGreaterThan(0);
 
         await mgr.deactivateAll("shutdown");
@@ -700,7 +1055,28 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
         await vi.waitFor(() => {
           expect(existsSync(verifyOutPath)).toBe(true);
         });
-        expect(JSON.parse(readFileSync(verifyOutPath, "utf8")).protectedSurvived).toBe(true);
+        const report = JSON.parse(readFileSync(verifyOutPath, "utf8"));
+        // Zero scene pollution: exact same scenes and objects as the user created!
+        expect(report.finalScenes).toEqual(report.initialScenes);
+        expect(report.finalObjects).toEqual(report.initialObjects);
+        expect(report.heroX).toBeCloseTo(0.0, 4);
+        expect(report.heroZ).toBeCloseTo(0.72, 3);
+        expect(report.heroScaleX).toBeCloseTo(-1.1, 3);
+        expect(report.renderFormat).toBe("OPEN_EXR");
+        expect(report.renderDepth).toBe("32");
+        expect(report.subsurfLevels).toBe(3);
+        expect(report.gnAmp).toBeCloseTo(4.25, 2);
+        expect(report.heroPolys).toBeGreaterThan(6);
+        expect(report.heroVerts).toBeGreaterThan(8);
+        expect(report.lightEnergy).toBe(260);
+        expect(report.lightLocation).toEqual([3, -2, 4]);
+        expect(report.camLens).toBe(85);
+        expect(report.camDof).toBe(true);
+        expect(report.camFstop).toBeCloseTo(1.8, 2);
+        expect(report.frameCurrent).toBe(12);
+        expect(report.hasHeroAction).toBe(true);
+        expect(report.sculptSize).toBe(96);
+        expect(report.sculptStrength).toBeCloseTo(0.75, 2);
       } finally {
         blenderProc.kill("SIGTERM");
       }
@@ -756,7 +1132,6 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
         return baseHelper.sendInput(req);
       },
     };
-    let controlAllowed = true;
     const mgr = new StagePluginManager({
       helper,
       stateDir,
@@ -765,7 +1140,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       coalesceIntervalMs: 40,
       callbacks: {
         deviceSupportsStagePlugins: () => true,
-        deviceCanControlStagePlugins: () => controlAllowed,
+        deviceCanControlStagePlugins: () => true,
         getActiveStagePid: () => 610,
         sendPluginSurface: () => {},
         sendPluginState: () => {},
@@ -854,7 +1229,6 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       "utf8",
     );
 
-    // Also set up slow-exit plugin A and superseded plugin B for A -> B -> C rapid focus test
     const slowADir = join(stateDir, "stage-plugins", "slow-a");
     mkdirSync(slowADir, { recursive: true });
     writeFileSync(
@@ -977,12 +1351,12 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
     await mgr.syncFocus({
       deviceId: "dev1",
       sessionId: "sess1",
-      windowId: "win-vc",
+      windowId: "win-jy",
       pid: 610,
       bundleId: "com.lemon.lvpro",
       appName: "剪映专业版",
     });
-    expect(mgr.currentSurface?.pluginId).toBe("video-cut");
+    expect(mgr.currentSurface?.pluginId).toBe("jianying-cut");
 
     inputs.length = 0;
     slowSendMs = 55;
@@ -990,7 +1364,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       type: "host.desktop.stage.plugin.action",
       requestId: "s1",
       sessionId: "sess1",
-      pluginId: "video-cut",
+      pluginId: "jianying-cut",
       controlId: "transport_dial",
       event: "shuttle",
       value: 1,
@@ -1000,7 +1374,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       type: "host.desktop.stage.plugin.action",
       requestId: "s2",
       sessionId: "sess1",
-      pluginId: "video-cut",
+      pluginId: "jianying-cut",
       controlId: "transport_dial",
       event: "shuttle",
       value: 2,
@@ -1009,7 +1383,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       type: "host.desktop.stage.plugin.action",
       requestId: "s0",
       sessionId: "sess1",
-      pluginId: "video-cut",
+      pluginId: "jianying-cut",
       controlId: "transport_dial",
       event: "shuttle",
       value: 0,
@@ -1023,7 +1397,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       type: "host.desktop.stage.plugin.action",
       requestId: "c1",
       sessionId: "sess1",
-      pluginId: "video-cut",
+      pluginId: "jianying-cut",
       controlId: "transport_dial",
       event: "shuttle",
       value: 1,
@@ -1033,7 +1407,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       type: "host.desktop.stage.plugin.action",
       requestId: "c0",
       sessionId: "sess1",
-      pluginId: "video-cut",
+      pluginId: "jianying-cut",
       controlId: "transport_dial",
       event: "shuttle",
       value: 0,
@@ -1043,7 +1417,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       type: "host.desktop.stage.plugin.action",
       requestId: "cneg",
       sessionId: "sess1",
-      pluginId: "video-cut",
+      pluginId: "jianying-cut",
       controlId: "transport_dial",
       event: "shuttle",
       value: -1,
@@ -1056,22 +1430,22 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       type: "host.desktop.stage.plugin.action",
       requestId: "cstop",
       sessionId: "sess1",
-      pluginId: "video-cut",
+      pluginId: "jianying-cut",
       controlId: "transport_dial",
       event: "shuttle",
       value: 0,
     });
 
     // Hot-reload across intermediate broken JSON save -> valid JSON save
-    const vcPath = join(stateDir, "stage-plugins", "video-cut", "plugin.json");
-    const validContent = readFileSync(vcPath, "utf8");
-    writeFileSync(vcPath, "{ broken json", "utf8");
+    const jyPath = join(stateDir, "stage-plugins", "jianying-cut", "plugin.json");
+    const validContent = readFileSync(jyPath, "utf8");
+    writeFileSync(jyPath, "{ broken json", "utf8");
     await vi.waitFor(() => {
       expect(mgr.currentSurface).toBeNull();
     });
     const restoredJson = JSON.parse(validContent);
     restoredJson.runtime.surface.shortTitle = "恢复成功";
-    writeFileSync(vcPath, JSON.stringify(restoredJson, null, 2), "utf8");
+    writeFileSync(jyPath, JSON.stringify(restoredJson, null, 2), "utf8");
     await vi.waitFor(() => {
       expect(mgr.currentSurface?.shortTitle).toBe("恢复成功");
     });
@@ -1081,7 +1455,7 @@ describe("StagePluginManager Pure Open Foundation & Starter Plugin Packs (ADR-01
       type: "host.desktop.stage.plugin.action",
       requestId: "cv-1",
       sessionId: "sess1",
-      pluginId: "video-cut",
+      pluginId: "jianying-cut",
       controlId: "clean_viewer",
       event: "tap",
     });

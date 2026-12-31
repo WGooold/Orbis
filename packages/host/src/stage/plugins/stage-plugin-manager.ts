@@ -31,6 +31,7 @@ import type {
   StagePluginMatchRule,
 } from "./stage-plugin-types.js";
 import {
+  isUnmodifiedStarterPackPayload,
   isVerifiedOfficialStarterStdioPack,
   readStagePluginTrustLedger,
   seedStarterStagePluginPacks,
@@ -1081,9 +1082,16 @@ export class StagePluginManager {
     }
     const results: StagePluginDescriptor[] = [];
     const seenPaths = new Set<string>();
-    const entries = readdirSync(root, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name),
-    );
+    // User-authored and user-customized plugins take precedence over unmodified factory starter packs
+    // regardless of alphabetical folder ordering (e.g., a user-customized `video-cut` overrides `jianying-cut`).
+    const entries = readdirSync(root, { withFileTypes: true }).sort((a, b) => {
+      const aUnmodifiedStarter = a.isDirectory() && isUnmodifiedStarterPackPayload(join(root, a.name));
+      const bUnmodifiedStarter = b.isDirectory() && isUnmodifiedStarterPackPayload(join(root, b.name));
+      if (aUnmodifiedStarter !== bUnmodifiedStarter) {
+        return aUnmodifiedStarter ? 1 : -1;
+      }
+      return a.name.localeCompare(b.name);
+    });
     try {
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
