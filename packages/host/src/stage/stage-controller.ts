@@ -618,6 +618,9 @@ export class StageController {
         if (gen !== this.#stageGeneration) {
           return {
             state: this.getStageStateForSession(input.deviceId, input.sessionId),
+            ...(this.isStageActiveFor(input.deviceId, input.sessionId) && this.#virtualDisplayId !== undefined
+              ? { displayId: this.#virtualDisplayId }
+              : {}),
             superseded: true,
             ...(helperPromoted ? { helperPromoted: true } : {}),
           };

@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.widget.Toast
 import android.content.Intent
 import androidx.activity.ComponentActivity
+import androidx.core.view.ViewCompat
 import androidx.activity.viewModels
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -306,6 +307,17 @@ class MainActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         AppLocalization.refreshSystemLanguage()
+        // Manifest `configChanges` suppresses Activity recreation across programmatic orientation flips
+        // (`SENSOR_LANDSCAPE <-> UNSPECIFIED`). Force an immediate + next-frame layout & insets pass so
+        // HyperOS / OEM Android 14+ ViewRootImpl never leaves ComposeView clamped to pre-rotation bounds.
+        window?.decorView?.let { decor ->
+            decor.requestLayout()
+            ViewCompat.requestApplyInsets(decor)
+            decor.post {
+                decor.requestLayout()
+                ViewCompat.requestApplyInsets(decor)
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

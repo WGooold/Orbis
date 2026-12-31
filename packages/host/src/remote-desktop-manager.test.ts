@@ -5223,4 +5223,186 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       udp.close();
     }
   });
+
+  it("never tears active Stage stream back onto physical display when a rapid viewport configure supersedes Stage entry", async () => {
+    const helper = new MockDesktopHelperDriver();
+    helper.micCapabilities = ["stage_core"];
+    let releaseFirstConfigure!: () => void;
+    const firstConfigureGate = new Promise<void>((resolve) => {
+      releaseFirstConfigure = resolve;
+    });
+    let stageCallIndex = 0;
+    (
+      helper as unknown as {
+        stageConfigure: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      }
+    ).stageConfigure = async (params) => {
+      if (params.stageMode === "desktop") {
+        return { ok: true, mode: "desktop", backend: "desktop" };
+      }
+      stageCallIndex += 1;
+      const idx = stageCallIndex;
+      if (idx === 1) {
+        await firstConfigureGate;
+      }
+      const vp = (params.viewportPoints as { width?: number; height?: number } | undefined) ?? {};
+      return {
+        ok: true,
+        mode: "stage",
+        backend: "cg_virtual_display",
+        displayId: "440",
+        activeWindowId: null,
+        refreshRate: 120,
+        dpiScalePercent: 200,
+        shownArea: {
+          x: 1920,
+          y: 30,
+          width: vp.width ?? 367,
+          height: vp.height ?? 693,
+        },
+      };
+    };
+
+    const sent: RelayToDeviceMessage[] = [];
+    const configuredDisplayIds: (string | undefined)[] = [];
+    const origConfigureStream = helper.configureStream.bind(helper);
+    helper.configureStream = async (params) => {
+      configuredDisplayIds.push(params.displayId);
+      return origConfigureStream(params);
+    };
+
+    const manager = new RemoteDesktopManager({
+      platform: "darwin",
+      helper,
+      udpOptions: false,
+      sendMessage: (_deviceId, msg) => sent.push(msg),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+      hasDeviceFeature: (_deviceId, feature) =>
+        feature === "host.desktop.stage.v1" || feature === "host.p2p.v2",
+    });
+
+    try {
+      await manager.handleDeviceMessage("dev-mac", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-start-desktop",
+        sessionId: "orbis-desktop:mac-stage-race",
+        quality: "auto",
+        controlEnabled: true,
+        stageMode: "desktop",
+      });
+      expect(helper.startedStreams.at(-1)?.displayId).toBe("display-1");
+      configuredDisplayIds.length = 0;
+      sent.length = 0;
+
+      // Request A enters Stage with pre-rotation viewport (367x693); Request B arrives 15ms later with settled portrait viewport (319x791).
+      const reqAPromise = manager.handleDeviceMessage("dev-mac", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-stage-a",
+        sessionId: "orbis-desktop:mac-stage-race",
+        stageMode: "stage",
+        viewportPoints: { width: 367, height: 693, scale: 2.75 },
+        requestKeyframe: true,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      const reqBPromise = manager.handleDeviceMessage("dev-mac", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-stage-b",
+        sessionId: "orbis-desktop:mac-stage-race",
+        stageMode: "stage",
+        viewportPoints: { width: 319, height: 791, scale: 2.75 },
+        requestKeyframe: true,
+      });
+
+      releaseFirstConfigure();
+      await Promise.all([reqAPromise, reqBPromise]);
+
+      // Must NEVER configure stream back onto physical "display-1", and must configure virtual display "440"!
+      expect(configuredDisplayIds).not.toContain("display-1");
+      expect(configuredDisplayIds).toContain("440");
+
+      const stateA = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.requestId === "req-stage-a",
+      )!;
+      const stateB = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.requestId === "req-stage-b",
+      )!;
+      expect(stateA.stage?.mode).toBe("stage");
+      expect(stateB.stage?.mode).toBe("stage");
+      expect(stateB.stage?.shownArea?.width).toBe(319);
+      expect(stateB.stage?.shownArea?.height).toBe(791);
+
+      // Exit back to secondary physical monitor `display-2`, then exercise rapid `desktop -> stage -> desktop`
+      // where `stageMode: "desktop"` (Request D) arrives BEFORE `stageMode: "stage"` (Request C, carrying `quality: "sharp"`) commits.
+      await manager.handleDeviceMessage("dev-mac", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-back-display2",
+        sessionId: "orbis-desktop:mac-stage-race",
+        stageMode: "desktop",
+        displayId: "display-2",
+      });
+      expect(configuredDisplayIds.at(-1)).toBe("display-2");
+
+      let releaseThirdConfigure!: () => void;
+      const thirdConfigureGate = new Promise<void>((resolve) => {
+        releaseThirdConfigure = resolve;
+      });
+      const prevStageConfigure = (
+        helper as unknown as {
+          stageConfigure: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        }
+      ).stageConfigure;
+      let gatedStageEntry = true;
+      (
+        helper as unknown as {
+          stageConfigure: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        }
+      ).stageConfigure = async (params) => {
+        if (gatedStageEntry && params.stageMode === "stage") {
+          gatedStageEntry = false;
+          await thirdConfigureGate;
+        }
+        return prevStageConfigure(params);
+      };
+
+      configuredDisplayIds.length = 0;
+      sent.length = 0;
+      const reqCPromise = manager.handleDeviceMessage("dev-mac", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-stage-c",
+        sessionId: "orbis-desktop:mac-stage-race",
+        stageMode: "stage",
+        quality: "sharp",
+        viewportPoints: { width: 319, height: 791, scale: 2.75 },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      const reqDPromise = manager.handleDeviceMessage("dev-mac", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-desktop-d",
+        sessionId: "orbis-desktop:mac-stage-race",
+        stageMode: "desktop",
+      });
+
+      releaseThirdConfigure();
+      await Promise.all([reqCPromise, reqDPromise]);
+
+      expect(configuredDisplayIds.at(-1)).toBe("display-2");
+      const stateD = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.requestId === "req-desktop-d",
+      )!;
+      expect(stateD.stage?.mode).toBe("desktop");
+      expect(stateD.activeDisplayId).toBe("display-2");
+    } finally {
+      await manager.close();
+    }
+  });
 });

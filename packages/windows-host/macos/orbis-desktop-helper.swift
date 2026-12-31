@@ -1315,6 +1315,12 @@ private final class ShareableContentCache: @unchecked Sendable {
     }
 }
 
+func orbisInvalidateShareableContentCache() {
+    if #available(macOS 12.3, *) {
+        ShareableContentCache.shared.invalidate()
+    }
+}
+
 @available(macOS 12.3, *)
 private func fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: Bool = false) -> SCShareableContent? {
     let curtainIds = StagePrivacyCover.shared.curtainWindowIDs
@@ -1344,6 +1350,29 @@ private func fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: Bool = f
     return content
 }
 
+@available(macOS 12.3, *)
+private func fetchShareableContentContainingDisplay(
+    _ displayId: CGDirectDisplayID,
+    forceRefresh: Bool = false
+) -> SCShareableContent? {
+    if let content = fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: forceRefresh),
+       content.displays.contains(where: { $0.displayID == displayId }) {
+        return content
+    }
+    if !forceRefresh,
+       let refreshed = fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: true),
+       refreshed.displays.contains(where: { $0.displayID == displayId }) {
+        return refreshed
+    }
+    // Newly spawned CGVirtualDisplay instances can lag SCShareableContent by one WindowServer tick.
+    usleep(25_000)
+    if let retried = fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: true),
+       retried.displays.contains(where: { $0.displayID == displayId }) {
+        return retried
+    }
+    return nil
+}
+
 @available(macOS 14.0, *)
 private func captureWithSCScreenshotManager(
     display: DisplayInfo,
@@ -1353,7 +1382,7 @@ private func captureWithSCScreenshotManager(
     excludeApps: [String]
 ) -> CGImage? {
     let loweredExcludes = excludeApps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
-    guard let content = fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: !loweredExcludes.isEmpty),
+    guard let content = fetchShareableContentContainingDisplay(display.cgId, forceRefresh: !loweredExcludes.isEmpty),
           let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
         return nil
     }
@@ -1426,7 +1455,7 @@ private func capturePixelBufferWithSCScreenshotManager(
     height: Int,
     showCursor: Bool = false
 ) -> CVPixelBuffer? {
-    guard let content = fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: false),
+    guard let content = fetchShareableContentContainingDisplay(display.cgId, forceRefresh: false),
           let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
         return nil
     }
@@ -2877,9 +2906,7 @@ final class StreamController: @unchecked Sendable {
 
     @available(macOS 12.3, *)
     private func startSCStreamLocked(display: DisplayInfo, width: Int, height: Int, fps: Int) -> Bool {
-        guard let content = fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: false)
-                ?? fetchShareableContentEnsuringPrivacyCurtains(forceRefresh: true),
-              content.displays.contains(where: { $0.displayID == display.cgId }) else {
+        guard let content = fetchShareableContentContainingDisplay(display.cgId, forceRefresh: false) else {
             return false
         }
         final class SetupBox: @unchecked Sendable {

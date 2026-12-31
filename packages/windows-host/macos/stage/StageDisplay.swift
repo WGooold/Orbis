@@ -418,6 +418,7 @@ struct StageDisplay {
         }
         if ok {
             DisplayCache.shared.invalidate()
+            orbisInvalidateShareableContentCache()
         }
         return ok
     }
@@ -482,6 +483,7 @@ struct StageDisplay {
         while monotonicMillis() < end {
             if !candidate.usableArea.isEmpty {
                 DisplayCache.shared.invalidate()
+                orbisInvalidateShareableContentCache()
                 return candidate
             }
             Thread.sleep(forTimeInterval: 0.025)

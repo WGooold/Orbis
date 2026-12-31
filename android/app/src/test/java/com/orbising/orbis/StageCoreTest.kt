@@ -3461,4 +3461,123 @@ class StageCoreTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun stageEmptyWorkspaceRequestsLauncherAndWindowNotFoundClearsDeadTarget() {
+        var fakeClockMs = 50_000L
+        val sent = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-stage-recovery-test",
+            sendControl = { payload ->
+                sent.add(payload)
+                true
+            },
+            isReady = { true },
+            isTransportVerified = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+            clockMs = { fakeClockMs },
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+            val startDeadline = System.nanoTime() + 1_500_000_000L
+            while (synchronized(sent) { sent.none { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.start" } } && System.nanoTime() < startDeadline) {
+                Thread.sleep(10L)
+            }
+            val startMsg = synchronized(sent) { sent.first { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.start" } }
+            val startReqId = startMsg["requestId"]?.jsonPrimitive?.contentOrNull
+            assertNotNull(startReqId)
+
+            // 1. Entering Stage onto a windowless desktop (`activeWindowId == null`) requests Launcher open automatically:
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.state",
+                      "requestId": "$startReqId",
+                      "platform": "darwin",
+                      "activeSessionId": "$sid",
+                      "policy": { "enabled": true, "allowInput": true },
+                      "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                      "displays": [{ "id": "3", "name": "Main", "width": 1920, "height": 1080, "scaleFactor": 2.0, "isPrimary": true }],
+                      "supportedCodecs": ["h264"],
+                      "stage": {
+                        "mode": "stage",
+                        "backend": "cg_virtual_display",
+                        "activeWindowId": null,
+                        "shownArea": { "x": 2113, "y": 30, "width": 367, "height": 693 }
+                      }
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            assertEquals(RemoteDesktopStageMode.Stage, controller.uiState.value.stageMode)
+            assertNull(controller.uiState.value.stageTargetWindowId)
+            assertTrue(controller.uiState.value.stageLauncherRequestedOpen)
+            controller.clearStageLauncherRequestedOpen()
+            assertFalse(controller.uiState.value.stageLauncherRequestedOpen)
+
+            // 2. Focus a live window (`w-term-9`), stop preserving preferences, then simulate legacy Host returning
+            //    `window_not_found` desktop fallback on restart: must unlock `pendingStageModeReqId` and purge `w-term-9`!
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.stage.event")
+                    put("sessionId", sid!!)
+                    put("eventKind", "focus_changed")
+                    put("windowId", "w-term-9")
+                    put("pid", 23888)
+                    put("appName", "终端")
+                },
+            )
+            assertEquals("w-term-9", controller.uiState.value.stageTargetWindowId)
+
+            controller.onScreenStopped()
+            sent.clear()
+            fakeClockMs += 500L
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            val sid2 = controller.uiState.value.sessionId
+            assertNotNull(sid2)
+            val restartDeadline = System.nanoTime() + 1_500_000_000L
+            while (synchronized(sent) { sent.none { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.start" } } && System.nanoTime() < restartDeadline) {
+                Thread.sleep(10L)
+            }
+            val restartMsg = synchronized(sent) { sent.first { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.start" } }
+            assertEquals("w-term-9", restartMsg["targetWindowId"]?.jsonPrimitive?.contentOrNull)
+            val restartReqId = restartMsg["requestId"]?.jsonPrimitive?.contentOrNull!!
+
+            controller.consumeControlMessage(
+                json.parseToJsonElement(
+                    """
+                    {
+                      "type": "host.desktop.state",
+                      "requestId": "$restartReqId",
+                      "platform": "darwin",
+                      "activeSessionId": "$sid2",
+                      "policy": { "enabled": true, "allowInput": true },
+                      "permissions": { "screenRecording": "granted", "accessibility": "granted" },
+                      "displays": [{ "id": "3", "name": "Main", "width": 1920, "height": 1080, "scaleFactor": 2.0, "isPrimary": true }],
+                      "supportedCodecs": ["h264"],
+                      "error": "window_not_found",
+                      "stage": {
+                        "mode": "desktop",
+                        "backend": "desktop",
+                        "activeWindowId": null
+                      }
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            )
+            assertEquals(RemoteDesktopStageMode.Desktop, controller.uiState.value.stageMode)
+            assertNull(controller.uiState.value.stageTargetWindowId)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

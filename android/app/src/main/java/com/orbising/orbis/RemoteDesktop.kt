@@ -10984,8 +10984,13 @@ internal class RemoteDesktopController(
                         parsedStage?.mode == RemoteDesktopStageMode.Desktop &&
                         current.hostState?.stage?.mode == RemoteDesktopStageMode.Stage
                     if (pendingStageModeReqId != null &&
-                        (parsedStage?.mode == current.stageMode || hostRecalledFromConfirmedStage)) {
+                        (parsed.requestId == pendingStageModeReqId ||
+                            parsedStage?.mode == current.stageMode ||
+                            hostRecalledFromConfirmedStage ||
+                            nowWallMs >= pendingStageModeDeadlineMs)
+                    ) {
                         pendingStageModeReqId = null
+                        pendingStageModeDeadlineMs = 0L
                     }
                     val stageModeLockedByPending = pendingStageModeReqId != null && nowWallMs < pendingStageModeDeadlineMs
                     val nextStageMode = when {
@@ -10998,6 +11003,8 @@ internal class RemoteDesktopController(
                         null
                     } else if (!stageModeLockedByPending && isAuthoritativeSessionState && parsedStage != null) {
                         parsedStage.activeWindowId
+                    } else if (isAuthoritativeSessionState && parsed.error == "window_not_found") {
+                        parsedStage?.activeWindowId
                     } else {
                         parsedStage?.activeWindowId ?: current.stageTargetWindowId
                     }
@@ -11069,6 +11076,19 @@ internal class RemoteDesktopController(
                         stageMode = nextStageMode,
                         stageTargetWindowId = nextStageTargetWindowId,
                         stagePrivacyCover = nextStagePrivacyCover,
+                        stageLauncherRequestedOpen = if (
+                            isAuthoritativeSessionState &&
+                            !stageModeLockedByPending &&
+                            nextStageMode == RemoteDesktopStageMode.Stage &&
+                            current.hostState?.stage?.mode != RemoteDesktopStageMode.Stage &&
+                            parsedStage != null &&
+                            parsedStage.activeWindowId == null &&
+                            current.stageSwitchingTarget == null
+                        ) {
+                            true
+                        } else {
+                            current.stageLauncherRequestedOpen
+                        },
                         stageMenu = if (parsedStage != null && parsedStage.activePid != current.stageMenu.cachedPid) {
                             StageMenuStateUi(cachedPid = parsedStage.activePid)
                         } else {

@@ -890,18 +890,29 @@ private fun StageWorkspaceContent(
     var workspaceOriginInRootPx by remember { mutableStateOf(Offset.Zero) }
     var workspaceSizePx by remember { mutableStateOf(IntSize.Zero) }
 
-    val liveWidthDp = if (workspaceSizePx.width > 0) {
-        workspaceSizePx.width / density.density.coerceAtLeast(1f)
-    } else {
-        configuration.screenWidthDp.toFloat().coerceAtLeast(240f)
-    }
-    val liveHeightDp = if (workspaceSizePx.height > 0) {
-        workspaceSizePx.height / density.density.coerceAtLeast(1f)
-    } else {
-        configuration.screenHeightDp.toFloat().coerceAtLeast(240f)
-    }
     val displayRotation = view.display?.rotation ?: Surface.ROTATION_0
     val isInMultiWindow = hostActivity?.isInMultiWindowMode == true
+    val configWidthDp = configuration.screenWidthDp.toFloat().coerceAtLeast(240f)
+    val configHeightDp = configuration.screenHeightDp.toFloat().coerceAtLeast(240f)
+    val measuredWidthDp = workspaceSizePx.width / density.density.coerceAtLeast(1f)
+    val measuredHeightDp = workspaceSizePx.height / density.density.coerceAtLeast(1f)
+    val configNearlySquare = kotlin.math.abs(configWidthDp - configHeightDp) <= 48f
+    val hasStalePreRotationWorkspaceSize =
+        workspaceSizePx.width > 0 &&
+        workspaceSizePx.height > 0 &&
+        !isInMultiWindow &&
+        !configNearlySquare &&
+        ((measuredWidthDp >= measuredHeightDp) != (configWidthDp >= configHeightDp))
+    val liveWidthDp = if (workspaceSizePx.width > 0 && !hasStalePreRotationWorkspaceSize) {
+        measuredWidthDp
+    } else {
+        configWidthDp
+    }
+    val liveHeightDp = if (workspaceSizePx.height > 0 && !hasStalePreRotationWorkspaceSize) {
+        measuredHeightDp
+    } else {
+        configHeightDp
+    }
     val adaptiveLayout = resolveStageAndroidAdaptiveLayout(
         containerWidthDp = liveWidthDp,
         containerHeightDp = liveHeightDp,
@@ -916,8 +927,8 @@ private fun StageWorkspaceContent(
     val isBookFold = adaptiveLayout.foldPosture == StageAndroidFoldPosture.BookVertical
     val hasHorizontalFold = adaptiveLayout.foldPosture == StageAndroidFoldPosture.TabletopHorizontal
 
-    LaunchedEffect(stageActiveVisible, canvasSize, density.density) {
-        if (stageActiveVisible && canvasSize.width > 0 && canvasSize.height > 0) {
+    LaunchedEffect(stageActiveVisible, canvasSize, density.density, hasStalePreRotationWorkspaceSize) {
+        if (stageActiveVisible && !hasStalePreRotationWorkspaceSize && canvasSize.width > 0 && canvasSize.height > 0) {
             val d = density.density.coerceAtLeast(1f)
             controller?.updateStageViewport(
                 canvasSize.width / d,
@@ -1454,7 +1465,7 @@ private fun StageWorkspaceContent(
                     .clip(bedShape)
                     .onSizeChanged { nextSize ->
                         canvasSize = nextSize
-                        if (stageActiveVisible && nextSize.width > 0 && nextSize.height > 0) {
+                        if (stageActiveVisible && !hasStalePreRotationWorkspaceSize && nextSize.width > 0 && nextSize.height > 0) {
                             val d = density.density.coerceAtLeast(1f)
                             controller?.updateStageViewport(
                                 nextSize.width / d,

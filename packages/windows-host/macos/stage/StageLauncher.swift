@@ -582,7 +582,11 @@ final class StageLauncher: @unchecked Sendable {
                 if stageIsStandardWindow(win) {
                     standard.insert(key)
                 } else if stageIsStageablePrimaryWindow(win) {
-                    primaryDialogs.insert(key)
+                    if axCopyBool(win, kAXModalAttribute as String) == true {
+                        standard.insert(key)
+                    } else {
+                        primaryDialogs.insert(key)
+                    }
                 }
             }
             // Prefer regular document windows; if an app only has a standalone primary dialog (e.g. Preview Open File), expose it.

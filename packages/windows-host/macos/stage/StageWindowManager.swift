@@ -447,15 +447,26 @@ final class StageRuntime: @unchecked Sendable {
         lock.unlock()
     }
 
-    func pushModalParent(_ entry: StageModalParentEntry) {
-        guard entry.windowId != kCGNullWindowID, entry.pid > 0 else { return }
+    func drainModalParents() -> [StageModalParentEntry] {
         lock.lock()
+        let drained = modalParentStack
+        modalParentStack.removeAll()
+        lock.unlock()
+        return drained
+    }
+
+    @discardableResult
+    func pushModalParent(_ entry: StageModalParentEntry) -> StageModalParentEntry? {
+        guard entry.windowId != kCGNullWindowID, entry.pid > 0 else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
         modalParentStack.removeAll { $0.windowId == entry.windowId }
-        if modalParentStack.count >= 8 {
-            modalParentStack.removeFirst()
+        var evicted: StageModalParentEntry? = nil
+        if modalParentStack.count >= 16 {
+            evicted = modalParentStack.removeFirst()
         }
         modalParentStack.append(entry)
-        lock.unlock()
+        return evicted
     }
 
     func containsModalParent(windowId: CGWindowID) -> Bool {
@@ -464,12 +475,16 @@ final class StageRuntime: @unchecked Sendable {
         return modalParentStack.contains { $0.windowId == windowId }
     }
 
-    func consumeModalParentsUpTo(windowId: CGWindowID) {
+    @discardableResult
+    func consumeModalParentsUpTo(windowId: CGWindowID) -> [StageModalParentEntry] {
         lock.lock()
-        if let idx = modalParentStack.lastIndex(where: { $0.windowId == windowId }) {
-            modalParentStack.removeSubrange(idx..<modalParentStack.count)
+        defer { lock.unlock() }
+        guard let idx = modalParentStack.lastIndex(where: { $0.windowId == windowId }) else {
+            return []
         }
-        lock.unlock()
+        let skipped = Array(modalParentStack[(idx + 1)..<modalParentStack.count])
+        modalParentStack.removeSubrange(idx..<modalParentStack.count)
+        return skipped
     }
 
     func popLiveModalParent(excluding excludedWindowId: CGWindowID? = nil) -> StageModalParentEntry? {
@@ -600,7 +615,51 @@ func stageAXRole(_ element: AXUIElement) -> String {
     axCopyString(element, kAXRoleAttribute as String) ?? ""
 }
 
+func stageIsMinimizedStandardWindowAttributes(
+    role: String,
+    subrole: String,
+    identifier: String,
+    isMinimized: Bool,
+    isModal: Bool,
+    hasMinimizeOrFullScreenButton: Bool
+) -> Bool {
+    guard role == "AXWindow", isMinimized, !isModal else {
+        return false
+    }
+    if identifier == "open-panel" || identifier == "save-panel" || identifier == "NSAlert" {
+        return false
+    }
+    guard subrole == (kAXStandardWindowSubrole as String) || subrole == "AXDialog" else {
+        return false
+    }
+    return hasMinimizeOrFullScreenButton
+}
+
+func stageIsMinimizedStandardWindow(_ window: AXUIElement) -> Bool {
+    let role = stageAXRole(window)
+    guard role == "AXWindow",
+          axCopyBool(window, kAXMinimizedAttribute as String) == true else {
+        return false
+    }
+    let isModal = axCopyBool(window, kAXModalAttribute as String) == true
+    let identifier = axCopyString(window, kAXIdentifierAttribute as String) ?? ""
+    let subrole = axCopyString(window, kAXSubroleAttribute as String) ?? ""
+    let hasMinOrFs = stageAXElement(window, kAXMinimizeButtonAttribute as String) != nil ||
+        stageAXElement(window, kAXFullScreenButtonAttribute as String) != nil
+    return stageIsMinimizedStandardWindowAttributes(
+        role: role,
+        subrole: subrole,
+        identifier: identifier,
+        isMinimized: true,
+        isModal: isModal,
+        hasMinimizeOrFullScreenButton: hasMinOrFs
+    )
+}
+
 func stageIsDialogPanel(_ window: AXUIElement) -> Bool {
+    if stageIsMinimizedStandardWindow(window) {
+        return false
+    }
     let identifier = axCopyString(window, kAXIdentifierAttribute as String) ?? ""
     if identifier == "open-panel" || identifier == "save-panel" || identifier == "NSAlert" {
         return true
@@ -624,6 +683,9 @@ func stageIsDialogPanel(_ window: AXUIElement) -> Bool {
 
 func stageIsStandardWindow(_ window: AXUIElement) -> Bool {
     guard stageAXRole(window) == "AXWindow" else { return false }
+    if stageIsMinimizedStandardWindow(window) {
+        return true
+    }
     let subrole = axCopyString(window, kAXSubroleAttribute as String) ?? ""
     guard subrole == (kAXStandardWindowSubrole as String) || subrole == "AXFullScreenWindow" else {
         return false
@@ -2201,7 +2263,9 @@ final class StageWindowManager: @unchecked Sendable {
            let prevAx = StageWindowIdentity(id: prevWid, pid: prevPid).resolve() {
             if let saved = savedPhysicalFrames.removeValue(forKey: prevWid) {
                 setWindowFrame(prevAx, to: clampFrameToPhysicalDisplay(saved.meta.frame), moveFirst: true)
-                if saved.meta.wasMinimized {
+                if saved.meta.wasFullScreen {
+                    _ = AXUIElementSetAttributeValue(prevAx, "AXFullScreen" as CFString, kCFBooleanTrue)
+                } else if saved.meta.wasMinimized {
                     _ = AXUIElementSetAttributeValue(prevAx, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
                 }
                 restoredWindowIds.append(String(prevWid))
@@ -2209,6 +2273,23 @@ final class StageWindowManager: @unchecked Sendable {
                       !isFrameOnPhysicalDisplay(curPrevFrame) {
                 setWindowFrame(prevAx, to: clampFrameToPhysicalDisplay(curPrevFrame), moveFirst: true)
                 restoredWindowIds.append(String(prevWid))
+            }
+            if prevPid == identity.pid,
+               let postRestoreFrame = axCopyBounds(win) ?? identity.frame(),
+               !stageSameFrame(postRestoreFrame, geom.frame, tolerance: 2.0) {
+                // AppKit `addChildWindow:` translates attached child windows whenever their parent NSWindow moves.
+                // Re-anchor the newly staged child window onto StageDisplay immediately after restoring its parent.
+                setWindowFrame(
+                    win,
+                    to: geom.frame,
+                    within: area.usable,
+                    moveFirst: !stageIsWindowOnVirtualDisplay(postRestoreFrame, area: area)
+                )
+                if let fixedFrame = axCopyBounds(win) ?? identity.frame() {
+                    actualFrame = fixedFrame
+                    panel = attachedPanelRect(for: identity, window: win, frame: actualFrame, displayBounds: area.bounds)
+                    geom = StageWindowGeometry(frame: actualFrame, panel: panel)
+                }
             }
         }
 
@@ -2299,7 +2380,8 @@ final class StageWindowManager: @unchecked Sendable {
         stream: StreamController,
         observer: StageObserver,
         writer: PacketWriter? = nil,
-        bumpGeneration: Bool = true
+        bumpGeneration: Bool = true,
+        strictTargetWindow: Bool = false
     ) -> Result<[String: Any], HelperError> {
         let runtime = StageRuntime.shared
         if bumpGeneration {
@@ -2527,21 +2609,33 @@ final class StageWindowManager: @unchecked Sendable {
             }
         }
 
-        if let rawId = rawTargetWinId, let winNum = CGWindowID(rawId), winNum != kCGNullWindowID {
-            guard let pid = resolvePid(windowId: winNum, explicitPid: explicitPid) else {
-                return .failure(HelperError(code: "window_not_found"))
+        let defaultRect = stageFitFrame(viewport: viewport, in: area.usable)
+        localShownArea = area.localCrop(defaultRect)
+            ?? CGRect(origin: vdisplay.usableArea.origin, size: defaultRect.size)
+
+        func applyPlacedCandidate(_ candidate: StageWindowIdentity) -> Bool {
+            guard candidate.resolve() != nil || candidate.info() != nil else {
+                return false
             }
-            let identity = StageWindowIdentity(id: winNum, pid: pid)
+            let preRestored = (!strictTargetWindow && candidate.id != previousTarget?.windowID)
+                ? restoreAbandonedModalParents(excluding: candidate.id, excludingPid: candidate.pid)
+                : []
             guard let placed = placeWindowOptimistically(
-                identity: identity,
+                identity: candidate,
                 viewport: viewport,
                 area: area,
                 previousTarget: previousTarget
             ) else {
-                return .failure(HelperError(code: "stage_place_window_failed"))
+                for wid in preRestored where !restoredWindowIds.contains(wid) {
+                    restoredWindowIds.append(wid)
+                }
+                return false
             }
-            activeWindowId = String(winNum)
-            activePid = pid
+            for wid in preRestored where !restoredWindowIds.contains(wid) {
+                restoredWindowIds.append(wid)
+            }
+            activeWindowId = String(candidate.id)
+            activePid = candidate.pid
             localShownArea = placed.localShownArea
             measuredFrame = placed.geometry.frame
             visibleFrame = placed.geometry.visible
@@ -2551,10 +2645,12 @@ final class StageWindowManager: @unchecked Sendable {
             hadExpandedSplitColumns = placed.hadExpandedSplitColumns
             clampedPortraitMinWidth = placed.clampedPortraitMinWidth
             originalMeta = placed.meta
-            restoredWindowIds = placed.restoredWindowIds
+            for wid in placed.restoredWindowIds where !restoredWindowIds.contains(wid) {
+                restoredWindowIds.append(wid)
+            }
 
             let appMeta: (name: String?, bundleId: String?) = runOnMainSync {
-                let app = NSRunningApplication(processIdentifier: pid)
+                let app = NSRunningApplication(processIdentifier: candidate.pid)
                 return (app?.localizedName, app?.bundleIdentifier)
             }
             if Self.isSystemPromptAgent(bundleId: appMeta.bundleId) {
@@ -2565,37 +2661,48 @@ final class StageWindowManager: @unchecked Sendable {
                 activeAppName = appMeta.name
                 activeBundleId = appMeta.bundleId
             }
-        } else if !explicitTargetCleared,
-                  let autoCandidate = discoverFrontmostStandardWindow(),
-                  let placed = placeWindowOptimistically(
-                      identity: autoCandidate,
-                      viewport: viewport,
-                      area: area,
-                      previousTarget: previousTarget
-                  ) {
-            activeWindowId = String(autoCandidate.id)
-            activePid = autoCandidate.pid
-            localShownArea = placed.localShownArea
-            measuredFrame = placed.geometry.frame
-            visibleFrame = placed.geometry.visible
-            hadAttachedPanel = (placed.geometry.panel != nil)
-            isModalDialog = placed.isModalDialog
-            isResizable = placed.isResizable
-            hadExpandedSplitColumns = placed.hadExpandedSplitColumns
-            clampedPortraitMinWidth = placed.clampedPortraitMinWidth
-            originalMeta = placed.meta
-            restoredWindowIds = placed.restoredWindowIds
+            return true
+        }
 
-            let appMeta: (name: String?, bundleId: String?) = runOnMainSync {
-                let app = NSRunningApplication(processIdentifier: autoCandidate.pid)
-                return (app?.localizedName, app?.bundleIdentifier)
+        var placedTarget = false
+        if let rawId = rawTargetWinId, let winNum = CGWindowID(rawId), winNum != kCGNullWindowID {
+            let resolvedPid = resolvePid(windowId: winNum, explicitPid: explicitPid)
+            if let pid = resolvedPid {
+                let identity = StageWindowIdentity(id: winNum, pid: pid)
+                let windowExists = (identity.info() != nil) || (identity.resolve() != nil)
+                if windowExists && applyPlacedCandidate(identity) {
+                    placedTarget = true
+                } else if strictTargetWindow {
+                    return .failure(HelperError(code: windowExists ? "stage_place_window_failed" : "window_not_found"))
+                } else if !windowExists {
+                    savedPhysicalFrames.removeValue(forKey: winNum)
+                    restoredWindowIds.append(String(winNum))
+                }
+            } else if strictTargetWindow {
+                return .failure(HelperError(code: "window_not_found"))
+            } else {
+                savedPhysicalFrames.removeValue(forKey: winNum)
+                restoredWindowIds.append(String(winNum))
             }
-            activeAppName = appMeta.name
-            activeBundleId = appMeta.bundleId
-        } else {
-            let defaultRect = stageFitFrame(viewport: viewport, in: area.usable)
-            localShownArea = area.localCrop(defaultRect)
-                ?? CGRect(origin: vdisplay.usableArea.origin, size: defaultRect.size)
+        }
+
+        if !placedTarget && !explicitTargetCleared {
+            let preferredFallbackPid: pid_t? = {
+                if let explicitPid, explicitPid > 0 { return explicitPid }
+                if let rawId = rawTargetWinId,
+                   let prevWid = previousTarget?.windowID,
+                   rawId == String(prevWid) {
+                    return previousTarget?.pid
+                }
+                return nil
+            }()
+            if let pid = preferredFallbackPid,
+               let sameAppWin = findExistingStandardWindow(bundleId: nil, appName: nil, pid: pid) {
+                placedTarget = applyPlacedCandidate(StageWindowIdentity(id: sameAppWin.windowId, pid: sameAppWin.pid))
+            }
+            if !placedTarget, let autoCandidate = discoverFrontmostStandardWindow() {
+                _ = applyPlacedCandidate(autoCandidate)
+            }
         }
 
         let resolvedWinId = activeWindowId.flatMap { CGWindowID($0) }
@@ -2729,6 +2836,67 @@ final class StageWindowManager: @unchecked Sendable {
         runtime.restoreCursorToPhysicalDisplayIfNeeded()
         _ = stream.applyStageCapture(nil)
         _ = oldDisplay // Released after stream stops referencing virtual display.
+        orbisInvalidateShareableContentCache()
+    }
+
+    private func restoreModalParentEntries(
+        _ entries: [StageModalParentEntry],
+        excluding targetWid: CGWindowID?,
+        activeWid: CGWindowID?
+    ) -> [String] {
+        var restored: [String] = []
+        for entry in entries {
+            if entry.windowId == targetWid || entry.windowId == activeWid {
+                continue
+            }
+            let identity = StageWindowIdentity(id: entry.windowId, pid: entry.pid)
+            if let saved = savedPhysicalFrames.removeValue(forKey: entry.windowId) {
+                if let axWin = identity.resolve() {
+                    setWindowFrame(axWin, to: clampFrameToPhysicalDisplay(saved.meta.frame), moveFirst: true)
+                    if saved.meta.wasFullScreen {
+                        _ = AXUIElementSetAttributeValue(axWin, "AXFullScreen" as CFString, kCFBooleanTrue)
+                    } else if saved.meta.wasMinimized {
+                        _ = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+                    }
+                }
+                restored.append(String(entry.windowId))
+            } else if let axWin = identity.resolve(),
+                      let curFrame = axCopyBounds(axWin) ?? identity.frame(),
+                      !isFrameOnPhysicalDisplay(curFrame) {
+                setWindowFrame(axWin, to: clampFrameToPhysicalDisplay(curFrame), moveFirst: true)
+                restored.append(String(entry.windowId))
+            }
+        }
+        return restored
+    }
+
+    private func restoreAbandonedModalParents(
+        excluding targetWid: CGWindowID?,
+        excludingPid: pid_t?
+    ) -> [String] {
+        let runtime = StageRuntime.shared
+        let activeWid = runtime.currentTarget()?.windowID
+        if let targetWid, runtime.containsModalParent(windowId: targetWid) {
+            let skipped = runtime.consumeModalParentsUpTo(windowId: targetWid)
+            return restoreModalParentEntries(skipped, excluding: targetWid, activeWid: activeWid)
+        }
+        let drained = runtime.drainModalParents()
+        var toRestore: [StageModalParentEntry] = []
+        for entry in drained {
+            if entry.windowId == targetWid || entry.windowId == activeWid {
+                continue
+            }
+            if let excludingPid, excludingPid > 0, entry.pid == excludingPid {
+                // Keep same-app ancestor parked on stack so AppKit childWindows are not dragged back
+                // to the physical display and closing the focused child/secondary window returns to it.
+                if let evicted = runtime.pushModalParent(entry) {
+                    toRestore.append(evicted)
+                }
+                continue
+            }
+            toRestore.append(entry)
+        }
+        return restoreModalParentEntries(toRestore, excluding: targetWid, activeWid: activeWid)
     }
 
     /// Adopts a newly focused or newly spawned standard window (e.g., from App Menu `"新建窗口"`, `"设置…"`,
@@ -2753,24 +2921,38 @@ final class StageWindowManager: @unchecked Sendable {
         if cur.windowID == windowId && cur.pid == pid {
             return
         }
+        let incomingIdentity = StageWindowIdentity(id: windowId, pid: pid)
+        let incomingAx = incomingIdentity.resolve()
+        guard incomingAx != nil || incomingIdentity.info() != nil else {
+            return
+        }
+        var preRestored: [String] = []
         if runtime.containsModalParent(windowId: windowId) {
-            runtime.consumeModalParentsUpTo(windowId: windowId)
+            let skipped = runtime.consumeModalParentsUpTo(windowId: windowId)
+            preRestored = restoreModalParentEntries(skipped, excluding: windowId, activeWid: cur.windowID)
         } else if let curWid = cur.windowID,
                   let curPid = cur.pid,
                   curWid != kCGNullWindowID,
                   curPid > 0 {
-            let incomingAx = StageWindowIdentity(id: windowId, pid: pid).resolve()
             let incomingIsModal = Self.isSystemPromptAgent(bundleId: bundleId) ||
                 (incomingAx.map { stageIsDialogPanel($0) || !stageIsStandardWindow($0) } ?? false)
-            if incomingIsModal {
-                runtime.pushModalParent(
+            // Keep same-process parent windows (such as Blender's main window when spawning `Blender File View`
+            // or `Blender Preferences` via AppKit `addChildWindow:`) on `modalParentStack` so outgoing-window
+            // restoration never drags the newly spawned child window off StageDisplay onto the physical monitor,
+            // and closing the secondary window pops the parent window straight back onto Stage.
+            if curPid == pid || incomingIsModal {
+                if let evicted = runtime.pushModalParent(
                     StageModalParentEntry(
                         windowId: curWid,
                         pid: curPid,
                         appName: cur.appName ?? "",
                         bundleId: cur.bundleId ?? ""
                     )
-                )
+                ) {
+                    preRestored = restoreModalParentEntries([evicted], excluding: windowId, activeWid: curWid)
+                }
+            } else {
+                preRestored = restoreAbandonedModalParents(excluding: windowId, excludingPid: pid)
             }
         }
         var cfgParams: [String: Any] = [
@@ -2787,8 +2969,16 @@ final class StageWindowManager: @unchecked Sendable {
             stream: stream,
             observer: observer,
             writer: writer,
-            bumpGeneration: false
+            bumpGeneration: false,
+            strictTargetWindow: true
         ) else {
+            if !preRestored.isEmpty {
+                writer.sendJsonObject([
+                    "event": "stage.event",
+                    "eventKind": "layout_updated",
+                    "restoredWindowIds": preRestored,
+                ])
+            }
             return
         }
         var event: [String: Any] = [
@@ -2814,8 +3004,12 @@ final class StageWindowManager: @unchecked Sendable {
             if let wasMin = res["wasMinimized"] as? Bool { event["wasMinimized"] = wasMin }
             if let wasFs = res["wasFullScreen"] as? Bool { event["wasFullScreen"] = wasFs }
         }
-        if let restored = res["restoredWindowIds"] as? [String], !restored.isEmpty {
-            event["restoredWindowIds"] = restored
+        var combinedRestored = (res["restoredWindowIds"] as? [String]) ?? []
+        for wid in preRestored where !combinedRestored.contains(wid) {
+            combinedRestored.append(wid)
+        }
+        if !combinedRestored.isEmpty {
+            event["restoredWindowIds"] = combinedRestored
         }
         writer.sendJsonObject(event)
     }
@@ -2861,10 +3055,14 @@ final class StageWindowManager: @unchecked Sendable {
         guard let pid = resolvePid(windowId: wid, explicitPid: explicitPid) else {
             return .failure(HelperError(code: "window_not_found"))
         }
+        let targetIdentity = StageWindowIdentity(id: wid, pid: pid)
+        guard targetIdentity.resolve() != nil || targetIdentity.info() != nil else {
+            return .failure(HelperError(code: "window_not_found"))
+        }
 
         let runtime = StageRuntime.shared
-        runtime.clearModalParentStack()
         if runtime.currentDisplay()?.isReady == true {
+            let preRestored = restoreAbandonedModalParents(excluding: wid, excludingPid: pid)
             var cfgParams: [String: Any] = [
                 "stageMode": "stage",
                 "targetWindowId": String(wid),
@@ -2873,13 +3071,33 @@ final class StageWindowManager: @unchecked Sendable {
             if let vp = params["viewportPoints"] {
                 cfgParams["viewportPoints"] = vp
             }
-            switch handleConfigure(params: cfgParams, stream: stream, observer: observer, writer: writer) {
+            switch handleConfigure(
+                params: cfgParams,
+                stream: stream,
+                observer: observer,
+                writer: writer,
+                strictTargetWindow: true
+            ) {
             case .success(var res):
                 res["action"] = "focus"
                 res["windowId"] = String(wid)
                 res["pid"] = Int(pid)
+                if !preRestored.isEmpty {
+                    var combined = (res["restoredWindowIds"] as? [String]) ?? []
+                    for r in preRestored where !combined.contains(r) {
+                        combined.append(r)
+                    }
+                    res["restoredWindowIds"] = combined
+                }
                 return .success(res)
             case .failure(let err):
+                if !preRestored.isEmpty {
+                    writer?.sendJsonObject([
+                        "event": "stage.event",
+                        "eventKind": "layout_updated",
+                        "restoredWindowIds": preRestored,
+                    ])
+                }
                 return .failure(err)
             }
         }
@@ -2988,6 +3206,9 @@ final class StageWindowManager: @unchecked Sendable {
                     }
                 } else if allowPrimaryDialogFallback && stageIsStageablePrimaryWindow(axWin) {
                     if isOnscreen {
+                        if axCopyBool(axWin, kAXModalAttribute as String) == true {
+                            return (winNum, ownerPid, appMeta.name, appMeta.bundleId)
+                        }
                         if primaryDialogOnscreen == nil {
                             primaryDialogOnscreen = (winNum, ownerPid, appMeta.name, appMeta.bundleId)
                         }
@@ -3174,7 +3395,6 @@ final class StageWindowManager: @unchecked Sendable {
         writer: PacketWriter? = nil
     ) -> Result<[String: Any], HelperError> {
         let gen = StageRuntime.shared.beginOpenAppGeneration()
-        StageRuntime.shared.clearModalParentStack()
         defer { StageRuntime.shared.finishOpenAppGeneration(gen) }
         return performOpenApp(
             params: params,
@@ -3203,6 +3423,15 @@ final class StageWindowManager: @unchecked Sendable {
             if !StageRuntime.shared.isOpenAppGenerationCurrent(gen) {
                 return .failure(HelperError(code: "stage_action_cancelled"))
             }
+            let targetIdentity = StageWindowIdentity(id: windowId, pid: pid)
+            guard targetIdentity.resolve() != nil || targetIdentity.info() != nil else {
+                return .failure(HelperError(code: "window_not_found"))
+            }
+            let shouldPlaceOnStage = StageRuntime.shared.currentDisplay()?.isReady == true &&
+                (params["placeOnStage"] as? Bool ?? true)
+            let preRestored = shouldPlaceOnStage
+                ? self.restoreAbandonedModalParents(excluding: windowId, excludingPid: pid)
+                : []
             var res: [String: Any] = [
                 "ok": true,
                 "action": "open_app",
@@ -3212,7 +3441,7 @@ final class StageWindowManager: @unchecked Sendable {
                 "bundleId": bundleId,
                 "launched": launched,
             ]
-            if StageRuntime.shared.currentDisplay()?.isReady == true && (params["placeOnStage"] as? Bool ?? true) {
+            if shouldPlaceOnStage {
                 var cfgParams: [String: Any] = [
                     "stageMode": "stage",
                     "targetWindowId": String(windowId),
@@ -3228,15 +3457,30 @@ final class StageWindowManager: @unchecked Sendable {
                     stream: stream,
                     observer: observer,
                     writer: writer,
-                    bumpGeneration: false
+                    bumpGeneration: false,
+                    strictTargetWindow: true
                 ) {
                 case .success(let cfgRes):
                     for (k, v) in cfgRes where res[k] == nil {
                         res[k] = v
                     }
                 case .failure(let err):
+                    if !preRestored.isEmpty {
+                        writer?.sendJsonObject([
+                            "event": "stage.event",
+                            "eventKind": "layout_updated",
+                            "restoredWindowIds": preRestored,
+                        ])
+                    }
                     return .failure(err)
                 }
+            }
+            if !preRestored.isEmpty {
+                var combined = (res["restoredWindowIds"] as? [String]) ?? []
+                for r in preRestored where !combined.contains(r) {
+                    combined.append(r)
+                }
+                res["restoredWindowIds"] = combined
             }
             return .success(res)
         }
@@ -3818,17 +4062,50 @@ final class StageWindowManager: @unchecked Sendable {
             guard let sub = axCopyChildren(top).first(where: { stageAXRole($0) == "AXMenu" }) else { continue }
             for item in axCopyChildren(sub).prefix(20) {
                 AXUIElementSetMessagingTimeout(item, 0.04)
-                guard axCopyBool(item, kAXEnabledAttribute as String) != false,
-                      axCopyChildren(item).isEmpty else { continue }
+                guard axCopyBool(item, kAXEnabledAttribute as String) != false else { continue }
                 let title = (axCopyString(item, kAXTitleAttribute as String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let lower = title.lowercased()
                 if chatResetBlacklist.contains(where: { lower.contains($0) }) {
                     continue
                 }
+                let children = axCopyChildren(item)
                 let cmdChar = (axCopyString(item, kAXMenuItemCmdCharAttribute as String) ?? "").lowercased()
                 let mods = (stageAXValue(item, kAXMenuItemCmdModifiersAttribute as String) as? NSNumber)?.intValue ?? 0
-                if newWinKeywords.contains(where: { lower.contains($0) }) || (cmdChar == "n" && mods == 0) {
-                    if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                let matchesKeyword = newWinKeywords.contains(where: { lower.contains($0) })
+                if children.isEmpty {
+                    if matchesKeyword || (cmdChar == "n" && mods == 0) {
+                        if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                            return true
+                        }
+                    }
+                } else if matchesKeyword,
+                          let nestedMenu = children.first(where: { stageAXRole($0) == "AXMenu" }) {
+                    // Profile-based terminal/editor menus (e.g. Terminal.app `Shell -> 新建窗口 -> 使用描述文件…新建窗口`)
+                    // expose `Cmd+N` on the default child item inside a 1-level submenu.
+                    var firstEnabledLeaf: AXUIElement? = nil
+                    for subItem in axCopyChildren(nestedMenu).prefix(12) {
+                        AXUIElementSetMessagingTimeout(subItem, 0.04)
+                        guard axCopyBool(subItem, kAXEnabledAttribute as String) != false,
+                              axCopyChildren(subItem).isEmpty else { continue }
+                        let subTitle = (axCopyString(subItem, kAXTitleAttribute as String) ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .lowercased()
+                        if subTitle.isEmpty || chatResetBlacklist.contains(where: { subTitle.contains($0) }) {
+                            continue
+                        }
+                        if firstEnabledLeaf == nil {
+                            firstEnabledLeaf = subItem
+                        }
+                        let subCmd = (axCopyString(subItem, kAXMenuItemCmdCharAttribute as String) ?? "").lowercased()
+                        let subMods = (stageAXValue(subItem, kAXMenuItemCmdModifiersAttribute as String) as? NSNumber)?.intValue ?? 0
+                        if subCmd == "n" && subMods == 0 {
+                            if AXUIElementPerformAction(subItem, kAXPressAction as CFString) == .success {
+                                return true
+                            }
+                        }
+                    }
+                    if let fallbackLeaf = firstEnabledLeaf,
+                       AXUIElementPerformAction(fallbackLeaf, kAXPressAction as CFString) == .success {
                         return true
                     }
                 }
@@ -4902,6 +5179,76 @@ func runSelfTestStage() -> Int32 {
           fallbackNoSaved == CGPoint(x: 960, y: 540) else {
         fputs("modifier mapping & physical cursor restoration self-test failed\n", stderr)
         return 27
+    }
+
+    // 18. Minimized AppKit `AXDialog` standard window classifier (e.g. minimized Terminal.app) & modalParentStack drain:
+    guard stageIsMinimizedStandardWindowAttributes(
+              role: "AXWindow",
+              subrole: "AXDialog",
+              identifier: "_NS:136",
+              isMinimized: true,
+              isModal: false,
+              hasMinimizeOrFullScreenButton: true
+          ) == true,
+          stageIsMinimizedStandardWindowAttributes(
+              role: "AXWindow",
+              subrole: "AXDialog",
+              identifier: "open-panel",
+              isMinimized: true,
+              isModal: false,
+              hasMinimizeOrFullScreenButton: true
+          ) == false,
+          stageIsMinimizedStandardWindowAttributes(
+              role: "AXWindow",
+              subrole: "AXDialog",
+              identifier: "_NS:136",
+              isMinimized: true,
+              isModal: true,
+              hasMinimizeOrFullScreenButton: true
+          ) == false,
+          stageIsMinimizedStandardWindowAttributes(
+              role: "AXWindow",
+              subrole: "AXDialog",
+              identifier: "_NS:136",
+              isMinimized: false,
+              isModal: false,
+              hasMinimizeOrFullScreenButton: true
+          ) == false else {
+        fputs("minimized standard window classifier self-test failed\n", stderr)
+        return 28
+    }
+    StageRuntime.shared.clearModalParentStack()
+    StageRuntime.shared.pushModalParent(
+        StageModalParentEntry(windowId: 46540, pid: 42272, appName: "Blender", bundleId: "org.blenderfoundation.blender")
+    )
+    StageRuntime.shared.pushModalParent(
+        StageModalParentEntry(windowId: 46544, pid: 42272, appName: "Blender", bundleId: "org.blenderfoundation.blender")
+    )
+    StageRuntime.shared.pushModalParent(
+        StageModalParentEntry(windowId: 46547, pid: 42272, appName: "Blender", bundleId: "org.blenderfoundation.blender")
+    )
+    let skippedWhenJumpingToRoot = StageRuntime.shared.consumeModalParentsUpTo(windowId: 46540)
+    guard skippedWhenJumpingToRoot.map(\.windowId) == [46544, 46547],
+          !StageRuntime.shared.containsModalParent(windowId: 46540),
+          !StageRuntime.shared.containsModalParent(windowId: 46544) else {
+        fputs("modalParentStack skip-restore self-test failed\n", stderr)
+        return 29
+    }
+    var evictedIds: [CGWindowID] = []
+    for wid in CGWindowID(50001)...CGWindowID(50018) {
+        if let evicted = StageRuntime.shared.pushModalParent(
+            StageModalParentEntry(windowId: wid, pid: 42272, appName: "Terminal", bundleId: "com.apple.Terminal")
+        ) {
+            evictedIds.append(evicted.windowId)
+        }
+    }
+    let drainedParents = StageRuntime.shared.drainModalParents()
+    guard evictedIds == [50001, 50002],
+          drainedParents.count == 16,
+          drainedParents.first?.windowId == 50003,
+          drainedParents.last?.windowId == 50018 else {
+        fputs("modalParentStack drain/evict self-test failed\n", stderr)
+        return 29
     }
 
     print(#"{"ok":true,"platform":"darwin","test":"stage-core","portrait":[720,1600],"wide1000":[1000,2222],"landscape":[1600,720]}"#)

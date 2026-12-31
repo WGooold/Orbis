@@ -10198,6 +10198,8 @@ final class RemoteDesktopController: ObservableObject {
                         }
                     } else if let wid = snapshot.stage?.activeWindowId {
                         lastStageTargetWindowId = wid
+                    } else if isAuthoritativeSession && snapshot.error == "window_not_found" {
+                        lastStageTargetWindowId = nil
                     }
                 } else if activeSessionId == nil && desiredStageMode == .desktop {
                     stageState = snapshot.stage
