@@ -661,37 +661,34 @@ ColumnLayout {
         }
         return { ok: true, args: String(rawText || "").split(/\r?\n/).map(function(s) { return s.trim() }).filter(Boolean) }
     }
+    function parseJsonObjectField(rawText, label) {
+        var parsed = {}
+        try { parsed = JSON.parse(String(rawText || "").trim() || "{}") }
+        catch (e) { return { ok: false, error: label + "必须是有效 JSON 对象" } }
+        if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+            return { ok: false, error: label + "必须是键值对象" }
+        }
+        return { ok: true, value: parsed }
+    }
     function openEditCustomAgent(item) {
         if (!item) return
         const reg = item.registration || ({})
         const tr = reg.transport || ({ mode: item.transport || "acp-ws" })
         const br = reg.brand || ({})
+        const mode = tr.mode || item.transport || "acp-ws"
         customCreateMode = false
         customFormError = ""
         customSlugField.text = reg.slug || item.slug || ""
         customTitleField.text = reg.title || item.title || ""
         customShortTitleField.text = reg.shortTitle || ""
         customMonogramField.text = br.monogram || ""
-        const mode = tr.mode || item.transport || "acp-ws"
         customTransportIdx = mode === "loopback" ? 2 : mode === "acp-stdio" ? 1 : 0
         customWsUrlField.text = mode === "acp-ws" ? (tr.url || "") : ""
         customWsHeadersArea.text = JSON.stringify((mode === "acp-ws" && tr.headers) ? tr.headers : ({}), null, 2)
-        if (mode === "acp-stdio") {
-            customStdioCmdField.text = tr.command || ""
-            customStdioArgsArea.text = formatArgsForEditor(tr.args)
-            customEnvArea.text = JSON.stringify(tr.env || ({}), null, 2)
-            customLoopbackViewOnlyCheck.checked = false
-        } else if (mode === "loopback") {
-            customStdioCmdField.text = tr.launchCommand || ""
-            customStdioArgsArea.text = formatArgsForEditor(tr.launchArgs)
-            customEnvArea.text = JSON.stringify(tr.env || ({}), null, 2)
-            customLoopbackViewOnlyCheck.checked = tr.viewOnlyClose === true
-        } else {
-            customStdioCmdField.text = ""
-            customStdioArgsArea.text = ""
-            customEnvArea.text = "{}"
-            customLoopbackViewOnlyCheck.checked = false
-        }
+        customStdioCmdField.text = mode === "acp-stdio" ? (tr.command || "") : mode === "loopback" ? (tr.launchCommand || "") : ""
+        customStdioArgsArea.text = formatArgsForEditor(mode === "acp-stdio" ? tr.args : mode === "loopback" ? tr.launchArgs : [])
+        customEnvArea.text = mode === "acp-ws" ? "{}" : JSON.stringify(tr.env || ({}), null, 2)
+        customLoopbackViewOnlyCheck.checked = mode === "loopback" && tr.viewOnlyClose === true
         customAgentEditorDialog.open()
     }
     function openImportCustomAgentDialog() {
@@ -717,47 +714,33 @@ ColumnLayout {
         if (customTransportIdx === 0) {
             const url = customWsUrlField.text.trim()
             if (!url.length) { customFormError = "请填写 ACP WebSocket 地址"; return }
-            let headers = {}
-            try { headers = JSON.parse(customWsHeadersArea.text.trim() || "{}") } catch (e) { customFormError = "请求头必须是有效 JSON 对象"; return }
-            if (!headers || Array.isArray(headers) || typeof headers !== "object") { customFormError = "请求头必须是键值对象"; return }
+            const hdrRes = parseJsonObjectField(customWsHeadersArea.text, "请求头")
+            if (!hdrRes.ok) { customFormError = hdrRes.error; return }
             transport = { mode: "acp-ws", url: url }
-            if (Object.keys(headers).length > 0) transport.headers = headers
-        } else if (customTransportIdx === 1) {
-            const cmd = customStdioCmdField.text.trim()
-            if (!cmd.length) { customFormError = "请填写启动命令"; return }
-            let envObj = {}
-            try { envObj = JSON.parse(customEnvArea.text.trim() || "{}") } catch (e) { customFormError = "环境变量必须是有效 JSON 对象"; return }
-            if (!envObj || Array.isArray(envObj) || typeof envObj !== "object") { customFormError = "环境变量必须是键值对象"; return }
-            const parsedArgs = parseArgsFromEditor(customStdioArgsArea.text)
-            if (!parsedArgs.ok) { customFormError = parsedArgs.error; return }
-            transport = { mode: "acp-stdio", command: cmd, args: parsedArgs.args }
-            if (Object.keys(envObj).length > 0) transport.env = envObj
+            if (Object.keys(hdrRes.value).length > 0) transport.headers = hdrRes.value
         } else {
-            let envObj = {}
-            try { envObj = JSON.parse(customEnvArea.text.trim() || "{}") } catch (e) { customFormError = "环境变量必须是有效 JSON 对象"; return }
-            if (!envObj || Array.isArray(envObj) || typeof envObj !== "object") { customFormError = "环境变量必须是键值对象"; return }
             const cmd = customStdioCmdField.text.trim()
+            if (customTransportIdx === 1 && !cmd.length) { customFormError = "请填写启动命令"; return }
+            const envRes = parseJsonObjectField(customEnvArea.text, "环境变量")
+            if (!envRes.ok) { customFormError = envRes.error; return }
             const parsedArgs = parseArgsFromEditor(customStdioArgsArea.text)
             if (!parsedArgs.ok) { customFormError = parsedArgs.error; return }
-            const args = parsedArgs.args
-            const prevTransport = (existing && existing.registration && existing.registration.transport && existing.registration.transport.mode === "loopback")
-                ? existing.registration.transport
-                : null
-            transport = { mode: "loopback", launchArgs: cmd.length ? args : [] }
-            if (cmd.length) transport.launchCommand = cmd
-            if (prevTransport && typeof prevTransport.listCommand === "string" && prevTransport.listCommand.trim().length > 0) {
-                transport.listCommand = prevTransport.listCommand
-                transport.listArgs = Array.isArray(prevTransport.listArgs) ? prevTransport.listArgs : []
+            if (customTransportIdx === 1) {
+                transport = { mode: "acp-stdio", command: cmd, args: parsedArgs.args }
+            } else {
+                const prevTr = (existing && existing.registration && existing.registration.transport && existing.registration.transport.mode === "loopback")
+                    ? existing.registration.transport : null
+                transport = { mode: "loopback", launchArgs: cmd.length ? parsedArgs.args : [] }
+                if (cmd.length) transport.launchCommand = cmd
+                if (prevTr && typeof prevTr.listCommand === "string" && prevTr.listCommand.trim().length > 0) {
+                    transport.listCommand = prevTr.listCommand
+                    transport.listArgs = Array.isArray(prevTr.listArgs) ? prevTr.listArgs : []
+                }
+                if (customLoopbackViewOnlyCheck.checked) transport.viewOnlyClose = true
             }
-            if (Object.keys(envObj).length > 0) transport.env = envObj
-            if (customLoopbackViewOnlyCheck.checked) transport.viewOnlyClose = true
+            if (Object.keys(envRes.value).length > 0) transport.env = envRes.value
         }
-        const payload = {
-            slug: slug,
-            title: title,
-            enabled: existing ? (existing.enabled !== false) : true,
-            transport: transport
-        }
+        const payload = { slug: slug, title: title, enabled: existing ? (existing.enabled !== false) : true, transport: transport }
         const shortTitle = customShortTitleField.text.trim()
         if (shortTitle.length > 0) payload.shortTitle = shortTitle.slice(0, 32)
         const existingBrand = (existing && existing.registration && existing.registration.brand) ? Object.assign({}, existing.registration.brand) : ({})

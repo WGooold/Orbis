@@ -1639,91 +1639,63 @@ export class DesktopRuntime {
     return await this.#geminiMcp.revokeClient(clientId);
   }
 
+  #normalizeExtSlug(raw: unknown): string {
+    return typeof raw === "string" ? raw.replace(/^ext\./u, "").trim() : "";
+  }
+
+  async #publishCustomAgents(): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
+    const snapshot = await this.readCustomAgents();
+    this.#emit({ event: "customAgents", snapshot });
+    return snapshot;
+  }
+
   async readCustomAgents(): Promise<{
     agents: Array<{
-      slug: string;
-      kind: string;
-      title: string;
-      shortTitle: string;
-      enabled: boolean;
-      ready: boolean;
-      launchable: boolean;
-      onlineSessions: number;
-      transport: string;
-      endpointSummary: string;
-      lightHex: string;
-      darkHex: string;
-      monogram: string;
-      variantBadge: string | null;
-      viewOnlyClose: boolean;
+      slug: string; kind: string; title: string; shortTitle: string;
+      enabled: boolean; ready: boolean; launchable: boolean; onlineSessions: number;
+      transport: string; endpointSummary: string; lightHex: string; darkHex: string;
+      monogram: string; variantBadge: string | null; viewOnlyClose: boolean;
       registration: CustomAgentRegistration;
     }>;
   }> {
-    const store = new CustomAgentRegistry(this.#stateDir);
-    const saved = await store.list();
-    const liveBySlug = new Map(
-      (this.#service?.listCustomAgentStatuses() ?? []).map((item) => [item.registration.slug, item]),
-    );
+    const saved = await new CustomAgentRegistry(this.#stateDir).list();
+    const liveBySlug = new Map((this.#service?.listCustomAgentStatuses() ?? []).map((item) => [item.registration.slug, item]));
     const agents = saved.map((reg) => {
       const live = liveBySlug.get(reg.slug);
       const desc = live?.descriptor ?? toCustomAgentDescriptor(reg);
-      const endpointSummary =
-        reg.transport.mode === "acp-ws"
-          ? reg.transport.url
-          : reg.transport.mode === "acp-stdio"
-            ? [reg.transport.command, ...reg.transport.args].join(" ")
-            : reg.transport.launchCommand
-              ? [reg.transport.launchCommand, ...reg.transport.launchArgs].join(" ")
-              : "终端主动接入 (~/.orbis/loopback.json)";
+      const endpointSummary = reg.transport.mode === "acp-ws"
+        ? reg.transport.url
+        : reg.transport.mode === "acp-stdio"
+          ? [reg.transport.command, ...reg.transport.args].join(" ")
+          : reg.transport.launchCommand
+            ? [reg.transport.launchCommand, ...reg.transport.launchArgs].join(" ")
+            : "终端主动接入 (~/.orbis/loopback.json)";
       return {
-        slug: reg.slug,
-        kind: desc.kind,
-        title: desc.title,
-        shortTitle: desc.shortTitle,
-        enabled: reg.enabled !== false,
-        ready: live?.ready ?? false,
-        launchable: live?.launchable ?? false,
-        onlineSessions: live?.onlineSessions ?? 0,
-        transport: desc.transport,
-        endpointSummary,
-        lightHex: desc.lightHex,
-        darkHex: desc.darkHex,
-        monogram: desc.monogram,
-        variantBadge: desc.variantBadge,
-        viewOnlyClose: desc.viewOnlyClose,
+        slug: reg.slug, kind: desc.kind, title: desc.title, shortTitle: desc.shortTitle,
+        enabled: reg.enabled !== false, ready: live?.ready ?? false,
+        launchable: live?.launchable ?? false, onlineSessions: live?.onlineSessions ?? 0,
+        transport: desc.transport, endpointSummary, lightHex: desc.lightHex, darkHex: desc.darkHex,
+        monogram: desc.monogram, variantBadge: desc.variantBadge, viewOnlyClose: desc.viewOnlyClose,
         registration: reg,
       };
     });
     return { agents };
   }
 
-  async upsertCustomAgent(
-    input: unknown,
-    allowOverwrite = true,
-  ): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
+  async upsertCustomAgent(input: unknown, allowOverwrite = true): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
     const parsed = CustomAgentRegistrationSchema.parse(input);
-    const store = new CustomAgentRegistry(this.#stateDir);
-    await store.upsert(parsed, { allowOverwrite });
+    await new CustomAgentRegistry(this.#stateDir).upsert(parsed, { allowOverwrite });
     if (this.#service) {
-      if (parsed.enabled === false) {
-        await this.#service.unregisterCustomAgent(parsed.slug);
-      } else {
-        this.#service.registerCustomAgent(parsed, true);
-      }
+      if (parsed.enabled === false) await this.#service.unregisterCustomAgent(parsed.slug);
+      else this.#service.registerCustomAgent(parsed, true);
     }
-    const snapshot = await this.readCustomAgents();
-    this.#emit({ event: "customAgents", snapshot });
-    return snapshot;
+    return this.#publishCustomAgents();
   }
 
-  async setCustomAgentEnabled(
-    slugRaw: unknown,
-    enabled: boolean,
-  ): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
-    const slug = typeof slugRaw === "string" ? slugRaw.replace(/^ext\./u, "").trim() : "";
-    const store = new CustomAgentRegistry(this.#stateDir);
+  async setCustomAgentEnabled(slugRaw: unknown, enabled: boolean): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
+    const slug = this.#normalizeExtSlug(slugRaw);
     let updated: CustomAgentRegistration | undefined;
-    await store.mutate((existing) => {
+    await new CustomAgentRegistry(this.#stateDir).mutate((existing) => {
       const index = existing.findIndex((item) => item.slug === slug);
       if (index < 0) throw new Error(`未找到自定义 Agent: ${slug}`);
       updated = { ...existing[index]!, enabled };
@@ -1732,73 +1704,44 @@ export class DesktopRuntime {
       return next;
     });
     if (this.#service && updated) {
-      if (!enabled) {
-        await this.#service.unregisterCustomAgent(slug);
-      } else {
-        this.#service.registerCustomAgent(updated, true);
-      }
+      if (!enabled) await this.#service.unregisterCustomAgent(slug);
+      else this.#service.registerCustomAgent(updated, true);
     }
-    const snapshot = await this.readCustomAgents();
-    this.#emit({ event: "customAgents", snapshot });
-    return snapshot;
+    return this.#publishCustomAgents();
   }
 
-  async removeCustomAgent(
-    slugRaw: unknown,
-  ): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
-    const slug = typeof slugRaw === "string" ? slugRaw.replace(/^ext\./u, "").trim() : "";
+  async removeCustomAgent(slugRaw: unknown): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
+    const slug = this.#normalizeExtSlug(slugRaw);
     if (!slug) throw new Error("缺少自定义 Agent 标识");
-    const store = new CustomAgentRegistry(this.#stateDir);
-    await store.remove(slug);
+    await new CustomAgentRegistry(this.#stateDir).remove(slug);
     await this.#service?.unregisterCustomAgent(slug);
-    const snapshot = await this.readCustomAgents();
-    this.#emit({ event: "customAgents", snapshot });
-    return snapshot;
+    return this.#publishCustomAgents();
   }
 
   async importCustomAgentServers(rawJsonText: unknown): Promise<{
     importedCount: number;
     snapshot: Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>;
   }> {
-    const parsedJson: unknown =
-      typeof rawJsonText === "string" ? JSON.parse(rawJsonText) : rawJsonText;
-    const entries = parseStandardAcpAgentServers(parsedJson);
+    const entries = parseStandardAcpAgentServers(typeof rawJsonText === "string" ? JSON.parse(rawJsonText) : rawJsonText);
     if (entries.length === 0) throw new Error("未在 agent_servers 中找到可导入的 Agent 条目");
-    const store = new CustomAgentRegistry(this.#stateDir);
-    const { added } = await store.importRegistrations(entries);
+    const { added } = await new CustomAgentRegistry(this.#stateDir).importRegistrations(entries);
     for (const entry of added) {
-      if (entry.enabled !== false) {
-        this.#service?.registerCustomAgent(entry, true);
-      }
+      if (entry.enabled !== false) this.#service?.registerCustomAgent(entry, true);
     }
-    const snapshot = await this.readCustomAgents();
-    this.#emit({ event: "customAgents", snapshot });
-    return { importedCount: added.length, snapshot };
+    return { importedCount: added.length, snapshot: await this.#publishCustomAgents() };
   }
 
-  async reconnectCustomAgent(
-    slugRaw: unknown,
-  ): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
-    const slug = typeof slugRaw === "string" ? slugRaw.replace(/^ext\./u, "").trim() : "";
-    const backend = this.#service?.getCustomAgentBackend(slug);
-    if (backend instanceof ExtAcpBackend) {
-      await backend.reconnect();
-    }
-    const snapshot = await this.readCustomAgents();
-    this.#emit({ event: "customAgents", snapshot });
-    return snapshot;
+  async reconnectCustomAgent(slugRaw: unknown): Promise<Awaited<ReturnType<DesktopRuntime["readCustomAgents"]>>> {
+    const backend = this.#service?.getCustomAgentBackend(this.#normalizeExtSlug(slugRaw));
+    if (backend instanceof ExtAcpBackend) await backend.reconnect();
+    return this.#publishCustomAgents();
   }
 
   #scheduleCustomAgentsPush(): void {
     if (this.#customAgentsRefreshTimer !== undefined) return;
     this.#customAgentsRefreshTimer = setTimeout(() => {
       this.#customAgentsRefreshTimer = undefined;
-      if (!this.#service) return;
-      void this.readCustomAgents()
-        .then((snapshot) => {
-          if (this.#service) this.#emit({ event: "customAgents", snapshot });
-        })
-        .catch(() => undefined);
+      if (this.#service) void this.#publishCustomAgents().catch(() => undefined);
     }, 50);
     this.#customAgentsRefreshTimer.unref?.();
   }

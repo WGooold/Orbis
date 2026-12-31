@@ -1641,21 +1641,33 @@ export class HostService {
     return !this.#disabledSources.has(kind) && this.#extBackends.get(kind) instanceof ExtLoopbackBackend;
   }
 
+  #resolveActiveExtLoopback(runtimeId: string): "builtin" | ExtLoopbackBackend | null {
+    const extKind = resolveExtRuntimeAgentKind(runtimeId);
+    if (!extKind) return "builtin";
+    if (!this.#isEnabledExtLoopback(extKind)) return null;
+    const extBackend = this.#extBackends.get(extKind);
+    return extBackend instanceof ExtLoopbackBackend && !extBackend.isDetachedView(runtimeId) ? extBackend : null;
+  }
+
+  #notifyExtAgentChanged(kind: ExtAgentKind, notifyDesktop = false): void {
+    if (this.#providerFactsClosing || this.#serviceClosed) return;
+    this.#invalidateCatalog();
+    this.#broadcastDeviceReady(kind);
+    void this.#botBackend?.refreshAllBots();
+    if (notifyDesktop) this.#options.onCustomAgentsChanged?.();
+  }
+
   #isSharedViewAgent(kind: AgentKind | undefined): boolean {
     if (!kind) return false;
-    if (sharedViewBackend(kind)) return true;
-    if (isExtAgentKind(kind)) return this.#extBackends.get(kind)?.descriptor.viewOnlyClose === true;
-    return false;
+    return sharedViewBackend(kind) || (isExtAgentKind(kind) && this.#extBackends.get(kind)?.descriptor.viewOnlyClose === true);
   }
 
   #isNativeCloseAgent(kind: AgentKind | undefined): boolean {
     if (!kind) return false;
     if (kind === "claude" || kind === AGY_KIND) return true;
-    if (isExtAgentKind(kind)) {
-      const ext = this.#extBackends.get(kind);
-      return ext !== undefined && !ext.descriptor.viewOnlyClose && ext.canCloseSessions();
-    }
-    return false;
+    if (!isExtAgentKind(kind)) return false;
+    const ext = this.#extBackends.get(kind);
+    return ext !== undefined && !ext.descriptor.viewOnlyClose && ext.canCloseSessions();
   }
 
   async #ensureExtBackendReady(kind: ExtAgentKind, current: () => boolean): Promise<ExtAcpBackend | ExtLoopbackBackend> {
@@ -1664,14 +1676,25 @@ export class HostService {
     if (!ext) throw new ActivationError("agent_unsupported", `未注册扩展 Agent：${kind}`);
     if (ext instanceof ExtAcpBackend && !ext.isReady()) {
       await ext.start();
-      if (!current() || this.#extBackends.get(kind) !== ext || this.#disabledSources.has(kind)) {
-        throw new AgentLaunchRevoked();
-      }
-      if (!ext.isReady()) {
-        throw new ActivationError("agent_unsupported", `${ext.descriptor.title} 连接未就绪`);
-      }
+      if (!current() || this.#extBackends.get(kind) !== ext || this.#disabledSources.has(kind)) throw new AgentLaunchRevoked();
+      if (!ext.isReady()) throw new ActivationError("agent_unsupported", `${ext.descriptor.title} 连接未就绪`);
     }
     return ext;
+  }
+
+  #commitExtBackend(backend: ExtAcpBackend | ExtLoopbackBackend, enabled: boolean, autoStart: boolean): ExtAcpBackend | ExtLoopbackBackend {
+    this.#extBackends.set(backend.kind, backend);
+    if (enabled) {
+      this.#disabledSources.delete(backend.kind);
+      this.#backends.push(backend);
+      if (autoStart && backend instanceof ExtAcpBackend && backend.descriptor.transport === "acp-ws") {
+        void backend.start().catch((err) => this.#options.log?.(`${backend.kind} 启动失败：${describeError(err)}`));
+      }
+    } else {
+      this.#disabledSources.add(backend.kind);
+    }
+    if (this.#constructed) this.#notifyExtAgentChanged(backend.kind);
+    return backend;
   }
 
   registerCustomAgent(registration: CustomAgentRegistration, autoStart = true): ExtAcpBackend | ExtLoopbackBackend {
@@ -1680,9 +1703,8 @@ export class HostService {
     if (prev) {
       this.#backends = this.#backends.filter((b) => b !== prev);
       this.#extBackends.delete(existingKind);
-      if (prev instanceof ExtAcpBackend) {
-        void prev.stop().catch(() => {});
-      } else if (registration.transport.mode !== "loopback" || registration.enabled === false) {
+      if (prev instanceof ExtAcpBackend) void prev.stop().catch(() => {});
+      else if (registration.transport.mode !== "loopback" || registration.enabled === false) {
         this.#loopback?.disconnectMatching((id) => id.startsWith(`${existingKind}:`), "custom_agent_updated");
       }
     }
@@ -1694,9 +1716,7 @@ export class HostService {
         toolContents: this.#piToolContents,
         sendCommand: (runtimeId, commandId, command) => this.#loopback?.sendCommand(runtimeId, commandId, command) ?? false,
         publishEvent: (runtimeId, event) => {
-          if (!this.#providerFactsClosing && !this.#serviceClosed) {
-            this.#publishRuntimeEvent(runtimeId, event);
-          }
+          if (!this.#providerFactsClosing && !this.#serviceClosed) this.#publishRuntimeEvent(runtimeId, event);
         },
         onViewDetached: (runtime, reason) => {
           if (this.#providerFactsClosing || this.#serviceClosed) return;
@@ -1711,27 +1731,13 @@ export class HostService {
           this.#notifications.attach(runtime.runtimeId, runtime.sessionId);
           this.#broadcastDeviceMessage({ type: "runtime.online", runtime });
           const capEntry = this.#loopback?.runtimeCapabilities().find((item) => item.runtimeId === runtime.runtimeId);
-          if (capEntry) {
-            this.#publishRuntimeEvent(runtime.runtimeId, backend.normalizeRuntimeEvent(capEntry.event));
-          }
+          if (capEntry) this.#publishRuntimeEvent(runtime.runtimeId, backend.normalizeRuntimeEvent(capEntry.event));
           this.#options.onCustomAgentsChanged?.();
         },
         allLoopbackRuntimes: () => this.#loopback?.runtimes ?? [],
         ...(this.#options.log ? { log: this.#options.log } : {}),
       });
-      this.#extBackends.set(backend.kind, backend);
-      if (registration.enabled !== false) {
-        this.#disabledSources.delete(backend.kind);
-        this.#backends.push(backend);
-      } else {
-        this.#disabledSources.add(backend.kind);
-      }
-      if (this.#constructed && !this.#providerFactsClosing && !this.#serviceClosed) {
-        this.#invalidateCatalog();
-        this.#broadcastDeviceReady(backend.kind);
-        void this.#botBackend?.refreshAllBots();
-      }
-      return backend;
+      return this.#commitExtBackend(backend, registration.enabled !== false, autoStart);
     }
 
     const backend = new ExtAcpBackend({
@@ -1739,29 +1745,20 @@ export class HostService {
       registration,
       ...(this.#options.log ? { log: this.#options.log } : {}),
     });
-    if (this.#toolContentStore) {
-      backend.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
-    }
+    if (this.#toolContentStore) backend.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
     backend.setEventSink((event, runtimeId) => {
-      if (!this.#providerFactsClosing && !this.#serviceClosed) {
-        this.#publishRuntimeEvent(runtimeId, event);
-      }
+      if (!this.#providerFactsClosing && !this.#serviceClosed) this.#publishRuntimeEvent(runtimeId, event);
     });
     backend.onCatalogChange = () => {
       if (!this.#providerFactsClosing && !this.#serviceClosed) this.#invalidateCatalog();
     };
     backend.onMetadataChange = (metadata) => {
       if (this.#providerFactsClosing || this.#serviceClosed) return;
-      const { runtimeId, sessionId } = metadata;
-      const isNewOnline = !this.#notifications.has(runtimeId) || this.#notifications.needsAttach(runtimeId);
-      if (isNewOnline) {
-        this.#notifications.attach(runtimeId, sessionId);
-      }
-      this.#publishRuntimeEvent(runtimeId, { type: "runtime.metadata", metadata });
+      const isNewOnline = !this.#notifications.has(metadata.runtimeId) || this.#notifications.needsAttach(metadata.runtimeId);
+      if (isNewOnline) this.#notifications.attach(metadata.runtimeId, metadata.sessionId);
+      this.#publishRuntimeEvent(metadata.runtimeId, { type: "runtime.metadata", metadata });
       this.#broadcastDeviceMessage({ type: "runtime.online", runtime: metadata });
-      if (isNewOnline) {
-        this.#options.onCustomAgentsChanged?.();
-      }
+      if (isNewOnline) this.#options.onCustomAgentsChanged?.();
     };
     backend.onOffline = (metadata, reason) => {
       if (this.#providerFactsClosing || this.#serviceClosed) return;
@@ -1770,44 +1767,17 @@ export class HostService {
       this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId: metadata.runtimeId, reason });
       this.#options.onCustomAgentsChanged?.();
     };
-    backend.onReadyChange = () => {
-      if (this.#providerFactsClosing || this.#serviceClosed) return;
-      this.#invalidateCatalog();
-      this.#broadcastDeviceReady(backend.kind);
-      void this.#botBackend?.refreshAllBots();
-      this.#options.onCustomAgentsChanged?.();
-    };
-
-    this.#extBackends.set(backend.kind, backend);
-    if (registration.enabled !== false) {
-      this.#disabledSources.delete(backend.kind);
-      this.#backends.push(backend);
-      if (autoStart && backend.descriptor.transport === "acp-ws") {
-        void backend.start().catch((err) => this.#options.log?.(`${backend.kind} 启动失败：${describeError(err)}`));
-      }
-    } else {
-      this.#disabledSources.add(backend.kind);
-    }
-    if (this.#constructed && !this.#providerFactsClosing && !this.#serviceClosed) {
-      this.#invalidateCatalog();
-      this.#broadcastDeviceReady(backend.kind);
-      void this.#botBackend?.refreshAllBots();
-    }
-    return backend;
+    backend.onReadyChange = () => this.#notifyExtAgentChanged(backend.kind, true);
+    return this.#commitExtBackend(backend, registration.enabled !== false, autoStart);
   }
 
   getCustomAgentBackend(slugOrKind: string): ExtAcpBackend | ExtLoopbackBackend | undefined {
-    const kind = (slugOrKind.startsWith("ext.") ? slugOrKind : `ext.${slugOrKind}`) as ExtAgentKind;
-    return this.#extBackends.get(kind);
+    return this.#extBackends.get((slugOrKind.startsWith("ext.") ? slugOrKind : `ext.${slugOrKind}`) as ExtAgentKind);
   }
 
   listCustomAgentStatuses(): Array<{
-    registration: CustomAgentRegistration;
-    descriptor: CustomAgentDescriptor;
-    enabled: boolean;
-    ready: boolean;
-    launchable: boolean;
-    onlineSessions: number;
+    registration: CustomAgentRegistration; descriptor: CustomAgentDescriptor;
+    enabled: boolean; ready: boolean; launchable: boolean; onlineSessions: number;
   }> {
     const launchable = new Set(this.#launchableAgentsSnapshot());
     return [...this.#extBackends.values()].map((b) => ({
@@ -1827,20 +1797,13 @@ export class HostService {
     this.#extBackends.delete(kind);
     this.#backends = this.#backends.filter((b) => b !== backend);
     this.#disabledSources.delete(kind);
-    if (backend instanceof ExtAcpBackend) {
-      await backend.stop().catch(() => {});
-    } else {
-      this.#loopback?.disconnectMatching((id) => id.startsWith(`${kind}:`), "custom_agent_removed");
-    }
-    this.#invalidateCatalog();
-    this.#broadcastDeviceReady(kind);
-    void this.#botBackend?.refreshAllBots();
+    if (backend instanceof ExtAcpBackend) await backend.stop().catch(() => {});
+    else this.#loopback?.disconnectMatching((id) => id.startsWith(`${kind}:`), "custom_agent_removed");
+    this.#notifyExtAgentChanged(kind);
   }
 
   #customAgentDescriptors(): CustomAgentDescriptor[] {
-    return [...this.#extBackends.values()]
-      .filter((b) => !this.#disabledSources.has(b.kind))
-      .map((b) => b.descriptor);
+    return [...this.#extBackends.values()].filter((b) => !this.#disabledSources.has(b.kind)).map((b) => b.descriptor);
   }
 
   refreshAgyConnection(): Promise<void> {
@@ -3931,15 +3894,9 @@ export class HostService {
       }
       for (let { runtimeId, event } of this.#loopback?.runtimeCapabilities() ?? []) {
         if (this.#compactStateSubscriptions.owns(deviceId, runtimeId, "capabilities")) continue;
-        const extKind = resolveExtRuntimeAgentKind(runtimeId);
-        if (extKind) {
-          if (!this.#isEnabledExtLoopback(extKind)) continue;
-          const extBackend = this.#extBackends.get(extKind);
-          if (extBackend instanceof ExtLoopbackBackend) {
-            if (extBackend.isDetachedView(runtimeId)) continue;
-            event = extBackend.normalizeRuntimeEvent(event);
-          }
-        }
+        const extLoopback = this.#resolveActiveExtLoopback(runtimeId);
+        if (!extLoopback) continue;
+        if (extLoopback !== "builtin") event = extLoopback.normalizeRuntimeEvent(event);
         this.#sendToDeviceOn(deviceId, kind, { type: "runtime.event", protocolVersion: PROTOCOL_VERSION, runtimeId,
           sequence: this.#nextEventSequence(runtimeId, channelForDeviceMessage({ type: "runtime.event", event })), event });
       }
@@ -4169,12 +4126,7 @@ export class HostService {
         onRuntimeOnline: (metadata) => {
           const isExtAttempt = metadata.runtimeId.startsWith("ext.") || metadata.sessionId?.startsWith("ext.");
           const extKind = resolveExtRuntimeAgentKind(metadata.runtimeId);
-          if (
-            isExtAttempt &&
-            (!extKind ||
-              !this.#isEnabledExtLoopback(extKind) ||
-              (metadata.sessionId !== undefined && metadata.sessionId !== metadata.runtimeId))
-          ) {
+          if (isExtAttempt && (!extKind || !this.#isEnabledExtLoopback(extKind) || (metadata.sessionId !== undefined && metadata.sessionId !== metadata.runtimeId))) {
             this.#loopback?.disconnectMatching((id) => id === metadata.runtimeId, "custom_agent_disabled");
             return;
           }
@@ -4182,62 +4134,33 @@ export class HostService {
           if (displaced) this.#markRuntimeOffline(displaced.runtimeId, "replaced_by_new_runtime");
           this.#agentFacts.observe(metadata.runtimeId, { type: "runtime.metadata", metadata });
           this.#notifications.attach(metadata.runtimeId, metadata.sessionId);
-          this.#broadcastDeviceMessage({
-            type: "runtime.online",
-            runtime: metadata,
-          });
+          this.#broadcastDeviceMessage({ type: "runtime.online", runtime: metadata });
           if (extKind) {
             const extBackend = this.#extBackends.get(extKind);
-            if (extBackend instanceof ExtLoopbackBackend) {
-              extBackend.clearDetachedView(metadata.runtimeId);
-            }
-            this.#invalidateCatalog();
-            this.#broadcastDeviceReady(extKind);
-            void this.#botBackend?.refreshAllBots();
-            this.#options.onCustomAgentsChanged?.();
+            if (extBackend instanceof ExtLoopbackBackend) extBackend.clearDetachedView(metadata.runtimeId);
+            this.#notifyExtAgentChanged(extKind, true);
           }
         },
         onRuntimeOffline: (runtimeId, reason) => {
           const extKind = resolveExtRuntimeAgentKind(runtimeId);
           const extBackend = extKind ? this.#extBackends.get(extKind) : undefined;
           const wasDetached = extBackend instanceof ExtLoopbackBackend && extBackend.isDetachedView(runtimeId);
-          if (extBackend instanceof ExtLoopbackBackend) {
-            extBackend.clearDetachedView(runtimeId);
-          }
+          if (extBackend instanceof ExtLoopbackBackend) extBackend.clearDetachedView(runtimeId);
           this.#markRuntimeOffline(runtimeId, reason);
           this.#notifications.offline(runtimeId);
-          if (!wasDetached) {
-            this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
-          }
-          if (extKind) {
-            this.#invalidateCatalog();
-            this.#broadcastDeviceReady(extKind);
-            void this.#botBackend?.refreshAllBots();
-            this.#options.onCustomAgentsChanged?.();
-          }
+          if (!wasDetached) this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
+          if (extKind) this.#notifyExtAgentChanged(extKind, true);
         },
         onRuntimeEvent: (runtimeId, _piSequence, rawEvent) => {
-          let event = rawEvent;
-          const extKind = resolveExtRuntimeAgentKind(runtimeId);
-          if (extKind) {
-            if (!this.#isEnabledExtLoopback(extKind)) return;
-            const extBackend = this.#extBackends.get(extKind);
-            if (extBackend instanceof ExtLoopbackBackend) {
-              if (extBackend.isDetachedView(runtimeId)) return;
-              event = extBackend.normalizeRuntimeEvent(event);
-            }
-          }
+          const extLoopback = this.#resolveActiveExtLoopback(runtimeId);
+          if (!extLoopback) return;
+          const event = extLoopback === "builtin" ? rawEvent : extLoopback.normalizeRuntimeEvent(rawEvent);
           // 顺手记下 artifact 的元数据（含 path）：这是 Host 之后能替 runtime 服务下载的依据。
           if (event.type === "artifact.started") this.#downloads.noteArtifact(runtimeId, event.artifact);
           this.#publishRuntimeEvent(runtimeId, event);
         },
         onRuntimeFrame: (_runtimeId, frame) => {
-          const extKind = resolveExtRuntimeAgentKind(_runtimeId);
-          if (extKind) {
-            if (!this.#isEnabledExtLoopback(extKind)) return;
-            const extBackend = this.#extBackends.get(extKind);
-            if (extBackend instanceof ExtLoopbackBackend && extBackend.isDetachedView(_runtimeId)) return;
-          }
+          if (!this.#resolveActiveExtLoopback(_runtimeId)) return;
           // artifact 分片是裸字节。以前它被当成 `data` 载荷发出去，手机按 UTF-8 解读再拿去
           // 解析 JSON，于是「下载」等于「界面报一句收到无效的中继服务器消息」。
           this.#broadcastBinary(frame, _runtimeId);

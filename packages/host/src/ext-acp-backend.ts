@@ -3,74 +3,40 @@
  * - Multi-client shared-session WebSocket (`acp-ws`) with bidirectional computer <-> mobile sync
  * - Managed headless subprocess (`acp-stdio`) over vendor-neutral ACP v1 JSON-RPC 2.0
  */
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import {
-  RUNTIME_CLOSE_CAPABILITY,
-  RUNTIME_VIEW_CLOSE_CAPABILITY,
-  RecoverableSessionSource,
-  SessionSyncPreparer,
-  WIRE_LIVE_LIMIT_BYTES,
-  createToolSummary,
-  makeExtAgentKind,
-  type AgentSessionSummary,
-  type ChatMessage,
-  type CustomAgentDescriptor,
-  type ExtAgentKind,
-  type InteractionRequest,
-  type InteractionResponse,
-  type PermissionManagement,
-  type RemoteSessionEntry,
-  type RuntimeCommand,
-  type RuntimeEvent,
-  type RuntimeMetadata,
-  type RuntimeSlashCommand,
-  type SessionConfigurationCatalog,
-  type ToolContentLocator,
-  type ToolSummary,
+  RUNTIME_CLOSE_CAPABILITY, RUNTIME_VIEW_CLOSE_CAPABILITY, makeExtAgentKind,
+  type AgentSessionSummary, type ChatMessage, type CustomAgentDescriptor, type ExtAgentKind,
+  type InteractionRequest, type InteractionResponse, type PermissionManagement,
+  type QuestionnaireQuestion, type RemoteSessionEntry, type RuntimeCommand,
+  type RuntimeCommandStatus, type RuntimeEvent, type RuntimeMetadata, type RuntimeSlashCommand,
+  type SessionConfigurationCatalog, type ToolSummary,
 } from "@orbis/protocol";
 import {
-  ToolContentCapture,
-  ToolContentReadError,
-  type ToolContentReader,
-  type ToolContentStore,
+  ExtSessionJournal, ToolContentCapture, ToolContentReadError, clampUtf8Text, formatExtPublicId,
+  type ExtTurnProjection, type ToolContentReader, type ToolContentStore,
 } from "@orbis/runtime-bridge";
 import {
-  AcpResponseError,
-  AcpUnconfirmedError,
-  record,
-  type AcpConnection,
-  type AcpRequest,
-  type JsonObject,
+  AcpResponseError, AcpUnconfirmedError, record,
+  type AcpConnection, type AcpRequest, type JsonObject,
 } from "./acp-client.js";
 import {
-  AcpClientWorkspaceToolkit,
-  AcpWebSocketClient,
-  StandardAcpStdioClient,
-  type StandardAcpHandshake,
+  AcpClientWorkspaceToolkit, AcpWebSocketClient, StandardAcpStdioClient, type StandardAcpHandshake,
 } from "./acp-ws-client.js";
 import type {
-  AgentActivateContext,
-  AgentActivateTarget,
-  AgentBackend,
-  BackendActivation,
-  CommandDispatch,
+  AgentActivateContext, AgentActivateTarget, AgentBackend, BackendActivation, CommandDispatch,
 } from "./agent-backend.js";
 import { agyElicitation } from "./agy-elicitation.js";
 import type { NativeTranscript } from "./bot-transcript.js";
 import {
-  isLoopbackHostname,
-  toCustomAgentDescriptor,
-  validateAcpWebSocketUrl,
-  type CustomAgentRegistration,
+  isLoopbackHostname, toCustomAgentDescriptor, validateAcpWebSocketUrl, type CustomAgentRegistration,
 } from "./custom-agent-registry.js";
 import { localHostname } from "./sessions.js";
 import { ActivationError } from "./spawner.js";
 import { normalizeWorkspaceCwd } from "./workspace-path.js";
 
-const SEGMENT_BUDGET_BYTES = Math.floor(WIRE_LIVE_LIMIT_BYTES / 2);
 const encoder = new TextEncoder();
-const segmentScratch = new Uint8Array(SEGMENT_BUDGET_BYTES);
 const INTERACTION_TTL_MS = 2 * 60_000;
 const STOP_CANCEL_GRACE_MS = 10_000;
 const MAX_USER_MESSAGE_BYTES = 512 * 1024;
@@ -78,115 +44,98 @@ const MAX_LIVE_SESSIONS = 64;
 const MAX_TRACKED_SESSION_IDS = 2_048;
 const MAX_CATALOG_SESSIONS = 2_000;
 const MAX_NATIVE_SESSION_ID_CHARS = 512;
-const MAX_SESSION_ENTRIES = 2_000;
-const MAX_SESSION_ENTRY_BYTES = 16 * 1024 * 1024;
-const MAX_TOOLS_PER_TURN = 256;
-const ENTRY_BYTES = new WeakMap<RemoteSessionEntry, number>();
 
 function isTrustedLocalAcpWebSocketUrl(rawUrl: string): boolean {
-  const validated = validateAcpWebSocketUrl(rawUrl);
-  const parsed = new URL(validated);
+  const parsed = new URL(validateAcpWebSocketUrl(rawUrl));
   return parsed.protocol === "ws:" && isLoopbackHostname(parsed.hostname);
 }
 
-function clampUtf8Text(text: string, maxBytes: number): string {
-  if (!text || maxBytes <= 0) return "";
-  if (encoder.encode(text).byteLength <= maxBytes) return text;
-  const buf = new Uint8Array(maxBytes);
-  const { read } = encoder.encodeInto(text, buf);
-  return text.slice(0, read);
+function respondApprovalCancelled(rpc: AcpRequest): void {
+  if (rpc.method === "elicitation/create") rpc.respond({ action: "cancel" });
+  else rpc.respond({ outcome: { outcome: "cancelled" } });
 }
 
-function contentItemBytes(item: ChatMessage["content"][number]): number {
-  if (item.type === "text" || item.type === "thinking") {
-    return encoder.encode(item.text).byteLength;
-  }
-  return 256;
+function respondRequestDeclined(rpc: AcpRequest, reason?: string): void {
+  if (rpc.method === "session/request_permission") rpc.respond({ outcome: { outcome: "cancelled" } });
+  else if (rpc.method === "elicitation/create") rpc.respond({ action: "decline" });
+  else rpc.reject(reason ?? `Unsupported ACP client request: ${rpc.method}`);
 }
 
-function estimateMessageBytes(message: ChatMessage): number {
-  let bytes = 128 + message.messageId.length;
-  for (const item of message.content) {
-    bytes += contentItemBytes(item);
-  }
-  if (message.toolSummary) {
-    bytes +=
-      256 +
-      message.toolSummary.toolName.length +
-      (message.toolSummary.resultSummary?.text.length ?? 0) +
-      (message.toolSummary.errorSummary?.text.length ?? 0);
-  }
-  return bytes;
+function extractContentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map(extractContentText).join("");
+  const obj = record(content);
+  if (typeof obj.text === "string") return obj.text;
+  return obj.content !== undefined ? extractContentText(obj.content) : "";
 }
 
-function clampMessageToByteBudget(message: ChatMessage, maxBytes: number): ChatMessage {
-  if (estimateMessageBytes(message) <= maxBytes) return message;
-  const fixedOverhead = 384 + message.messageId.length;
-  let remaining = Math.max(256, maxBytes - fixedOverhead);
-  const clampedContent: ChatMessage["content"] = [];
-  for (const item of message.content) {
-    if (item.type === "text" || item.type === "thinking") {
-      if (remaining <= 0) continue;
-      const sliced = clampUtf8Text(item.text, remaining);
-      remaining = Math.max(0, remaining - encoder.encode(sliced).byteLength);
-      clampedContent.push({ ...item, text: sliced });
-    } else if (remaining >= 256) {
-      remaining -= 256;
-      clampedContent.push(item);
-    }
-  }
-  return {
-    ...message,
-    content: clampedContent.length > 0 ? clampedContent : [{ type: "text", text: "" }],
-  };
-}
-
-function* segmentContent(
-  current: ChatMessage | undefined,
-  type: "text" | "thinking",
-  delta: string,
-): Generator<{ start: boolean; delta: string; content: ChatMessage["content"] }> {
-  const last = current?.content.at(-1);
-  let prefix = last?.type === type ? last.text : "";
-  const prior = last?.type === type ? current!.content.slice(0, -1) : current?.content ?? [];
-  let priorBytes = prior.reduce((sum, item) => sum + contentItemBytes(item), 0);
-  let remaining = delta;
-  while (remaining.length > 0) {
-    const used = priorBytes + encoder.encode(prefix).byteLength;
-    const room = SEGMENT_BUDGET_BYTES - used;
-    if (room > 0) {
-      const count = encoder.encodeInto(remaining, segmentScratch.subarray(0, room)).read;
-      if (count > 0) {
-        const piece = remaining.slice(0, count);
-        const start = !current || (prefix === "" && prior.length === 0);
-        const nextText = prefix + piece;
-        yield { start, delta: piece, content: [...prior, { type, text: nextText }] };
-        remaining = remaining.slice(count);
-        current = {
-          messageId: current?.messageId ?? "",
-          role: "assistant",
-          timestamp: 0,
-          content: [...prior, { type, text: nextText }],
-        };
-        prefix = nextText;
-        continue;
+function extractToolOutputText(update: JsonObject): string {
+  if (typeof update.rawOutput === "string") return update.rawOutput;
+  if (Array.isArray(update.content)) {
+    const pieces: string[] = [];
+    for (const item of update.content) {
+      const obj = record(item);
+      if (obj.type === "content" && obj.content !== undefined) {
+        const text = extractContentText(obj.content);
+        if (text) pieces.push(text);
+      } else if (typeof obj.text === "string") {
+        pieces.push(obj.text);
       }
     }
-    const minUnits = (remaining.codePointAt(0) ?? 0) > 0xffff ? 2 : 1;
-    const count = encoder.encodeInto(remaining, segmentScratch).read || minUnits;
-    const piece = remaining.slice(0, count);
-    yield { start: true, delta: piece, content: [{ type, text: piece }] };
-    remaining = remaining.slice(count);
-    current = { messageId: "", role: "assistant", timestamp: 0, content: [{ type, text: piece }] };
-    prefix = piece;
-    prior.length = 0;
-    priorBytes = 0;
+    if (pieces.length > 0) return pieces.join("\n");
   }
+  return update.rawOutput !== undefined ? JSON.stringify(update.rawOutput, null, 2) : "";
 }
 
-type HandshakeAwareConnection = AcpConnection & {
-  readonly handshake?: StandardAcpHandshake | undefined;
+type ParsedConfigOption = {
+  id: string;
+  name: string;
+  category?: string;
+  currentValue?: string;
+  options: Array<{ value: string; label: string }>;
 };
+
+type ParsedMode = { id: string; name: string; description?: string };
+
+function parseConfigOptions(rawList: unknown): ParsedConfigOption[] {
+  if (!Array.isArray(rawList)) return [];
+  const parsed: ParsedConfigOption[] = [];
+  for (const raw of rawList) {
+    const opt = record(raw);
+    const id = typeof opt.id === "string" ? opt.id.trim() : "";
+    if (!id) continue;
+    const category = typeof opt.category === "string" ? opt.category : undefined;
+    const currentValue = typeof opt.currentValue === "string" ? opt.currentValue : undefined;
+    const options = Array.isArray(opt.options)
+      ? opt.options.map(record).flatMap((v) =>
+          typeof v.value === "string" && v.value.trim()
+            ? [{ value: v.value.trim(), label: typeof v.name === "string" && v.name.trim() ? v.name.trim() : v.value.trim() }]
+            : [])
+      : [];
+    parsed.push({
+      id,
+      name: typeof opt.name === "string" && opt.name.trim() ? opt.name.trim() : id,
+      ...(category ? { category } : {}),
+      ...(currentValue !== undefined ? { currentValue } : {}),
+      options,
+    });
+  }
+  return parsed;
+}
+
+function parseAvailableModes(rawModes: unknown): ParsedMode[] {
+  if (!Array.isArray(rawModes)) return [];
+  return rawModes.map(record).flatMap((m) =>
+    typeof m.id === "string" && m.id.trim()
+      ? [{
+          id: m.id.trim(),
+          name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : m.id.trim(),
+          ...(typeof m.description === "string" && m.description.trim() ? { description: m.description.trim() } : {}),
+        }]
+      : []);
+}
+
+type HandshakeAwareConnection = AcpConnection & { readonly handshake?: StandardAcpHandshake | undefined };
 
 type PendingApproval = {
   readonly requestId: string;
@@ -208,9 +157,7 @@ type QueuedFollowUp = {
   readonly isSteer?: boolean | undefined;
 };
 
-type ActiveTurn = {
-  readonly id: string;
-  readonly startedAt: number;
+type ActiveTurn = ExtTurnProjection & {
   readonly origin: "mobile" | "peer";
   userMessage?: ChatMessage;
   userText: string;
@@ -219,7 +166,7 @@ type ActiveTurn = {
   echoedText: string;
   echoDone: boolean;
   assistant?: ChatMessage;
-  persistedMessages: { messageId: string; entryId: string }[];
+  persistedMessages: Array<{ messageId: string; entryId: string }>;
   tools: Map<string, ToolSummary>;
   commands: Set<string>;
   stops: Set<string>;
@@ -230,15 +177,12 @@ type ActiveTurn = {
 type LiveSession = {
   readonly nativeId: string;
   readonly publicId: string;
+  readonly journal: ExtSessionJournal;
   closeGeneration: string;
   cwd: string;
   title: string;
   createdAt: number;
   modifiedAt: number;
-  entries: RemoteSessionEntry[];
-  entryBytes: number;
-  readonly source: RecoverableSessionSource;
-  readonly preparer: SessionSyncPreparer;
   turn: ActiveTurn | undefined;
   replaying: boolean;
   detachedView: boolean;
@@ -249,14 +193,8 @@ type LiveSession = {
   readonly approvals: Map<string, PendingApproval>;
   currentModel?: { provider: string; id: string; name?: string } | undefined;
   currentMode?: string | undefined;
-  availableModes: Array<{ id: string; name: string; description?: string }>;
-  configOptions: Array<{
-    id: string;
-    name: string;
-    category?: string;
-    currentValue?: string;
-    options: Array<{ value: string; label: string }>;
-  }>;
+  availableModes: ParsedMode[];
+  configOptions: ParsedConfigOption[];
   contextUsage?: RuntimeMetadata["contextUsage"];
 };
 
@@ -320,44 +258,18 @@ export class ExtAcpBackend implements AgentBackend {
     this.#descriptor = toCustomAgentDescriptor(options.registration);
     this.#toolHostId = options.hostId;
     const transport = options.registration.transport;
-    const isRemote =
-      transport.mode === "acp-ws" && !isTrustedLocalAcpWebSocketUrl(transport.url);
+    const isRemote = transport.mode === "acp-ws" && !isTrustedLocalAcpWebSocketUrl(transport.url);
     this.#isRemoteEndpoint = isRemote;
-    this.#toolkit = new AcpClientWorkspaceToolkit({
-      allowFs: !isRemote,
-      allowTerminal: !isRemote,
-    });
+    this.#toolkit = new AcpClientWorkspaceToolkit({ allowFs: !isRemote, allowTerminal: !isRemote });
   }
 
-  get descriptor(): CustomAgentDescriptor {
-    return this.#descriptor;
-  }
-
-  get registration(): CustomAgentRegistration {
-    return this.#options.registration;
-  }
-
-  get pid(): number | undefined {
-    return this.#connection?.pid;
-  }
-
-  get isRemoteEndpoint(): boolean {
-    return this.#isRemoteEndpoint;
-  }
-
-  get isStarting(): boolean {
-    return !this.#revoked && this.#starting !== undefined;
-  }
-
+  get descriptor(): CustomAgentDescriptor { return this.#descriptor; }
+  get registration(): CustomAgentRegistration { return this.#options.registration; }
+  get pid(): number | undefined { return this.#connection?.pid; }
+  get isRemoteEndpoint(): boolean { return this.#isRemoteEndpoint; }
+  get isStarting(): boolean { return !this.#revoked && this.#starting !== undefined; }
   get isServiceVisible(): boolean {
-    return (
-      !this.#revoked &&
-      (this.#descriptor.transport === "acp-ws" ||
-        this.isReady() ||
-        this.isStarting ||
-        this.#everStarted ||
-        this.#manuallyStopped)
-    );
+    return !this.#revoked && (this.#descriptor.transport === "acp-ws" || this.isReady() || this.isStarting || this.#everStarted || this.#manuallyStopped);
   }
 
   canCloseSessions(): boolean {
@@ -371,9 +283,7 @@ export class ExtAcpBackend implements AgentBackend {
     return this.isReady();
   }
 
-  setEventSink(sink: (event: RuntimeEvent, runtimeId: string) => void): void {
-    this.#eventSink = sink;
-  }
+  setEventSink(sink: (event: RuntimeEvent, runtimeId: string) => void): void { this.#eventSink = sink; }
 
   setToolContentStore(store: ToolContentStore, hostId: string): void {
     this.#toolStore = store;
@@ -381,29 +291,18 @@ export class ExtAcpBackend implements AgentBackend {
     this.#toolCapture ??= new ToolContentCapture(store);
   }
 
-  isReady(): boolean {
-    return !this.#revoked && Boolean(this.#connection?.connected);
-  }
+  isReady(): boolean { return !this.#revoked && Boolean(this.#connection?.connected); }
 
   ownsRuntime(runtimeId: string): boolean {
     const prefix = `${this.kind}:`;
     return runtimeId.startsWith(prefix) && runtimeId.length > prefix.length;
   }
 
-  get #maxLiveSessions(): number {
-    return Math.max(1, this.#options.maxLiveSessions ?? MAX_LIVE_SESSIONS);
-  }
-
-  get #maxSessionEntries(): number {
-    return Math.max(2, this.#options.maxSessionEntries ?? MAX_SESSION_ENTRIES);
-  }
-
-  get #maxSessionEntryBytes(): number {
-    return Math.max(4_096, this.#options.maxSessionEntryBytes ?? MAX_SESSION_ENTRY_BYTES);
-  }
+  get #maxLiveSessions(): number { return Math.max(1, this.#options.maxLiveSessions ?? MAX_LIVE_SESSIONS); }
 
   get #maxUserMessageBytes(): number {
-    return Math.min(MAX_USER_MESSAGE_BYTES, Math.max(1_024, this.#maxSessionEntryBytes - 1_024));
+    const entryBudget = Math.max(4_096, this.#options.maxSessionEntryBytes ?? 16 * 1024 * 1024);
+    return Math.min(MAX_USER_MESSAGE_BYTES, Math.max(1_024, entryBudget - 1_024));
   }
 
   #validNativeSessionId(raw: unknown): string | undefined {
@@ -411,37 +310,20 @@ export class ExtAcpBackend implements AgentBackend {
     return trimmed.length > 0 && trimmed.length <= MAX_NATIVE_SESSION_ID_CHARS ? trimmed : undefined;
   }
 
-  #rememberShortId(shortToken: string, nativeId: string): void {
-    this.#shortToLongNativeId.delete(shortToken);
-    this.#shortToLongNativeId.set(shortToken, nativeId);
-    if (this.#shortToLongNativeId.size <= MAX_TRACKED_SESSION_IDS) return;
-    for (const [key, mappedNative] of this.#shortToLongNativeId) {
-      if (!this.#sessions.has(mappedNative)) {
-        this.#shortToLongNativeId.delete(key);
-        if (this.#shortToLongNativeId.size <= MAX_TRACKED_SESSION_IDS) return;
+  #rememberBoundedMap(map: Map<string, string>, key: string, value: string, isPinned: (k: string, v: string) => boolean): void {
+    map.delete(key);
+    map.set(key, value);
+    if (map.size <= MAX_TRACKED_SESSION_IDS) return;
+    for (const [k, v] of map) {
+      if (!isPinned(k, v)) {
+        map.delete(k);
+        if (map.size <= MAX_TRACKED_SESSION_IDS) return;
       }
     }
-    while (this.#shortToLongNativeId.size > MAX_TRACKED_SESSION_IDS) {
-      const oldest = this.#shortToLongNativeId.keys().next().value;
+    while (map.size > MAX_TRACKED_SESSION_IDS) {
+      const oldest = map.keys().next().value;
       if (!oldest) break;
-      this.#shortToLongNativeId.delete(oldest);
-    }
-  }
-
-  #rememberKnownCwd(nativeId: string, cwd: string): void {
-    this.#knownSessionCwds.delete(nativeId);
-    this.#knownSessionCwds.set(nativeId, cwd);
-    if (this.#knownSessionCwds.size <= MAX_TRACKED_SESSION_IDS) return;
-    for (const key of this.#knownSessionCwds.keys()) {
-      if (!this.#sessions.has(key)) {
-        this.#knownSessionCwds.delete(key);
-        if (this.#knownSessionCwds.size <= MAX_TRACKED_SESSION_IDS) return;
-      }
-    }
-    while (this.#knownSessionCwds.size > MAX_TRACKED_SESSION_IDS) {
-      const oldest = this.#knownSessionCwds.keys().next().value;
-      if (!oldest) break;
-      this.#knownSessionCwds.delete(oldest);
+      map.delete(oldest);
     }
   }
 
@@ -455,49 +337,10 @@ export class ExtAcpBackend implements AgentBackend {
     }
   }
 
-  #admitLiveSessionSlot(forExplicitActivate: boolean): boolean {
-    const limit = this.#maxLiveSessions;
-    if (this.#sessions.size < limit) return true;
-    const idleCandidates = [...this.#sessions.values()]
-      .filter(
-        (s) =>
-          !s.replaying &&
-          !s.closing &&
-          s.turn === undefined &&
-          s.approvals.size === 0 &&
-          s.followUps.length === 0,
-      )
-      .sort((a, b) => {
-        if (a.detachedView !== b.detachedView) return a.detachedView ? -1 : 1;
-        if (a.activatedByClient !== b.activatedByClient) return a.activatedByClient ? 1 : -1;
-        return a.modifiedAt - b.modifiedAt;
-      });
-    const idleVictim = idleCandidates[0];
-    if (idleVictim) {
-      this.#retireSession(idleVictim, "活跃会话缓存已满，已回收最早空闲会话");
-      return true;
-    }
-    if (forExplicitActivate) {
-      const unactivatedPeerVictim = [...this.#sessions.values()]
-        .filter((s) => !s.activatedByClient && !s.replaying && !s.closing)
-        .sort((a, b) => a.modifiedAt - b.modifiedAt)[0];
-      if (unactivatedPeerVictim) {
-        this.#retireSession(unactivatedPeerVictim, "已优先为显式激活会话腾出槽位");
-        return true;
-      }
-      throw new ActivationError("spawn_failed", `${this.#descriptor.title} 并发活跃会话已达上限 (${limit})`);
-    }
-    return false;
-  }
-
   publicId(nativeId: string): string {
-    const direct = `${this.kind}:${nativeId}`;
-    if (direct.length <= 128 && !nativeId.startsWith("h~")) {
-      return direct;
-    }
-    const shortToken = `h~${createHash("sha256").update(nativeId).digest("hex").slice(0, 48)}`;
-    this.#rememberShortId(shortToken, nativeId);
-    return `${this.kind}:${shortToken}`;
+    const { publicId, shortToken } = formatExtPublicId(this.kind, nativeId);
+    if (shortToken) this.#rememberBoundedMap(this.#shortToLongNativeId, shortToken, nativeId, (_k, m) => this.#sessions.has(m));
+    return publicId;
   }
 
   nativeIdFromPublic(id: string): string | undefined {
@@ -505,10 +348,36 @@ export class ExtAcpBackend implements AgentBackend {
     if (!id.startsWith(prefix)) return undefined;
     const tail = id.slice(prefix.length);
     if (!tail) return undefined;
-    if (tail.startsWith("h~")) {
-      return this.#shortToLongNativeId.get(tail);
+    return tail.startsWith("h~") ? this.#shortToLongNativeId.get(tail) : tail;
+  }
+
+  #rememberKnownCwd(nativeId: string, cwd: string): void {
+    this.#rememberBoundedMap(this.#knownSessionCwds, nativeId, cwd, (k) => this.#sessions.has(k));
+  }
+
+  #admitLiveSessionSlot(forExplicitActivate: boolean): boolean {
+    const limit = this.#maxLiveSessions;
+    if (this.#sessions.size < limit) return true;
+    const idleVictim = [...this.#sessions.values()]
+      .filter((s) => !s.replaying && !s.closing && !s.turn && s.approvals.size === 0 && s.followUps.length === 0)
+      .sort((a, b) => {
+        if (a.detachedView !== b.detachedView) return a.detachedView ? -1 : 1;
+        if (a.activatedByClient !== b.activatedByClient) return a.activatedByClient ? 1 : -1;
+        return a.modifiedAt - b.modifiedAt;
+      })[0];
+    if (idleVictim) {
+      this.#retireSession(idleVictim, "活跃会话缓存已满，已回收最早空闲会话");
+      return true;
     }
-    return tail;
+    if (!forExplicitActivate) return false;
+    const peerVictim = [...this.#sessions.values()]
+      .filter((s) => !s.activatedByClient && !s.replaying && !s.closing)
+      .sort((a, b) => a.modifiedAt - b.modifiedAt)[0];
+    if (peerVictim) {
+      this.#retireSession(peerVictim, "已优先为显式激活会话腾出槽位");
+      return true;
+    }
+    throw new ActivationError("spawn_failed", `${this.#descriptor.title} 并发活跃会话已达上限 (${limit})`);
   }
 
   async start(signal?: AbortSignal): Promise<void> {
@@ -527,17 +396,11 @@ export class ExtAcpBackend implements AgentBackend {
           ...(signal ? { signal } : {}),
         });
       } else if (transport.mode === "acp-stdio") {
-        const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...(transport.env ?? {}) };
-        conn = await StandardAcpStdioClient.launch(
-          { command: transport.command, prefixArgs: [] },
-          transport.args,
-          this.#descriptor.title,
-          {
-            env: mergedEnv,
-            clientCapabilities: this.#toolkit.clientCapabilities,
-            ...(signal ? { signal } : {}),
-          },
-        );
+        conn = await StandardAcpStdioClient.launch({ command: transport.command, prefixArgs: [] }, transport.args, this.#descriptor.title, {
+          env: { ...process.env, ...(transport.env ?? {}) },
+          clientCapabilities: this.#toolkit.clientCapabilities,
+          ...(signal ? { signal } : {}),
+        });
       } else {
         throw new Error(`ExtAcpBackend cannot start transport mode ${transport.mode}`);
       }
@@ -558,21 +421,14 @@ export class ExtAcpBackend implements AgentBackend {
         };
       }
       conn.onNotification = (method, params) => {
-        if (this.#connection !== conn) return;
-        this.#handleNotification(method, params);
+        if (this.#connection === conn) this.#handleNotification(method, params);
       };
       conn.onRequest = (req) => {
         if (this.#connection !== conn) {
-          if (req.method === "session/request_permission") req.respond({ outcome: { outcome: "cancelled" } });
-          else if (req.method === "elicitation/create") req.respond({ action: "decline" });
-          else req.reject("ACP connection superseded");
+          respondRequestDeclined(req, "ACP connection superseded");
           return;
         }
-        void this.#handleRequest(req).catch((err) => {
-          if (req.method === "session/request_permission") req.respond({ outcome: { outcome: "cancelled" } });
-          else if (req.method === "elicitation/create") req.respond({ action: "decline" });
-          else req.reject(err instanceof Error ? err.message : String(err));
-        });
+        void this.#handleRequest(req).catch((err) => respondRequestDeclined(req, err instanceof Error ? err.message : String(err)));
       };
       conn.onExit = (reason) => {
         if (this.#connection !== conn) return;
@@ -610,72 +466,33 @@ export class ExtAcpBackend implements AgentBackend {
     if (runtimeId) {
       const nativeId = this.nativeIdFromPublic(runtimeId);
       const session = nativeId ? this.#sessions.get(nativeId) : undefined;
-      if (session && !session.detachedView && !session.replaying) this.#announceSession(session);
+      if (session) this.#announceSession(session);
       return;
     }
-    for (const session of this.#sessions.values()) {
-      if (!session.detachedView && !session.replaying) {
-        this.#announceSession(session);
-      }
-    }
+    for (const session of this.#sessions.values()) this.#announceSession(session);
   }
 
   #announceSession(session: LiveSession): void {
     if (session.detachedView || session.replaying) return;
-    const meta = this.#buildMetadata(session);
-    this.#emitSession(session, { type: "runtime.metadata", metadata: meta });
+    this.#emitSession(session, { type: "runtime.metadata", metadata: this.#buildMetadata(session) });
     this.#emitCapabilities(session);
-    this.#emitSession(session, {
-      type: "interaction.snapshot",
-      requests: [...session.approvals.values()].map((item) => item.request),
-    });
+    this.#emitSession(session, { type: "interaction.snapshot", requests: [...session.approvals.values()].map((item) => item.request) });
   }
 
   directoryEntries(): RuntimeMetadata[] {
     if (!this.isReady()) return [];
-    return [...this.#sessions.values()]
-      .filter((session) => !session.detachedView && !session.replaying)
-      .map((session) => this.#buildMetadata(session));
+    return [...this.#sessions.values()].filter((s) => !s.detachedView && !s.replaying).map((s) => this.#buildMetadata(s));
   }
 
-  async readSessionEntry(
-    runtimeId: string,
-    sessionId: string,
-    entryId: string,
-  ): Promise<RemoteSessionEntry | undefined> {
+  async readSessionEntry(runtimeId: string, sessionId: string, entryId: string): Promise<RemoteSessionEntry | undefined> {
     if (runtimeId !== sessionId) return undefined;
     const nativeId = this.nativeIdFromPublic(runtimeId);
-    if (!nativeId) return undefined;
-    const session = this.#sessions.get(nativeId);
-    return session?.entries.find((item) => item.entryId === entryId);
+    return nativeId ? this.#sessions.get(nativeId)?.journal.findEntry(entryId) : undefined;
   }
 
-  async readTranscript(
-    target: { sessionId: string; cwd: string },
-    limit: number,
-  ): Promise<NativeTranscript | undefined> {
+  async readTranscript(target: { sessionId: string; cwd: string }, limit: number): Promise<NativeTranscript | undefined> {
     const nativeId = this.nativeIdFromPublic(target.sessionId) ?? target.sessionId;
-    const session = this.#sessions.get(nativeId);
-    if (!session) return undefined;
-    const allMessages = session.entries.flatMap((entry) => {
-      const msg = (entry.data as { message?: ChatMessage } | undefined)?.message;
-      if (!msg || (msg.role !== "user" && msg.role !== "assistant")) return [];
-      const text = msg.content
-        .flatMap((c) => (c.type === "text" ? [c.text] : []))
-        .join("\n")
-        .trim();
-      if (!text) return [];
-      return [{ role: msg.role, text }];
-    });
-    const bounded = allMessages.slice(-Math.max(1, limit));
-    const truncated = bounded.length < allMessages.length;
-    const firstUser = allMessages.find((m) => m.role === "user")?.text;
-    return {
-      availability: truncated ? "partial" : "verified",
-      messages: bounded,
-      ...(firstUser ? { firstMessage: firstUser.slice(0, 500) } : {}),
-      truncated,
-    };
+    return this.#sessions.get(nativeId)?.journal.readTranscript(limit);
   }
 
   async catalog(archived = false): Promise<AgentSessionSummary[]> {
@@ -684,63 +501,49 @@ export class ExtAcpBackend implements AgentBackend {
     const rows = new Map<string, AgentSessionSummary>();
     if (this.#handshake?.supportsList) {
       let cursor: string | undefined;
-      for (let page = 0; page < 10; page++) {
+      for (let page = 0; page < 10 && rows.size < MAX_CATALOG_SESSIONS; page++) {
         if (this.#connection !== connection || !connection.connected) return [];
         const res = record(await connection.request("session/list", cursor ? { cursor } : {}, 15_000));
         if (this.#connection !== connection || !connection.connected) return [];
-        const list = Array.isArray(res.sessions) ? res.sessions : [];
-        for (const itemRaw of list) {
+        for (const itemRaw of Array.isArray(res.sessions) ? res.sessions : []) {
           if (rows.size >= MAX_CATALOG_SESSIONS) break;
           const item = record(itemRaw);
           const nativeId = this.#validNativeSessionId(item.sessionId);
-          const cwd =
-            typeof item.cwd === "string" && isAbsolute(item.cwd)
-              ? normalizeWorkspaceCwd(item.cwd)
-              : "";
+          const cwd = typeof item.cwd === "string" && isAbsolute(item.cwd) ? normalizeWorkspaceCwd(item.cwd) : "";
           if (!nativeId || !cwd || this.#closedNativeSessions.has(nativeId)) continue;
           this.#rememberKnownCwd(nativeId, cwd);
           const liveSession = this.#sessions.get(nativeId);
           if (liveSession && !liveSession.cwd) {
             liveSession.cwd = cwd;
-            if (liveSession.onlinePublished && !liveSession.detachedView) {
-              this.#publishMetadataChange(liveSession);
-            }
+            if (liveSession.onlinePublished && !liveSession.detachedView) this.#publishMetadataChange(liveSession);
           }
-          const updatedAt =
-            typeof item.updatedAt === "string" ? Date.parse(item.updatedAt) || Date.now() : Date.now();
+          const ts = typeof item.updatedAt === "string" ? Date.parse(item.updatedAt) || Date.now() : Date.now();
           const publicId = this.publicId(nativeId);
           rows.set(publicId, {
             sessionId: publicId,
             agentKind: this.kind,
             hostname: localHostname(),
             cwd,
-            ...(typeof item.title === "string" && item.title.trim()
-              ? { name: item.title.trim().slice(0, 256) }
-              : {}),
-            createdAt: updatedAt,
-            modifiedAt: updatedAt,
+            ...(typeof item.title === "string" && item.title.trim() ? { name: item.title.trim().slice(0, 256) } : {}),
+            createdAt: ts,
+            modifiedAt: ts,
             messageCount: 0,
           });
         }
-        if (rows.size >= MAX_CATALOG_SESSIONS) break;
-        if (typeof res.nextCursor === "string" && res.nextCursor.trim()) {
-          cursor = res.nextCursor;
-        } else {
-          break;
-        }
+        if (typeof res.nextCursor === "string" && res.nextCursor.trim()) cursor = res.nextCursor;
+        else break;
       }
     }
     for (const live of this.#sessions.values()) {
-      const priorCwd = rows.get(live.publicId)?.cwd;
       rows.set(live.publicId, {
         sessionId: live.publicId,
         agentKind: this.kind,
         hostname: localHostname(),
-        cwd: live.cwd || priorCwd || "",
+        cwd: live.cwd || rows.get(live.publicId)?.cwd || "",
         ...(live.title ? { name: live.title } : {}),
         createdAt: live.createdAt,
         modifiedAt: live.modifiedAt,
-        messageCount: live.entries.length,
+        messageCount: live.journal.entries.length,
       });
     }
     return [...rows.values()].sort((a, b) => b.modifiedAt - a.modifiedAt);
@@ -748,54 +551,25 @@ export class ExtAcpBackend implements AgentBackend {
 
   async sessionConfiguration(cwd: string): Promise<SessionConfigurationCatalog> {
     const binding = `${this.kind}:${cwd}`;
+    const empty: SessionConfigurationCatalog = { binding, models: [], permissions: [], defaults: {} };
     const connection = this.#connection;
-    if (this.isReady() && connection && this.#handshake?.supportsOptions) {
-      const res = record(await connection.request("session/options", { cwd }, 10_000).catch(() => ({})));
-      if (this.#connection !== connection) {
-        return { binding, models: [], permissions: [], defaults: {} };
-      }
-      const options = Array.isArray(res.configOptions) ? res.configOptions : [];
-      const modelOpt = options.map(record).find((o) => o.id === "model" || o.category === "model");
-      const values = Array.isArray(modelOpt?.options)
-        ? modelOpt.options.map(record).flatMap((opt) =>
-            typeof opt.value === "string" && opt.value.trim()
-              ? [
-                  {
-                    value: opt.value.trim(),
-                    label: typeof opt.name === "string" ? opt.name : opt.value.trim(),
-                    thinking: [],
-                  },
-                ]
-              : [],
-          )
-        : [];
-      const modes = record(res.modes);
-      const rawModes = Array.isArray(modes.availableModes) ? modes.availableModes.map(record) : [];
-      const modeChoices = rawModes.flatMap((m) =>
-        typeof m.id === "string" && m.id.trim()
-          ? [
-              {
-                value: m.id.trim(),
-                label: typeof m.name === "string" && m.name.trim() ? m.name.trim() : m.id.trim(),
-              },
-            ]
-          : [],
-      );
-      const permissions: SessionConfigurationCatalog["permissions"] =
-        modeChoices.length > 0 ? [{ id: "mode", label: "模式", options: modeChoices }] : [];
-      const defaultMode =
-        typeof modes.currentModeId === "string" ? modes.currentModeId : modeChoices[0]?.value;
-      return {
-        binding,
-        models: values,
-        permissions,
-        defaults: {
-          ...(typeof modelOpt?.currentValue === "string" ? { model: modelOpt.currentValue } : {}),
-          ...(defaultMode ? { permissions: { mode: defaultMode } } : {}),
-        },
-      };
-    }
-    return { binding, models: [], permissions: [], defaults: {} };
+    if (!this.isReady() || !connection || !this.#handshake?.supportsOptions) return empty;
+    const res = record(await connection.request("session/options", { cwd }, 10_000).catch(() => ({})));
+    if (this.#connection !== connection) return empty;
+    const modelOpt = parseConfigOptions(res.configOptions).find((o) => o.id === "model" || o.category === "model");
+    const models = (modelOpt?.options ?? []).map((opt) => ({ value: opt.value, label: opt.label, thinking: [] }));
+    const modes = record(res.modes);
+    const modeChoices = parseAvailableModes(modes.availableModes).map((m) => ({ value: m.id, label: m.name }));
+    const defaultMode = typeof modes.currentModeId === "string" ? modes.currentModeId : modeChoices[0]?.value;
+    return {
+      binding,
+      models,
+      permissions: modeChoices.length > 0 ? [{ id: "mode", label: "模式", options: modeChoices }] : [],
+      defaults: {
+        ...(modelOpt?.currentValue ? { model: modelOpt.currentValue } : {}),
+        ...(defaultMode ? { permissions: { mode: defaultMode } } : {}),
+      },
+    };
   }
 
   async setArchived(): Promise<void> {
@@ -809,27 +583,16 @@ export class ExtAcpBackend implements AgentBackend {
   ): Promise<void> {
     const requestedModel = context?.configuration?.model;
     if (requestedModel) {
-      const modelOpt = live.configOptions.find((o) => o.id === "model" || o.category === "model");
-      const modelConfigId = modelOpt?.id ?? "model";
+      const modelConfigId = live.configOptions.find((o) => o.id === "model" || o.category === "model")?.id ?? "model";
       try {
-        const cfgRes = await activeConn.request(
-          "session/set_config_option",
-          { sessionId: live.nativeId, configId: modelConfigId, value: requestedModel },
-          10_000,
-        );
-        if (this.#connection === activeConn && cfgRes) {
-          this.#applySessionConfigResponse(live, record(cfgRes));
-        }
+        const cfgRes = await activeConn.request("session/set_config_option", {
+          sessionId: live.nativeId, configId: modelConfigId, value: requestedModel,
+        }, 10_000);
+        if (this.#connection === activeConn && cfgRes) this.#applySessionConfigResponse(live, record(cfgRes));
       } catch (err) {
         if (err instanceof AcpResponseError && err.code === -32601) {
-          await activeConn.request(
-            "session/set_model",
-            { sessionId: live.nativeId, modelId: requestedModel },
-            10_000,
-          );
-          if (this.#connection === activeConn) {
-            live.currentModel = { provider: this.slug, id: requestedModel, name: requestedModel };
-          }
+          await activeConn.request("session/set_model", { sessionId: live.nativeId, modelId: requestedModel }, 10_000);
+          if (this.#connection === activeConn) live.currentModel = { provider: this.slug, id: requestedModel, name: requestedModel };
         } else {
           throw err;
         }
@@ -837,49 +600,45 @@ export class ExtAcpBackend implements AgentBackend {
     }
     const requestedMode = context?.configuration?.permissions?.mode;
     if (requestedMode && this.#connection === activeConn) {
-      await activeConn.request(
-        "session/set_mode",
-        { sessionId: live.nativeId, modeId: requestedMode },
-        10_000,
-      );
-      if (this.#connection === activeConn) {
-        live.currentMode = requestedMode;
-      }
+      await activeConn.request("session/set_mode", { sessionId: live.nativeId, modeId: requestedMode }, 10_000);
+      if (this.#connection === activeConn) live.currentMode = requestedMode;
     }
   }
 
-  async activate(
-    target: AgentActivateTarget,
-    context?: AgentActivateContext,
-  ): Promise<BackendActivation> {
-    if (!this.isReady()) {
-      await this.start();
+  async #resolveKnownCwd(nativeId: string, requireSameConn: () => void): Promise<string | undefined> {
+    let knownCwd = this.#knownSessionCwds.get(nativeId);
+    if (!knownCwd && this.#handshake?.supportsList) {
+      await this.catalog().catch(() => []);
+      requireSameConn();
+      knownCwd = this.#knownSessionCwds.get(nativeId);
     }
-    if (!this.isReady() || !this.#connection) {
-      throw new ActivationError("spawn_failed", `${this.#descriptor.title} 未连接或启动失败`);
-    }
+    return knownCwd;
+  }
+
+  async activate(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {
+    if (!this.isReady()) await this.start();
+    if (!this.isReady() || !this.#connection) throw new ActivationError("spawn_failed", `${this.#descriptor.title} 未连接或启动失败`);
     const activeConn = this.#connection;
     const requireSameConn = () => {
       if (this.#connection !== activeConn || !activeConn.connected) {
         throw new ActivationError("spawn_failed", `${this.#descriptor.title} 连接已变更或断开`);
       }
     };
+    const toActivation = (sessionId: string): BackendActivation => ({
+      sessionId,
+      spawnMode: "headless",
+      ...(activeConn.pid ? { pid: activeConn.pid } : {}),
+    });
     context?.requireCurrent?.();
 
     if (target.type === "new") {
-      if (!isAbsolute(target.cwd)) {
-        throw new ActivationError("cwd_missing", "工作目录必须是绝对路径");
-      }
+      if (!isAbsolute(target.cwd)) throw new ActivationError("cwd_missing", "工作目录必须是绝对路径");
       const cwd = normalizeWorkspaceCwd(target.cwd);
       const res = record(await activeConn.request("session/new", { cwd, mcpServers: [] }, 30_000));
       requireSameConn();
       const nativeId = this.#validNativeSessionId(res.sessionId);
-      if (!nativeId) {
-        throw new ActivationError("spawn_failed", `${this.#descriptor.title} 未返回有效 sessionId`);
-      }
-      if (!this.#sessions.has(nativeId)) {
-        this.#admitLiveSessionSlot(true);
-      }
+      if (!nativeId) throw new ActivationError("spawn_failed", `${this.#descriptor.title} 未返回有效 sessionId`);
+      if (!this.#sessions.has(nativeId)) this.#admitLiveSessionSlot(true);
       this.#detachedViewSessions.delete(nativeId);
       this.#closedNativeSessions.delete(nativeId);
       this.#rememberKnownCwd(nativeId, cwd);
@@ -887,15 +646,16 @@ export class ExtAcpBackend implements AgentBackend {
       live.activatedByClient = true;
       live.detachedView = false;
       this.#applySessionConfigResponse(live, res);
-      try {
-        await this.#applyExplicitInitialConfig(activeConn, live, context);
-      } catch (err) {
+      const rollbackNewSession = (reason: string) => {
         if (this.#connection === activeConn && this.#handshake?.supportsClose) {
           void activeConn.request("session/close", { sessionId: nativeId }, 5_000).catch(() => {});
         }
-        if (this.#connection === activeConn) {
-          this.#retireSession(live, "初始会话配置应用失败");
-        }
+        if (this.#connection === activeConn) this.#retireSession(live, reason);
+      };
+      try {
+        await this.#applyExplicitInitialConfig(activeConn, live, context);
+      } catch (err) {
+        rollbackNewSession("初始会话配置应用失败");
         throw new ActivationError(
           "spawn_failed",
           `${this.#descriptor.title} 无法应用请求的模型或运行模式：${err instanceof Error ? err.message : String(err)}`,
@@ -904,31 +664,18 @@ export class ExtAcpBackend implements AgentBackend {
       requireSameConn();
       this.#publishSessionOnline(live);
       this.onCatalogChange?.();
-      const activation: BackendActivation = {
-        sessionId: live.publicId,
-        spawnMode: "headless",
-        ...(activeConn.pid ? { pid: activeConn.pid } : {}),
-      };
+      const activation = toActivation(live.publicId);
       try {
         await context?.onCreated?.(activation);
       } catch (error) {
-        if (this.#connection === activeConn && this.#handshake?.supportsClose) {
-          void activeConn.request("session/close", { sessionId: nativeId }, 5_000).catch(() => {});
-        }
-        if (this.#connection === activeConn) {
-          this.#retireSession(live, "激活回调已取消");
-        }
+        rollbackNewSession("激活回调已取消");
         throw error;
       }
       return activation;
     }
 
     const nativeId = this.nativeIdFromPublic(target.sessionId);
-    if (
-      !nativeId ||
-      nativeId.length > MAX_NATIVE_SESSION_ID_CHARS ||
-      this.#closedNativeSessions.has(nativeId)
-    ) {
+    if (!nativeId || nativeId.length > MAX_NATIVE_SESSION_ID_CHARS || this.#closedNativeSessions.has(nativeId)) {
       throw new ActivationError("session_not_found", "不属于此扩展 Agent 的会话");
     }
 
@@ -944,162 +691,127 @@ export class ExtAcpBackend implements AgentBackend {
         this.#publishSessionOnline(loaded);
         this.#announceSession(loaded);
       }
-      return {
-        sessionId: loaded.publicId,
-        spawnMode: "headless",
-        ...(activeConn.pid ? { pid: activeConn.pid } : {}),
-      };
+      return toActivation(loaded.publicId);
     }
 
     this.#detachedViewSessions.delete(nativeId);
     const existing = this.#sessions.get(nativeId);
     if (existing) {
-      let verifiedCwd = this.#knownSessionCwds.get(nativeId);
-      if (!verifiedCwd && this.#handshake?.supportsList) {
-        await this.catalog().catch(() => []);
-        requireSameConn();
-        verifiedCwd = this.#knownSessionCwds.get(nativeId);
-      }
+      const verifiedCwd = await this.#resolveKnownCwd(nativeId, requireSameConn);
       const wasDetached = existing.detachedView;
       existing.activatedByClient = true;
       existing.detachedView = false;
-      if (verifiedCwd) {
-        this.#ensureSession(nativeId, verifiedCwd, { authorizeWorkspace: true });
-      }
-      existing.source.flushPending();
+      if (verifiedCwd) this.#ensureSession(nativeId, verifiedCwd, { authorizeWorkspace: true });
+      existing.journal.source.flushPending();
       this.#publishSessionOnline(existing);
-      if (wasDetached) {
-        this.#announceSession(existing);
-      }
-      return {
-        sessionId: existing.publicId,
-        spawnMode: "headless",
-        ...(activeConn.pid ? { pid: activeConn.pid } : {}),
-      };
+      if (wasDetached) this.#announceSession(existing);
+      return toActivation(existing.publicId);
     }
 
-    if (this.#handshake?.loadSession || this.#handshake?.supportsResume) {
-      const connection = activeConn;
-      const loadTask = (async (): Promise<LiveSession> => {
-        let knownCwd = this.#knownSessionCwds.get(nativeId);
-        if (!knownCwd && this.#handshake?.supportsList) {
-          await this.catalog().catch(() => []);
-          requireSameConn();
-          knownCwd = this.#knownSessionCwds.get(nativeId);
-        }
-        if (!knownCwd) {
-          throw new ActivationError("cwd_missing", "无法解析该扩展会话的工作目录，请先刷新会话列表");
-        }
-        requireSameConn();
-        const racedExisting = this.#sessions.get(nativeId);
-        if (racedExisting && !racedExisting.replaying) {
-          racedExisting.activatedByClient = true;
-          racedExisting.detachedView = false;
-          this.#ensureSession(nativeId, knownCwd, { authorizeWorkspace: true });
-          this.#publishSessionOnline(racedExisting);
-          this.#announceSession(racedExisting);
-          return racedExisting;
-        }
-        if (!this.#sessions.has(nativeId)) {
-          this.#admitLiveSessionSlot(true);
-        }
-        if (this.#handshake?.loadSession) {
-          const live = this.#ensureSession(nativeId, knownCwd, { authorizeWorkspace: true });
-          live.activatedByClient = true;
-          live.detachedView = false;
-          live.replaying = true;
-          let loadSucceeded = false;
-          try {
-            const res = record(
-              await connection.request(
-                "session/load",
-                { sessionId: nativeId, cwd: knownCwd, mcpServers: [] },
-                30_000,
-              ),
-            );
-            requireSameConn();
-            this.#applySessionConfigResponse(live, res);
-            loadSucceeded = true;
-          } finally {
-            live.replaying = false;
-            if (loadSucceeded) {
-              this.#finalizeReplayTurn(live);
-            } else if (this.#sessions.get(nativeId) === live) {
-              this.#sessions.delete(nativeId);
-              if (this.#connection === connection) {
-                await this.#toolkit.releaseSession(nativeId).catch(() => {});
-              }
-            }
-          }
-          this.#publishSessionOnline(live);
-          return live;
-        }
-        const res = record(
-          await connection.request(
-            "session/resume",
-            { sessionId: nativeId, cwd: knownCwd, mcpServers: [] },
-            30_000,
-          ),
-        );
-        requireSameConn();
-        if (!this.#sessions.has(nativeId)) {
-          this.#admitLiveSessionSlot(true);
-        }
+    if (!this.#handshake?.loadSession && !this.#handshake?.supportsResume) {
+      throw new ActivationError("session_not_found", `${this.#descriptor.title} 未声明 loadSession 历史恢复能力`);
+    }
+
+    const loadTask = (async (): Promise<LiveSession> => {
+      const knownCwd = await this.#resolveKnownCwd(nativeId, requireSameConn);
+      if (!knownCwd) throw new ActivationError("cwd_missing", "无法解析该扩展会话的工作目录，请先刷新会话列表");
+      requireSameConn();
+      const racedExisting = this.#sessions.get(nativeId);
+      if (racedExisting && !racedExisting.replaying) {
+        racedExisting.activatedByClient = true;
+        racedExisting.detachedView = false;
+        this.#ensureSession(nativeId, knownCwd, { authorizeWorkspace: true });
+        this.#publishSessionOnline(racedExisting);
+        this.#announceSession(racedExisting);
+        return racedExisting;
+      }
+      if (this.#handshake?.loadSession) {
+        if (!this.#sessions.has(nativeId)) this.#admitLiveSessionSlot(true);
         const live = this.#ensureSession(nativeId, knownCwd, { authorizeWorkspace: true });
         live.activatedByClient = true;
         live.detachedView = false;
-        this.#applySessionConfigResponse(live, res);
+        live.replaying = true;
+        let succeeded = false;
+        try {
+          const res = record(await activeConn.request("session/load", {
+            sessionId: nativeId, cwd: knownCwd, mcpServers: [],
+          }, 30_000));
+          requireSameConn();
+          this.#applySessionConfigResponse(live, res);
+          succeeded = true;
+        } finally {
+          live.replaying = false;
+          if (succeeded) {
+            this.#finalizeReplayTurn(live);
+          } else if (this.#sessions.get(nativeId) === live) {
+            this.#sessions.delete(nativeId);
+            if (this.#connection === activeConn) await this.#toolkit.releaseSession(nativeId).catch(() => {});
+          }
+        }
         this.#publishSessionOnline(live);
         return live;
-      })().finally(() => {
-        if (this.#loadingSessions.get(nativeId) === loadTask) {
-          this.#loadingSessions.delete(nativeId);
-        }
-      });
-      this.#loadingSessions.set(nativeId, loadTask);
-      const live = await loadTask;
+      }
+      const res = record(await activeConn.request("session/resume", {
+        sessionId: nativeId, cwd: knownCwd, mcpServers: [],
+      }, 30_000));
       requireSameConn();
-      context?.requireCurrent?.();
-      return {
-        sessionId: live.publicId,
-        spawnMode: "headless",
-        ...(activeConn.pid ? { pid: activeConn.pid } : {}),
-      };
-    }
+      if (!this.#sessions.has(nativeId)) this.#admitLiveSessionSlot(true);
+      const live = this.#ensureSession(nativeId, knownCwd, { authorizeWorkspace: true });
+      live.activatedByClient = true;
+      live.detachedView = false;
+      this.#applySessionConfigResponse(live, res);
+      this.#publishSessionOnline(live);
+      return live;
+    })().finally(() => {
+      if (this.#loadingSessions.get(nativeId) === loadTask) this.#loadingSessions.delete(nativeId);
+    });
+    this.#loadingSessions.set(nativeId, loadTask);
+    const live = await loadTask;
+    requireSameConn();
+    context?.requireCurrent?.();
+    return toActivation(live.publicId);
+  }
 
-    throw new ActivationError(
-      "session_not_found",
-      `${this.#descriptor.title} 未声明 loadSession 历史恢复能力`,
-    );
+  #requestPeerTurnCancel(session: LiveSession, activeTurn: ActiveTurn): void {
+    activeTurn.stopping = true;
+    this.#connection?.notify("session/cancel", { sessionId: session.nativeId });
+    if (activeTurn.origin === "peer" && !activeTurn.stopTimer) {
+      activeTurn.stopTimer = setTimeout(() => {
+        activeTurn.stopTimer = undefined;
+        if (session.turn === activeTurn) {
+          this.#cancelQueuedFollowUps(session);
+          this.#completeTurn(session, activeTurn, "cancelled", { drainFollowUps: false });
+        }
+      }, STOP_CANCEL_GRACE_MS);
+      activeTurn.stopTimer.unref?.();
+    }
+  }
+
+  #runConfigRpc(session: LiveSession, commandId: string, method: string, params: JsonObject, onApplied: (res: unknown) => void): void {
+    if (!this.#connection) return;
+    void this.#connection.request(method, params, 15_000)
+      .then((res) => {
+        onApplied(res);
+        this.#publishMetadataChange(session);
+        this.#emitCommandResult(session.publicId, commandId, true, "success");
+      })
+      .catch((err) => {
+        this.#emitCommandResult(session.publicId, commandId, false, "failure", err instanceof Error ? err.message : String(err));
+      });
   }
 
   dispatchCommand(runtimeId: string, commandId: string, command: RuntimeCommand): CommandDispatch {
     const nativeId = this.nativeIdFromPublic(runtimeId);
-    if (!nativeId) return "offline";
-    const session = this.#sessions.get(nativeId);
-    if (!session || session.detachedView || session.replaying || !this.isReady() || !this.#connection) {
-      return "offline";
-    }
+    const session = nativeId ? this.#sessions.get(nativeId) : undefined;
+    if (!session || session.detachedView || session.replaying || !this.isReady() || !this.#connection) return "offline";
 
     switch (command.type) {
       case "session.sync": {
-        session.source.flushPending();
-        const published = session.source.published();
-        this.#emitSession(
-          session,
-          session.preparer.select({
-            entries: session.entries,
-            sessionId: session.publicId,
-            leafId: session.entries.at(-1)?.entryId ?? null,
-            request: { ...command, range: command.range ?? "preview" },
-            ...(published ? { source: published } : {}),
-          }),
-        );
+        this.#emitSession(session, session.journal.selectSync(command));
         this.#emitCapabilities(session);
         this.#emitCommandResult(session.publicId, commandId, true, "success");
         return "handled";
       }
-
       case "user_message": {
         if (session.turn && !command.delivery) {
           this.#emitCommandResult(session.publicId, commandId, false, "failure", "runtime_busy");
@@ -1110,61 +822,34 @@ export class ExtAcpBackend implements AgentBackend {
           session.cwd = verifiedCwd;
           this.#toolkit.registerSession(session.nativeId, verifiedCwd);
         }
-        const clientMessageId = command.messageId ?? randomUUID();
+        const item: QueuedFollowUp = {
+          commandId,
+          text: command.text,
+          clientMessageId: command.messageId ?? randomUUID(),
+          ...(command.attachments ? { attachments: command.attachments } : {}),
+          ...(command.delivery === "steer" ? { isSteer: true } : {}),
+        };
         if (session.turn) {
           if (command.delivery === "steer") {
             const activeTurn = session.turn;
             this.#cancelQueuedFollowUps(session);
-            session.followUps.push({
-              commandId,
-              text: command.text,
-              clientMessageId,
-              ...(command.attachments ? { attachments: command.attachments } : {}),
-              isSteer: true,
-            });
+            session.followUps.push(item);
             this.#emitCommandResult(session.publicId, commandId, true, "pending");
-            activeTurn.stopping = true;
             this.#cancelApprovals(session, "cancelled", activeTurn.id);
-            this.#connection.notify("session/cancel", { sessionId: session.nativeId });
-            if (activeTurn.origin === "peer" && !activeTurn.stopTimer) {
-              activeTurn.stopTimer = setTimeout(() => {
-                activeTurn.stopTimer = undefined;
-                if (session.turn === activeTurn) {
-                  this.#cancelQueuedFollowUps(session);
-                  this.#completeTurn(session, activeTurn, "cancelled", { drainFollowUps: false });
-                }
-              }, STOP_CANCEL_GRACE_MS);
-              activeTurn.stopTimer.unref?.();
-            }
-            return "handled";
-          } else {
-            if (session.followUps.length >= 32) {
-              this.#emitCommandResult(session.publicId, commandId, false, "failure", "runtime_busy");
-              return "handled";
-            }
-            session.followUps.push({
-              commandId,
-              text: command.text,
-              clientMessageId,
-              ...(command.attachments ? { attachments: command.attachments } : {}),
-            });
-            this.#emitCommandResult(session.publicId, commandId, true, "pending");
+            this.#requestPeerTurnCancel(session, activeTurn);
             return "handled";
           }
+          if (session.followUps.length >= 32) {
+            this.#emitCommandResult(session.publicId, commandId, false, "failure", "runtime_busy");
+            return "handled";
+          }
+          session.followUps.push(item);
+          this.#emitCommandResult(session.publicId, commandId, true, "pending");
+          return "handled";
         }
-        this.#startMobilePromptTurn(
-          session,
-          {
-            commandId,
-            text: command.text,
-            clientMessageId,
-            ...(command.attachments ? { attachments: command.attachments } : {}),
-          },
-          true,
-        );
+        this.#startMobilePromptTurn(session, item, true);
         return "handled";
       }
-
       case "stop": {
         if (!session.turn && session.followUps.length === 0) {
           this.#emitCommandResult(session.publicId, commandId, false, "not_cancelable");
@@ -1175,25 +860,12 @@ export class ExtAcpBackend implements AgentBackend {
           this.#emitCommandResult(session.publicId, commandId, true, "success");
           return "handled";
         }
-        const activeTurn = session.turn;
-        activeTurn.stopping = true;
-        activeTurn.stops.add(commandId);
+        session.turn.stops.add(commandId);
         this.#emitCommandResult(session.publicId, commandId, true, "pending");
         this.#cancelApprovals(session, "cancelled");
-        this.#connection.notify("session/cancel", { sessionId: session.nativeId });
-        if (activeTurn.origin === "peer" && !activeTurn.stopTimer) {
-          activeTurn.stopTimer = setTimeout(() => {
-            activeTurn.stopTimer = undefined;
-            if (session.turn === activeTurn) {
-              this.#cancelQueuedFollowUps(session);
-              this.#completeTurn(session, activeTurn, "cancelled", { drainFollowUps: false });
-            }
-          }, STOP_CANCEL_GRACE_MS);
-          activeTurn.stopTimer.unref?.();
-        }
+        this.#requestPeerTurnCancel(session, session.turn);
         return "handled";
       }
-
       case "interaction.respond": {
         const pending = session.approvals.get(command.requestId);
         if (!pending) {
@@ -1202,46 +874,25 @@ export class ExtAcpBackend implements AgentBackend {
         }
         const payload = pending.decode(command.response);
         if (!payload && command.response.kind !== "cancel") {
-          this.#emitCommandResult(
-            session.publicId,
-            commandId,
-            false,
-            "failure",
-            "invalid_interaction_response",
-          );
+          this.#emitCommandResult(session.publicId, commandId, false, "failure", "invalid_interaction_response");
           return "handled";
         }
         clearTimeout(pending.timer);
         session.approvals.delete(command.requestId);
-        if (command.response.kind === "cancel" || !payload) {
-          if (pending.rpc.method === "elicitation/create") pending.rpc.respond({ action: "cancel" });
-          else pending.rpc.respond({ outcome: { outcome: "cancelled" } });
-        } else {
-          pending.rpc.respond(payload);
-        }
-        this.#emitSession(session, {
-          type: "interaction.resolved",
-          requestId: command.requestId,
-          source: "remote",
-        });
+        if (command.response.kind === "cancel" || !payload) respondApprovalCancelled(pending.rpc);
+        else pending.rpc.respond(payload);
+        this.#emitSession(session, { type: "interaction.resolved", requestId: command.requestId, source: "remote" });
         this.#publishMetadataChange(session);
         this.#emitCommandResult(session.publicId, commandId, true, "success");
         return "handled";
       }
-
       case "session.close": {
         if (command.sessionId !== session.publicId) {
           this.#emitCommandResult(session.publicId, commandId, false, "failure", "session_mismatch");
           return "handled";
         }
         if (!command.closeGeneration || command.closeGeneration !== session.closeGeneration) {
-          this.#emitCommandResult(
-            session.publicId,
-            commandId,
-            false,
-            "failure",
-            "close_generation_mismatch",
-          );
+          this.#emitCommandResult(session.publicId, commandId, false, "failure", "close_generation_mismatch");
           return "handled";
         }
         if (this.#descriptor.viewOnlyClose) {
@@ -1249,170 +900,93 @@ export class ExtAcpBackend implements AgentBackend {
           this.#detachSessionView(session, "已退出手机视图");
           return "handled";
         }
-        void this.#closeNativeSession(session, commandId);
+        void this.#executeNativeClose(session, commandId);
         return "handled";
       }
-
       case "permissions.update": {
-        if (
-          command.settingId === "mode" &&
-          session.availableModes.some((m) => m.id === command.value)
-        ) {
-          void this.#connection
-            .request(
-              "session/set_mode",
-              { sessionId: session.nativeId, modeId: command.value },
-              15_000,
-            )
-            .then(() => {
-              session.currentMode = command.value;
-              this.#publishMetadataChange(session);
-              this.#emitCommandResult(session.publicId, commandId, true, "success");
-            })
-            .catch((err) => {
-              this.#emitCommandResult(
-                session.publicId,
-                commandId,
-                false,
-                "failure",
-                err instanceof Error ? err.message : String(err),
-              );
-            });
+        if (command.settingId === "mode" && session.availableModes.some((m) => m.id === command.value)) {
+          this.#runConfigRpc(session, commandId, "session/set_mode", { sessionId: session.nativeId, modeId: command.value }, () => {
+            session.currentMode = command.value;
+          });
           return "handled";
         }
         const opt = session.configOptions.find((item) => item.id === command.settingId);
         if (opt && opt.options.some((o) => o.value === command.value)) {
-          void this.#connection
-            .request(
-              "session/set_config_option",
-              { sessionId: session.nativeId, configId: opt.id, value: command.value },
-              15_000,
-            )
-            .then((res) => {
-              this.#applySessionConfigResponse(session, record(res));
-              this.#publishMetadataChange(session);
-              this.#emitCapabilities(session);
-              this.#emitCommandResult(session.publicId, commandId, true, "success");
-            })
-            .catch((err) => {
-              this.#emitCommandResult(
-                session.publicId,
-                commandId,
-                false,
-                "failure",
-                err instanceof Error ? err.message : String(err),
-              );
-            });
+          this.#runConfigRpc(session, commandId, "session/set_config_option", {
+            sessionId: session.nativeId, configId: opt.id, value: command.value,
+          }, (res) => {
+            this.#applySessionConfigResponse(session, record(res));
+            this.#emitCapabilities(session);
+          });
           return "handled";
         }
-        this.#emitCommandResult(
-          session.publicId,
-          commandId,
-          false,
-          "failure",
-          "configuration_unavailable",
-        );
+        this.#emitCommandResult(session.publicId, commandId, false, "failure", "configuration_unavailable");
         return "handled";
       }
-
       case "slash.execute": {
-        if (
-          command.name === "quit" ||
-          command.name === RUNTIME_VIEW_CLOSE_CAPABILITY ||
-          command.name === RUNTIME_CLOSE_CAPABILITY
-        ) {
+        if (command.name === "quit" || command.name === RUNTIME_VIEW_CLOSE_CAPABILITY || command.name === RUNTIME_CLOSE_CAPABILITY) {
           if (this.#descriptor.viewOnlyClose) {
             this.#emitCommandResult(session.publicId, commandId, true, "success");
             this.#detachSessionView(session, "已退出手机视图");
             return "handled";
           }
-          void this.#closeNativeSession(session, commandId);
+          void this.#executeNativeClose(session, commandId);
           return "handled";
         }
-        const opt = session.configOptions.find(
-          (item) =>
-            item.id === command.name || (command.name === "model" && item.category === "model"),
-        );
+        const opt = session.configOptions.find((item) => item.id === command.name || (command.name === "model" && item.category === "model"));
         if (opt && command.args.trim()) {
-          void this.#connection
-            .request(
-              "session/set_config_option",
-              { sessionId: session.nativeId, configId: opt.id, value: command.args.trim() },
-              15_000,
-            )
-            .then((res) => {
-              this.#applySessionConfigResponse(session, record(res));
-              this.#publishMetadataChange(session);
-              this.#emitCapabilities(session);
-              this.#emitCommandResult(session.publicId, commandId, true, "success");
-            })
-            .catch((err) => {
-              this.#emitCommandResult(
-                session.publicId,
-                commandId,
-                false,
-                "failure",
-                err instanceof Error ? err.message : String(err),
-              );
-            });
+          this.#runConfigRpc(session, commandId, "session/set_config_option", {
+            sessionId: session.nativeId, configId: opt.id, value: command.args.trim(),
+          }, (res) => {
+            this.#applySessionConfigResponse(session, record(res));
+            this.#emitCapabilities(session);
+          });
           return "handled";
         }
         return "unsupported";
       }
-
       default:
         return "unsupported";
     }
   }
 
-  #ensureSession(
-    nativeId: string,
-    cwd: string,
-    options: { authorizeWorkspace?: boolean } = {},
-  ): LiveSession {
+  #ensureSession(nativeId: string, cwd: string, options: { authorizeWorkspace?: boolean } = {}): LiveSession {
     const existing = this.#sessions.get(nativeId);
-    const normalizedCwd =
-      cwd && isAbsolute(cwd)
-        ? normalizeWorkspaceCwd(cwd)
-        : (this.#knownSessionCwds.get(nativeId) ?? "");
-    if (existing) {
-      if (normalizedCwd && (!existing.cwd || options.authorizeWorkspace === true)) {
-        existing.cwd = normalizedCwd;
-      }
+    const normalizedCwd = cwd && isAbsolute(cwd) ? normalizeWorkspaceCwd(cwd) : (this.#knownSessionCwds.get(nativeId) ?? "");
+    const registerWorkspace = () => {
       if (options.authorizeWorkspace === true && normalizedCwd) {
         this.#rememberKnownCwd(nativeId, normalizedCwd);
-        if (!this.isRemoteEndpoint) {
-          this.#toolkit.registerSession(nativeId, normalizedCwd);
-        }
+        if (!this.isRemoteEndpoint) this.#toolkit.registerSession(nativeId, normalizedCwd);
       }
+    };
+    if (existing) {
+      if (normalizedCwd && (!existing.cwd || options.authorizeWorkspace === true)) existing.cwd = normalizedCwd;
+      registerWorkspace();
       return existing;
     }
     const publicId = this.publicId(nativeId);
-    if (options.authorizeWorkspace === true && normalizedCwd) {
-      this.#rememberKnownCwd(nativeId, normalizedCwd);
-      if (!this.isRemoteEndpoint) {
-        this.#toolkit.registerSession(nativeId, normalizedCwd);
-      }
-    }
+    registerWorkspace();
     const now = Date.now();
     const session: LiveSession = {
       nativeId,
       publicId,
+      journal: new ExtSessionJournal({
+        publicId,
+        kind: this.kind,
+        emitLive: (ev) => this.#emitSession(session, ev),
+        emitSource: (ev) => {
+          if (session.onlinePublished) this.#emitSession(session, ev);
+        },
+        coalesceMs: 30,
+        clampEntryToBudget: true,
+        ...(this.#options.maxSessionEntries !== undefined ? { maxEntries: this.#options.maxSessionEntries } : {}),
+        ...(this.#options.maxSessionEntryBytes !== undefined ? { maxBytes: this.#options.maxSessionEntryBytes } : {}),
+      }),
       closeGeneration: randomUUID(),
       cwd: normalizedCwd,
       title: "",
       createdAt: now,
       modifiedAt: now,
-      entries: [],
-      entryBytes: 0,
-      source: new RecoverableSessionSource(
-        publicId,
-        (ev) => {
-          if (session.onlinePublished) this.#emitSession(session, ev);
-        },
-        { coalesceMs: 30 },
-      ),
-      preparer: new SessionSyncPreparer(),
       turn: undefined,
       replaying: false,
       detachedView: false,
@@ -1427,109 +1001,61 @@ export class ExtAcpBackend implements AgentBackend {
     return session;
   }
 
-  #startMobilePromptTurn(
-    session: LiveSession,
-    item: QueuedFollowUp,
-    emitInitialPending: boolean,
-  ): void {
+  #startMobilePromptTurn(session: LiveSession, item: QueuedFollowUp, emitInitialPending: boolean): void {
     const conn = this.#connection;
     if (!conn || !this.isReady()) {
       this.#emitCommandResult(session.publicId, item.commandId, false, "failure", "runtime_offline");
       return;
     }
     const promptBlocks: Array<{ type: "text"; text: string }> = [];
-    if (item.text) {
-      promptBlocks.push({ type: "text", text: item.text });
-    }
+    if (item.text) promptBlocks.push({ type: "text", text: item.text });
     if (Array.isArray(item.attachments) && item.attachments.length > 0) {
-      const refs = item.attachments.map((p) => `[Attached file: ${p}]`).join("\n");
-      promptBlocks.push({ type: "text", text: refs });
+      promptBlocks.push({ type: "text", text: item.attachments.map((p) => `[Attached file: ${p}]`).join("\n") });
     }
-    if (promptBlocks.length === 0) {
-      promptBlocks.push({ type: "text", text: item.text });
-    }
-    const expectedEchoText = promptBlocks.map((b) => b.text).join("");
+    if (promptBlocks.length === 0) promptBlocks.push({ type: "text", text: item.text });
     const turn = this.#beginTurn(session, {
       origin: "mobile",
       userText: item.text,
       clientMessageId: item.clientMessageId,
       commandId: item.commandId,
-      expectedEchoText,
+      expectedEchoText: promptBlocks.map((b) => b.text).join(""),
     });
-    if (emitInitialPending) {
-      this.#emitCommandResult(session.publicId, item.commandId, true, "pending");
-    }
-    void conn
-      .request(
-        "session/prompt",
-        {
-          sessionId: session.nativeId,
-          prompt: promptBlocks,
-          _meta: { clientMessageId: item.clientMessageId },
-        },
-        0,
-      )
+    if (emitInitialPending) this.#emitCommandResult(session.publicId, item.commandId, true, "pending");
+    void conn.request("session/prompt", {
+      sessionId: session.nativeId, prompt: promptBlocks, _meta: { clientMessageId: item.clientMessageId },
+    }, 0)
       .then((res) => {
-        const stopReason =
-          typeof record(res).stopReason === "string" ? String(record(res).stopReason) : "end_turn";
-        if (session.turn === turn) {
-          this.#completeTurn(
-            session,
-            turn,
-            stopReason === "cancelled" || turn.stopping ? "cancelled" : "completed",
-          );
-        }
+        if (session.turn !== turn) return;
+        const stopReason = typeof record(res).stopReason === "string" ? String(record(res).stopReason) : "end_turn";
+        this.#completeTurn(session, turn, stopReason === "cancelled" || turn.stopping ? "cancelled" : "completed");
       })
       .catch((err) => {
-        if (session.turn === turn) {
-          const cancelled = turn.stopping;
-          if (!cancelled && !turn.assistant) {
-            this.#appendAssistantDelta(
-              session,
-              turn,
-              "text",
-              `请求失败：${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-          this.#completeTurn(session, turn, cancelled ? "cancelled" : "failed");
+        if (session.turn !== turn) return;
+        if (!turn.stopping && !turn.assistant) {
+          turn.echoDone = true;
+          session.journal.appendAssistantDelta(turn, "text", `请求失败：${err instanceof Error ? err.message : String(err)}`, true);
         }
+        this.#completeTurn(session, turn, turn.stopping ? "cancelled" : "failed");
       });
   }
 
   #cancelQueuedFollowUps(session: LiveSession): void {
-    const queued = session.followUps.splice(0, session.followUps.length);
-    for (const item of queued) {
+    for (const item of session.followUps.splice(0, session.followUps.length)) {
       this.#emitCommandResult(session.publicId, item.commandId, false, "cancelled");
     }
   }
 
-  #clearStopTimer(turn: ActiveTurn): void {
-    if (turn.stopTimer) {
-      clearTimeout(turn.stopTimer);
-      turn.stopTimer = undefined;
-    }
-  }
-
-  #cancelApprovals(
-    session: LiveSession,
-    reason: "cancelled" | "owner_closed" | "disconnected",
-    onlyTurnId?: string,
-  ): void {
+  #cancelApprovals(session: LiveSession, reason: "cancelled" | "owner_closed" | "disconnected", onlyTurnId?: string): void {
     let changed = false;
     for (const [reqId, pending] of session.approvals) {
-      if (onlyTurnId !== undefined && pending.turnId !== onlyTurnId) {
-        continue;
-      }
+      if (onlyTurnId !== undefined && pending.turnId !== onlyTurnId) continue;
       clearTimeout(pending.timer);
       session.approvals.delete(reqId);
-      if (pending.rpc.method === "elicitation/create") pending.rpc.respond({ action: "cancel" });
-      else pending.rpc.respond({ outcome: { outcome: "cancelled" } });
+      respondApprovalCancelled(pending.rpc);
       this.#emitSession(session, { type: "interaction.cancelled", requestId: reqId, reason });
       changed = true;
     }
-    if (changed) {
-      this.#publishMetadataChange(session);
-    }
+    if (changed) this.#publishMetadataChange(session);
   }
 
   #consumeMobileEcho(turn: ActiveTurn, chunkText: string): boolean {
@@ -1538,115 +1064,38 @@ export class ExtAcpBackend implements AgentBackend {
     const candidate = turn.echoedText + chunkText;
     const trimmedCandidate = candidate.replace(/\n+/gu, "");
     const trimmedExpected = turn.expectedEchoText.replace(/\n+/gu, "");
-    if (!turn.expectedEchoText.startsWith(candidate) && !trimmedExpected.startsWith(trimmedCandidate)) {
-      return false;
-    }
+    if (!turn.expectedEchoText.startsWith(candidate) && !trimmedExpected.startsWith(trimmedCandidate)) return false;
     turn.echoedText = candidate;
-    if (
-      candidate.length >= turn.expectedEchoText.length ||
-      trimmedCandidate.length >= trimmedExpected.length
-    ) {
+    if (candidate.length >= turn.expectedEchoText.length || trimmedCandidate.length >= trimmedExpected.length) {
       turn.echoDone = true;
     }
     return true;
   }
 
-  #updateCommittedUserEntry(session: LiveSession, turn: ActiveTurn, nextText: string): void {
-    const bounded = clampUtf8Text(nextText, this.#maxUserMessageBytes);
-    turn.userText = bounded;
-    if (!turn.userMessage) {
-      const msgId = turn.clientMessageId ?? randomUUID();
-      const userMessage: ChatMessage = {
-        messageId: msgId,
-        ...(turn.clientMessageId ? { clientMessageId: turn.clientMessageId } : {}),
-        role: "user",
-        content: [{ type: "text", text: bounded }],
-        timestamp: turn.startedAt,
-      };
-      turn.userMessage = userMessage;
-      const entry = this.#commitEntry(session, userMessage, turn);
-      turn.persistedMessages.push({ messageId: userMessage.messageId, entryId: entry.entryId });
-      if (!session.replaying) {
-        this.#emitSession(session, { type: "message.started", message: userMessage });
-        this.#emitSession(session, { type: "message.finished", message: userMessage });
-      }
-      return;
-    }
-    const updatedMsg = clampMessageToByteBudget(
-      { ...turn.userMessage, content: [{ type: "text", text: bounded }] },
-      this.#maxSessionEntryBytes,
-    );
-    turn.userMessage = updatedMsg;
-    const targetEntryId = `entry:${updatedMsg.messageId}`;
-    const idx = session.entries.findIndex((e) => e.entryId === targetEntryId);
-    if (idx >= 0) {
-      const prev = session.entries[idx]!;
-      const prevSize = ENTRY_BYTES.get(prev) ?? 0;
-      const nextSize = estimateMessageBytes(updatedMsg);
-      const nextEntry: RemoteSessionEntry = { ...prev, data: { message: updatedMsg } };
-      ENTRY_BYTES.set(nextEntry, nextSize);
-      session.entries[idx] = nextEntry;
-      session.entryBytes = Math.max(0, session.entryBytes - prevSize) + nextSize;
-    }
-    if (!session.replaying) {
-      session.source.reconcile(
-        session.entries,
-        session.entries.at(-1)?.entryId ?? null,
-        turn.persistedMessages,
-      );
-      this.#emitSession(session, { type: "message.finished", message: updatedMsg });
-    }
-  }
-
   #handleNotification(method: string, params: JsonObject): void {
-    if (
-      method === "$/cancel_request" ||
-      method === "session/permission_resolved" ||
-      method === "session/interaction_resolved"
-    ) {
-      const targetSessionId =
-        typeof params.sessionId === "string" && params.sessionId.trim()
-          ? params.sessionId.trim()
-          : undefined;
+    if (method === "$/cancel_request" || method === "session/permission_resolved" || method === "session/interaction_resolved") {
+      const targetSessionId = typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : undefined;
       const targetReqId = params.requestId ?? params.id;
-      const targetToolCallId =
-        targetSessionId !== undefined && typeof params.toolCallId === "string"
-          ? params.toolCallId
-          : undefined;
-      const candidateSessions =
-        targetSessionId !== undefined
-          ? this.#sessions.has(targetSessionId)
-            ? [this.#sessions.get(targetSessionId)!]
-            : []
-          : [...this.#sessions.values()];
-      for (const session of candidateSessions) {
+      const targetToolCallId = targetSessionId !== undefined && typeof params.toolCallId === "string" ? params.toolCallId : undefined;
+      const candidates = targetSessionId !== undefined
+        ? (this.#sessions.has(targetSessionId) ? [this.#sessions.get(targetSessionId)!] : [])
+        : [...this.#sessions.values()];
+      for (const session of candidates) {
         for (const [orbisReqId, pending] of session.approvals) {
-          if (
-            (targetReqId !== undefined &&
-              (pending.rpcId === targetReqId ||
-                pending.nativeRequestId === targetReqId ||
-                orbisReqId === targetReqId)) ||
-            (targetToolCallId !== undefined && pending.toolCallId === targetToolCallId)
-          ) {
-            clearTimeout(pending.timer);
-            session.approvals.delete(orbisReqId);
-            if (pending.rpc.method === "elicitation/create") pending.rpc.respond({ action: "cancel" });
-            else pending.rpc.respond({ outcome: { outcome: "cancelled" } });
-            if (method === "$/cancel_request") {
-              this.#emitSession(session, {
-                type: "interaction.cancelled",
-                requestId: orbisReqId,
-                reason: "cancelled",
-              });
-            } else {
-              this.#emitSession(session, {
-                type: "interaction.resolved",
-                requestId: orbisReqId,
-                source: "local",
-              });
-            }
-            this.#publishMetadataChange(session);
-          }
+          const matchesId = targetReqId !== undefined
+            && (pending.rpcId === targetReqId || pending.nativeRequestId === targetReqId || orbisReqId === targetReqId);
+          const matchesTool = targetToolCallId !== undefined && pending.toolCallId === targetToolCallId;
+          if (!matchesId && !matchesTool) continue;
+          clearTimeout(pending.timer);
+          session.approvals.delete(orbisReqId);
+          respondApprovalCancelled(pending.rpc);
+          this.#emitSession(
+            session,
+            method === "$/cancel_request"
+              ? { type: "interaction.cancelled", requestId: orbisReqId, reason: "cancelled" }
+              : { type: "interaction.resolved", requestId: orbisReqId, source: "local" },
+          );
+          this.#publishMetadataChange(session);
         }
       }
       return;
@@ -1655,181 +1104,149 @@ export class ExtAcpBackend implements AgentBackend {
     if (method !== "session/update") return;
     const nativeId = this.#validNativeSessionId(params.sessionId);
     if (!nativeId) return;
-    if (
-      !this.#sessions.has(nativeId) &&
-      (this.#detachedViewSessions.has(nativeId) || this.#closedNativeSessions.has(nativeId))
-    ) {
-      return;
-    }
+    if (!this.#sessions.has(nativeId) && (this.#detachedViewSessions.has(nativeId) || this.#closedNativeSessions.has(nativeId))) return;
     const update = record(params.update);
     const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
     if (!kind) return;
 
     const isNewSession = !this.#sessions.has(nativeId);
-    if (isNewSession && !this.#admitLiveSessionSlot(false)) {
-      return;
-    }
-    const cwdHint =
-      typeof params.cwd === "string" && isAbsolute(params.cwd)
-        ? normalizeWorkspaceCwd(params.cwd)
-        : (this.#knownSessionCwds.get(nativeId) ?? "");
+    if (isNewSession && !this.#admitLiveSessionSlot(false)) return;
+    const cwdHint = typeof params.cwd === "string" && isAbsolute(params.cwd)
+      ? normalizeWorkspaceCwd(params.cwd) : (this.#knownSessionCwds.get(nativeId) ?? "");
     const session = this.#ensureSession(nativeId, cwdHint, { authorizeWorkspace: false });
-    if (cwdHint && !session.cwd) {
-      session.cwd = cwdHint;
-    }
+    if (cwdHint && !session.cwd) session.cwd = cwdHint;
     if (!session.onlinePublished && !session.replaying && !session.detachedView) {
       this.#publishSessionOnline(session);
-      if (isNewSession) {
-        this.onCatalogChange?.();
-      }
+      if (isNewSession) this.onCatalogChange?.();
     }
     session.modifiedAt = Date.now();
+    this.#ingestSessionUpdate(session, kind, update);
+  }
 
-    if (session.replaying) {
-      this.#ingestReplayUpdate(session, kind, update);
-      return;
-    }
-
+  #ingestSessionUpdate(session: LiveSession, kind: string, update: JsonObject): void {
+    const live = !session.replaying;
     switch (kind) {
       case "user_message_chunk": {
         const chunkText = extractContentText(update.content);
-        const meta = record(update._meta);
-        const echoedClientId =
-          typeof meta.clientMessageId === "string" ? meta.clientMessageId : undefined;
-
-        if (echoedClientId !== undefined) {
-          if (session.turn?.origin === "mobile" && session.turn.clientMessageId === echoedClientId) {
-            session.turn.echoDone = true;
+        const clientId = typeof record(update._meta).clientMessageId === "string" ? String(record(update._meta).clientMessageId) : undefined;
+        if (live) {
+          if (clientId !== undefined) {
+            if (session.turn?.origin === "mobile" && session.turn.clientMessageId === clientId) {
+              session.turn.echoDone = true;
+              return;
+            }
+            if (session.followUps.some((f) => f.clientMessageId === clientId)) return;
+          } else if (session.turn?.origin === "mobile" && this.#consumeMobileEcho(session.turn, chunkText)) {
             return;
           }
-          if (session.followUps.some((f) => f.clientMessageId === echoedClientId)) {
-            return;
-          }
-        } else if (
-          session.turn?.origin === "mobile" &&
-          this.#consumeMobileEcho(session.turn, chunkText)
-        ) {
+        } else if (!chunkText) {
           return;
         }
 
-        const shouldStartNewPeerTurn =
-          !session.turn ||
-          session.turn.origin !== "peer" ||
-          Boolean(session.turn.assistant) ||
-          session.turn.tools.size > 0 ||
-          (echoedClientId !== undefined &&
-            session.turn.clientMessageId !== undefined &&
-            session.turn.clientMessageId !== echoedClientId);
+        const canAppend = session.turn !== undefined
+          && session.turn.origin === "peer"
+          && !session.turn.assistant
+          && session.turn.tools.size === 0
+          && (!clientId || !session.turn.clientMessageId || session.turn.clientMessageId === clientId);
 
-        if (shouldStartNewPeerTurn) {
-          if (session.turn) {
-            const prior = session.turn;
-            const priorOutcome =
-              prior.origin === "mobile" && !prior.assistant && prior.tools.size === 0
-                ? "cancelled"
-                : "completed";
-            this.#completeTurn(session, prior, priorOutcome, { drainFollowUps: false });
+        if (!canAppend) {
+          if (!live) {
+            this.#finalizeReplayTurn(session);
+            session.turn = this.#newPeerTurn(clientId);
+          } else {
+            if (session.turn) {
+              const prior = session.turn;
+              this.#completeTurn(session, prior, prior.origin === "mobile" && !prior.assistant && prior.tools.size === 0 ? "cancelled" : "completed", { drainFollowUps: false });
+            }
+            this.#beginTurn(session, {
+              origin: "peer",
+              userText: clampUtf8Text(chunkText, this.#maxUserMessageBytes),
+              ...(clientId ? { clientMessageId: clientId } : {}),
+            });
+            return;
           }
-          this.#beginTurn(session, {
-            origin: "peer",
-            userText: clampUtf8Text(chunkText, this.#maxUserMessageBytes),
-            ...(echoedClientId ? { clientMessageId: echoedClientId } : {}),
-          });
-        } else if (chunkText && session.turn) {
+        }
+
+        const turn = session.turn!;
+        if (chunkText) {
           const maxBytes = this.#maxUserMessageBytes;
-          const usedBytes = encoder.encode(session.turn.userText).byteLength;
+          const usedBytes = encoder.encode(turn.userText).byteLength;
           if (usedBytes < maxBytes) {
             const piece = clampUtf8Text(chunkText, maxBytes - usedBytes);
             if (piece) {
-              this.#updateCommittedUserEntry(session, session.turn, session.turn.userText + piece);
+              turn.userText += piece;
+              turn.userMessage = session.journal.upsertUserMessage(turn, turn.userMessage, turn.userText, turn.clientMessageId, live);
             }
           }
         }
         return;
       }
-
-      case "agent_thought_chunk": {
-        const delta = extractContentText(update.content);
-        if (!delta) return;
-        const turn = session.turn ?? this.#beginTurn(session, { origin: "peer", userText: "" });
-        this.#appendAssistantDelta(session, turn, "thinking", delta);
-        return;
-      }
-
+      case "agent_thought_chunk":
       case "agent_message_chunk": {
         const delta = extractContentText(update.content);
         if (!delta) return;
-        const turn = session.turn ?? this.#beginTurn(session, { origin: "peer", userText: "" });
-        this.#appendAssistantDelta(session, turn, "text", delta);
+        const turn = session.turn ?? (live ? this.#beginTurn(session, { origin: "peer", userText: "" }) : (session.turn = this.#newPeerTurn()));
+        turn.echoDone = true;
+        session.journal.appendAssistantDelta(turn, kind === "agent_thought_chunk" ? "thinking" : "text", delta, live);
         return;
       }
-
       case "tool_call":
       case "tool_call_update": {
-        const turn = session.turn ?? this.#beginTurn(session, { origin: "peer", userText: "" });
-        this.#upsertToolCall(session, turn, update);
+        const turn = session.turn ?? (live ? this.#beginTurn(session, { origin: "peer", userText: "" }) : (session.turn = this.#newPeerTurn()));
+        this.#upsertToolCall(session, turn, update, live);
         return;
       }
-
       case "session_info_update": {
         if (typeof update.title === "string") {
           session.title = update.title.slice(0, 256);
-          this.#publishMetadataChange(session);
-          this.onCatalogChange?.();
+          if (live) {
+            this.#publishMetadataChange(session);
+            this.onCatalogChange?.();
+          }
         }
         return;
       }
-
       case "current_mode_update": {
         if (typeof update.currentModeId === "string") {
           session.currentMode = update.currentModeId;
-          this.#publishMetadataChange(session);
+          if (live) this.#publishMetadataChange(session);
         }
         return;
       }
-
       case "config_option_update": {
         this.#applySessionConfigResponse(session, update);
-        this.#publishMetadataChange(session);
-        this.#emitCapabilities(session);
-        return;
-      }
-
-      case "usage_update": {
-        const used =
-          typeof update.used === "number" ? Math.max(0, Math.floor(update.used)) : undefined;
-        const size =
-          typeof update.size === "number" && update.size > 0 ? Math.floor(update.size) : undefined;
-        if (used !== undefined && size !== undefined) {
-          session.contextUsage = {
-            tokens: used,
-            contextWindow: size,
-            percent: Math.min(100, Math.round((used / size) * 100)),
-          };
+        if (live) {
           this.#publishMetadataChange(session);
+          this.#emitCapabilities(session);
         }
         return;
       }
-
+      case "usage_update": {
+        const used = typeof update.used === "number" ? Math.max(0, Math.floor(update.used)) : undefined;
+        const size = typeof update.size === "number" && update.size > 0 ? Math.floor(update.size) : undefined;
+        if (used !== undefined && size !== undefined) {
+          session.contextUsage = { tokens: used, contextWindow: size, percent: Math.min(100, Math.round((used / size) * 100)) };
+          if (live) this.#publishMetadataChange(session);
+        }
+        return;
+      }
       case "turn_complete":
       case "session_turn_end": {
+        if (!live) {
+          this.#finalizeReplayTurn(session);
+          return;
+        }
         const activeTurn = session.turn;
         if (!activeTurn || activeTurn.origin !== "peer") return;
         const stopReason = typeof update.stopReason === "string" ? update.stopReason : "end_turn";
-        const resolvedOutcome =
-          stopReason === "cancelled" || activeTurn.stopping ? "cancelled" : "completed";
-        this.#completeTurn(session, activeTurn, resolvedOutcome);
+        this.#completeTurn(session, activeTurn, stopReason === "cancelled" || activeTurn.stopping ? "cancelled" : "completed");
         return;
       }
-
-      default:
-        return;
     }
   }
 
   async #handleRequest(req: AcpRequest): Promise<void> {
     if (await this.#toolkit.handleRequest(req)) return;
-
     if (req.method !== "elicitation/create" && req.method !== "session/request_permission") {
       req.reject(`Unsupported ACP client request: ${req.method}`);
       return;
@@ -1838,8 +1255,7 @@ export class ExtAcpBackend implements AgentBackend {
     const nativeId = this.#validNativeSessionId(req.params.sessionId);
     const session = nativeId ? this.#sessions.get(nativeId) : undefined;
     if (!session || session.closing || (session.detachedView && !this.#descriptor.viewOnlyClose)) {
-      if (req.method === "session/request_permission") req.respond({ outcome: { outcome: "cancelled" } });
-      else req.respond({ action: "decline" });
+      respondRequestDeclined(req);
       return;
     }
 
@@ -1849,34 +1265,11 @@ export class ExtAcpBackend implements AgentBackend {
         req.respond({ action: "decline" });
         return;
       }
-      const requestId = randomUUID();
-      const title =
-        typeof req.params.message === "string" && req.params.message.trim()
-          ? req.params.message.trim().slice(0, 512)
-          : this.#descriptor.title;
-      const interaction: InteractionRequest = {
-        runtimeId: session.publicId,
-        requestId,
-        extensionId: `orbis.${this.kind}.acp`,
-        expiresAt: Date.now() + INTERACTION_TTL_MS,
-        kind: "questionnaire",
-        title,
-        questions: form.questions,
-      };
-      const nativeReqId =
-        typeof req.params.requestId === "string" || typeof req.params.requestId === "number"
-          ? req.params.requestId
-          : undefined;
-      this.#registerApproval(session, {
-        requestId,
-        ...(req.id !== undefined ? { rpcId: req.id } : {}),
-        ...(nativeReqId !== undefined ? { nativeRequestId: nativeReqId } : {}),
-        request: interaction,
-        rpc: req,
-        decode: (resp) => {
-          const content = form.decode(resp);
-          return content ? { action: "accept", content } : undefined;
-        },
+      const title = typeof req.params.message === "string" && req.params.message.trim()
+        ? req.params.message.trim().slice(0, 512) : this.#descriptor.title;
+      this.#registerApproval(session, req, { kind: "questionnaire", title, questions: form.questions }, (resp) => {
+        const content = form.decode(resp);
+        return content ? { action: "accept", content } : undefined;
       });
       return;
     }
@@ -1888,31 +1281,17 @@ export class ExtAcpBackend implements AgentBackend {
     }
     const choices = new Map<string, string>();
     const visible: Array<{ value: string; label: string }> = [];
+    const fallbackLabels: Record<string, string> = {
+      allow_always: "始终允许", allow_once: "允许一次", reject_always: "始终拒绝", reject_once: "拒绝",
+    };
     for (const item of options) {
       const opt = record(item);
       const optionId = typeof opt.optionId === "string" ? opt.optionId.trim() : "";
-      const optKind = typeof opt.kind === "string" ? opt.kind : "";
-      if (
-        !optionId ||
-        !["allow_once", "allow_always", "reject_once", "reject_always"].includes(optKind)
-      ) {
-        continue;
-      }
+      const fallback = typeof opt.kind === "string" ? fallbackLabels[opt.kind] : undefined;
+      if (!optionId || !fallback) continue;
       const value = randomUUID();
       choices.set(value, optionId);
-      const fallbackLabel =
-        optKind === "allow_always"
-          ? "始终允许"
-          : optKind === "allow_once"
-            ? "允许一次"
-            : optKind === "reject_always"
-              ? "始终拒绝"
-              : "拒绝";
-      const label =
-        typeof opt.name === "string" && opt.name.trim()
-          ? opt.name.trim().slice(0, 120)
-          : fallbackLabel;
-      visible.push({ value, label });
+      visible.push({ value, label: typeof opt.name === "string" && opt.name.trim() ? opt.name.trim().slice(0, 120) : fallback });
     }
     if (visible.length === 0) {
       req.respond({ outcome: { outcome: "cancelled" } });
@@ -1920,97 +1299,99 @@ export class ExtAcpBackend implements AgentBackend {
     }
     const tool = record(req.params.toolCall);
     const toolCallId = typeof tool.toolCallId === "string" ? tool.toolCallId : undefined;
-    const rawTitle =
-      (typeof tool.title === "string" && tool.title.trim()) ||
-      (typeof tool.name === "string" && tool.name.trim()) ||
-      this.#descriptor.title;
+    const rawTitle = (typeof tool.title === "string" && tool.title.trim())
+      || (typeof tool.name === "string" && tool.name.trim())
+      || this.#descriptor.title;
+    this.#registerApproval(
+      session,
+      req,
+      { kind: "select", title: rawTitle.slice(0, 512), toolName: rawTitle.slice(0, 256), options: visible },
+      (resp) => {
+        const selected = resp.kind === "select" ? choices.get(resp.value) : undefined;
+        return selected ? { outcome: { outcome: "selected", optionId: selected } } : undefined;
+      },
+      toolCallId,
+    );
+  }
+
+  #scheduleApprovalTimeout(session: LiveSession, requestId: string, ttlMs: number): NodeJS.Timeout {
+    const timer = setTimeout(() => {
+      const active = session.approvals.get(requestId);
+      if (!active) return;
+      session.approvals.delete(requestId);
+      respondApprovalCancelled(active.rpc);
+      this.#emitSession(session, { type: "interaction.cancelled", requestId, reason: "timeout" });
+      this.#publishMetadataChange(session);
+    }, ttlMs);
+    timer.unref?.();
+    return timer;
+  }
+
+  #registerApproval(
+    session: LiveSession,
+    rpc: AcpRequest,
+    body:
+      | { kind: "questionnaire"; title: string; questions: QuestionnaireQuestion[] }
+      | { kind: "select"; title: string; toolName: string; options: Array<{ value: string; label: string }> },
+    decode: (response: InteractionResponse) => JsonObject | undefined,
+    toolCallId?: string,
+  ): void {
     const requestId = randomUUID();
-    const interaction: InteractionRequest = {
+    const nativeReqId = typeof rpc.params.requestId === "string" || typeof rpc.params.requestId === "number"
+      ? rpc.params.requestId : undefined;
+    const request: InteractionRequest = {
       runtimeId: session.publicId,
       requestId,
       extensionId: `orbis.${this.kind}.acp`,
       expiresAt: Date.now() + INTERACTION_TTL_MS,
-      kind: "select",
-      title: rawTitle.slice(0, 512),
-      toolName: rawTitle.slice(0, 256),
-      options: visible,
+      ...body,
     };
-    const nativeReqId =
-      typeof req.params.requestId === "string" || typeof req.params.requestId === "number"
-        ? req.params.requestId
-        : undefined;
-    this.#registerApproval(session, {
+    const turnId = session.turn?.id;
+    session.approvals.set(requestId, {
       requestId,
-      ...(req.id !== undefined ? { rpcId: req.id } : {}),
+      ...(turnId ? { turnId } : {}),
+      ...(rpc.id !== undefined ? { rpcId: rpc.id } : {}),
       ...(nativeReqId !== undefined ? { nativeRequestId: nativeReqId } : {}),
       ...(toolCallId ? { toolCallId } : {}),
-      request: interaction,
-      rpc: req,
-      decode: (resp) => {
-        const selectedOptionId = resp.kind === "select" ? choices.get(resp.value) : undefined;
-        return selectedOptionId
-          ? { outcome: { outcome: "selected", optionId: selectedOptionId } }
-          : undefined;
-      },
+      request,
+      rpc,
+      decode,
+      timer: this.#scheduleApprovalTimeout(session, requestId, INTERACTION_TTL_MS),
     });
+    this.#emitSession(session, { type: "interaction.requested", request });
+    this.#publishMetadataChange(session);
   }
 
-  #registerApproval(session: LiveSession, spec: Omit<PendingApproval, "timer">): void {
-    const turnId = session.turn?.id;
-    const timer = setTimeout(() => {
-      const active = session.approvals.get(spec.requestId);
-      if (!active) return;
-      session.approvals.delete(spec.requestId);
-      if (active.rpc.method === "elicitation/create") active.rpc.respond({ action: "cancel" });
-      else active.rpc.respond({ outcome: { outcome: "cancelled" } });
-      this.#emitSession(session, {
-        type: "interaction.cancelled",
-        requestId: spec.requestId,
-        reason: "timeout",
-      });
-      this.#publishMetadataChange(session);
-    }, INTERACTION_TTL_MS);
-    timer.unref?.();
-
-    session.approvals.set(spec.requestId, {
-      ...spec,
-      ...(turnId ? { turnId } : {}),
-      timer,
-    });
-    this.#emitSession(session, { type: "interaction.requested", request: spec.request });
-    this.#publishMetadataChange(session);
+  #newPeerTurn(clientMessageId?: string): ActiveTurn {
+    return {
+      id: randomUUID(),
+      startedAt: Date.now(),
+      origin: "peer",
+      userText: "",
+      ...(clientMessageId ? { clientMessageId } : {}),
+      expectedEchoText: "",
+      echoedText: "",
+      echoDone: true,
+      persistedMessages: [],
+      tools: new Map(),
+      commands: new Set(),
+      stops: new Set(),
+      stopping: false,
+    };
   }
 
   #beginTurn(
     session: LiveSession,
-    opts: {
-      origin: "mobile" | "peer";
-      userText: string;
-      clientMessageId?: string;
-      commandId?: string;
-      expectedEchoText?: string;
-    },
+    opts: { origin: "mobile" | "peer"; userText: string; clientMessageId?: string; commandId?: string; expectedEchoText?: string },
   ): ActiveTurn {
     const now = Date.now();
     const turnId = randomUUID();
-    const msgId = opts.clientMessageId ?? randomUUID();
     const boundedUserText = clampUtf8Text(opts.userText, this.#maxUserMessageBytes);
-    const userMessage: ChatMessage | undefined = boundedUserText
-      ? {
-          messageId: msgId,
-          ...(opts.clientMessageId ? { clientMessageId: opts.clientMessageId } : {}),
-          role: "user",
-          content: [{ type: "text", text: boundedUserText }],
-          timestamp: now,
-        }
-      : undefined;
-
-    const expectedEchoText = opts.origin === "mobile" ? opts.expectedEchoText ?? boundedUserText : "";
+    const expectedEchoText = opts.origin === "mobile" ? (opts.expectedEchoText ?? boundedUserText) : "";
     const turn: ActiveTurn = {
       id: turnId,
       startedAt: now,
       origin: opts.origin,
-      ...(userMessage ? { userMessage } : {}),
       userText: boundedUserText,
       ...(opts.clientMessageId ? { clientMessageId: opts.clientMessageId } : {}),
       expectedEchoText,
@@ -2023,190 +1404,45 @@ export class ExtAcpBackend implements AgentBackend {
       stopping: false,
     };
     session.turn = turn;
-    if (userMessage) {
-      const entry = this.#commitEntry(session, userMessage, turn);
-      turn.persistedMessages.push({ messageId: userMessage.messageId, entryId: entry.entryId });
-      this.#emitSession(session, { type: "message.started", message: userMessage });
-      this.#emitSession(session, { type: "message.finished", message: userMessage });
+    if (boundedUserText) {
+      turn.userMessage = session.journal.upsertUserMessage(turn, undefined, boundedUserText, opts.clientMessageId, true);
     }
-    const startedEv: RuntimeEvent = { type: "turn.started", turnId, startedAt: now };
-    session.source.observe(startedEv);
-    session.source.flushPending();
-    this.#emitSession(session, startedEv);
+    session.journal.emitTurnStarted(turnId, now);
     this.#publishMetadataChange(session);
     return turn;
   }
 
-  #appendAssistantDelta(
-    session: LiveSession,
-    turn: ActiveTurn,
-    type: "text" | "thinking",
-    delta: string,
-  ): void {
+  #upsertToolCall(session: LiveSession, turn: ActiveTurn, update: JsonObject, live: boolean): void {
     turn.echoDone = true;
-    for (const part of segmentContent(turn.assistant, type, delta)) {
-      if (part.start) {
-        if (turn.assistant) {
-          const finished = turn.assistant;
-          const entry = this.#commitEntry(session, finished, turn);
-          turn.persistedMessages.push({ messageId: finished.messageId, entryId: entry.entryId });
-          session.source.discardLiveMessage(finished.messageId);
-          this.#emitSession(session, { type: "message.finished", message: finished });
-        }
-        turn.assistant = {
-          messageId: randomUUID(),
-          role: "assistant",
-          content: part.content,
-          timestamp: Date.now(),
-        };
-        this.#emitSession(session, {
-          type: "message.started",
-          message: { ...turn.assistant, content: [] },
-        });
-      } else if (turn.assistant) {
-        turn.assistant.content = part.content;
-      }
-      if (turn.assistant) {
-        const contentIndex = turn.assistant.content.length - 1;
-        this.#emitSession(session, {
-          type: "message.delta",
-          messageId: turn.assistant.messageId,
-          contentType: type,
-          contentIndex,
-          delta: part.delta,
-        });
-        session.source.upsertMessage({
-          message: turn.assistant,
-          finished: false,
-          contentComplete: false,
-        });
-      }
-    }
+    const rawId = typeof update.toolCallId === "string" && update.toolCallId.trim()
+      ? update.toolCallId.trim().slice(0, 512) : randomUUID();
+    const toolName = (typeof update.title === "string" && update.title.trim())
+      || (typeof update.name === "string" && update.name.trim())
+      || turn.tools.get(rawId)?.toolName
+      || "acp_tool";
+    const statusRaw = typeof update.status === "string" ? update.status : "in_progress";
+    const isFinished = statusRaw === "completed" || statusRaw === "failed" || statusRaw === "cancelled";
+    const argsJson = update.rawInput === undefined
+      ? undefined
+      : typeof update.rawInput === "string" ? update.rawInput : JSON.stringify(update.rawInput, null, 2);
+    const outputText = extractToolOutputText(update);
+    session.journal.upsertToolCall(turn, {
+      hostId: this.#toolHostId,
+      rawToolCallId: rawId,
+      toolName,
+      phase: isFinished ? "finished" : "running",
+      isError: statusRaw === "failed",
+      skipIfFinished: true,
+      live,
+      ...(argsJson ? { argsJson } : {}),
+      ...(outputText ? { outputText } : {}),
+      ...(this.#toolCapture ? { toolCapture: this.#toolCapture } : {}),
+    });
   }
 
-  #upsertToolCall(session: LiveSession, turn: ActiveTurn, update: JsonObject): void {
-    turn.echoDone = true;
-    const rawId =
-      typeof update.toolCallId === "string" && update.toolCallId.trim()
-        ? update.toolCallId.trim().slice(0, 512)
-        : randomUUID();
-    const prev = turn.tools.get(rawId);
-    if (prev?.phase === "finished") return;
-    if (!prev && turn.tools.size >= MAX_TOOLS_PER_TURN) return;
-    if (!prev && turn.assistant) {
-      const assistant = turn.assistant;
-      delete turn.assistant;
-      const entry = this.#commitEntry(session, assistant, turn);
-      turn.persistedMessages.push({ messageId: assistant.messageId, entryId: entry.entryId });
-      if (!session.replaying) {
-        session.source.discardLiveMessage(assistant.messageId);
-        this.#emitSession(session, { type: "message.finished", message: assistant });
-      }
-    }
-    const wireId =
-      prev?.tool.toolCallId ??
-      `ext-tool:${createHash("sha256")
-        .update(`${session.publicId}:${turn.id}:${rawId}`)
-        .digest("hex")
-        .slice(0, 32)}`;
-    const toolName =
-      (typeof update.title === "string" && update.title.trim()) ||
-      (typeof update.name === "string" && update.name.trim()) ||
-      prev?.toolName ||
-      "acp_tool";
-    const statusRaw = typeof update.status === "string" ? update.status : "in_progress";
-    const isFinished =
-      statusRaw === "completed" || statusRaw === "failed" || statusRaw === "cancelled";
-    const isError = statusRaw === "failed";
-
-    const contents: NonNullable<ToolSummary["contents"]> = [...(prev?.contents ?? [])];
-    const locator = (part: ToolContentLocator["part"]): ToolContentLocator => ({
-      projectionVersion: 1,
-      tool: {
-        agent: { hostId: this.#toolHostId, agentKind: this.kind, sessionId: session.publicId },
-        toolCallId: wireId,
-      },
-      part,
-    });
-
-    if (this.#toolCapture && update.rawInput !== undefined) {
-      const inputJson =
-        typeof update.rawInput === "string"
-          ? update.rawInput
-          : JSON.stringify(update.rawInput, null, 2);
-      if (inputJson) {
-        this.#toolCapture.replace(locator("arguments"), "json", inputJson, true);
-        if (!contents.some((c) => c.part === "arguments")) {
-          contents.push({
-            part: "arguments",
-            format: "json",
-            availability: "readable",
-            readCapability: "whole-source",
-          });
-        }
-      }
-    }
-
-    const outputText = extractToolOutputText(update);
-    if (this.#toolCapture && outputText) {
-      this.#toolCapture.replace(locator("output"), "text", outputText, isFinished);
-      if (!contents.some((c) => c.part === "output")) {
-        contents.push({
-          part: "output",
-          format: "text",
-          availability: "readable",
-          readCapability: "whole-source",
-        });
-      }
-    }
-
-    const conciseOutput = outputText
-      ? outputText.replace(/\s+/gu, " ").trim().slice(0, 200)
-      : undefined;
-    const summary = createToolSummary({
-      tool: {
-        agent: { hostId: this.#toolHostId, agentKind: this.kind, sessionId: session.publicId },
-        toolCallId: wireId,
-      },
-      toolName: toolName.slice(0, 160),
-      phase: isFinished ? "finished" : "running",
-      ...(isFinished ? { isError } : {}),
-      turnId: prev?.turnId ?? turn.id,
-      order: prev?.order ?? turn.tools.size,
-      contents,
-      ...(conciseOutput && isFinished
-        ? isError
-          ? { errorSummary: conciseOutput }
-          : { resultSummary: conciseOutput }
-        : {}),
-    });
-    turn.tools.set(rawId, summary);
-
-    const toolMsg: ChatMessage = {
-      messageId: wireId,
-      role: "tool",
-      timestamp: Date.now(),
-      content: [],
-      toolSummary: summary,
-    };
-    if (session.replaying) {
-      if (isFinished) {
-        const entry = this.#commitEntry(session, toolMsg, turn);
-        turn.persistedMessages.push({ messageId: wireId, entryId: entry.entryId });
-      }
-      return;
-    }
-    if (!prev) {
-      this.#emitSession(session, { type: "message.started", message: toolMsg });
-    }
-    if (isFinished) {
-      const entry = this.#commitEntry(session, toolMsg, turn);
-      turn.persistedMessages.push({ messageId: wireId, entryId: entry.entryId });
-      session.source.discardLiveMessage(wireId);
-      this.#emitSession(session, { type: "message.finished", message: toolMsg });
-    } else {
-      session.source.upsertMessage({ message: toolMsg, finished: false, contentComplete: false });
-    }
+  #finalizeReplayTurn(session: LiveSession): void {
+    if (session.turn) session.journal.finishTurn(session.turn, "completed", false);
+    session.turn = undefined;
   }
 
   #completeTurn(
@@ -2215,294 +1451,46 @@ export class ExtAcpBackend implements AgentBackend {
     outcome: "completed" | "failed" | "cancelled",
     options: { drainFollowUps?: boolean } = {},
   ): void {
-    this.#clearStopTimer(turn);
+    if (turn.stopTimer) {
+      clearTimeout(turn.stopTimer);
+      turn.stopTimer = undefined;
+    }
     turn.echoDone = true;
-    if (turn.assistant) {
-      const assistant = turn.assistant;
-      delete turn.assistant;
-      const entry = this.#commitEntry(session, assistant, turn);
-      turn.persistedMessages.push({ messageId: assistant.messageId, entryId: entry.entryId });
-      session.source.discardLiveMessage(assistant.messageId);
-      this.#emitSession(session, { type: "message.finished", message: assistant });
-    }
     session.turn = undefined;
-    if (outcome === "cancelled" || outcome === "failed") {
-      this.#cancelApprovals(session, "cancelled", turn.id);
-    }
-    const endedAt = Date.now();
-    const finishedEv: RuntimeEvent = {
-      type: "turn.finished",
-      turnId: turn.id,
-      startedAt: turn.startedAt,
-      durationMs: Math.max(0, endedAt - turn.startedAt),
-      outcome,
-      persistedMessages: turn.persistedMessages,
-    };
-    session.source.transaction(() => {
-      session.source.observe(finishedEv);
-      for (const summary of turn.tools.values()) {
-        session.source.discardLiveMessage(summary.tool.toolCallId);
-      }
-      session.source.reconcile(
-        session.entries,
-        session.entries.at(-1)?.entryId ?? null,
-        turn.persistedMessages,
-      );
-    });
-    session.source.flushPending();
-    this.#emitSession(session, finishedEv);
+    if (outcome === "cancelled" || outcome === "failed") this.#cancelApprovals(session, "cancelled", turn.id);
+    session.journal.finishTurn(turn, outcome, true);
 
-    for (const cmdId of turn.commands) {
-      this.#emitCommandResult(
-        session.publicId,
-        cmdId,
-        outcome === "completed",
-        outcome === "cancelled" ? "cancelled" : outcome === "completed" ? "success" : "failure",
-      );
-    }
-    for (const stopId of turn.stops) {
-      this.#emitCommandResult(session.publicId, stopId, true, "success");
-    }
+    const cmdStatus: RuntimeCommandStatus = outcome === "cancelled" ? "cancelled" : outcome === "completed" ? "success" : "failure";
+    for (const cmdId of turn.commands) this.#emitCommandResult(session.publicId, cmdId, outcome === "completed", cmdStatus);
+    for (const stopId of turn.stops) this.#emitCommandResult(session.publicId, stopId, true, "success");
     if (outcome === "cancelled" || outcome === "failed") {
       const retainedSteer = session.followUps.filter((item) => item.isSteer === true);
       const cancelledQueued = session.followUps.filter((item) => item.isSteer !== true);
       session.followUps.splice(0, session.followUps.length, ...retainedSteer);
-      for (const item of cancelledQueued) {
-        this.#emitCommandResult(session.publicId, item.commandId, false, "cancelled");
-      }
+      for (const item of cancelledQueued) this.#emitCommandResult(session.publicId, item.commandId, false, "cancelled");
     }
     this.#publishMetadataChange(session);
 
-    if (
-      options.drainFollowUps !== false &&
-      !session.turn &&
-      !session.closing &&
-      this.isReady() &&
-      this.#connection &&
-      this.#sessions.get(session.nativeId) === session
-    ) {
+    if (options.drainFollowUps !== false && !session.turn && !session.closing && this.isReady() && this.#connection && this.#sessions.get(session.nativeId) === session) {
       const next = session.followUps.shift();
-      if (next) {
-        this.#startMobilePromptTurn(session, next, false);
-      }
+      if (next) this.#startMobilePromptTurn(session, next, false);
     }
-  }
-
-  #commitEntry(session: LiveSession, rawMessage: ChatMessage, turn?: ActiveTurn): RemoteSessionEntry {
-    const maxEntries = this.#maxSessionEntries;
-    const maxBytes = this.#maxSessionEntryBytes;
-    const message = clampMessageToByteBudget(rawMessage, maxBytes);
-    const size = estimateMessageBytes(message);
-    const parentId = session.entries.at(-1)?.entryId ?? null;
-    const entry: RemoteSessionEntry = {
-      entryId: `entry:${message.messageId}`,
-      parentId,
-      type: "message",
-      timestamp: new Date(message.timestamp).toISOString(),
-      data: { message },
-    };
-    ENTRY_BYTES.set(entry, size);
-    session.entries.push(entry);
-    session.entryBytes += size;
-    let trimmed = false;
-    while (
-      session.entries.length > 1 &&
-      (session.entries.length > maxEntries || session.entryBytes > maxBytes)
-    ) {
-      const evicted = session.entries.shift()!;
-      session.entryBytes = Math.max(0, session.entryBytes - (ENTRY_BYTES.get(evicted) ?? 0));
-      trimmed = true;
-    }
-    if (trimmed && session.entries[0] && session.entries[0].parentId !== null) {
-      const headSize = ENTRY_BYTES.get(session.entries[0]) ?? 0;
-      const rerooted: RemoteSessionEntry = { ...session.entries[0], parentId: null };
-      ENTRY_BYTES.set(rerooted, headSize);
-      session.entries[0] = rerooted;
-    }
-    if (!session.replaying) {
-      session.source.reconcile(
-        session.entries,
-        session.entries.at(-1)?.entryId ?? null,
-        turn?.persistedMessages,
-      );
-    }
-    return entry;
-  }
-
-  #newReplayTurn(): ActiveTurn {
-    return {
-      id: randomUUID(),
-      startedAt: Date.now(),
-      origin: "peer",
-      userText: "",
-      expectedEchoText: "",
-      echoedText: "",
-      echoDone: true,
-      persistedMessages: [],
-      tools: new Map(),
-      commands: new Set(),
-      stops: new Set(),
-      stopping: false,
-    };
-  }
-
-  #ingestReplayUpdate(session: LiveSession, kind: string, update: JsonObject): void {
-    if (kind === "user_message_chunk") {
-      const chunkText = extractContentText(update.content);
-      if (!chunkText) return;
-      const meta = record(update._meta);
-      const clientId =
-        typeof meta.clientMessageId === "string" ? meta.clientMessageId : undefined;
-      const canAppendCurrent =
-        session.turn !== undefined &&
-        !session.turn.assistant &&
-        session.turn.tools.size === 0 &&
-        (!clientId || !session.turn.clientMessageId || session.turn.clientMessageId === clientId);
-      if (!canAppendCurrent) {
-        this.#finalizeReplayTurn(session);
-        const nextTurn = this.#newReplayTurn();
-        if (clientId) nextTurn.clientMessageId = clientId;
-        session.turn = nextTurn;
-      }
-      const turn = session.turn!;
-      const maxBytes = this.#maxUserMessageBytes;
-      const usedBytes = encoder.encode(turn.userText).byteLength;
-      if (usedBytes < maxBytes) {
-        const piece = clampUtf8Text(chunkText, maxBytes - usedBytes);
-        if (piece) {
-          this.#updateCommittedUserEntry(session, turn, turn.userText + piece);
-        }
-      }
-      return;
-    }
-    if (kind === "agent_thought_chunk" || kind === "agent_message_chunk") {
-      const delta = extractContentText(update.content);
-      if (!delta) return;
-      session.turn ??= this.#newReplayTurn();
-      const turn = session.turn;
-      const blockType = kind === "agent_thought_chunk" ? "thinking" : "text";
-      for (const part of segmentContent(turn.assistant, blockType, delta)) {
-        if (part.start) {
-          if (turn.assistant) this.#commitEntry(session, turn.assistant, turn);
-          turn.assistant = {
-            messageId: randomUUID(),
-            role: "assistant",
-            content: part.content,
-            timestamp: Date.now(),
-          };
-        } else if (turn.assistant) {
-          turn.assistant.content = part.content;
-        }
-      }
-      return;
-    }
-    if (kind === "tool_call" || kind === "tool_call_update") {
-      session.turn ??= this.#newReplayTurn();
-      this.#upsertToolCall(session, session.turn, update);
-      return;
-    }
-    if (kind === "session_info_update") {
-      if (typeof update.title === "string") {
-        session.title = update.title.slice(0, 256);
-      }
-      return;
-    }
-    if (kind === "current_mode_update") {
-      if (typeof update.currentModeId === "string") {
-        session.currentMode = update.currentModeId;
-      }
-      return;
-    }
-    if (kind === "config_option_update") {
-      this.#applySessionConfigResponse(session, update);
-      return;
-    }
-    if (kind === "usage_update") {
-      const used = typeof update.used === "number" ? Math.max(0, Math.floor(update.used)) : undefined;
-      const size =
-        typeof update.size === "number" && update.size > 0 ? Math.floor(update.size) : undefined;
-      if (used !== undefined && size !== undefined) {
-        session.contextUsage = {
-          tokens: used,
-          contextWindow: size,
-          percent: Math.min(100, Math.round((used / size) * 100)),
-        };
-      }
-      return;
-    }
-    if (kind === "turn_complete" || kind === "session_turn_end") {
-      this.#finalizeReplayTurn(session);
-    }
-  }
-
-  #finalizeReplayTurn(session: LiveSession): void {
-    if (session.turn) {
-      if (session.turn.assistant) {
-        this.#commitEntry(session, session.turn.assistant, session.turn);
-      }
-      for (const summary of session.turn.tools.values()) {
-        session.source.discardLiveMessage(summary.tool.toolCallId);
-      }
-    }
-    session.turn = undefined;
   }
 
   #applySessionConfigResponse(session: LiveSession, res: JsonObject): void {
-    const options = Array.isArray(res.configOptions) ? res.configOptions : [];
-    const parsed: LiveSession["configOptions"] = [];
-    for (const raw of options) {
-      const opt = record(raw);
-      const id = typeof opt.id === "string" ? opt.id.trim() : "";
-      if (!id) continue;
-      const category = typeof opt.category === "string" ? opt.category : undefined;
-      const choiceList = Array.isArray(opt.options)
-        ? opt.options.map(record).flatMap((v) =>
-            typeof v.value === "string" && v.value.trim()
-              ? [
-                  {
-                    value: v.value.trim(),
-                    label:
-                      typeof v.name === "string" && v.name.trim() ? v.name.trim() : v.value.trim(),
-                  },
-                ]
-              : [],
-          )
-        : [];
-      const currentValue = typeof opt.currentValue === "string" ? opt.currentValue : undefined;
-      parsed.push({
-        id,
-        name: typeof opt.name === "string" && opt.name.trim() ? opt.name.trim() : id,
-        ...(category ? { category } : {}),
-        ...(currentValue !== undefined ? { currentValue } : {}),
-        options: choiceList,
-      });
-      if ((id === "model" || category === "model") && currentValue) {
-        const matchedLabel =
-          choiceList.find((c) => c.value === currentValue)?.label ?? currentValue;
-        session.currentModel = { provider: this.slug, id: currentValue, name: matchedLabel };
+    const parsed = parseConfigOptions(res.configOptions);
+    if (parsed.length > 0) {
+      session.configOptions = parsed;
+      const modelOpt = parsed.find((o) => o.id === "model" || o.category === "model");
+      if (modelOpt?.currentValue) {
+        const label = modelOpt.options.find((c) => c.value === modelOpt.currentValue)?.label ?? modelOpt.currentValue;
+        session.currentModel = { provider: this.slug, id: modelOpt.currentValue, name: label };
       }
     }
-    if (parsed.length > 0) session.configOptions = parsed;
     const modes = record(res.modes);
-    if (Array.isArray(modes.availableModes)) {
-      const modeList = modes.availableModes.map(record).flatMap((m) =>
-        typeof m.id === "string" && m.id.trim()
-          ? [
-              {
-                id: m.id.trim(),
-                name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : m.id.trim(),
-                ...(typeof m.description === "string" && m.description.trim()
-                  ? { description: m.description.trim() }
-                  : {}),
-              },
-            ]
-          : [],
-      );
-      if (modeList.length > 0) session.availableModes = modeList;
-    }
-    if (typeof modes.currentModeId === "string") {
-      session.currentMode = modes.currentModeId;
-    }
+    const modeList = parseAvailableModes(modes.availableModes);
+    if (modeList.length > 0) session.availableModes = modeList;
+    if (typeof modes.currentModeId === "string") session.currentMode = modes.currentModeId;
   }
 
   #buildPermissionManagement(session: LiveSession): PermissionManagement | undefined {
@@ -2513,26 +1501,20 @@ export class ExtAcpBackend implements AgentBackend {
         label: "运行模式",
         ...(session.currentMode ? { currentValue: session.currentMode } : {}),
         options: session.availableModes.map((m) => ({
-          value: m.id,
-          label: m.name,
-          ...(m.description ? { description: m.description } : {}),
+          value: m.id, label: m.name, ...(m.description ? { description: m.description } : {}),
         })),
       });
     }
     for (const opt of session.configOptions) {
       if (opt.id === "model" || opt.category === "model" || opt.options.length === 0) continue;
       settings.push({
-        id: opt.id,
-        label: opt.name,
-        ...(opt.currentValue ? { currentValue: opt.currentValue } : {}),
-        options: opt.options,
+        id: opt.id, label: opt.name, ...(opt.currentValue ? { currentValue: opt.currentValue } : {}), options: opt.options,
       });
     }
     if (settings.length === 0) return undefined;
-    const currentModeLabel =
-      session.availableModes.find((m) => m.id === session.currentMode)?.name ?? session.currentMode;
+    const modeLabel = session.availableModes.find((m) => m.id === session.currentMode)?.name ?? session.currentMode;
     return {
-      summary: currentModeLabel ?? this.#descriptor.shortTitle,
+      summary: modeLabel ?? this.#descriptor.shortTitle,
       details: `${this.#descriptor.title} 会话选项`,
       tone: "restricted",
       settings,
@@ -2540,12 +1522,9 @@ export class ExtAcpBackend implements AgentBackend {
   }
 
   #buildMetadata(session: LiveSession): RuntimeMetadata {
-    const status: RuntimeMetadata["status"] =
-      session.approvals.size > 0
-        ? "waiting_local_interaction"
-        : session.turn !== undefined
-          ? "running"
-          : "idle";
+    const status: RuntimeMetadata["status"] = session.approvals.size > 0
+      ? "waiting_local_interaction"
+      : session.turn !== undefined ? "running" : "idle";
     const permissionManagement = this.#buildPermissionManagement(session);
     return {
       runtimeId: session.publicId,
@@ -2555,7 +1534,7 @@ export class ExtAcpBackend implements AgentBackend {
       cwd: session.cwd,
       hostname: localHostname(),
       status,
-      sessionLeafId: session.entries.at(-1)?.entryId ?? null,
+      sessionLeafId: session.journal.leafId,
       ...(session.currentModel ? { model: session.currentModel } : {}),
       ...(session.currentMode ? { thinkingLevel: session.currentMode.slice(0, 64) } : {}),
       ...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
@@ -2565,37 +1544,19 @@ export class ExtAcpBackend implements AgentBackend {
   }
 
   #emitCapabilities(session: LiveSession): void {
-    const closeCommands: RuntimeSlashCommand[] = this.#descriptor.viewOnlyClose
-      ? [
-          {
-            name: RUNTIME_VIEW_CLOSE_CAPABILITY,
-            description: "退出手机视图",
-            source: "builtin",
-            closeGeneration: session.closeGeneration,
-          },
-        ]
+    const closeCmd: RuntimeSlashCommand[] = this.#descriptor.viewOnlyClose
+      ? [{ name: RUNTIME_VIEW_CLOSE_CAPABILITY, description: "退出手机视图", source: "builtin", closeGeneration: session.closeGeneration }]
       : this.#handshake?.supportsClose
-        ? [
-            {
-              name: RUNTIME_CLOSE_CAPABILITY,
-              description: "关闭会话",
-              source: "builtin",
-              closeGeneration: session.closeGeneration,
-            },
-          ]
+        ? [{ name: RUNTIME_CLOSE_CAPABILITY, description: "关闭会话", source: "builtin", closeGeneration: session.closeGeneration }]
         : [];
     const commands: RuntimeSlashCommand[] = [
-      ...closeCommands,
-      ...session.configOptions.map(
-        (opt): RuntimeSlashCommand => ({
-          name: opt.id,
-          description: opt.name,
-          source: "builtin",
-          ...(opt.options.length > 0
-            ? { argumentHint: opt.options.map((o) => o.value).join(" | ") }
-            : {}),
-        }),
-      ),
+      ...closeCmd,
+      ...session.configOptions.map((opt): RuntimeSlashCommand => ({
+        name: opt.id,
+        description: opt.name,
+        source: "builtin",
+        ...(opt.options.length > 0 ? { argumentHint: opt.options.map((o) => o.value).join(" | ") } : {}),
+      })),
     ];
     this.#emitSession(session, { type: "runtime.capabilities", capabilities: { commands } });
   }
@@ -2604,18 +1565,8 @@ export class ExtAcpBackend implements AgentBackend {
     if (session.detachedView || session.replaying) return;
     const wasPublished = session.onlinePublished;
     session.onlinePublished = true;
-    const meta = this.#buildMetadata(session);
-    this.onMetadataChange?.(meta);
-    if (!wasPublished) {
-      if (session.source.version.seq > 0) {
-        session.source.reestablish();
-      }
-      session.source.transaction(() => {
-        session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null);
-        session.source.setAvailability(true, true);
-      });
-      session.source.flushPending();
-    }
+    this.onMetadataChange?.(this.#buildMetadata(session));
+    if (!wasPublished) session.journal.announceOnline();
     this.#emitCapabilities(session);
   }
 
@@ -2635,32 +1586,14 @@ export class ExtAcpBackend implements AgentBackend {
     const now = Date.now();
     for (const [oldReqId, pending] of preserved) {
       clearTimeout(pending.timer);
-      this.#emit(session.publicId, {
-        type: "interaction.cancelled",
-        requestId: oldReqId,
-        reason: "owner_closed",
-      });
+      this.#emit(session.publicId, { type: "interaction.cancelled", requestId: oldReqId, reason: "owner_closed" });
       const newReqId = randomUUID();
       const remainingMs = Math.max(1_000, pending.request.expiresAt - now);
-      const timer = setTimeout(() => {
-        const active = session.approvals.get(newReqId);
-        if (!active) return;
-        session.approvals.delete(newReqId);
-        if (active.rpc.method === "elicitation/create") active.rpc.respond({ action: "cancel" });
-        else active.rpc.respond({ outcome: { outcome: "cancelled" } });
-        this.#emitSession(session, {
-          type: "interaction.cancelled",
-          requestId: newReqId,
-          reason: "timeout",
-        });
-        this.#publishMetadataChange(session);
-      }, remainingMs);
-      timer.unref?.();
       session.approvals.set(newReqId, {
         ...pending,
         requestId: newReqId,
         request: { ...pending.request, requestId: newReqId },
-        timer,
+        timer: this.#scheduleApprovalTimeout(session, newReqId, remainingMs),
       });
     }
     session.detachedView = true;
@@ -2672,78 +1605,55 @@ export class ExtAcpBackend implements AgentBackend {
   async closeSessionFromResources(runtimeId: string): Promise<boolean> {
     if (this.#descriptor.viewOnlyClose || !this.canCloseSessions()) return false;
     const nativeId = this.nativeIdFromPublic(runtimeId);
-    if (!nativeId) return false;
-    const session = this.#sessions.get(nativeId);
-    if (!session || session.closing || !this.#handshake?.supportsClose || !this.#connection) {
-      return false;
-    }
-    session.closing = true;
-    try {
-      await this.#connection.request("session/close", { sessionId: session.nativeId }, 10_000);
-    } catch {
-      session.closing = false;
-      return false;
-    }
-    this.#rememberBoundedSet(this.#closedNativeSessions, session.nativeId);
-    this.#retireSession(session, "会话已关闭");
-    this.onCatalogChange?.();
-    return true;
+    const session = nativeId ? this.#sessions.get(nativeId) : undefined;
+    return session ? this.#executeNativeClose(session) : false;
   }
 
-  async #closeNativeSession(session: LiveSession, commandId: string): Promise<void> {
+  async #executeNativeClose(session: LiveSession, commandId?: string): Promise<boolean> {
     if (!this.#handshake?.supportsClose || !this.#connection) {
-      this.#emitCommandResult(
-        session.publicId,
-        commandId,
-        false,
-        "failure",
-        "unsupported_command",
-      );
-      return;
+      if (commandId) this.#emitCommandResult(session.publicId, commandId, false, "failure", "unsupported_command");
+      return false;
     }
     if (session.closing) {
-      this.#emitCommandResult(
-        session.publicId,
-        commandId,
-        false,
-        "failure",
-        "close_in_progress",
-      );
-      return;
+      if (commandId) this.#emitCommandResult(session.publicId, commandId, false, "failure", "close_in_progress");
+      return false;
     }
     session.closing = true;
     try {
       await this.#connection.request("session/close", { sessionId: session.nativeId }, 10_000);
     } catch (err) {
       session.closing = false;
-      const status = err instanceof AcpUnconfirmedError ? "unconfirmed" : "failure";
-      this.#emitCommandResult(
-        session.publicId,
-        commandId,
-        false,
-        status,
-        err instanceof Error ? err.message : String(err),
-      );
-      return;
+      if (commandId) {
+        const status = err instanceof AcpUnconfirmedError ? "unconfirmed" : "failure";
+        this.#emitCommandResult(session.publicId, commandId, false, status, err instanceof Error ? err.message : String(err));
+      }
+      return false;
     }
     this.#rememberBoundedSet(this.#closedNativeSessions, session.nativeId);
-    this.#emitCommandResult(session.publicId, commandId, true, "success");
+    if (commandId) this.#emitCommandResult(session.publicId, commandId, true, "success");
     this.#retireSession(session, "会话已关闭");
     this.onCatalogChange?.();
+    return true;
+  }
+
+  #teardownSession(
+    session: LiveSession,
+    reason: string,
+    turnOutcome: "cancelled" | "failed",
+    approvalReason: "owner_closed" | "disconnected",
+  ): void {
+    const wasDetached = session.detachedView;
+    this.#cancelQueuedFollowUps(session);
+    if (session.replaying) this.#finalizeReplayTurn(session);
+    else if (session.turn) this.#completeTurn(session, session.turn, turnOutcome, { drainFollowUps: false });
+    this.#cancelApprovals(session, approvalReason);
+    void this.#toolkit.releaseSession(session.nativeId).catch(() => {});
+    if (!wasDetached && !session.replaying) this.onOffline?.(this.#buildMetadata(session), reason);
   }
 
   #retireSession(session: LiveSession, reason: string): void {
-    const wasDetached = session.detachedView;
-    this.#cancelQueuedFollowUps(session);
-    if (session.turn) {
-      this.#completeTurn(session, session.turn, "cancelled", { drainFollowUps: false });
-    }
-    this.#cancelApprovals(session, "owner_closed");
     this.#sessions.delete(session.nativeId);
-    void this.#toolkit.releaseSession(session.nativeId).catch(() => {});
-    if (!wasDetached && !session.replaying) {
-      this.onOffline?.(this.#buildMetadata(session), reason);
-    }
+    this.#teardownSession(session, reason, "cancelled", "owner_closed");
   }
 
   #handleDisconnect(reason: string): void {
@@ -2753,74 +1663,18 @@ export class ExtAcpBackend implements AgentBackend {
     const activeSessions = [...this.#sessions.values()];
     this.#sessions.clear();
     for (const session of activeSessions) {
-      const wasDetached = session.detachedView;
-      this.#cancelQueuedFollowUps(session);
-      if (session.replaying) {
-        this.#finalizeReplayTurn(session);
-      } else if (session.turn) {
-        this.#completeTurn(session, session.turn, "failed", { drainFollowUps: false });
-      }
-      this.#cancelApprovals(session, "disconnected");
-      void this.#toolkit.releaseSession(session.nativeId).catch(() => {});
-      if (!wasDetached && !session.replaying) {
-        this.onOffline?.(this.#buildMetadata(session), reason);
-      }
+      this.#teardownSession(session, reason, "failed", "disconnected");
     }
     this.onReadyChange?.();
   }
 
   #emitSession(session: LiveSession, event: RuntimeEvent): void {
-    if (session.detachedView || session.replaying) return;
-    this.#emit(session.publicId, event);
+    if (!session.detachedView && !session.replaying) this.#emit(session.publicId, event);
   }
 
-  #emit(runtimeId: string, event: RuntimeEvent): void {
-    this.#eventSink?.(event, runtimeId);
-  }
+  #emit(runtimeId: string, event: RuntimeEvent): void { this.#eventSink?.(event, runtimeId); }
 
-  #emitCommandResult(
-    runtimeId: string,
-    commandId: string,
-    ok: boolean,
-    status: "pending" | "success" | "failure" | "cancelled" | "not_cancelable" | "unconfirmed",
-    error?: string,
-  ): void {
-    this.#emit(runtimeId, {
-      type: "command.result",
-      commandId,
-      ok,
-      status,
-      ...(error ? { error } : {}),
-    });
+  #emitCommandResult(runtimeId: string, commandId: string, ok: boolean, status: RuntimeCommandStatus, error?: string): void {
+    this.#emit(runtimeId, { type: "command.result", commandId, ok, status, ...(error ? { error } : {}) });
   }
-}
-
-function extractContentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content.map(extractContentText).join("");
-  }
-  const obj = record(content);
-  if (typeof obj.text === "string") return obj.text;
-  if (obj.content !== undefined) return extractContentText(obj.content);
-  return "";
-}
-
-function extractToolOutputText(update: JsonObject): string {
-  if (typeof update.rawOutput === "string") return update.rawOutput;
-  if (Array.isArray(update.content)) {
-    const pieces: string[] = [];
-    for (const item of update.content) {
-      const obj = record(item);
-      if (obj.type === "content" && obj.content !== undefined) {
-        const text = extractContentText(obj.content);
-        if (text) pieces.push(text);
-      } else if (typeof obj.text === "string") {
-        pieces.push(obj.text);
-      }
-    }
-    if (pieces.length > 0) return pieces.join("\n");
-  }
-  if (update.rawOutput !== undefined) return JSON.stringify(update.rawOutput, null, 2);
-  return "";
 }
