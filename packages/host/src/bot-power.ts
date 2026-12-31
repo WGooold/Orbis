@@ -82,7 +82,10 @@ export function createAwakeClock(
     const nowWall = readWall();
     const delta = nowWall - lastWall;
     lastWall = nowWall;
-    if (delta <= 0) return;
+    if (delta <= 0) {
+      if (useMonotonic) lastMono = performance.now();
+      return;
+    }
     if (useMonotonic) {
       const nowMono = performance.now();
       const monoDelta = nowMono - lastMono;

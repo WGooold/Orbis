@@ -939,12 +939,17 @@ describe("ADR-0114 Bot autonomous control & minimal orthogonal primitives", () =
 
     const nowWall = Date.now();
     const nowMono = performance.now();
-    vi.spyOn(Date, "now").mockReturnValueOnce(nowWall).mockReturnValueOnce(nowWall + 60_000);
-    vi.spyOn(performance, "now").mockReturnValueOnce(nowMono).mockReturnValueOnce(nowMono + 60_000);
-    const awakeClock = createAwakeClock();
-    expect(awakeClock.suspends()).toBe(0);
-    expect(awakeClock.now()).toBe(60_000);
-    expect(awakeClock.settled()).toBe(true);
+    const wallSpy = vi.spyOn(Date, "now").mockReturnValueOnce(nowWall).mockReturnValue(nowWall + 60_000);
+    const monoSpy = vi.spyOn(performance, "now").mockReturnValueOnce(nowMono).mockReturnValue(nowMono + 60_000);
+    try {
+      const awakeClock = createAwakeClock();
+      expect(awakeClock.suspends()).toBe(0);
+      expect(awakeClock.now()).toBe(60_000);
+      expect(awakeClock.settled()).toBe(true);
+    } finally {
+      wallSpy.mockRestore();
+      monoSpy.mockRestore();
+    }
   });
 
   it("preserves real security boundaries (projectDirs symlink escape on dispatch & bash, owner-only configure)", async () => {

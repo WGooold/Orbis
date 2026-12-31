@@ -4997,6 +4997,7 @@ private struct StageHostingWindowProbe: UIViewRepresentable {
 private func stageQueryReservedRegionFrames(
     in geo: GeometryProxy
 ) -> (occlusions: [CGRect], divisions: [CGRect]) {
+    #if compiler(>=6.4)
     if #available(iOS 27.1, *) {
         let occlusions = geo.reservedRegions(kind: .occlusion)
             .filter(\.isActive)
@@ -5006,6 +5007,7 @@ private func stageQueryReservedRegionFrames(
             .map(\.frame)
         return (occlusions, divisions)
     }
+    #endif
     return ([], [])
 }
 
@@ -5060,6 +5062,7 @@ private struct StageFoldableEnvironmentAdapter: ViewModifier {
     let onReturnedToPartiallyOpen: () -> Void
 
     func body(content: Content) -> some View {
+        #if compiler(>=6.4)
         if #available(iOS 27.1, *) {
             StageFoldableEnvironmentReader27(
                 systemVerticalBarEdge: $systemVerticalBarEdge,
@@ -5071,9 +5074,13 @@ private struct StageFoldableEnvironmentAdapter: ViewModifier {
         } else {
             content
         }
+        #else
+        content
+        #endif
     }
 }
 
+#if compiler(>=6.4)
 @available(iOS 27.1, *)
 private struct StageFoldableEnvironmentReader27<Content: View>: View {
     @Binding var systemVerticalBarEdge: StageRailHorizontalEdge?
@@ -5346,6 +5353,7 @@ private struct StageFoldableInnerToolbarContent27<Content: View>: View {
         .accessibilityLabel(L10n.tr("语音输入"))
     }
 }
+#endif
 
 // MARK: - Tactile Porcelain Tabletop Mini-Laptop Control Deck (iPhone Duo Partially Open)
 

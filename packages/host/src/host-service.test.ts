@@ -5954,6 +5954,8 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       HOST_FEATURE_RESOURCES,
       HOST_FEATURE_SHARED_WORKSPACE,
       HOST_FEATURE_REMOTE_DESKTOP,
+      "host.desktop.hevc.v1",
+      ...(process.platform === "darwin" ? ["host.desktop.momentum.v1"] : []),
       ...(process.platform === "darwin" || process.platform === "win32"
         ? [HOST_FEATURE_DESKTOP_STAGE, HOST_FEATURE_DESKTOP_NOTIFICATIONS] : []),
       HOST_FEATURE_SESSION_P2P,
@@ -5967,6 +5969,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       "session.catalog.scope.v1",
       "session.history.interest.v1",
       "claude.send-now.v1",
+      "composer.predictions.v1",
       RUNTIME_CLOSE_FEATURE,
       RUNTIME_VIEW_CLOSE_FEATURE,
       "agent.kimiCode",
