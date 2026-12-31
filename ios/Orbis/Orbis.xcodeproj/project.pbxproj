@@ -114,6 +114,7 @@
 		D13900010000000000000002 /* StageTextComposition.swift in Sources */ = {isa = PBXBuildFile; fileRef = D13910010000000000000002 /* StageTextComposition.swift */; };
 		D13900010000000000000003 /* StageWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D13910010000000000000003 /* StageWorkspaceView.swift */; };
 		D13900010000000000000004 /* StageLauncherView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D13910010000000000000004 /* StageLauncherView.swift */; };
+		D13900010000000000000005 /* StagePluginDeckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D13910010000000000000005 /* StagePluginDeckView.swift */; };
 		D15200010000000000000001 /* ScreenQrRecognition.swift in Sources */ = {isa = PBXBuildFile; fileRef = D15210010000000000000001 /* ScreenQrRecognition.swift */; };
 		A00100010000000000000913 /* SessionP2PTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000913 /* SessionP2PTransport.swift */; };
 		A00100010000000000000903 /* HostBot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000903 /* HostBot.swift */; };
@@ -253,6 +254,7 @@
 		D13910010000000000000002 /* StageTextComposition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageTextComposition.swift; sourceTree = "<group>"; };
 		D13910010000000000000003 /* StageWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageWorkspaceView.swift; sourceTree = "<group>"; };
 		D13910010000000000000004 /* StageLauncherView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageLauncherView.swift; sourceTree = "<group>"; };
+		D13910010000000000000005 /* StagePluginDeckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StagePluginDeckView.swift; sourceTree = "<group>"; };
 		D15210010000000000000001 /* ScreenQrRecognition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenQrRecognition.swift; sourceTree = "<group>"; };
 		A00110010000000000000913 /* SessionP2PTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionP2PTransport.swift; sourceTree = "<group>"; };
 		A00110010000000000000903 /* HostBot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostBot.swift; sourceTree = "<group>"; };
@@ -409,6 +411,7 @@
 				D13910010000000000000002 /* StageTextComposition.swift */,
 				D13910010000000000000003 /* StageWorkspaceView.swift */,
 				D13910010000000000000004 /* StageLauncherView.swift */,
+				D13910010000000000000005 /* StagePluginDeckView.swift */,
 				D15210010000000000000001 /* ScreenQrRecognition.swift */,
 				A00110010000000000000913 /* SessionP2PTransport.swift */,
 				A00110010000000000000903 /* HostBot.swift */,
@@ -683,6 +686,7 @@
 				D13900010000000000000002 /* StageTextComposition.swift in Sources */,
 				D13900010000000000000003 /* StageWorkspaceView.swift in Sources */,
 				D13900010000000000000004 /* StageLauncherView.swift in Sources */,
+				D13900010000000000000005 /* StagePluginDeckView.swift in Sources */,
 				D15200010000000000000001 /* ScreenQrRecognition.swift in Sources */,
 				A00100010000000000000913 /* SessionP2PTransport.swift in Sources */,
 				A00100010000000000000903 /* HostBot.swift in Sources */,

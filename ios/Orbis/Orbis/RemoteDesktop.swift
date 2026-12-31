@@ -7276,6 +7276,21 @@ final class RemoteDesktopController: ObservableObject {
     // MARK: - Stage Core State (ADR-0139)
 
     @Published private(set) var supportsDesktopStage = false
+    @Published private(set) var supportsDesktopStagePlugins = false
+    @Published private(set) var stagePluginSurface: StagePluginSurface?
+    @Published private(set) var stagePluginState: [String: StagePluginValue] = [:]
+    @Published private(set) var stagePluginRevision: Int = 0
+    private struct PendingStagePluginContinuousPayload {
+        let controlId: String
+        let event: StagePluginActionEvent
+        var value: StagePluginValue?
+        var imu: StagePluginImuSample?
+    }
+
+    private var pluginSliderGestureProtectedUntilNs: [String: UInt64] = [:]
+    private var pluginLastContinuousSentAtNs: [String: UInt64] = [:]
+    private var pluginPendingContinuousPayloads: [String: PendingStagePluginContinuousPayload] = [:]
+    private var pluginContinuousFlushTasks: [String: Task<Void, Never>] = [:]
     @Published private(set) var supportsDesktopNotifications = false
     @Published private(set) var supportsDesktopHevc = false
     @Published private(set) var supportsDesktopMomentum = false
@@ -8407,6 +8422,7 @@ final class RemoteDesktopController: ObservableObject {
         stageMenuSearchItems = []
         stageMenuLoading = false
         cachedStageMenuPid = nil
+        resetStagePluginState()
     }
 
     func selectDisplay(_ displayId: String) {
@@ -10682,6 +10698,217 @@ final class RemoteDesktopController: ObservableObject {
             "requestId": reqId,
             "enabled": enabled,
         ])
+    }
+
+    func setSupportsDesktopStagePlugins(_ supported: Bool) {
+        guard supportsDesktopStagePlugins != supported else { return }
+        supportsDesktopStagePlugins = supported
+        if !supported {
+            resetStagePluginState()
+        }
+    }
+
+    func resetStagePluginState() {
+        for task in pluginContinuousFlushTasks.values {
+            task.cancel()
+        }
+        pluginContinuousFlushTasks.removeAll()
+        pluginPendingContinuousPayloads.removeAll()
+        pluginLastContinuousSentAtNs.removeAll()
+        pluginSliderGestureProtectedUntilNs.removeAll()
+        stagePluginSurface = nil
+        stagePluginState = [:]
+        stagePluginRevision = 0
+    }
+
+    func consumeStagePluginSurface(_ raw: [String: Any]) {
+        guard supportsDesktopStagePlugins,
+              let envelope = parseHostDesktopStagePluginSurfaceMessage(raw) else {
+            return
+        }
+        if let activeSid = activeSessionId, envelope.sessionId != activeSid {
+            return
+        }
+        if envelope.revision < stagePluginRevision, stagePluginSurface != nil, envelope.surface != nil {
+            return
+        }
+        stagePluginRevision = envelope.revision
+        if let nextSurface = envelope.surface {
+            let changedPlugin = stagePluginSurface?.pluginId != nextSurface.pluginId
+            if changedPlugin {
+                for task in pluginContinuousFlushTasks.values {
+                    task.cancel()
+                }
+                pluginContinuousFlushTasks.removeAll()
+                pluginPendingContinuousPayloads.removeAll()
+                pluginSliderGestureProtectedUntilNs.removeAll()
+            }
+            stagePluginSurface = nextSurface
+            var merged = envelope.state
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            for (ctrlId, untilNs) in pluginSliderGestureProtectedUntilNs where nowNs < untilNs {
+                if let localVal = stagePluginState[ctrlId] {
+                    merged[ctrlId] = localVal
+                }
+            }
+            stagePluginState = merged
+        } else {
+            resetStagePluginState()
+            stagePluginRevision = envelope.revision
+        }
+    }
+
+    func consumeStagePluginState(_ raw: [String: Any]) {
+        guard supportsDesktopStagePlugins,
+              let patchEnv = parseHostDesktopStagePluginStateMessage(raw),
+              let activeSurface = stagePluginSurface,
+              activeSurface.pluginId == patchEnv.pluginId else {
+            return
+        }
+        if let activeSid = activeSessionId, patchEnv.sessionId != activeSid {
+            return
+        }
+        stagePluginRevision = max(stagePluginRevision, patchEnv.revision)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        for (key, value) in patchEnv.patch {
+            if let protectedUntil = pluginSliderGestureProtectedUntilNs[key], nowNs < protectedUntil {
+                continue
+            }
+            stagePluginState[key] = value
+        }
+        if let msg = patchEnv.displayNotice, !msg.isEmpty {
+            showStageNotice(msg)
+        }
+    }
+
+    func sendStagePluginAction(
+        controlId: String,
+        event: StagePluginActionEvent,
+        value: StagePluginValue? = nil,
+        imu: StagePluginImuSample? = nil,
+        isScrubDelta: Bool = false
+    ) {
+        guard supportsDesktopStage,
+              supportsDesktopStagePlugins,
+              controlEnabled,
+              let sessionId = activeSessionId,
+              let surface = stagePluginSurface else {
+            return
+        }
+        let pluginId = surface.pluginId
+
+        let isImmediateDiscrete =
+            event == .tap ||
+            event == .down ||
+            event == .up ||
+            (event == .shuttle && value?.numberValue == 0) ||
+            (event == .change && value?.stringValue != nil)
+
+        if !isImmediateDiscrete {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let qk = "\(controlId):\(event.rawValue)"
+            if event == .change, let value, !isScrubDelta {
+                stagePluginState[controlId] = value
+                pluginSliderGestureProtectedUntilNs[controlId] = nowNs &+ 220_000_000
+            }
+            if isScrubDelta,
+               event == .change,
+               let nextDelta = value?.numberValue,
+               let prevDelta = pluginPendingContinuousPayloads[qk]?.value?.numberValue {
+                pluginPendingContinuousPayloads[qk] = PendingStagePluginContinuousPayload(
+                    controlId: controlId,
+                    event: event,
+                    value: .number(prevDelta + nextDelta),
+                    imu: imu
+                )
+            } else {
+                pluginPendingContinuousPayloads[qk] = PendingStagePluginContinuousPayload(
+                    controlId: controlId,
+                    event: event,
+                    value: value,
+                    imu: imu
+                )
+            }
+
+            if pluginContinuousFlushTasks[qk] != nil {
+                return
+            }
+            let minIntervalNs: UInt64 = 33_000_000
+            let lastSentNs = pluginLastContinuousSentAtNs[qk] ?? 0
+            if nowNs >= lastSentNs &+ minIntervalNs {
+                flushPendingStagePluginContinuousAction(queueKey: qk, pluginId: pluginId, sessionId: sessionId)
+            } else {
+                let waitNs = (lastSentNs &+ minIntervalNs) - nowNs
+                pluginContinuousFlushTasks[qk] = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: waitNs)
+                    guard let self, !Task.isCancelled else { return }
+                    self.pluginContinuousFlushTasks.removeValue(forKey: qk)
+                    self.flushPendingStagePluginContinuousAction(
+                        queueKey: qk,
+                        pluginId: pluginId,
+                        sessionId: sessionId
+                    )
+                }
+            }
+            return
+        }
+
+        for ev in [StagePluginActionEvent.change, .shuttle, .imu] {
+            let qk = "\(controlId):\(ev.rawValue)"
+            if let pendingTask = pluginContinuousFlushTasks.removeValue(forKey: qk) {
+                pendingTask.cancel()
+            }
+            if let pending = pluginPendingContinuousPayloads.removeValue(forKey: qk) {
+                let flushId = "host-desktop:stage:plugin:" + UUID().uuidString
+                _ = send?(buildHostDesktopStagePluginActionMessage(
+                    requestId: flushId,
+                    sessionId: sessionId,
+                    pluginId: pluginId,
+                    controlId: pending.controlId,
+                    event: pending.event,
+                    value: pending.value,
+                    imu: pending.imu
+                ))
+            }
+        }
+
+        if event == .change, let value {
+            stagePluginState[controlId] = value
+        }
+
+        let reqId = "host-desktop:stage:plugin:" + UUID().uuidString
+        _ = send?(buildHostDesktopStagePluginActionMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            pluginId: pluginId,
+            controlId: controlId,
+            event: event,
+            value: value,
+            imu: imu
+        ))
+    }
+
+    private func flushPendingStagePluginContinuousAction(
+        queueKey: String,
+        pluginId: String,
+        sessionId: String
+    ) {
+        guard let pending = pluginPendingContinuousPayloads.removeValue(forKey: queueKey),
+              activeSessionId == sessionId,
+              stagePluginSurface?.pluginId == pluginId else {
+            return
+        }
+        pluginLastContinuousSentAtNs[queueKey] = DispatchTime.now().uptimeNanoseconds
+        let reqId = "host-desktop:stage:plugin:" + UUID().uuidString
+        _ = send?(buildHostDesktopStagePluginActionMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            pluginId: pluginId,
+            controlId: pending.controlId,
+            event: pending.event,
+            value: pending.value,
+            imu: pending.imu
+        ))
     }
 
     func setSupportsDesktopStage(_ supported: Bool) {

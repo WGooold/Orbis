@@ -627,6 +627,7 @@ func deviceAgentFeatures(
         hostResourcesFeature,
         hostRemoteDesktopFeature,
         hostDesktopStageFeature,
+        hostDesktopStagePluginsFeature,
         hostDesktopNotificationsFeature,
         hostDesktopHevcFeature,
         hostDesktopMomentumFeature,

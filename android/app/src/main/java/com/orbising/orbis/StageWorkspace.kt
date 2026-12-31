@@ -239,7 +239,7 @@ internal fun StageRecessedGrip(
     }
 }
 
-private data class StageSegmentOption<T>(
+internal data class StageSegmentOption<T>(
     val value: T,
     val label: String,
     val testTag: String? = null,
@@ -250,7 +250,7 @@ private data class StageSegmentOption<T>(
  * smoothly along the porcelain track using `InteractionMotion.keycapSpring()` (no solid white/blue fill).
  */
 @Composable
-private fun <T> StageSlidingSegmentedBar(
+internal fun <T> StageSlidingSegmentedBar(
     options: List<StageSegmentOption<T>>,
     selectedValue: T,
     onSelect: (T) -> Unit,
@@ -865,6 +865,29 @@ private fun StageWorkspaceContent(
     var tabletopDeckCollapsed by remember { mutableStateOf(false) }
     var manualHalfScreenDeck by remember { mutableStateOf(false) }
     var cDeckMode by remember { mutableStateOf(StageAndroidCDeckMode.Keyboard) }
+    var pluginSplitConsoleCollapsed by remember { mutableStateOf(false) }
+    var pluginMiniPodCollapsed by remember { mutableStateOf(false) }
+    var pluginPodOffsetPx by remember { mutableStateOf(Offset.Zero) }
+    var pluginSheetOpen by remember { mutableStateOf(false) }
+    var lastAutoFocusedPluginId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(ui.stagePluginSurface?.pluginId) {
+        val nextId = ui.stagePluginSurface?.pluginId
+        if (nextId != null) {
+            if (nextId != lastAutoFocusedPluginId) {
+                lastAutoFocusedPluginId = nextId
+                pluginSplitConsoleCollapsed = false
+                pluginMiniPodCollapsed = false
+                cDeckMode = StageAndroidCDeckMode.Plugin
+            }
+        } else {
+            lastAutoFocusedPluginId = null
+            pluginSheetOpen = false
+            if (cDeckMode == StageAndroidCDeckMode.Plugin) {
+                cDeckMode = StageAndroidCDeckMode.Keyboard
+            }
+        }
+    }
     var tabletopCursorSyncEpoch by remember { mutableIntStateOf(0) }
     var stageImeView by remember { mutableStateOf<StageDirectImeView?>(null) }
     var imeViewFocused by remember { mutableStateOf(false) }
@@ -1678,6 +1701,16 @@ private fun StageWorkspaceContent(
             }
         }
 
+        // Portrait bottom floating Frosted Jade bar timings & visibility predicates
+        val imeEnterMs = InteractionMotion.duration(InteractionMotion.Panel)
+        val imeExitMs = InteractionMotion.duration(InteractionMotion.Exit)
+        val imeStateMs = InteractionMotion.duration(InteractionMotion.State)
+        val imeFadeOutMs = InteractionMotion.duration(InteractionMotion.FadeOut)
+        val imeCoveringBottomBar = imeBottomPx > (navBarBottomPx + bottomBarReservePx * 0.45f)
+        val showPortraitBottomBar = adaptiveLayout.chromeMode == StageAndroidChromeMode.BottomBar &&
+            !keyboardOverlayOpen &&
+            !imeCoveringBottomBar
+
         if (isTabletopMode) {
             Column(
                 modifier = Modifier
@@ -1705,6 +1738,8 @@ private fun StageWorkspaceContent(
                     iconPngBase64 = ui.activeStageIconBase64,
                     controlEnabled = ui.controlEnabled,
                     isMacHost = isMacHost,
+                    stagePluginSurface = ui.stagePluginSurface,
+                    stagePluginState = ui.stagePluginState,
                     cDeckMode = cDeckMode,
                     onSelectCDeckMode = { next -> cDeckMode = next },
                     imeOpen = imeOpen,
@@ -1791,44 +1826,72 @@ private fun StageWorkspaceContent(
                 )
             }
         } else {
-            RenderFramedStageBed(
-                bedModifier = Modifier
-                    .fillMaxSize()
-                    .then(
-                        if (!isLandscape) {
-                            Modifier
-                                .statusBarsPadding()
-                                .navigationBarsPadding()
-                                .displayCutoutPadding()
-                                .padding(start = 3.dp, end = 3.dp, top = 2.dp, bottom = bottomBarReserve)
-                        } else {
-                            Modifier
-                                .then(
-                                    if (isInMultiWindow) {
-                                        Modifier
-                                            .statusBarsPadding()
-                                            .navigationBarsPadding()
-                                    } else {
-                                        Modifier
-                                    },
-                                )
-                                .displayCutoutPadding()
-                                .padding(start = 3.dp, top = 3.dp, bottom = 3.dp, end = rightRailReserve + 3.dp)
-                        },
-                    ),
-                forceShowCursor = ui.mouseSwitchState.capsuleVisible,
-            )
+            val activePluginSurface = ui.stagePluginSurface
+            val showInlineSplitConsole =
+                activePluginSurface != null &&
+                    !isLandscape &&
+                    !pluginSplitConsoleCollapsed &&
+                    showPortraitBottomBar &&
+                    launcherPresentation == StageLauncherPresentation.Hidden
+            if (showInlineSplitConsole && activePluginSurface != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(bottom = bottomBarReserve),
+                ) {
+                    RenderFramedStageBed(
+                        bedModifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(start = 3.dp, end = 3.dp, top = 2.dp, bottom = 2.dp),
+                        forceShowCursor = ui.mouseSwitchState.capsuleVisible,
+                    )
+                    val maxConsoleH = (liveHeightDp * 0.42f).coerceIn(205f, 330f).dp
+                    StagePluginSplitConsolePanel(
+                        surface = activePluginSurface,
+                        pluginState = ui.stagePluginState,
+                        controlEnabled = ui.controlEnabled,
+                        maxHeight = maxConsoleH,
+                        controller = controller,
+                        onCollapse = { pluginSplitConsoleCollapsed = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            } else {
+                RenderFramedStageBed(
+                    bedModifier = Modifier
+                        .fillMaxSize()
+                        .then(
+                            if (!isLandscape) {
+                                Modifier
+                                    .statusBarsPadding()
+                                    .navigationBarsPadding()
+                                    .displayCutoutPadding()
+                                    .padding(start = 3.dp, end = 3.dp, top = 2.dp, bottom = bottomBarReserve)
+                            } else {
+                                Modifier
+                                    .then(
+                                        if (isInMultiWindow) {
+                                            Modifier
+                                                .statusBarsPadding()
+                                                .navigationBarsPadding()
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .displayCutoutPadding()
+                                    .padding(start = 3.dp, top = 3.dp, bottom = 3.dp, end = rightRailReserve + 3.dp)
+                            },
+                        ),
+                    forceShowCursor = ui.mouseSwitchState.capsuleVisible,
+                )
+            }
         }
-
-        // Portrait bottom floating Frosted Jade bar (glides out when IME opens, returns as keyboard clears the dock zone)
-        val imeEnterMs = InteractionMotion.duration(InteractionMotion.Panel)
-        val imeExitMs = InteractionMotion.duration(InteractionMotion.Exit)
-        val imeStateMs = InteractionMotion.duration(InteractionMotion.State)
-        val imeFadeOutMs = InteractionMotion.duration(InteractionMotion.FadeOut)
-        val imeCoveringBottomBar = imeBottomPx > (navBarBottomPx + bottomBarReservePx * 0.45f)
-        val showPortraitBottomBar = adaptiveLayout.chromeMode == StageAndroidChromeMode.BottomBar &&
-            !keyboardOverlayOpen &&
-            !imeCoveringBottomBar
 
         AnimatedVisibility(
             visible = showPortraitBottomBar,
@@ -2346,6 +2409,51 @@ private fun StageWorkspaceContent(
             }
         }
 
+        // Floating Mist Porcelain Stage Plugin Mini Pod (collapsed split console or landscape rail mode)
+        val floatingPluginSurface = ui.stagePluginSurface
+        if (floatingPluginSurface != null &&
+            launcherPresentation == StageLauncherPresentation.Hidden &&
+            !keyboardOverlayOpen &&
+            !imeCoveringBottomBar &&
+            !isTabletopMode &&
+            (pluginSplitConsoleCollapsed || isLandscape)
+        ) {
+            val maxDxPx = ((workspaceSizePx.width.toFloat() * 0.5f) - with(density) { 120.dp.toPx() }).coerceAtLeast(0f)
+            val maxDyPx = (workspaceSizePx.height.toFloat() - with(density) { 150.dp.toPx() }).coerceAtLeast(0f)
+            val clampedDx = pluginPodOffsetPx.x.coerceIn(-maxDxPx, maxDxPx)
+            val clampedDy = pluginPodOffsetPx.y.coerceIn(-maxDyPx, 0f)
+            StagePluginMiniPod(
+                surface = floatingPluginSurface,
+                pluginState = ui.stagePluginState,
+                controlEnabled = ui.controlEnabled,
+                collapsed = pluginMiniPodCollapsed,
+                onSetCollapsed = { next -> pluginMiniPodCollapsed = next },
+                onExpandConsole = {
+                    if (!isLandscape) {
+                        pluginSplitConsoleCollapsed = false
+                    } else if (adaptiveLayout.canToggleHalfScreenDeck) {
+                        cDeckMode = StageAndroidCDeckMode.Plugin
+                        tabletopDeckCollapsed = false
+                        manualHalfScreenDeck = true
+                    } else {
+                        pluginSheetOpen = true
+                    }
+                },
+                onDragDelta = { delta ->
+                    pluginPodOffsetPx = Offset(
+                        (pluginPodOffsetPx.x + delta.x).coerceIn(-maxDxPx, maxDxPx),
+                        (pluginPodOffsetPx.y + delta.y).coerceIn(-maxDyPx, 0f),
+                    )
+                },
+                controller = controller,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = if (!isLandscape) 66.dp else 14.dp)
+                    .offset { androidx.compose.ui.unit.IntOffset(clampedDx.roundToInt(), clampedDy.roundToInt()) },
+            )
+        }
+
         // Draggable Tactile Porcelain Mouse Microswitch & Scroll-Wheel Capsule (`[左键 | 中键↕ | 右键 | 滚轮 | ✕]`)
         if (ui.mouseSwitchState.capsuleVisible && ui.controlEnabled && launcherPresentation == StageLauncherPresentation.Hidden) {
             val maxDxPx = ((workspaceSizePx.width.toFloat() * 0.5f) - with(density) { 142.dp.toPx() }).coerceAtLeast(0f)
@@ -2656,8 +2764,61 @@ private fun StageWorkspaceContent(
                     menuSheetOpen = false
                     controller?.invokeStageMenuItem(item)
                 },
+                onOpenPluginConsole = if (ui.stagePluginSurface != null) {
+                    {
+                        menuSheetOpen = false
+                        if (adaptiveLayout.canToggleHalfScreenDeck) {
+                            cDeckMode = StageAndroidCDeckMode.Plugin
+                            tabletopDeckCollapsed = false
+                            manualHalfScreenDeck = true
+                        } else if (!isLandscape && liveHeightDp >= 520f) {
+                            pluginSplitConsoleCollapsed = false
+                        } else {
+                            pluginSheetOpen = true
+                        }
+                    }
+                } else {
+                    null
+                },
                 onDismiss = { menuSheetOpen = false },
             )
+        }
+
+        val sheetPluginSurface = ui.stagePluginSurface
+        if (pluginSheetOpen && sheetPluginSurface != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(palette.material.scrim.copy(alpha = 0.36f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = { pluginSheetOpen = false },
+                    ),
+                contentAlignment = Alignment.BottomCenter,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = 560.dp)
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        ),
+                ) {
+                    StagePluginSplitConsolePanel(
+                        surface = sheetPluginSurface,
+                        pluginState = ui.stagePluginState,
+                        controlEnabled = ui.controlEnabled,
+                        maxHeight = (liveHeightDp * 0.78f).coerceIn(260f, 520f).dp,
+                        controller = controller,
+                        onCollapse = { pluginSheetOpen = false },
+                    )
+                }
+            }
         }
     }
 }
@@ -5653,6 +5814,7 @@ private fun StageAppMenuSheet(
     onRequestSubmenu: (List<Int>) -> Unit,
     onSearchQuery: (String) -> Unit,
     onInvokeItem: (StageMenuItemUi) -> Unit,
+    onOpenPluginConsole: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
@@ -6005,6 +6167,60 @@ private fun StageAppMenuSheet(
                 }
             }
 
+            val menuPluginSurface = ui.stagePluginSurface
+            if (menuPluginSurface != null && onOpenPluginConsole != null) {
+                CompositionLocalProvider(LocalOrbisSurface provides null) {
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp)
+                            .testTag("stage-menu-open-plugin-console"),
+                        shape = RoundedCornerShape(13.dp),
+                        style = NeumorphStyle.Raised,
+                        shadowScale = 0.46f,
+                        onClick = {
+                            performStageHapticTick(view, strong = false)
+                            onOpenPluginConsole()
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = stagePluginIconVector(menuPluginSurface.icon),
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = menuPluginSurface.displayTitle,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = L10n.tr("展开控制台"),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.accent,
+                                maxLines = 1,
+                            )
+                            Icon(
+                                imageVector = OrbisSymbols.ChevronRight,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
             // Recessed porcelain search well
             CompositionLocalProvider(LocalOrbisSurface provides null) {
                 NeumorphSurface(
@@ -6261,6 +6477,7 @@ internal enum class StageAndroidChromeMode {
 }
 
 internal enum class StageAndroidCDeckMode {
+    Plugin,
     Keyboard,
     Trackpad,
 }
@@ -6490,6 +6707,8 @@ private fun StageTabletopControlDeck(
     iconPngBase64: String?,
     controlEnabled: Boolean,
     isMacHost: Boolean,
+    stagePluginSurface: StagePluginSurfaceUi? = null,
+    stagePluginState: Map<String, StagePluginValueUi> = emptyMap(),
     cDeckMode: StageAndroidCDeckMode,
     onSelectCDeckMode: (StageAndroidCDeckMode) -> Unit,
     imeOpen: Boolean,
@@ -6585,23 +6804,44 @@ private fun StageTabletopControlDeck(
                     }
                 }
 
-                StageSlidingSegmentedBar(
-                    options = listOf(
+                val hasPlugin = stagePluginSurface != null
+                val cDeckOptions = buildList {
+                    if (stagePluginSurface != null) {
+                        add(
+                            StageSegmentOption(
+                                value = StageAndroidCDeckMode.Plugin,
+                                label = stagePluginSurface.displayShortTitle,
+                                testTag = "stage-cdeck-tab-plugin",
+                            ),
+                        )
+                    }
+                    add(
                         StageSegmentOption(
                             value = StageAndroidCDeckMode.Keyboard,
                             label = L10n.tr("键盘"),
                             testTag = "stage-cdeck-tab-keyboard",
                         ),
+                    )
+                    add(
                         StageSegmentOption(
                             value = StageAndroidCDeckMode.Trackpad,
                             label = L10n.tr("触控板"),
                             testTag = "stage-cdeck-tab-trackpad",
                         ),
-                    ),
-                    selectedValue = cDeckMode,
+                    )
+                }
+                val effectiveCDeckMode = if (!hasPlugin && cDeckMode == StageAndroidCDeckMode.Plugin) {
+                    StageAndroidCDeckMode.Keyboard
+                } else {
+                    cDeckMode
+                }
+
+                StageSlidingSegmentedBar(
+                    options = cDeckOptions,
+                    selectedValue = effectiveCDeckMode,
                     onSelect = onSelectCDeckMode,
                     modifier = Modifier
-                        .width(136.dp)
+                        .width(if (hasPlugin) 198.dp else 136.dp)
                         .testTag("stage-cdeck-mode-toggle"),
                     trackCorner = 12.dp,
                     slotCorner = 9.dp,
@@ -6678,7 +6918,21 @@ private fun StageTabletopControlDeck(
                 )
             }
 
-            if (cDeckMode == StageAndroidCDeckMode.Keyboard) {
+            if (cDeckMode == StageAndroidCDeckMode.Plugin && stagePluginSurface != null) {
+                StagePluginDeckView(
+                    surface = stagePluginSurface,
+                    pluginState = stagePluginState,
+                    controlEnabled = controlEnabled,
+                    controller = controller,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 4.dp)
+                        .testTag("stage-cdeck-plugin"),
+                )
+            } else if (cDeckMode == StageAndroidCDeckMode.Keyboard ||
+                (cDeckMode == StageAndroidCDeckMode.Plugin && stagePluginSurface == null)
+            ) {
                 StageAndroidPorcelainKeyboardDeck(
                     controlEnabled = controlEnabled,
                     isMacHost = isMacHost,

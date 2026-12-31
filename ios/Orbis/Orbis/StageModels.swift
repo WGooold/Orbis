@@ -8,6 +8,9 @@ import UIKit
 /// ADR-0139 capability token advertising lightweight, event-driven Orbis Stage Core support.
 let hostDesktopStageFeature = "host.desktop.stage.v1"
 
+/// ADR-0158 capability token advertising bidirectional Stage Plugin Host & native Porcelain companion surfaces.
+let hostDesktopStagePluginsFeature = "host.desktop.stage.plugins.v1"
+
 /// Desktop OS notification capture & E2EE push capability token.
 let hostDesktopNotificationsFeature = "host.desktop.notifications.v1"
 
@@ -20,6 +23,12 @@ let hostDesktopMomentumFeature = "host.desktop.momentum.v1"
 func readyAdmitsDesktopStage(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(hostDesktopStageFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(hostDesktopStageFeature)
+}
+
+func readyAdmitsDesktopStagePlugins(_ ready: [String: Any]) -> Bool {
+    readyAdmitsDesktopStage(ready) &&
+        (ready["hostFeatures"] as? [String] ?? []).contains(hostDesktopStagePluginsFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(hostDesktopStagePluginsFeature)
 }
 
 func readyAdmitsDesktopNotifications(_ ready: [String: Any]) -> Bool {
@@ -1855,6 +1864,7 @@ enum StageLauncherHorizontalAlignment: Equatable, Sendable {
 // MARK: - Dual-Mode Half-Screen Mini-Laptop C-Deck (6-Row Tactile Porcelain ANSI Keyboard + Trackpad)
 
 enum StageCDeckMode: String, Equatable, Sendable, CaseIterable {
+    case plugin
     case keyboard
     case trackpad
 }
@@ -2827,6 +2837,661 @@ final class StageHostIconDiskStore: @unchecked Sendable {
     func flushForTesting() {
         Self.diskQueue.sync {}
     }
+}
+
+// MARK: - Stage Bidirectional Plugin Surface & Stateful Porcelain Primitives (ADR-0158)
+
+func stagePluginLocalizedText(_ primary: String, english: String?, language: AppLanguage = AppLocalization.shared.language) -> String {
+    if language == .english, let english, !english.isEmpty {
+        return english
+    }
+    return primary
+}
+
+enum StagePluginButtonBehavior: String, Equatable, Sendable {
+    case tap
+    case hold
+    case toggle
+}
+
+enum StagePluginTone: String, Equatable, Sendable {
+    case `default`
+    case accent
+    case danger
+}
+
+enum StagePluginStatusTone: String, Equatable, Sendable {
+    case neutral
+    case accent
+    case live
+    case warning
+}
+
+struct StagePluginButtonControl: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    var labelEn: String? = nil
+    var icon: String? = nil
+    var behavior: StagePluginButtonBehavior = .tap
+    var tone: StagePluginTone = .default
+    var wide: Bool = false
+
+    var displayLabel: String {
+        stagePluginLocalizedText(label, english: labelEn)
+    }
+}
+
+struct StagePluginSegmentOption: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    var labelEn: String? = nil
+    var icon: String? = nil
+
+    var displayLabel: String {
+        stagePluginLocalizedText(label, english: labelEn)
+    }
+}
+
+struct StagePluginSegmentedControl: Identifiable, Equatable, Sendable {
+    let id: String
+    var label: String? = nil
+    var labelEn: String? = nil
+    let options: [StagePluginSegmentOption]
+
+    var displayLabel: String? {
+        guard let label else { return nil }
+        return stagePluginLocalizedText(label, english: labelEn)
+    }
+}
+
+struct StagePluginSliderControl: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    var labelEn: String? = nil
+    var icon: String? = nil
+    let min: Double
+    let max: Double
+    let step: Double
+    var unit: String? = nil
+    var precision: Int = 0
+
+    var displayLabel: String {
+        stagePluginLocalizedText(label, english: labelEn)
+    }
+
+    func formattedValue(_ raw: Double) -> String {
+        let clamped = Swift.min(max, Swift.max(min, raw))
+        let numText: String
+        if precision <= 0 {
+            numText = "\(Int(clamped.rounded()))"
+        } else {
+            numText = String(format: "%.\(Swift.min(2, precision))f", clamped)
+        }
+        if let unit, !unit.isEmpty {
+            if unit == "f/" {
+                return "f/\(numText)"
+            }
+            return unit == "°" || unit == "%" ? "\(numText)\(unit)" : "\(numText) \(unit)"
+        }
+        return numText
+    }
+}
+
+struct StagePluginScrubControl: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    var labelEn: String? = nil
+    var icon: String? = nil
+    var unit: String? = nil
+
+    var displayLabel: String {
+        stagePluginLocalizedText(label, english: labelEn)
+    }
+}
+
+struct StagePluginDialControl: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    var labelEn: String? = nil
+    var icon: String? = nil
+    var unit: String? = nil
+    var shuttle: Bool = false
+    var stepLabel: String? = nil
+    var stepLabelEn: String? = nil
+
+    var displayLabel: String {
+        stagePluginLocalizedText(label, english: labelEn)
+    }
+
+    var displayStepLabel: String? {
+        guard let stepLabel else { return nil }
+        return stagePluginLocalizedText(stepLabel, english: stepLabelEn)
+    }
+}
+
+struct StagePluginImuControl: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    var labelEn: String? = nil
+    var icon: String? = nil
+    var tone: StagePluginTone = .default
+    var wide: Bool = true
+    var hint: String? = nil
+    var hintEn: String? = nil
+
+    var displayLabel: String {
+        stagePluginLocalizedText(label, english: labelEn)
+    }
+
+    var displayHint: String? {
+        guard let hint else { return nil }
+        return stagePluginLocalizedText(hint, english: hintEn)
+    }
+}
+
+struct StagePluginImuSample: Equatable, Sendable {
+    let pitch: Double
+    let yaw: Double
+    let roll: Double
+}
+
+enum StagePluginControl: Identifiable, Equatable, Sendable {
+    case button(StagePluginButtonControl)
+    case segmented(StagePluginSegmentedControl)
+    case slider(StagePluginSliderControl)
+    case scrub(StagePluginScrubControl)
+    case dial(StagePluginDialControl)
+    case imu(StagePluginImuControl)
+
+    var id: String {
+        switch self {
+        case .button(let c): return c.id
+        case .segmented(let c): return c.id
+        case .slider(let c): return c.id
+        case .scrub(let c): return c.id
+        case .dial(let c): return c.id
+        case .imu(let c): return c.id
+        }
+    }
+}
+
+struct StagePluginStatusBar: Identifiable, Equatable, Sendable {
+    let id: String
+    var actionId: String? = nil
+    var actionLabel: String? = nil
+    var actionLabelEn: String? = nil
+    var actionIcon: String? = nil
+
+    var displayActionLabel: String? {
+        guard let actionLabel else { return nil }
+        return stagePluginLocalizedText(actionLabel, english: actionLabelEn)
+    }
+}
+
+struct StagePluginSection: Identifiable, Equatable, Sendable {
+    let id: String
+    var title: String? = nil
+    var titleEn: String? = nil
+    let controls: [StagePluginControl]
+
+    var displayTitle: String? {
+        guard let title else { return nil }
+        return stagePluginLocalizedText(title, english: titleEn)
+    }
+}
+
+struct StagePluginSurface: Equatable, Sendable {
+    let pluginId: String
+    let title: String
+    var titleEn: String? = nil
+    let shortTitle: String
+    var shortTitleEn: String? = nil
+    var icon: String? = nil
+    var status: StagePluginStatusBar? = nil
+    let sections: [StagePluginSection]
+    var pinnedIds: [String] = []
+
+    var displayTitle: String {
+        stagePluginLocalizedText(title, english: titleEn)
+    }
+
+    var displayShortTitle: String {
+        stagePluginLocalizedText(shortTitle, english: shortTitleEn)
+    }
+
+    var pinnedControls: [StagePluginControl] {
+        guard !pinnedIds.isEmpty else { return [] }
+        var byId: [String: StagePluginControl] = [:]
+        for sec in sections {
+            for ctrl in sec.controls {
+                byId[ctrl.id] = ctrl
+            }
+        }
+        return pinnedIds.compactMap { byId[$0] }
+    }
+}
+
+struct StagePluginStatusValue: Equatable, Sendable {
+    let text: String
+    var textEn: String? = nil
+    var tone: StagePluginStatusTone = .neutral
+    var progress: Double? = nil
+    var actionLabel: String? = nil
+    var actionLabelEn: String? = nil
+    var actionIcon: String? = nil
+
+    var displayText: String {
+        stagePluginLocalizedText(text, english: textEn)
+    }
+
+    var displayActionLabel: String? {
+        guard let actionLabel else { return nil }
+        return stagePluginLocalizedText(actionLabel, english: actionLabelEn)
+    }
+}
+
+enum StagePluginValue: Equatable, Sendable {
+    case bool(Bool)
+    case number(Double)
+    case string(String)
+    case status(StagePluginStatusValue)
+
+    var boolValue: Bool? {
+        if case .bool(let b) = self { return b }
+        return nil
+    }
+
+    var numberValue: Double? {
+        if case .number(let n) = self { return n }
+        return nil
+    }
+
+    var stringValue: String? {
+        if case .string(let s) = self { return s }
+        return nil
+    }
+
+    var statusValue: StagePluginStatusValue? {
+        if case .status(let st) = self { return st }
+        return nil
+    }
+}
+
+enum StagePluginActionEvent: String, Equatable, Sendable {
+    case tap
+    case down
+    case up
+    case change
+    case shuttle
+    case imu
+}
+
+/// Computes wrap-safe rotary dial detent ticks across the `-pi / +pi` atan2 boundary.
+func computeStageDialAngleDeltaTicks(
+    prevAngleRad: Double,
+    nextAngleRad: Double,
+    accumulatedRad: Double,
+    radiansPerTick: Double = .pi / 12.0
+) -> (ticks: Int, remainingRad: Double) {
+    guard prevAngleRad.isFinite, nextAngleRad.isFinite, radiansPerTick > 0.001 else {
+        return (0, 0)
+    }
+    var delta = nextAngleRad - prevAngleRad
+    while delta > .pi { delta -= 2.0 * .pi }
+    while delta < -.pi { delta += 2.0 * .pi }
+    let total = accumulatedRad + delta
+    let ticks = Int((total / radiansPerTick).rounded(.towardZero))
+    let rem = total - Double(ticks) * radiansPerTick
+    return (ticks, rem)
+}
+
+/// Computes gimbal-lock-free relative body-frame orientation (`q_rel = conjugate(q_anchor) * q_current`) in degrees.
+func computeStageRelativeImuDegrees(
+    anchorQuat: (w: Double, x: Double, y: Double, z: Double),
+    currentQuat: (w: Double, x: Double, y: Double, z: Double)
+) -> StagePluginImuSample {
+    let n0 = sqrt(anchorQuat.w * anchorQuat.w + anchorQuat.x * anchorQuat.x + anchorQuat.y * anchorQuat.y + anchorQuat.z * anchorQuat.z)
+    let nt = sqrt(currentQuat.w * currentQuat.w + currentQuat.x * currentQuat.x + currentQuat.y * currentQuat.y + currentQuat.z * currentQuat.z)
+    guard n0 > 1e-6, nt > 1e-6 else {
+        return StagePluginImuSample(pitch: 0, yaw: 0, roll: 0)
+    }
+    let w0 = anchorQuat.w / n0, x0 = anchorQuat.x / n0, y0 = anchorQuat.y / n0, z0 = anchorQuat.z / n0
+    let wt = currentQuat.w / nt, xt = currentQuat.x / nt, yt = currentQuat.y / nt, zt = currentQuat.z / nt
+
+    var wr = w0 * wt + x0 * xt + y0 * yt + z0 * zt
+    var xr = w0 * xt - x0 * wt - y0 * zt + z0 * yt
+    var yr = w0 * yt + x0 * zt - y0 * wt - z0 * xt
+    var zr = w0 * zt - x0 * yt + y0 * xt - z0 * wt
+    if wr < 0 {
+        wr = -wr; xr = -xr; yr = -yr; zr = -zr
+    }
+
+    let sinp = max(-1.0, min(1.0, 2.0 * (wr * xr - yr * zr)))
+    let pitchDeg = asin(sinp) * 180.0 / .pi
+    let yawDeg = atan2(2.0 * (wr * yr + xr * zr), 1.0 - 2.0 * (xr * xr + yr * yr)) * 180.0 / .pi
+    let rollDeg = atan2(2.0 * (wr * zr + xr * yr), 1.0 - 2.0 * (xr * xr + zr * zr)) * 180.0 / .pi
+
+    func cleanDeg(_ v: Double) -> Double {
+        guard v.isFinite else { return 0 }
+        return (max(-180.0, min(180.0, v)) * 100.0).rounded() / 100.0
+    }
+    return StagePluginImuSample(
+        pitch: cleanDeg(pitchDeg),
+        yaw: cleanDeg(yawDeg),
+        roll: cleanDeg(rollDeg)
+    )
+}
+
+struct StagePluginSurfaceEnvelope: Equatable, Sendable {
+    let sessionId: String
+    let revision: Int
+    let surface: StagePluginSurface?
+    let state: [String: StagePluginValue]
+}
+
+struct StagePluginStatePatchEnvelope: Equatable, Sendable {
+    let sessionId: String
+    let pluginId: String
+    let revision: Int
+    let patch: [String: StagePluginValue]
+    let notice: String?
+    let noticeEn: String?
+
+    var displayNotice: String? {
+        guard let notice, !notice.isEmpty else { return nil }
+        return stagePluginLocalizedText(notice, english: noticeEn)
+    }
+}
+
+private func parseStagePluginNumber(_ any: Any?) -> Double? {
+    if any is Bool { return nil }
+    if let d = any as? Double, d.isFinite { return d }
+    if let i = any as? Int { return Double(i) }
+    if let n = any as? NSNumber {
+        let objCType = String(cString: n.objCType)
+        if objCType == "B" || objCType == "c" { return nil }
+        let d = n.doubleValue
+        return d.isFinite ? d : nil
+    }
+    return nil
+}
+
+func parseStagePluginValue(_ any: Any) -> StagePluginValue? {
+    if let b = any as? Bool {
+        return .bool(b)
+    }
+    if let n = any as? NSNumber {
+        let objCType = String(cString: n.objCType)
+        if objCType == "B" || objCType == "c" {
+            return .bool(n.boolValue)
+        }
+        let d = n.doubleValue
+        return d.isFinite ? .number(d) : nil
+    }
+    if let s = any as? String {
+        return .string(s)
+    }
+    if let dict = any as? [String: Any], let text = dict["text"] as? String {
+        let tone = (dict["tone"] as? String).flatMap(StagePluginStatusTone.init(rawValue:)) ?? .neutral
+        let progress = parseStagePluginNumber(dict["progress"]).map { min(1.0, max(0.0, $0)) }
+        return .status(
+            StagePluginStatusValue(
+                text: text,
+                textEn: dict["textEn"] as? String,
+                tone: tone,
+                progress: progress,
+                actionLabel: dict["actionLabel"] as? String,
+                actionLabelEn: dict["actionLabelEn"] as? String,
+                actionIcon: dict["actionIcon"] as? String
+            )
+        )
+    }
+    return nil
+}
+
+private func parseStagePluginStateDict(_ raw: Any?) -> [String: StagePluginValue] {
+    guard let dict = raw as? [String: Any] else { return [:] }
+    var out: [String: StagePluginValue] = [:]
+    for (k, v) in dict where !k.isEmpty {
+        if let parsed = parseStagePluginValue(v) {
+            out[k] = parsed
+        }
+    }
+    return out
+}
+
+private func parseStagePluginControl(_ raw: [String: Any]) -> StagePluginControl? {
+    guard let kind = raw["kind"] as? String,
+          let id = raw["id"] as? String, !id.isEmpty else {
+        return nil
+    }
+    switch kind {
+    case "button":
+        guard let label = raw["label"] as? String, !label.isEmpty else { return nil }
+        let behavior = (raw["behavior"] as? String).flatMap(StagePluginButtonBehavior.init(rawValue:)) ?? .tap
+        let tone = (raw["tone"] as? String).flatMap(StagePluginTone.init(rawValue:)) ?? .default
+        return .button(
+            StagePluginButtonControl(
+                id: id,
+                label: label,
+                labelEn: raw["labelEn"] as? String,
+                icon: raw["icon"] as? String,
+                behavior: behavior,
+                tone: tone,
+                wide: raw["wide"] as? Bool ?? false
+            )
+        )
+    case "segmented":
+        guard let rawOpts = raw["options"] as? [[String: Any]], rawOpts.count >= 2 else { return nil }
+        let opts: [StagePluginSegmentOption] = rawOpts.compactMap { item in
+            guard let oid = item["id"] as? String, !oid.isEmpty,
+                  let olabel = item["label"] as? String, !olabel.isEmpty else {
+                return nil
+            }
+            return StagePluginSegmentOption(
+                id: oid,
+                label: olabel,
+                labelEn: item["labelEn"] as? String,
+                icon: item["icon"] as? String
+            )
+        }
+        guard opts.count >= 2 else { return nil }
+        return .segmented(
+            StagePluginSegmentedControl(
+                id: id,
+                label: raw["label"] as? String,
+                labelEn: raw["labelEn"] as? String,
+                options: opts
+            )
+        )
+    case "slider":
+        guard let label = raw["label"] as? String, !label.isEmpty,
+              let minV = parseStagePluginNumber(raw["min"]),
+              let maxV = parseStagePluginNumber(raw["max"]),
+              let stepV = parseStagePluginNumber(raw["step"]),
+              stepV > 0, maxV >= minV else {
+            return nil
+        }
+        let prec = (raw["precision"] as? Int).map { min(2, max(0, $0)) } ?? 0
+        return .slider(
+            StagePluginSliderControl(
+                id: id,
+                label: label,
+                labelEn: raw["labelEn"] as? String,
+                icon: raw["icon"] as? String,
+                min: minV,
+                max: maxV,
+                step: stepV,
+                unit: raw["unit"] as? String,
+                precision: prec
+            )
+        )
+    case "scrub":
+        guard let label = raw["label"] as? String, !label.isEmpty else { return nil }
+        return .scrub(
+            StagePluginScrubControl(
+                id: id,
+                label: label,
+                labelEn: raw["labelEn"] as? String,
+                icon: raw["icon"] as? String,
+                unit: raw["unit"] as? String
+            )
+        )
+    case "dial":
+        guard let label = raw["label"] as? String, !label.isEmpty else { return nil }
+        return .dial(
+            StagePluginDialControl(
+                id: id,
+                label: label,
+                labelEn: raw["labelEn"] as? String,
+                icon: raw["icon"] as? String,
+                unit: raw["unit"] as? String,
+                shuttle: raw["shuttle"] as? Bool ?? false,
+                stepLabel: raw["stepLabel"] as? String,
+                stepLabelEn: raw["stepLabelEn"] as? String
+            )
+        )
+    case "imu":
+        guard let label = raw["label"] as? String, !label.isEmpty else { return nil }
+        let tone = (raw["tone"] as? String).flatMap(StagePluginTone.init(rawValue:)) ?? .default
+        return .imu(
+            StagePluginImuControl(
+                id: id,
+                label: label,
+                labelEn: raw["labelEn"] as? String,
+                icon: raw["icon"] as? String,
+                tone: tone,
+                wide: raw["wide"] as? Bool ?? true,
+                hint: raw["hint"] as? String,
+                hintEn: raw["hintEn"] as? String
+            )
+        )
+    default:
+        return nil
+    }
+}
+
+func parseStagePluginSurface(_ raw: [String: Any]) -> StagePluginSurface? {
+    guard let pluginId = raw["pluginId"] as? String, !pluginId.isEmpty,
+          let title = raw["title"] as? String, !title.isEmpty,
+          let shortTitle = raw["shortTitle"] as? String, !shortTitle.isEmpty,
+          let rawSections = raw["sections"] as? [[String: Any]], !rawSections.isEmpty else {
+        return nil
+    }
+    let sections: [StagePluginSection] = rawSections.compactMap { sec in
+        guard let sid = sec["id"] as? String, !sid.isEmpty,
+              let rawControls = sec["controls"] as? [[String: Any]] else {
+            return nil
+        }
+        let controls = rawControls.compactMap(parseStagePluginControl)
+        guard !controls.isEmpty else { return nil }
+        return StagePluginSection(
+            id: sid,
+            title: sec["title"] as? String,
+            titleEn: sec["titleEn"] as? String,
+            controls: controls
+        )
+    }
+    guard !sections.isEmpty else { return nil }
+
+    var statusBar: StagePluginStatusBar? = nil
+    if let rawStatus = raw["status"] as? [String: Any],
+       let stId = rawStatus["id"] as? String, !stId.isEmpty {
+        statusBar = StagePluginStatusBar(
+            id: stId,
+            actionId: rawStatus["actionId"] as? String,
+            actionLabel: rawStatus["actionLabel"] as? String,
+            actionLabelEn: rawStatus["actionLabelEn"] as? String,
+            actionIcon: rawStatus["actionIcon"] as? String
+        )
+    }
+    let pinned = (raw["pinnedIds"] as? [String])?.filter { !$0.isEmpty } ?? []
+    return StagePluginSurface(
+        pluginId: pluginId,
+        title: title,
+        titleEn: raw["titleEn"] as? String,
+        shortTitle: shortTitle,
+        shortTitleEn: raw["shortTitleEn"] as? String,
+        icon: raw["icon"] as? String,
+        status: statusBar,
+        sections: sections,
+        pinnedIds: Array(pinned.prefix(5))
+    )
+}
+
+func parseHostDesktopStagePluginSurfaceMessage(_ raw: [String: Any]) -> StagePluginSurfaceEnvelope? {
+    guard (raw["type"] as? String ?? "host.desktop.stage.plugin.surface") == "host.desktop.stage.plugin.surface",
+          let sessionId = raw["sessionId"] as? String, !sessionId.isEmpty else {
+        return nil
+    }
+    let revision = (raw["revision"] as? Int) ?? Int(parseStagePluginNumber(raw["revision"]) ?? 0)
+    let surface: StagePluginSurface?
+    if raw["surface"] == nil || raw["surface"] is NSNull {
+        surface = nil
+    } else if let surfDict = raw["surface"] as? [String: Any] {
+        surface = parseStagePluginSurface(surfDict)
+    } else {
+        return nil
+    }
+    return StagePluginSurfaceEnvelope(
+        sessionId: sessionId,
+        revision: max(0, revision),
+        surface: surface,
+        state: parseStagePluginStateDict(raw["state"])
+    )
+}
+
+func parseHostDesktopStagePluginStateMessage(_ raw: [String: Any]) -> StagePluginStatePatchEnvelope? {
+    guard (raw["type"] as? String ?? "host.desktop.stage.plugin.state") == "host.desktop.stage.plugin.state",
+          let sessionId = raw["sessionId"] as? String, !sessionId.isEmpty,
+          let pluginId = raw["pluginId"] as? String, !pluginId.isEmpty else {
+        return nil
+    }
+    let revision = (raw["revision"] as? Int) ?? Int(parseStagePluginNumber(raw["revision"]) ?? 0)
+    return StagePluginStatePatchEnvelope(
+        sessionId: sessionId,
+        pluginId: pluginId,
+        revision: max(0, revision),
+        patch: parseStagePluginStateDict(raw["patch"]),
+        notice: raw["notice"] as? String,
+        noticeEn: raw["noticeEn"] as? String
+    )
+}
+
+func buildHostDesktopStagePluginActionMessage(
+    requestId: String,
+    sessionId: String,
+    pluginId: String,
+    controlId: String,
+    event: StagePluginActionEvent,
+    value: StagePluginValue? = nil,
+    imu: StagePluginImuSample? = nil
+) -> [String: Any] {
+    var msg: [String: Any] = [
+        "type": "host.desktop.stage.plugin.action",
+        "protocolVersion": orbisProtocolVersion,
+        "requestId": requestId,
+        "sessionId": sessionId,
+        "pluginId": pluginId,
+        "controlId": controlId,
+        "event": event.rawValue,
+    ]
+    if let value {
+        switch value {
+        case .bool(let b): msg["value"] = b
+        case .number(let n): msg["value"] = n
+        case .string(let s): msg["value"] = s
+        case .status: break
+        }
+    }
+    if let imu {
+        msg["imu"] = [
+            "pitch": imu.pitch,
+            "yaw": imu.yaw,
+            "roll": imu.roll,
+        ]
+    }
+    return msg
 }
 
 // MARK: - Content-Addressed Decoded Icon & Thumbnail Cache (UIKit)

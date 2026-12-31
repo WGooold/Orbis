@@ -3580,4 +3580,154 @@ class StageCoreTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun stagePluginsNegotiateParse6PrimitivesWrapDialQuaternionImuAndCoalesceActions() {
+        val readyBoth = buildJsonObject {
+            put("hostFeatures", kotlinx.serialization.json.buildJsonArray {
+                add(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP))
+                add(JsonPrimitive(HOST_FEATURE_DESKTOP_STAGE))
+                add(JsonPrimitive(HOST_FEATURE_DESKTOP_STAGE_PLUGINS))
+            })
+            put("deviceFeatures", kotlinx.serialization.json.buildJsonArray {
+                add(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP))
+                add(JsonPrimitive(HOST_FEATURE_DESKTOP_STAGE))
+                add(JsonPrimitive(HOST_FEATURE_DESKTOP_STAGE_PLUGINS))
+            })
+        }
+        assertTrue(readyAdmitsRemoteDesktopStagePlugins(readyBoth))
+
+        // Wrap-safe 24-detent rotary dial math across +PI -> -PI seam
+        val cwWrap = computeStageDialAngleDeltaTicks(
+            prevAngleRad = Math.PI - 0.14,
+            nextAngleRad = -Math.PI + 0.16,
+            accumulatedRad = 0.0,
+        )
+        assertEquals(1, cwWrap.ticks)
+
+        // Gimbal-lock-free relative body-frame quaternion IMU even at 90deg vertical pitch
+        val s45 = kotlin.math.sqrt(0.5)
+        val anchorVertical = doubleArrayOf(s45, s45, 0.0, 0.0)
+        assertEquals(
+            StagePluginImuSampleUi(0.0, 0.0, 0.0),
+            computeStageRelativeImuDegrees(
+                anchorVertical[0], anchorVertical[1], anchorVertical[2], anchorVertical[3],
+                anchorVertical[0], anchorVertical[1], anchorVertical[2], anchorVertical[3],
+            ),
+        )
+        val halfYaw = 15.0 * Math.PI / 180.0
+        val cy = kotlin.math.cos(halfYaw)
+        val sy = kotlin.math.sin(halfYaw)
+        // Post-multiply body-frame Y rotation: q_cur = q_anchor * (cy + sy * j), where i * j = +k
+        val curYawed = doubleArrayOf(
+            anchorVertical[0] * cy - anchorVertical[2] * sy,
+            anchorVertical[1] * cy - anchorVertical[3] * sy,
+            anchorVertical[0] * sy + anchorVertical[2] * cy,
+            anchorVertical[1] * sy + anchorVertical[3] * cy,
+        )
+        val relSample = computeStageRelativeImuDegrees(
+            anchorVertical[0], anchorVertical[1], anchorVertical[2], anchorVertical[3],
+            curYawed[0], curYawed[1], curYawed[2], curYawed[3],
+        )
+        assertEquals(30.0, relSample.yaw, 0.05)
+        assertEquals(0.0, relSample.pitch, 0.05)
+
+        // Parse 6-primitive surface + controller lifecycle
+        val surfaceJson = json.parseToJsonElement(
+            """
+            {
+              "type": "host.desktop.stage.plugin.surface",
+              "sessionId": "s-plug-1",
+              "revision": 1,
+              "surface": {
+                "pluginId": "blender-studio",
+                "title": "Blender 导演台",
+                "shortTitle": "导演台",
+                "status": { "id": "st", "actionId": "showcase", "actionLabel": "灯光展台" },
+                "pinnedIds": ["play"],
+                "sections": [{
+                  "id": "main",
+                  "controls": [
+                    { "kind": "button", "id": "play", "label": "播放", "behavior": "toggle" },
+                    { "kind": "segmented", "id": "mode", "options": [{"id": "OBJECT", "label": "工作室"}, {"id": "SCULPT", "label": "雕刻"}] },
+                    { "kind": "slider", "id": "dof", "label": "光圈", "min": 0.5, "max": 8.0, "step": 0.1, "unit": "f/", "precision": 1 },
+                    { "kind": "scrub", "id": "frame", "label": "帧步进", "unit": "f" },
+                    { "kind": "dial", "id": "jog", "label": "飞梭", "shuttle": true },
+                    { "kind": "imu", "id": "cam_imu", "label": "体感运镜", "tone": "accent" }
+                  ]
+                }]
+              },
+              "state": { "dof": 1.4, "mode": "OBJECT" }
+            }
+            """
+        ).jsonObject
+        val surfaceMsg = parseHostDesktopStagePluginSurfaceMessage(surfaceJson)
+        assertNotNull(surfaceMsg?.surface)
+        assertEquals(6, surfaceMsg!!.surface!!.sections.first().controls.size)
+        val dofCtrl = surfaceMsg.surface!!.sections.first().controls[2] as StagePluginControlUi.Slider
+        assertEquals("f/1.4", dofCtrl.formattedValue(1.4))
+
+        val sent = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-stage-plugins-test",
+            sendControl = { payload ->
+                sent.add(payload)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.setStagePluginsFeatureNegotiated(true)
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            val sid = controller.uiState.value.sessionId!!
+
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    for ((k, v) in surfaceJson) {
+                        if (k == "sessionId") put("sessionId", JsonPrimitive(sid)) else put(k, v)
+                    }
+                },
+            )
+            assertEquals("blender-studio", controller.uiState.value.stagePluginSurface?.pluginId)
+            assertEquals(1.4, controller.uiState.value.stagePluginState["dof"]?.numberOrNull ?: 0.0, 0.01)
+
+            sent.clear()
+            // Segmented switch dispatches immediately (0ms)
+            controller.sendStagePluginAction(
+                controlId = "mode",
+                event = StagePluginActionEvent.Change,
+                value = StagePluginValueUi.StringVal("SCULPT"),
+            )
+            val segAction = synchronized(sent) {
+                sent.lastOrNull { it["type"]?.jsonPrimitive?.content == "host.desktop.stage.plugin.action" }
+            }
+            assertNotNull(segAction)
+            assertEquals("SCULPT", segAction!!["value"]?.jsonPrimitive?.content)
+
+            // IMU down -> sample -> up flushes cleanly
+            sent.clear()
+            controller.sendStagePluginAction(controlId = "cam_imu", event = StagePluginActionEvent.Down)
+            controller.sendStagePluginAction(
+                controlId = "cam_imu",
+                event = StagePluginActionEvent.Imu,
+                imu = StagePluginImuSampleUi(pitch = 12.5, yaw = -24.0, roll = 0.0),
+            )
+            controller.sendStagePluginAction(controlId = "cam_imu", event = StagePluginActionEvent.Up)
+            val imuEvents = synchronized(sent) {
+                sent.filter { it["type"]?.jsonPrimitive?.content == "host.desktop.stage.plugin.action" }
+                    .mapNotNull { it["event"]?.jsonPrimitive?.content }
+            }
+            assertEquals(listOf("down", "imu", "up"), imuEvents)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
 }

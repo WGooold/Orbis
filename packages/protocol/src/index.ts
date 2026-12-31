@@ -30,12 +30,15 @@ import {
   HostDesktopStageTextCommitRequestSchema,
   HostDesktopStageMenuListRequestSchema,
   HostDesktopStageMenuInvokeRequestSchema,
+  HostDesktopStagePluginActionRequestSchema,
   HostDesktopStageLauncherStateMessageSchema,
   HostDesktopStageWindowActionResultMessageSchema,
   HostDesktopStageTextCommitResultMessageSchema,
   HostDesktopStageMenuStateMessageSchema,
   HostDesktopStageMenuInvokeResultMessageSchema,
   HostDesktopStageEventMessageSchema,
+  HostDesktopStagePluginSurfaceMessageSchema,
+  HostDesktopStagePluginStateMessageSchema,
 } from "./remote-desktop.js";
 export * from "./remote-desktop.js";
 import {
@@ -1495,6 +1498,7 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
   HostDesktopStageTextCommitRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostDesktopStageMenuListRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostDesktopStageMenuInvokeRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopStagePluginActionRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostP2pOpenRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostP2pCandidatesMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostP2pCloseMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
@@ -1665,6 +1669,8 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
   HostDesktopStageMenuStateMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostDesktopStageMenuInvokeResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostDesktopStageEventMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopStagePluginSurfaceMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopStagePluginStateMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostP2pOfferMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostP2pCandidatesMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostP2pCloseMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),

@@ -2081,3 +2081,584 @@ internal class StageHostIconDiskStore private constructor(
         }
     }
 }
+
+// ── Stage Bidirectional Plugin Surface & Stateful Porcelain Primitives (ADR-0158) ──
+
+internal fun stagePluginLocalizedText(
+    primary: String,
+    english: String?,
+    language: AppLanguage = AppLocalization.language,
+): String = if (language == AppLanguage.English && !english.isNullOrBlank()) english else primary
+
+internal enum class StagePluginButtonBehavior(val wireName: String) {
+    Tap("tap"),
+    Hold("hold"),
+    Toggle("toggle"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): StagePluginButtonBehavior =
+            entries.firstOrNull { it.wireName == raw } ?: Tap
+    }
+}
+
+internal enum class StagePluginTone(val wireName: String) {
+    Default("default"),
+    Accent("accent"),
+    Danger("danger"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): StagePluginTone =
+            entries.firstOrNull { it.wireName == raw } ?: Default
+    }
+}
+
+internal enum class StagePluginStatusTone(val wireName: String) {
+    Neutral("neutral"),
+    Accent("accent"),
+    Live("live"),
+    Warning("warning"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): StagePluginStatusTone =
+            entries.firstOrNull { it.wireName == raw } ?: Neutral
+    }
+}
+
+internal data class StagePluginSegmentOptionUi(
+    val id: String,
+    val label: String,
+    val labelEn: String? = null,
+    val icon: String? = null,
+) {
+    val displayLabel: String
+        get() = stagePluginLocalizedText(label, labelEn)
+}
+
+internal sealed interface StagePluginControlUi {
+    val id: String
+
+    data class Button(
+        override val id: String,
+        val label: String,
+        val labelEn: String? = null,
+        val icon: String? = null,
+        val behavior: StagePluginButtonBehavior = StagePluginButtonBehavior.Tap,
+        val tone: StagePluginTone = StagePluginTone.Default,
+        val wide: Boolean = false,
+    ) : StagePluginControlUi {
+        val displayLabel: String
+            get() = stagePluginLocalizedText(label, labelEn)
+    }
+
+    data class Segmented(
+        override val id: String,
+        val label: String? = null,
+        val labelEn: String? = null,
+        val options: List<StagePluginSegmentOptionUi>,
+    ) : StagePluginControlUi {
+        val displayLabel: String?
+            get() = label?.let { stagePluginLocalizedText(it, labelEn) }
+    }
+
+    data class Slider(
+        override val id: String,
+        val label: String,
+        val labelEn: String? = null,
+        val icon: String? = null,
+        val min: Double,
+        val max: Double,
+        val step: Double,
+        val unit: String? = null,
+        val precision: Int = 0,
+    ) : StagePluginControlUi {
+        val displayLabel: String
+            get() = stagePluginLocalizedText(label, labelEn)
+
+        fun formattedValue(raw: Double): String {
+            val clamped = raw.coerceIn(min, max)
+            val numText = if (precision <= 0) {
+                kotlin.math.round(clamped).toLong().toString()
+            } else {
+                String.format(Locale.ROOT, "%.${precision.coerceIn(1, 2)}f", clamped)
+            }
+            val u = unit?.takeIf { it.isNotEmpty() } ?: return numText
+            if (u == "f/") return "f/$numText"
+            return if (u == "°" || u == "%") "$numText$u" else "$numText $u"
+        }
+    }
+
+    data class Scrub(
+        override val id: String,
+        val label: String,
+        val labelEn: String? = null,
+        val icon: String? = null,
+        val unit: String? = null,
+    ) : StagePluginControlUi {
+        val displayLabel: String
+            get() = stagePluginLocalizedText(label, labelEn)
+    }
+
+    data class Dial(
+        override val id: String,
+        val label: String,
+        val labelEn: String? = null,
+        val icon: String? = null,
+        val unit: String? = null,
+        val shuttle: Boolean = false,
+        val stepLabel: String? = null,
+        val stepLabelEn: String? = null,
+    ) : StagePluginControlUi {
+        val displayLabel: String
+            get() = stagePluginLocalizedText(label, labelEn)
+        val displayStepLabel: String?
+            get() = stepLabel?.let { stagePluginLocalizedText(it, stepLabelEn) }
+    }
+
+    data class Imu(
+        override val id: String,
+        val label: String,
+        val labelEn: String? = null,
+        val icon: String? = null,
+        val tone: StagePluginTone = StagePluginTone.Default,
+        val wide: Boolean = true,
+        val hint: String? = null,
+        val hintEn: String? = null,
+    ) : StagePluginControlUi {
+        val displayLabel: String
+            get() = stagePluginLocalizedText(label, labelEn)
+        val displayHint: String?
+            get() = hint?.let { stagePluginLocalizedText(it, hintEn) }
+    }
+}
+
+internal data class StagePluginStatusBarUi(
+    val id: String,
+    val actionId: String? = null,
+    val actionLabel: String? = null,
+    val actionLabelEn: String? = null,
+    val actionIcon: String? = null,
+) {
+    val displayActionLabel: String?
+        get() = actionLabel?.let { stagePluginLocalizedText(it, actionLabelEn) }
+}
+
+internal data class StagePluginSectionUi(
+    val id: String,
+    val title: String? = null,
+    val titleEn: String? = null,
+    val controls: List<StagePluginControlUi>,
+) {
+    val displayTitle: String?
+        get() = title?.let { stagePluginLocalizedText(it, titleEn) }
+}
+
+internal data class StagePluginSurfaceUi(
+    val pluginId: String,
+    val title: String,
+    val titleEn: String? = null,
+    val shortTitle: String,
+    val shortTitleEn: String? = null,
+    val icon: String? = null,
+    val status: StagePluginStatusBarUi? = null,
+    val sections: List<StagePluginSectionUi>,
+    val pinnedIds: List<String> = emptyList(),
+) {
+    val displayTitle: String
+        get() = stagePluginLocalizedText(title, titleEn)
+    val displayShortTitle: String
+        get() = stagePluginLocalizedText(shortTitle, shortTitleEn)
+
+    val pinnedControls: List<StagePluginControlUi>
+        get() {
+            if (pinnedIds.isEmpty()) return emptyList()
+            val byId = HashMap<String, StagePluginControlUi>()
+            for (sec in sections) {
+                for (ctrl in sec.controls) {
+                    byId[ctrl.id] = ctrl
+                }
+            }
+            return pinnedIds.mapNotNull { byId[it] }
+        }
+}
+
+internal data class StagePluginStatusValueUi(
+    val text: String,
+    val textEn: String? = null,
+    val tone: StagePluginStatusTone = StagePluginStatusTone.Neutral,
+    val progress: Double? = null,
+    val actionLabel: String? = null,
+    val actionLabelEn: String? = null,
+    val actionIcon: String? = null,
+) {
+    val displayText: String
+        get() = stagePluginLocalizedText(text, textEn)
+    val displayActionLabel: String?
+        get() = actionLabel?.let { stagePluginLocalizedText(it, actionLabelEn) }
+}
+
+internal sealed interface StagePluginValueUi {
+    data class BoolVal(val value: Boolean) : StagePluginValueUi
+    data class NumberVal(val value: Double) : StagePluginValueUi
+    data class StringVal(val value: String) : StagePluginValueUi
+    data class StatusVal(val value: StagePluginStatusValueUi) : StagePluginValueUi
+
+    val boolOrNull: Boolean?
+        get() = (this as? BoolVal)?.value
+    val numberOrNull: Double?
+        get() = (this as? NumberVal)?.value
+    val stringOrNull: String?
+        get() = (this as? StringVal)?.value
+    val statusOrNull: StagePluginStatusValueUi?
+        get() = (this as? StatusVal)?.value
+}
+
+internal data class StagePluginImuSampleUi(
+    val pitch: Double,
+    val yaw: Double,
+    val roll: Double,
+)
+
+internal enum class StagePluginActionEvent(val wireName: String) {
+    Tap("tap"),
+    Down("down"),
+    Up("up"),
+    Change("change"),
+    Shuttle("shuttle"),
+    Imu("imu"),
+}
+
+internal data class StagePluginSurfaceEnvelopeUi(
+    val sessionId: String,
+    val revision: Int,
+    val surface: StagePluginSurfaceUi?,
+    val state: Map<String, StagePluginValueUi>,
+)
+
+internal data class StagePluginStatePatchEnvelopeUi(
+    val sessionId: String,
+    val pluginId: String,
+    val revision: Int,
+    val patch: Map<String, StagePluginValueUi>,
+    val notice: String? = null,
+    val noticeEn: String? = null,
+) {
+    val displayNotice: String?
+        get() = notice?.takeIf { it.isNotBlank() }?.let { stagePluginLocalizedText(it, noticeEn) }
+}
+
+internal data class StageDialTickStep(
+    val ticks: Int,
+    val remainingRad: Double,
+)
+
+internal fun computeStageDialAngleDeltaTicks(
+    prevAngleRad: Double,
+    nextAngleRad: Double,
+    accumulatedRad: Double,
+    radiansPerTick: Double = Math.PI / 12.0,
+): StageDialTickStep {
+    if (!prevAngleRad.isFinite() || !nextAngleRad.isFinite() || radiansPerTick <= 0.001) {
+        return StageDialTickStep(0, 0.0)
+    }
+    var delta = nextAngleRad - prevAngleRad
+    while (delta > Math.PI) delta -= 2.0 * Math.PI
+    while (delta < -Math.PI) delta += 2.0 * Math.PI
+    val total = accumulatedRad + delta
+    val ticks = (total / radiansPerTick).toInt()
+    val rem = total - ticks.toDouble() * radiansPerTick
+    return StageDialTickStep(ticks, rem)
+}
+
+internal fun computeStageRelativeImuDegrees(
+    anchorW: Double,
+    anchorX: Double,
+    anchorY: Double,
+    anchorZ: Double,
+    currentW: Double,
+    currentX: Double,
+    currentY: Double,
+    currentZ: Double,
+): StagePluginImuSampleUi {
+    val n0 = kotlin.math.sqrt(anchorW * anchorW + anchorX * anchorX + anchorY * anchorY + anchorZ * anchorZ)
+    val nt = kotlin.math.sqrt(currentW * currentW + currentX * currentX + currentY * currentY + currentZ * currentZ)
+    if (n0 <= 1e-6 || nt <= 1e-6) return StagePluginImuSampleUi(0.0, 0.0, 0.0)
+
+    val w0 = anchorW / n0; val x0 = anchorX / n0; val y0 = anchorY / n0; val z0 = anchorZ / n0
+    val wt = currentW / nt; val xt = currentX / nt; val yt = currentY / nt; val zt = currentZ / nt
+
+    var wr = w0 * wt + x0 * xt + y0 * yt + z0 * zt
+    var xr = w0 * xt - x0 * wt - y0 * zt + z0 * yt
+    var yr = w0 * yt + x0 * zt - y0 * wt - z0 * xt
+    var zr = w0 * zt - x0 * yt + y0 * xt - z0 * wt
+    if (wr < 0.0) {
+        wr = -wr; xr = -xr; yr = -yr; zr = -zr
+    }
+
+    val sinp = (2.0 * (wr * xr - yr * zr)).coerceIn(-1.0, 1.0)
+    val pitchDeg = kotlin.math.asin(sinp) * 180.0 / Math.PI
+    val yawDeg = kotlin.math.atan2(2.0 * (wr * yr + xr * zr), 1.0 - 2.0 * (xr * xr + yr * yr)) * 180.0 / Math.PI
+    val rollDeg = kotlin.math.atan2(2.0 * (wr * zr + xr * yr), 1.0 - 2.0 * (xr * xr + zr * zr)) * 180.0 / Math.PI
+
+    fun cleanDeg(v: Double): Double =
+        if (!v.isFinite()) 0.0 else kotlin.math.round(v.coerceIn(-180.0, 180.0) * 100.0) / 100.0
+
+    return StagePluginImuSampleUi(
+        pitch = cleanDeg(pitchDeg),
+        yaw = cleanDeg(yawDeg),
+        roll = cleanDeg(rollDeg),
+    )
+}
+
+private fun parseStagePluginValueElement(el: kotlinx.serialization.json.JsonElement?): StagePluginValueUi? {
+    if (el == null) return null
+    if (el is JsonPrimitive) {
+        if (el.isString) return StagePluginValueUi.StringVal(el.content)
+        val raw = el.contentOrNull ?: return null
+        if (raw == "true") return StagePluginValueUi.BoolVal(true)
+        if (raw == "false") return StagePluginValueUi.BoolVal(false)
+        val num = raw.toDoubleOrNull()
+        if (num != null && num.isFinite()) return StagePluginValueUi.NumberVal(num)
+        return null
+    }
+    if (el is JsonObject) {
+        val text = (el["text"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull ?: return null
+        val tone = StagePluginStatusTone.fromWire((el["tone"] as? JsonPrimitive)?.contentOrNull)
+        val progress = (el["progress"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)
+        return StagePluginValueUi.StatusVal(
+            StagePluginStatusValueUi(
+                text = text,
+                textEn = (el["textEn"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull,
+                tone = tone,
+                progress = progress,
+                actionLabel = (el["actionLabel"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull,
+                actionLabelEn = (el["actionLabelEn"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull,
+                actionIcon = (el["actionIcon"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull,
+            ),
+        )
+    }
+    return null
+}
+
+private fun parseStagePluginStateMap(obj: JsonObject?): Map<String, StagePluginValueUi> {
+    if (obj == null) return emptyMap()
+    val out = LinkedHashMap<String, StagePluginValueUi>()
+    for ((k, v) in obj) {
+        if (k.isEmpty()) continue
+        parseStagePluginValueElement(v)?.let { out[k] = it }
+    }
+    return out
+}
+
+private fun parseStagePluginControlJson(obj: JsonObject): StagePluginControlUi? {
+    val kind = (obj["kind"] as? JsonPrimitive)?.contentOrNull ?: return null
+    val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+    return when (kind) {
+        "button" -> {
+            val label = (obj["label"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+            StagePluginControlUi.Button(
+                id = id,
+                label = label,
+                labelEn = (obj["labelEn"] as? JsonPrimitive)?.contentOrNull,
+                icon = (obj["icon"] as? JsonPrimitive)?.contentOrNull,
+                behavior = StagePluginButtonBehavior.fromWire((obj["behavior"] as? JsonPrimitive)?.contentOrNull),
+                tone = StagePluginTone.fromWire((obj["tone"] as? JsonPrimitive)?.contentOrNull),
+                wide = (obj["wide"] as? JsonPrimitive)?.contentOrNull == "true",
+            )
+        }
+        "segmented" -> {
+            val rawOpts = obj["options"] as? JsonArray ?: return null
+            val opts = rawOpts.mapNotNull { item ->
+                val o = item as? JsonObject ?: return@mapNotNull null
+                val oid = (o["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val olabel = (o["label"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                StagePluginSegmentOptionUi(
+                    id = oid,
+                    label = olabel,
+                    labelEn = (o["labelEn"] as? JsonPrimitive)?.contentOrNull,
+                    icon = (o["icon"] as? JsonPrimitive)?.contentOrNull,
+                )
+            }
+            if (opts.size < 2) return null
+            StagePluginControlUi.Segmented(
+                id = id,
+                label = (obj["label"] as? JsonPrimitive)?.contentOrNull,
+                labelEn = (obj["labelEn"] as? JsonPrimitive)?.contentOrNull,
+                options = opts,
+            )
+        }
+        "slider" -> {
+            val label = (obj["label"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+            val minV = (obj["min"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return null
+            val maxV = (obj["max"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return null
+            val stepV = (obj["step"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: return null
+            if (maxV < minV) return null
+            val prec = (obj["precision"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()?.coerceIn(0, 2) ?: 0
+            StagePluginControlUi.Slider(
+                id = id,
+                label = label,
+                labelEn = (obj["labelEn"] as? JsonPrimitive)?.contentOrNull,
+                icon = (obj["icon"] as? JsonPrimitive)?.contentOrNull,
+                min = minV,
+                max = maxV,
+                step = stepV,
+                unit = (obj["unit"] as? JsonPrimitive)?.contentOrNull,
+                precision = prec,
+            )
+        }
+        "scrub" -> {
+            val label = (obj["label"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+            StagePluginControlUi.Scrub(
+                id = id,
+                label = label,
+                labelEn = (obj["labelEn"] as? JsonPrimitive)?.contentOrNull,
+                icon = (obj["icon"] as? JsonPrimitive)?.contentOrNull,
+                unit = (obj["unit"] as? JsonPrimitive)?.contentOrNull,
+            )
+        }
+        "dial" -> {
+            val label = (obj["label"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+            StagePluginControlUi.Dial(
+                id = id,
+                label = label,
+                labelEn = (obj["labelEn"] as? JsonPrimitive)?.contentOrNull,
+                icon = (obj["icon"] as? JsonPrimitive)?.contentOrNull,
+                unit = (obj["unit"] as? JsonPrimitive)?.contentOrNull,
+                shuttle = (obj["shuttle"] as? JsonPrimitive)?.contentOrNull == "true",
+                stepLabel = (obj["stepLabel"] as? JsonPrimitive)?.contentOrNull,
+                stepLabelEn = (obj["stepLabelEn"] as? JsonPrimitive)?.contentOrNull,
+            )
+        }
+        "imu" -> {
+            val label = (obj["label"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+            StagePluginControlUi.Imu(
+                id = id,
+                label = label,
+                labelEn = (obj["labelEn"] as? JsonPrimitive)?.contentOrNull,
+                icon = (obj["icon"] as? JsonPrimitive)?.contentOrNull,
+                tone = StagePluginTone.fromWire((obj["tone"] as? JsonPrimitive)?.contentOrNull),
+                wide = (obj["wide"] as? JsonPrimitive)?.contentOrNull?.let { it == "true" } ?: true,
+                hint = (obj["hint"] as? JsonPrimitive)?.contentOrNull,
+                hintEn = (obj["hintEn"] as? JsonPrimitive)?.contentOrNull,
+            )
+        }
+        else -> null
+    }
+}
+
+internal fun parseStagePluginSurfaceJson(obj: JsonObject): StagePluginSurfaceUi? {
+    val pluginId = (obj["pluginId"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+    val title = (obj["title"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+    val shortTitle = (obj["shortTitle"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+    val rawSections = obj["sections"] as? JsonArray ?: return null
+    val sections = rawSections.mapNotNull { item ->
+        val sec = item as? JsonObject ?: return@mapNotNull null
+        val sid = (sec["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val rawCtrls = sec["controls"] as? JsonArray ?: return@mapNotNull null
+        val ctrls = rawCtrls.mapNotNull { (it as? JsonObject)?.let(::parseStagePluginControlJson) }
+        if (ctrls.isEmpty()) return@mapNotNull null
+        StagePluginSectionUi(
+            id = sid,
+            title = (sec["title"] as? JsonPrimitive)?.contentOrNull,
+            titleEn = (sec["titleEn"] as? JsonPrimitive)?.contentOrNull,
+            controls = ctrls,
+        )
+    }
+    if (sections.isEmpty()) return null
+
+    val statusObj = obj["status"] as? JsonObject
+    val statusBar = statusObj?.let { st ->
+        val stId = (st["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return@let null
+        StagePluginStatusBarUi(
+            id = stId,
+            actionId = (st["actionId"] as? JsonPrimitive)?.contentOrNull,
+            actionLabel = (st["actionLabel"] as? JsonPrimitive)?.contentOrNull,
+            actionLabelEn = (st["actionLabelEn"] as? JsonPrimitive)?.contentOrNull,
+            actionIcon = (st["actionIcon"] as? JsonPrimitive)?.contentOrNull,
+        )
+    }
+    val pinned = (obj["pinnedIds"] as? JsonArray).orEmpty()
+        .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotEmpty) }
+        .take(5)
+
+    return StagePluginSurfaceUi(
+        pluginId = pluginId,
+        title = title,
+        titleEn = (obj["titleEn"] as? JsonPrimitive)?.contentOrNull,
+        shortTitle = shortTitle,
+        shortTitleEn = (obj["shortTitleEn"] as? JsonPrimitive)?.contentOrNull,
+        icon = (obj["icon"] as? JsonPrimitive)?.contentOrNull,
+        status = statusBar,
+        sections = sections,
+        pinnedIds = pinned,
+    )
+}
+
+internal fun parseHostDesktopStagePluginSurfaceMessage(obj: JsonObject): StagePluginSurfaceEnvelopeUi? {
+    val type = (obj["type"] as? JsonPrimitive)?.contentOrNull ?: "host.desktop.stage.plugin.surface"
+    if (type != "host.desktop.stage.plugin.surface") return null
+    val sessionId = (obj["sessionId"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+    val revision = (obj["revision"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+    val surfEl = obj["surface"]
+    val surface = when {
+        surfEl == null || surfEl is kotlinx.serialization.json.JsonNull -> null
+        surfEl is JsonObject -> parseStagePluginSurfaceJson(surfEl) ?: return null
+        else -> return null
+    }
+    return StagePluginSurfaceEnvelopeUi(
+        sessionId = sessionId,
+        revision = revision,
+        surface = surface,
+        state = parseStagePluginStateMap(obj["state"] as? JsonObject),
+    )
+}
+
+internal fun parseHostDesktopStagePluginStateMessage(obj: JsonObject): StagePluginStatePatchEnvelopeUi? {
+    val type = (obj["type"] as? JsonPrimitive)?.contentOrNull ?: "host.desktop.stage.plugin.state"
+    if (type != "host.desktop.stage.plugin.state") return null
+    val sessionId = (obj["sessionId"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+    val pluginId = (obj["pluginId"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+    val revision = (obj["revision"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+    return StagePluginStatePatchEnvelopeUi(
+        sessionId = sessionId,
+        pluginId = pluginId,
+        revision = revision,
+        patch = parseStagePluginStateMap(obj["patch"] as? JsonObject),
+        notice = (obj["notice"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull,
+        noticeEn = (obj["noticeEn"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull,
+    )
+}
+
+internal fun buildHostDesktopStagePluginActionPayload(
+    requestId: String,
+    sessionId: String,
+    pluginId: String,
+    controlId: String,
+    event: StagePluginActionEvent,
+    value: StagePluginValueUi? = null,
+    imu: StagePluginImuSampleUi? = null,
+): JsonObject = buildJsonObject {
+    put("type", "host.desktop.stage.plugin.action")
+    put("protocolVersion", PROTOCOL_VERSION)
+    put("requestId", requestId)
+    put("sessionId", sessionId)
+    put("pluginId", pluginId)
+    put("controlId", controlId)
+    put("event", event.wireName)
+    when (value) {
+        is StagePluginValueUi.BoolVal -> put("value", value.value)
+        is StagePluginValueUi.NumberVal -> put("value", value.value)
+        is StagePluginValueUi.StringVal -> put("value", value.value)
+        is StagePluginValueUi.StatusVal, null -> Unit
+    }
+    if (imu != null) {
+        put("imu", buildJsonObject {
+            put("pitch", imu.pitch)
+            put("yaw", imu.yaw)
+            put("roll", imu.roll)
+        })
+    }
+}

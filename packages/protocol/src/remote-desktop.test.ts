@@ -654,4 +654,134 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
     });
     expect(momentumInput.type).toBe("host.desktop.input");
   });
+
+  it("validates ADR-0158 Stage Plugin Host 6 Porcelain primitives (including dial & imu) while keeping StageState strict", () => {
+    const surfaceMsg = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.stage.plugin.surface",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      revision: 1,
+      surface: {
+        pluginId: "blender-studio",
+        title: "Blender 体感导演台",
+        titleEn: "Blender Director",
+        shortTitle: "导演台",
+        shortTitleEn: "Director",
+        icon: "cube.transparent",
+        status: {
+          id: "studio_status",
+          actionId: "showcase_action",
+          actionLabel: "光影展台",
+          actionLabelEn: "Showcase",
+        },
+        sections: [
+          {
+            id: "director",
+            title: "体感运镜与飞梭",
+            controls: [
+              {
+                kind: "imu",
+                id: "director_imu",
+                label: "按住体感运镜",
+                labelEn: "Hold to Aim Camera",
+                icon: "gyroscope",
+                tone: "accent",
+                wide: true,
+                hint: "倾斜手机摇臂运镜",
+              },
+              {
+                kind: "dial",
+                id: "transport_dial",
+                label: "机械飞梭",
+                labelEn: "Jog / Shuttle",
+                shuttle: true,
+                unit: "f",
+              },
+              {
+                kind: "slider",
+                id: "dof_fstop",
+                label: "光圈虚化",
+                min: 0.8,
+                max: 16,
+                step: 0.2,
+                unit: "f/",
+                precision: 1,
+              },
+              {
+                kind: "segmented",
+                id: "work_mode",
+                options: [
+                  { id: "OBJECT", label: "导演光影" },
+                  { id: "SCULPT", label: "触屏雕刻" },
+                ],
+              },
+              {
+                kind: "scrub",
+                id: "timeline_zoom",
+                label: "轨道缩放",
+              },
+              {
+                kind: "button",
+                id: "rec_cam_toggle",
+                label: "实拍录帧",
+                behavior: "toggle",
+              },
+            ],
+          },
+        ],
+        pinnedIds: ["rec_cam_toggle"],
+      },
+      state: {
+        studio_status: { text: "实时光影 · 帧 12/240", tone: "live" },
+        transport_dial: "00:00:02:12",
+        dof_fstop: 1.4,
+        work_mode: "OBJECT",
+        rec_cam_toggle: false,
+      },
+    });
+    expect(surfaceMsg.type === "host.desktop.stage.plugin.surface" && surfaceMsg.surface?.sections[0]?.controls.length).toBe(6);
+
+    const imuAction = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.plugin.action",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-imu-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      pluginId: "blender-studio",
+      controlId: "director_imu",
+      event: "imu",
+      imu: { pitch: 12.5, yaw: -24.2, roll: 3.1 },
+    });
+    expect(imuAction.type === "host.desktop.stage.plugin.action" && imuAction.imu?.yaw).toBe(-24.2);
+
+    const shuttleAction = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.plugin.action",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-shuttle-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      pluginId: "video-studio",
+      controlId: "transport_dial",
+      event: "shuttle",
+      value: 2,
+    });
+    expect(shuttleAction.type === "host.desktop.stage.plugin.action" && shuttleAction.value).toBe(2);
+
+    // Must never leak unknown plugin keys into legacy strict RemoteDesktopStageStateSchema (v0.1.37/v0.1.38 interop)
+    expect(() =>
+      RelayToDeviceMessageSchema.parse({
+        type: "host.desktop.state",
+        protocolVersion: PROTOCOL_VERSION,
+        platform: "darwin",
+        policy: { enabled: true, allowInput: true },
+        permissions: { screenRecording: "granted", accessibility: "granted" },
+        displays: [],
+        supportedCodecs: ["h264"],
+        stage: {
+          mode: "stage",
+          backend: "cg_virtual_display",
+          activeWindowId: "1024",
+          activePluginId: "blender-studio",
+        },
+      }),
+    ).toThrow();
+  });
 });

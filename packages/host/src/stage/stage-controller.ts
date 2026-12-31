@@ -22,6 +22,10 @@ import type {
   DesktopHelperStageEvent,
 } from "../remote-desktop-helper-client.js";
 import { StageLedger, type StageLedgerEntry } from "./stage-ledger.js";
+import type {
+  StagePluginDeactivateReason,
+  StagePluginFocusTarget,
+} from "./plugins/stage-plugin-types.js";
 
 export const DEFAULT_OPEN_APP_WAIT_TIMEOUT_MS = 22_000;
 const DEFAULT_OPEN_APP_RECHECK_INTERVAL_MS = 250;
@@ -40,6 +44,11 @@ export interface StageControllerCallbacks {
     sessionId: string,
     exitedVirtualDisplayId: string | undefined,
   ) => void;
+  onStageFocusChanged?: (
+    focus: StagePluginFocusTarget | null,
+    reason?: StagePluginDeactivateReason,
+  ) => void | Promise<void>;
+  onBeforeStageExit?: () => Promise<void>;
   promoteHelperForStage?: () => Promise<boolean>;
 }
 
@@ -445,7 +454,33 @@ export class StageController {
       return false;
     }
     this.#owner = { deviceId, sessionId };
+    if (this.#mode === "stage") {
+      this.#notifyPluginFocus("focus_changed");
+    }
     return true;
+  }
+
+  getActiveFocusTarget(): StagePluginFocusTarget | null {
+    if (this.#mode !== "stage" || !this.#owner) return null;
+    const cachedTitle = this.#activeWindowId
+      ? this.#windowCache.get(this.#activeWindowId)?.title
+      : undefined;
+    return {
+      deviceId: this.#owner.deviceId,
+      sessionId: this.#owner.sessionId,
+      windowId: this.#activeWindowId,
+      ...(this.#activePid !== undefined ? { pid: this.#activePid } : {}),
+      ...(this.#activeAppName !== undefined ? { appName: this.#activeAppName } : {}),
+      ...(this.#activeBundleId !== undefined ? { bundleId: this.#activeBundleId } : {}),
+      ...(cachedTitle ? { windowTitle: cachedTitle } : {}),
+      ...(this.#activeDocumentPath !== undefined
+        ? { activeDocumentPath: this.#activeDocumentPath }
+        : {}),
+    };
+  }
+
+  #notifyPluginFocus(reason: StagePluginDeactivateReason = "focus_changed"): void {
+    void this.#callbacks.onStageFocusChanged?.(this.getActiveFocusTarget(), reason);
   }
 
   #enqueueLifecycle<T>(fn: () => Promise<T>): Promise<T> {
@@ -798,6 +833,7 @@ export class StageController {
             ...(result.activeBundleId !== undefined ? { bundleId: result.activeBundleId } : {}),
           });
         }
+        this.#notifyPluginFocus("focus_changed");
 
         if (gen !== this.#stageGeneration) {
           return {
@@ -1257,6 +1293,7 @@ export class StageController {
         ...(event.shownArea !== undefined ? { shownArea: event.shownArea } : {}),
       });
       this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
+      this.#notifyPluginFocus("focus_changed");
       return;
     }
 
@@ -2108,6 +2145,7 @@ export class StageController {
 
     this.#callbacks.onStageLayoutUpdated?.(deviceId, sessionId, this.#shownArea);
     this.#callbacks.sendDesktopState(deviceId, sessionId);
+    this.#notifyPluginFocus("focus_changed");
   }
 
   async #fallbackAfterActiveWindowClosed(owner: StageOwner, gen: number): Promise<void> {
@@ -2183,6 +2221,7 @@ export class StageController {
     this.#activeDocumentPath = undefined;
     this.#shownArea = undefined;
     this.#callbacks.sendDesktopState(owner.deviceId, owner.sessionId);
+    this.#notifyPluginFocus("focus_changed");
   }
 
   async #findExistingWindowForApp(
@@ -2313,6 +2352,7 @@ export class StageController {
   }
 
   async #recoverAndResetToDesktop(): Promise<void> {
+    await this.#callbacks.onBeforeStageExit?.().catch(() => {});
     this.#resetInMemoryState();
     await this.#ledger.recoverAll((entry) => this.#restoreLedgerEntry(entry)).catch((err) => {
       this.#log?.(`Stage ledger recoverAll failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -2324,6 +2364,7 @@ export class StageController {
     gen: number,
     owner: StageOwner,
   ): Promise<StageConfigureOutcome> {
+    await this.#callbacks.onBeforeStageExit?.().catch(() => {});
     this.#resetStageWindowStateOnly();
     if (this.#ledger.list().length > 0) {
       await this.#ledger.recoverAll((entry) => this.#restoreLedgerEntry(entry)).catch((err) => {
@@ -2479,6 +2520,7 @@ export class StageController {
     this.#nativeTouch = undefined;
     this.#shownArea = undefined;
     this.#recentWindows.length = 0;
+    this.#notifyPluginFocus("stage_exited");
   }
 
   #resetInMemoryState(): void {

@@ -6634,6 +6634,10 @@ internal data class RemoteDesktopUiState(
     val fileInputLabel: String? = null,
     val fileInputProgress: Float? = null,
     val stageNegotiated: Boolean = false,
+    val stagePluginsNegotiated: Boolean = false,
+    val stagePluginSurface: StagePluginSurfaceUi? = null,
+    val stagePluginState: Map<String, StagePluginValueUi> = emptyMap(),
+    val stagePluginRevision: Int = 0,
     val hevcNegotiated: Boolean = false,
     val momentumNegotiated: Boolean = false,
     val stageMode: RemoteDesktopStageMode = RemoteDesktopStageMode.Stage,
@@ -7315,6 +7319,209 @@ internal class RemoteDesktopController(
         mutableUi.update { current ->
             if (current.momentumNegotiated == negotiated) current else current.copy(momentumNegotiated = negotiated)
         }
+    }
+
+    private fun pluginMonotonicMs(): Long {
+        val boot = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        return if (boot > 0L) boot else System.nanoTime() / 1_000_000L
+    }
+
+    private data class PendingStagePluginContinuousPayload(
+        val controlId: String,
+        val event: StagePluginActionEvent,
+        val value: StagePluginValueUi?,
+        val imu: StagePluginImuSampleUi?,
+    )
+
+    private val pluginContinuousLock = Any()
+    private val pluginSliderProtectedUntilMs = HashMap<String, Long>()
+    private val pluginLastContinuousSentAtMs = HashMap<String, Long>()
+    private val pluginPendingContinuous = HashMap<String, PendingStagePluginContinuousPayload>()
+    private val pluginContinuousJobs = HashMap<String, Job>()
+
+    private fun clearStagePluginContinuousQueues() {
+        val jobs = synchronized(pluginContinuousLock) {
+            val copy = pluginContinuousJobs.values.toList()
+            pluginContinuousJobs.clear()
+            pluginPendingContinuous.clear()
+            pluginLastContinuousSentAtMs.clear()
+            pluginSliderProtectedUntilMs.clear()
+            copy
+        }
+        jobs.forEach { it.cancel() }
+    }
+
+    fun setStagePluginsFeatureNegotiated(negotiated: Boolean) {
+        if (!negotiated) {
+            clearStagePluginContinuousQueues()
+        }
+        mutableUi.update { current ->
+            if (current.stagePluginsNegotiated == negotiated && (negotiated || current.stagePluginSurface == null)) {
+                current
+            } else if (!negotiated) {
+                current.copy(
+                    stagePluginsNegotiated = false,
+                    stagePluginSurface = null,
+                    stagePluginState = emptyMap(),
+                    stagePluginRevision = 0,
+                )
+            } else {
+                current.copy(stagePluginsNegotiated = true)
+            }
+        }
+    }
+
+    fun sendStagePluginAction(
+        controlId: String,
+        event: StagePluginActionEvent,
+        value: StagePluginValueUi? = null,
+        imu: StagePluginImuSampleUi? = null,
+        isScrubDelta: Boolean = false,
+    ) {
+        val snap = mutableUi.value
+        val sessionId = snap.sessionId ?: return
+        val surface = snap.stagePluginSurface ?: return
+        if (!snap.stageNegotiated || !snap.stagePluginsNegotiated || !snap.controlEnabled) return
+        val pluginId = surface.pluginId
+
+        val isImmediateDiscrete =
+            event == StagePluginActionEvent.Tap ||
+                event == StagePluginActionEvent.Down ||
+                event == StagePluginActionEvent.Up ||
+                (event == StagePluginActionEvent.Shuttle && value?.numberOrNull == 0.0) ||
+                (event == StagePluginActionEvent.Change && value?.stringOrNull != null)
+
+        val nowMs = pluginMonotonicMs()
+        if (!isImmediateDiscrete) {
+            val qk = "$controlId:${event.wireName}"
+            if (event == StagePluginActionEvent.Change && value != null && !isScrubDelta) {
+                synchronized(pluginContinuousLock) {
+                    pluginSliderProtectedUntilMs[controlId] = nowMs + 220L
+                }
+                mutableUi.update { cur ->
+                    if (cur.stagePluginSurface?.pluginId == pluginId) {
+                        cur.copy(stagePluginState = cur.stagePluginState + (controlId to value))
+                    } else {
+                        cur
+                    }
+                }
+            }
+            var dispatchNowPayload: PendingStagePluginContinuousPayload? = null
+            synchronized(pluginContinuousLock) {
+                val mergedPayload = if (isScrubDelta && event == StagePluginActionEvent.Change) {
+                    val nextD = value?.numberOrNull ?: 0.0
+                    val prevD = pluginPendingContinuous[qk]?.value?.numberOrNull ?: 0.0
+                    PendingStagePluginContinuousPayload(
+                        controlId = controlId,
+                        event = event,
+                        value = StagePluginValueUi.NumberVal(prevD + nextD),
+                        imu = imu,
+                    )
+                } else {
+                    PendingStagePluginContinuousPayload(
+                        controlId = controlId,
+                        event = event,
+                        value = value,
+                        imu = imu,
+                    )
+                }
+                pluginPendingContinuous[qk] = mergedPayload
+                if (pluginContinuousJobs[qk] == null) {
+                    val lastAt = pluginLastContinuousSentAtMs[qk] ?: (nowMs - 1_000L)
+                    val elapsed = nowMs - lastAt
+                    if (elapsed >= 33L) {
+                        pluginLastContinuousSentAtMs[qk] = nowMs
+                        dispatchNowPayload = pluginPendingContinuous.remove(qk)
+                    } else {
+                        val waitMs = (33L - elapsed).coerceAtLeast(1L)
+                        pluginContinuousJobs[qk] = scope.launch {
+                            delay(waitMs)
+                            var delayedPayload: PendingStagePluginContinuousPayload? = null
+                            synchronized(pluginContinuousLock) {
+                                pluginContinuousJobs.remove(qk)
+                                delayedPayload = pluginPendingContinuous.remove(qk)
+                                if (delayedPayload != null) {
+                                    pluginLastContinuousSentAtMs[qk] = pluginMonotonicMs()
+                                }
+                            }
+                            val p = delayedPayload ?: return@launch
+                            val live = mutableUi.value
+                            if (live.sessionId != sessionId || live.stagePluginSurface?.pluginId != pluginId) return@launch
+                            sendControlOffMainThread(
+                                payload = buildHostDesktopStagePluginActionPayload(
+                                    requestId = connectionRequestId(),
+                                    sessionId = sessionId,
+                                    pluginId = pluginId,
+                                    controlId = p.controlId,
+                                    event = p.event,
+                                    value = p.value,
+                                    imu = p.imu,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            val immediate = dispatchNowPayload
+            if (immediate != null) {
+                sendControlOffMainThread(
+                    payload = buildHostDesktopStagePluginActionPayload(
+                        requestId = connectionRequestId(),
+                        sessionId = sessionId,
+                        pluginId = pluginId,
+                        controlId = immediate.controlId,
+                        event = immediate.event,
+                        value = immediate.value,
+                        imu = immediate.imu,
+                    ),
+                )
+            }
+            return
+        }
+
+        val flushedList = ArrayList<PendingStagePluginContinuousPayload>()
+        val cancelledJobs = ArrayList<Job>()
+        synchronized(pluginContinuousLock) {
+            for (ev in listOf(StagePluginActionEvent.Change, StagePluginActionEvent.Shuttle, StagePluginActionEvent.Imu)) {
+                val qk = "$controlId:${ev.wireName}"
+                pluginContinuousJobs.remove(qk)?.let { cancelledJobs.add(it) }
+                pluginPendingContinuous.remove(qk)?.let { flushedList.add(it) }
+            }
+        }
+        cancelledJobs.forEach { it.cancel() }
+        for (pending in flushedList) {
+            sendControlOffMainThread(
+                payload = buildHostDesktopStagePluginActionPayload(
+                    requestId = connectionRequestId(),
+                    sessionId = sessionId,
+                    pluginId = pluginId,
+                    controlId = pending.controlId,
+                    event = pending.event,
+                    value = pending.value,
+                    imu = pending.imu,
+                ),
+            )
+        }
+        if (event == StagePluginActionEvent.Change && value != null) {
+            mutableUi.update { cur ->
+                if (cur.stagePluginSurface?.pluginId == pluginId) {
+                    cur.copy(stagePluginState = cur.stagePluginState + (controlId to value))
+                } else {
+                    cur
+                }
+            }
+        }
+        sendControlOffMainThread(
+            payload = buildHostDesktopStagePluginActionPayload(
+                requestId = connectionRequestId(),
+                sessionId = sessionId,
+                pluginId = pluginId,
+                controlId = controlId,
+                event = event,
+                value = value,
+                imu = imu,
+            ),
+        )
     }
 
     fun setDesktopNotificationsEnabled(enabled: Boolean): Boolean {
@@ -8823,6 +9030,7 @@ internal class RemoteDesktopController(
         stageViewportDebounceJob = null
         clearStageSwitchingJobsAndState()
         clearStageLayoutSettling()
+        clearStagePluginContinuousQueues()
         lastSentStageViewport = null
         pendingStageModeReqId = null
         pendingStageModeDeadlineMs = 0L
@@ -8857,6 +9065,7 @@ internal class RemoteDesktopController(
                     surfaceEpoch = surfaceEpochCounter,
                     dragLocked = false,
                     stageNegotiated = current.stageNegotiated,
+                    stagePluginsNegotiated = current.stagePluginsNegotiated,
                     hevcNegotiated = current.hevcNegotiated,
                     momentumNegotiated = current.momentumNegotiated,
                     stageMode = if (preservePreferences) current.stageMode else RemoteDesktopStageMode.Stage,
@@ -11309,6 +11518,8 @@ internal class RemoteDesktopController(
             "host.desktop.stage.menu.state",
             "host.desktop.stage.menu.invoke.result",
             "host.desktop.stage.event",
+            "host.desktop.stage.plugin.surface",
+            "host.desktop.stage.plugin.state",
             -> return consumeStageMessage(type, message)
             "protocol.error" -> {
                 val reqId = (message["requestId"] as? JsonPrimitive)?.contentOrNull ?: return false
@@ -11799,6 +12010,75 @@ internal class RemoteDesktopController(
                             )
                         }
                     }
+                }
+                return true
+            }
+            "host.desktop.stage.plugin.surface" -> {
+                if (!mutableUi.value.stagePluginsNegotiated) return true
+                val env = parseHostDesktopStagePluginSurfaceMessage(message) ?: return true
+                val activeSid = mutableUi.value.sessionId
+                if (activeSid != null && env.sessionId != activeSid) return true
+                val nowMs = pluginMonotonicMs()
+                var shouldClearQueues = false
+                mutableUi.update { current ->
+                    if (env.revision < current.stagePluginRevision && current.stagePluginSurface != null && env.surface != null) {
+                        return@update current
+                    }
+                    if (env.surface == null) {
+                        shouldClearQueues = true
+                        return@update current.copy(
+                            stagePluginRevision = env.revision,
+                            stagePluginSurface = null,
+                            stagePluginState = emptyMap(),
+                        )
+                    }
+                    if (current.stagePluginSurface?.pluginId != env.surface.pluginId) {
+                        shouldClearQueues = true
+                    }
+                    val merged = LinkedHashMap(env.state)
+                    if (!shouldClearQueues) {
+                        synchronized(pluginContinuousLock) {
+                            for ((ctrlId, untilMs) in pluginSliderProtectedUntilMs) {
+                                if (nowMs < untilMs) {
+                                    current.stagePluginState[ctrlId]?.let { merged[ctrlId] = it }
+                                }
+                            }
+                        }
+                    }
+                    current.copy(
+                        stagePluginRevision = env.revision,
+                        stagePluginSurface = env.surface,
+                        stagePluginState = merged,
+                    )
+                }
+                if (shouldClearQueues) {
+                    clearStagePluginContinuousQueues()
+                }
+                return true
+            }
+            "host.desktop.stage.plugin.state" -> {
+                if (!mutableUi.value.stagePluginsNegotiated) return true
+                val patchEnv = parseHostDesktopStagePluginStateMessage(message) ?: return true
+                val activeSid = mutableUi.value.sessionId
+                if (activeSid != null && patchEnv.sessionId != activeSid) return true
+                val nowMs = pluginMonotonicMs()
+                mutableUi.update { current ->
+                    val activeSurface = current.stagePluginSurface ?: return@update current
+                    if (activeSurface.pluginId != patchEnv.pluginId) return@update current
+                    val nextMap = LinkedHashMap(current.stagePluginState)
+                    synchronized(pluginContinuousLock) {
+                        for ((k, v) in patchEnv.patch) {
+                            val untilMs = pluginSliderProtectedUntilMs[k]
+                            if (untilMs != null && nowMs < untilMs) continue
+                            nextMap[k] = v
+                        }
+                    }
+                    val noticeMsg = patchEnv.displayNotice
+                    current.copy(
+                        stagePluginRevision = maxOf(current.stagePluginRevision, patchEnv.revision),
+                        stagePluginState = nextMap,
+                        stageNotice = if (!noticeMsg.isNullOrBlank()) noticeMsg else current.stageNotice,
+                    )
                 }
                 return true
             }
