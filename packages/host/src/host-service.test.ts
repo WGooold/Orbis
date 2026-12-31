@@ -1319,6 +1319,7 @@ describe("host end-to-end over relay", () => {
   it("immediately releases L1 gestures on single-path Relay device_offline and tears down Stage when the 60s lease expires", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-relay-stage-lease-"));
     relay = await startRelay(stateDir);
+    const downInputs: Array<Record<string, unknown>> = [];
     const releasedInputs: Array<Record<string, unknown>> = [];
     const stageModes: string[] = [];
     const fakeHelper = {
@@ -1341,11 +1342,13 @@ describe("host end-to-end over relay", () => {
       stopStream: async () => ({}),
       sendInput: async (params: { events: Array<Record<string, unknown>> }) => {
         for (const ev of params.events) {
+          if (ev.action === "down") downInputs.push(ev);
           if (ev.action === "up" || ev.action === "cancel") releasedInputs.push(ev);
         }
       },
       sendInputFast: (params: { events: Array<Record<string, unknown>> }) => {
         for (const ev of params.events) {
+          if (ev.action === "down") downInputs.push(ev);
           if (ev.action === "up" || ev.action === "cancel") releasedInputs.push(ev);
         }
         return true;
@@ -1429,7 +1432,9 @@ describe("host end-to-end over relay", () => {
           { kind: "touch", action: "down", pointerType: "pen", points: [{ id: 0, normX: 500, normY: 600, pressure: 0.8 }] },
         ],
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await vi.waitFor(() => {
+        expect(downInputs.length).toBeGreaterThanOrEqual(2);
+      }, { timeout: 5_000 });
 
       // Advance fake clock near the end of the 60s window so the remaining offline lease timer is ~60ms
       fakePerfNow += 59_940;
@@ -1443,12 +1448,12 @@ describe("host end-to-end over relay", () => {
             expect.objectContaining({ kind: "touch", action: "cancel" }),
           ]),
         );
-      });
+      }, { timeout: 5_000 });
 
       // 2. Remaining ~60ms offline lease elapses while `link.active === "relay"` is still absent -> Stage tears down!
       await vi.waitFor(() => {
         expect(stageModes).toEqual(["stage", "desktop"]);
-      });
+      }, { timeout: 5_000 });
     } finally {
       perfSpy.mockRestore();
       await desktopMgr.close();

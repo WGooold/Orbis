@@ -95,7 +95,9 @@ describe("ADR-0131 First-Principles Third-Party Agent Integration", () => {
     const stateDir = await makeTempDir("orbis-ext-reg-");
     const registry = new CustomAgentRegistry(stateDir);
     await registry.create(imported[0]!);
-    expect((await stat(join(stateDir, "custom-agents.json"))).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect((await stat(join(stateDir, "custom-agents.json"))).mode & 0o777).toBe(0o600);
+    }
 
     await expect(registry.create({ ...imported[0]!, title: "Accidental Overwrite" })).rejects.toThrow(/已存在/u);
     await expect(registry.upsert({ ...imported[0]!, title: "Accidental Overwrite" }, { allowOverwrite: false })).rejects.toThrow(/已存在/u);
@@ -762,7 +764,9 @@ rl.on("line", (line) => {
     sendAcpRequest(hostSocket!, 901, "fs/write_text_file", { sessionId: "sess-1", path: execScript, content: "#!/bin/sh\necho updated\n" });
     await vi.waitFor(async () => {
       expect(await readFile(execScript, "utf8")).toContain("updated");
-      expect((await stat(execScript)).mode & 0o777).toBe(0o755);
+      if (process.platform !== "win32") {
+        expect((await stat(execScript)).mode & 0o777).toBe(0o755);
+      }
     });
 
     backend.dispatchCommand(publicId, "cmd-first", { type: "user_message", messageId: "m-first", text: "First" });

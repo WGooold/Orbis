@@ -83,8 +83,8 @@ const assets = {
   [bundledWechatGroupQrPath]: ["promo/weixinqrcode.png", "image/png"],
 } as const;
 export const downloadNames = [
-  "OrbisHost-0.1.39-windows-x64-setup.exe", "OrbisHost-0.1.39-windows-x64.zip",
-  "OrbisHost-0.1.39-macos-arm64.dmg", "OrbisHost-0.1.39-macos-x64.dmg",
+  "OrbisHost-0.1.40-windows-x64-setup.exe", "OrbisHost-0.1.40-windows-x64.zip",
+  "OrbisHost-0.1.40-macos-arm64.dmg", "OrbisHost-0.1.40-macos-x64.dmg",
   "OrbisHost-0.1.38-windows-x64-setup.exe", "OrbisHost-0.1.38-windows-x64.zip",
   "OrbisHost-0.1.38-macos-arm64.dmg", "OrbisHost-0.1.38-macos-x64.dmg",
   "OrbisHost-0.1.37-windows-x64-setup.exe", "OrbisHost-0.1.37-windows-x64.zip",

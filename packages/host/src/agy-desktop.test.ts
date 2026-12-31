@@ -1,7 +1,7 @@
 import { createServer, type Server } from "node:http";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -2327,11 +2327,14 @@ if (args[0] === "new-conversation") {
     await mkdir(workspaceDir, { recursive: true });
 
     const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    let settingsMtimeSec = Math.floor(Date.now() / 1000);
     const writeUserSettings = async (userSettings: Record<string, unknown>) => {
       const existing = await readFile(paths.configFile, "utf8")
         .then(raw => JSON.parse(raw) as Record<string, unknown>)
         .catch(() => ({}));
       await writeFile(paths.configFile, JSON.stringify({ ...existing, userSettings }, null, 2) + "\n", "utf8");
+      settingsMtimeSec += 2;
+      await utimes(paths.configFile, settingsMtimeSec, settingsMtimeSec);
     };
 
     await writeUserSettings({
