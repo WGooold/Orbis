@@ -3262,6 +3262,34 @@ class StageCoreTest {
             assertFalse(controller.uiState.value.mouseSwitchState.capsuleVisible)
             assertFalse(controller.uiState.value.mouseSwitchState.wheelLocked)
 
+            // Short radial flick (`armStageOneShotMouseButton`) arms one-shot Right/Middle WITHOUT popping open top capsule bar,
+            // and unlatching a previously dwell-latched button auto-closes the capsule when nothing else remains active
+            assertTrue(STAGE_RADIAL_LATCH_DWELL_MS >= 700L)
+            assertTrue(STAGE_RADIAL_LATCH_STILL_SLOP_DP >= 4f)
+            assertTrue(STAGE_CAPSULE_MOMENTARY_HOLD_MS >= 200L)
+            assertTrue(STAGE_CAPSULE_LATCH_HOLD_MS >= 550L)
+            assertEquals(
+                RemoteDesktopMouseButton.Right,
+                controller.armStageOneShotMouseButton(RemoteDesktopMouseButton.Right, displayId = "1"),
+            )
+            assertFalse(controller.uiState.value.mouseSwitchState.capsuleVisible)
+            assertEquals(RemoteDesktopMouseButton.Right, controller.uiState.value.mouseSwitchState.armedOneShot)
+            assertEquals(
+                null,
+                controller.armStageOneShotMouseButton(RemoteDesktopMouseButton.Right, displayId = "1"),
+            )
+            assertFalse(controller.uiState.value.mouseSwitchState.capsuleVisible)
+            assertEquals(null, controller.uiState.value.mouseSwitchState.armedOneShot)
+            controller.openStageMouseCapsule(arming = RemoteDesktopMouseButton.Right, latching = true, displayId = "1")
+            assertTrue(controller.uiState.value.mouseSwitchState.capsuleVisible)
+            assertTrue(controller.uiState.value.mouseSwitchState.isLatched(RemoteDesktopMouseButton.Right))
+            assertEquals(
+                null,
+                controller.armStageOneShotMouseButton(RemoteDesktopMouseButton.Right, displayId = "1"),
+            )
+            assertFalse(controller.uiState.value.mouseSwitchState.isLatched(RemoteDesktopMouseButton.Right))
+            assertFalse(controller.uiState.value.mouseSwitchState.capsuleVisible)
+
             // Sticky `Ctrl` attaches to every Android `sendWheelScroll` tick (`began -> changed -> ended`) without premature consumption
             sent.clear()
             while (controller.uiState.value.stickyModifiers.isNotEmpty()) {

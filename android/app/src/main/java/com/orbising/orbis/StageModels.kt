@@ -1257,7 +1257,11 @@ internal const val STAGE_RADIAL_INNER_MAX_DP = 122f
 internal const val STAGE_RADIAL_OUTER_MIN_DP = 126f
 internal const val STAGE_RADIAL_OUTER_MAX_DP = 174f
 internal const val STAGE_RADIAL_OUTER_CONE_HALF_DEG = 35f
-internal const val STAGE_RADIAL_LATCH_DWELL_MS = 350L
+internal const val STAGE_RADIAL_LATCH_DWELL_MS = 750L
+internal const val STAGE_RADIAL_LATCH_STILL_SLOP_DP = 5f
+internal const val STAGE_CAPSULE_MOMENTARY_HOLD_MS = 220L
+internal const val STAGE_CAPSULE_SHORT_TAP_MAX_MS = 360L
+internal const val STAGE_CAPSULE_LATCH_HOLD_MS = 600L
 
 enum class RemoteDesktopMouseButton(val wireName: String) {
     Left("left"),

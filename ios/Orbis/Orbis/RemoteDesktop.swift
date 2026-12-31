@@ -8901,6 +8901,36 @@ final class RemoteDesktopController: ObservableObject {
         applyMouseSwitchState(next, sendWireEvents: true)
     }
 
+    @discardableResult
+    func armStageOneShotMouseButton(_ button: RemoteDesktopMouseButton) -> RemoteDesktopMouseButton? {
+        guard controlEnabled else { return nil }
+        var next = mouseSwitchState
+        if next.isLatched(button) {
+            next.setLatched(button, locked: false)
+            next.armedOneShot = nil
+            if !next.wheelLocked
+                && next.latched.isEmpty
+                && next.momentary.isEmpty
+                && next.canvasHeld.isEmpty {
+                next.capsuleVisible = false
+            }
+            applyMouseSwitchState(next, sendWireEvents: true)
+            return nil
+        }
+        let nextArmed: RemoteDesktopMouseButton? = (next.armedOneShot == button) ? nil : button
+        next.armedOneShot = nextArmed
+        if nextArmed != nil {
+            next.wheelLocked = false
+        } else if !next.wheelLocked
+            && next.latched.isEmpty
+            && next.momentary.isEmpty
+            && next.canvasHeld.isEmpty {
+            next.capsuleVisible = false
+        }
+        applyMouseSwitchState(next, sendWireEvents: true)
+        return nextArmed
+    }
+
     func toggleStageMouseCapsule() {
         if mouseSwitchState.capsuleVisible {
             closeStageMouseCapsule()

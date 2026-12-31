@@ -9338,6 +9338,41 @@ internal class RemoteDesktopController(
         applyMouseSwitchState(next, sendWireEvents = true, displayId = displayId)
     }
 
+    fun armStageOneShotMouseButton(
+        button: RemoteDesktopMouseButton,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ): RemoteDesktopMouseButton? {
+        val current = mutableUi.value
+        if (!current.controlEnabled) return null
+        val prev = current.mouseSwitchState
+        if (prev.isLatched(button)) {
+            val unlatched = prev.withLatched(button, locked = false)
+            val shouldClose = !unlatched.wheelLocked &&
+                unlatched.latched.isEmpty() &&
+                unlatched.momentary.isEmpty() &&
+                unlatched.canvasHeld.isEmpty()
+            val next = unlatched.copy(
+                capsuleVisible = if (shouldClose) false else unlatched.capsuleVisible,
+                armedOneShot = null,
+            )
+            applyMouseSwitchState(next, sendWireEvents = true, displayId = displayId)
+            return null
+        }
+        val nextArmed = if (prev.armedOneShot == button) null else button
+        val shouldClose = nextArmed == null &&
+            !prev.wheelLocked &&
+            prev.latched.isEmpty() &&
+            prev.momentary.isEmpty() &&
+            prev.canvasHeld.isEmpty()
+        val next = prev.copy(
+            capsuleVisible = if (shouldClose) false else prev.capsuleVisible,
+            armedOneShot = nextArmed,
+            wheelLocked = if (nextArmed != null) false else prev.wheelLocked,
+        )
+        applyMouseSwitchState(next, sendWireEvents = true, displayId = displayId)
+        return nextArmed
+    }
+
     fun toggleStageMouseCapsule(displayId: String? = mutableUi.value.activeDisplay?.id) {
         if (mutableUi.value.mouseSwitchState.capsuleVisible) {
             closeStageMouseCapsule(displayId)

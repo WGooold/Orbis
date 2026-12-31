@@ -881,6 +881,8 @@ private fun StageWorkspaceContent(
     var transientNotice by remember { mutableStateOf<String?>(null) }
     var mouseCapsuleOffsetPx by remember { mutableStateOf(Offset.Zero) }
     var radialDwellLatched by remember { mutableStateOf(false) }
+    var radialDwellAnchorInRootPx by remember { mutableStateOf(Offset.Zero) }
+    var radialDwellEpoch by remember { mutableIntStateOf(0) }
     var radialFanOpen by remember { mutableStateOf(false) }
     var radialAnchorInRootPx by remember { mutableStateOf(Offset.Zero) }
     var radialEverEngaged by remember { mutableStateOf(false) }
@@ -1245,7 +1247,7 @@ private fun StageWorkspaceContent(
     val currentUi by rememberUpdatedState(ui)
     val isMacHost = ui.hostState?.platform == "darwin"
 
-    LaunchedEffect(radialFanOpen, radialHit.action) {
+    LaunchedEffect(radialFanOpen, radialHit.action, radialDwellEpoch) {
         radialDwellLatched = false
         val act = radialHit.action
         if (radialFanOpen && act != null && act.mouseSwitchButton != null) {
@@ -1338,7 +1340,18 @@ private fun StageWorkspaceContent(
                         )
                     } else {
                         performStageHapticTick(view, strong = false)
-                        ctrl.openStageMouseCapsule(arming = btn, latching = false)
+                        val wasLatched = snapUi.mouseSwitchState.isLatched(btn)
+                        val armed = ctrl.armStageOneShotMouseButton(
+                            button = btn,
+                            displayId = snapUi.activeDisplay?.id,
+                        )
+                        if (wasLatched) {
+                            transientNotice = L10n.tr("已解除鼠键锁定")
+                        } else if (armed != null) {
+                            transientNotice = L10n.tr(
+                                if (btn == RemoteDesktopMouseButton.Middle) "点画面任意处触发中键" else "点画面任意处触发右键",
+                            )
+                        }
                     }
                 }
             }
@@ -1372,6 +1385,8 @@ private fun StageWorkspaceContent(
             val initialHit = resolveRadialHitFromRoot(anchorInRoot, fingerInRoot, horizontalRail)
             radialEverEngaged = initialHit.action != null || !initialHit.inDeadZone
             radialHit = initialHit
+            radialDwellAnchorInRootPx = fingerInRoot
+            radialDwellEpoch += 1
             radialFanOpen = true
             performStageHapticTick(
                 view,
@@ -1384,10 +1399,22 @@ private fun StageWorkspaceContent(
                 radialEverEngaged = true
             }
             if (nextHit.action != radialHit.action) {
+                radialDwellAnchorInRootPx = fingerInRoot
+                radialDwellEpoch += 1
                 performStageHapticTick(
                     view,
                     strong = nextHit.action == StageRadialFanAction.PasteFromPhone,
                 )
+            } else if (!radialDwellLatched && nextHit.action?.mouseSwitchButton != null) {
+                val d = density.density.coerceAtLeast(1f)
+                val moveDp = hypot(
+                    (fingerInRoot.x - radialDwellAnchorInRootPx.x) / d,
+                    (fingerInRoot.y - radialDwellAnchorInRootPx.y) / d,
+                )
+                if (moveDp >= STAGE_RADIAL_LATCH_STILL_SLOP_DP) {
+                    radialDwellAnchorInRootPx = fingerInRoot
+                    radialDwellEpoch += 1
+                }
             }
             radialHit = nextHit
         },
@@ -8463,7 +8490,7 @@ private fun StageAndroidCapsuleMicroswitchKey(
                         null
                     } else {
                         scope.launch {
-                            delay(110L)
+                            delay(STAGE_CAPSULE_MOMENTARY_HOLD_MS)
                             if (!wheelScrub.isScrubbing) {
                                 if (pendingDoubleTapLatch) {
                                     pendingDoubleTapLatch = false
@@ -8494,7 +8521,7 @@ private fun StageAndroidCapsuleMicroswitchKey(
                         null
                     } else {
                         scope.launch {
-                            delay(360L)
+                            delay(STAGE_CAPSULE_LATCH_HOLD_MS)
                             if (!wheelScrub.isScrubbing && !committedDoubleTap) {
                                 val cur = currentState
                                 val concurrent = sawConcurrentCanvasStroke ||
@@ -8648,7 +8675,7 @@ private fun StageAndroidCapsuleMicroswitchKey(
                                     displayId = currentDisplayId,
                                 )
                             }
-                            if (!cancelled && !slidOut && durMs < 280L) {
+                            if (!cancelled && !slidOut && durMs < STAGE_CAPSULE_SHORT_TAP_MAX_MS) {
                                 if (wasLatchedAtDown) {
                                     lastQualifiedShortTapUpMs = 0L
                                     performStageHapticTick(view, strong = false)

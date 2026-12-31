@@ -1485,7 +1485,11 @@ let stageRadialInnerMaxPt: CGFloat = 122
 let stageRadialOuterMinPt: CGFloat = 126
 let stageRadialOuterMaxPt: CGFloat = 174
 let stageRadialOuterConeHalfDeg: CGFloat = 35
-let stageRadialLatchDwellSec: TimeInterval = 0.35
+let stageRadialLatchDwellSec: TimeInterval = 0.75
+let stageRadialLatchStillSlopPt: CGFloat = 5
+let stageCapsuleMomentaryHoldMs: Int = 220
+let stageCapsuleShortTapMaxSec: TimeInterval = 0.36
+let stageCapsuleLatchHoldMs: Int = 600
 
 enum RemoteDesktopMouseButton: String, Equatable, Hashable, Sendable, CaseIterable {
     case left

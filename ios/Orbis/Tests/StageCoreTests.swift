@@ -2677,6 +2677,25 @@ struct StageCoreTests {
         #expect(!desktop.mouseSwitchState.capsuleVisible)
         #expect(!desktop.mouseSwitchState.wheelLocked)
 
+        // Short radial flick (`armStageOneShotMouseButton`) arms one-shot Right/Middle WITHOUT popping open top capsule bar,
+        // and unlatching a previously dwell-latched button auto-closes the capsule when nothing else remains active
+        #expect(stageRadialLatchDwellSec >= 0.70)
+        #expect(stageRadialLatchStillSlopPt >= 4)
+        #expect(stageCapsuleMomentaryHoldMs >= 200)
+        #expect(stageCapsuleLatchHoldMs >= 550)
+        #expect(desktop.armStageOneShotMouseButton(.right) == .right)
+        #expect(!desktop.mouseSwitchState.capsuleVisible)
+        #expect(desktop.mouseSwitchState.armedOneShot == .right)
+        #expect(desktop.armStageOneShotMouseButton(.right) == nil)
+        #expect(!desktop.mouseSwitchState.capsuleVisible)
+        #expect(desktop.mouseSwitchState.armedOneShot == nil)
+        desktop.openStageMouseCapsule(arming: .right, latching: true)
+        #expect(desktop.mouseSwitchState.capsuleVisible)
+        #expect(desktop.mouseSwitchState.isLatched(.right))
+        #expect(desktop.armStageOneShotMouseButton(.right) == nil)
+        #expect(!desktop.mouseSwitchState.isLatched(.right))
+        #expect(!desktop.mouseSwitchState.capsuleVisible)
+
         // Sticky `Ctrl` stays attached across consecutive scroll wheel ticks (`began -> changed -> ended`) without premature consumption
         sent.removeAll()
         for mod in RemoteDesktopModifier.allCases {
