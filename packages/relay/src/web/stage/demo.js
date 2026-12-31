@@ -11,7 +11,10 @@ const params = new URLSearchParams(location.search),
 const screen = $('.screen'),
   desktop = $('#desktop')
 const reduced = matchMedia('(prefers-reduced-motion: reduce)')
-root.lang = params.get('lang') === 'en' ? 'en' : 'zh-CN'
+const syncStageLang = () => {
+  root.lang = window.orbisLang ? window.orbisLang.current() : (params.get('lang') === 'en' ? 'en' : 'zh-CN')
+}
+syncStageLang()
 root.classList.toggle('qa', qa)
 
 const fit = () => $('.phone').style.setProperty('--fit', $('.device-frame').getBoundingClientRect().width / 420)
@@ -469,10 +472,19 @@ function compare() {
   render()
 }
 $('#lang').onclick = () => {
-  root.lang = tr('en', 'zh-CN')
+  if (window.orbisLang) {
+    window.orbisLang.toggle()
+  } else {
+    root.lang = tr('en', 'zh-CN')
+    navigation()
+    render()
+  }
+}
+window.orbisLang?.subscribe(() => {
+  syncStageLang()
   navigation()
   render()
-}
+})
 $('#play').onclick = play
 $('#again').onclick = () => go(step, 0, !qa)
 $('#compare').onclick = compare

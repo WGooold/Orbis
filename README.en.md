@@ -43,7 +43,7 @@ Say you left Codex working on a photo gallery. Open the same conversation on you
 
 Follow the output, answer approval requests, send a correction or stop the task without opening a remote desktop. Want to check the page in your usual browser? Use Native Mode to bring that browser window to your phone.
 
-[Try a code review](https://orbising.com/#agents) · [See Orbis Bot split work across agents and ask for a decision](https://orbising.com/#bot) (both demos in Chinese)
+[Try a code review](https://orbising.com/#agents) · [See Orbis Bot split work across agents and ask for a decision](https://orbising.com/#bot)
 
 ### Supported agents
 
@@ -59,7 +59,7 @@ Integrations include Codex (CLI / Desktop), Claude Code, DeepSeek (CLI / Desktop
 
 ## Download
 
-Install **Orbis Host** on your computer and **Orbis App** on your phone. Orbis is in preview. On [GitHub Releases](https://github.com/WGooold/Orbis/releases/latest), expand **Assets** and look for the filename ending shown below. The [website](https://orbising.com/#download) also suggests a download for your device. Its download and activation instructions are in Chinese.
+Install **Orbis Host** on your computer and **Orbis App** on your phone. Orbis is in preview. On [GitHub Releases](https://github.com/WGooold/Orbis/releases/latest), expand **Assets** and look for the filename ending shown below. The [website](https://orbising.com/#download) also suggests a download for your device.
 
 | Device | What to install |
 | --- | --- |
