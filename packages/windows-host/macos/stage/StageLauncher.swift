@@ -79,9 +79,21 @@ final class StageLauncher: @unchecked Sendable {
         "com.apple.airplayuiagent",
         "com.anthropic.claude-code-url-handler",
         "io.tailscale.ipn.macsys",
-        "com.orbis.host",
         "com.orbis.host.desktop-helper",
     ]
+
+    /// Distinguishes the co-bundled `Contents/MacOS/orbis-desktop-helper` worker (which shares
+    /// `CFBundleIdentifier == "com.orbis.host"` inside `OrbisHost.app`) from the user-facing `Orbis Host` GUI process.
+    static func isOrbisDesktopHelperProcess(_ app: NSRunningApplication) -> Bool {
+        if app.processIdentifier == getpid() {
+            return true
+        }
+        if let exeName = app.executableURL?.lastPathComponent.lowercased(),
+           exeName == "orbis-desktop-helper" {
+            return true
+        }
+        return false
+    }
 
     static func isSystemDaemonOrHelperBundle(bundleId: String, path: String?) -> Bool {
         let lower = bundleId.lowercased()
@@ -499,7 +511,7 @@ final class StageLauncher: @unchecked Sendable {
         let runningAppsSnapshot: [(pid: pid_t, name: String, bundleId: String, isRegular: Bool, isPrimaryPolicy: Bool, isHidden: Bool, frontmost: Bool, path: String?)] = runOnMainSync {
             let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
             return NSWorkspace.shared.runningApplications.compactMap { app in
-                guard !app.isTerminated else { return nil }
+                guard !app.isTerminated, !Self.isOrbisDesktopHelperProcess(app) else { return nil }
                 let rawBid = app.bundleIdentifier ?? ""
                 let bPath = app.bundleURL?.path
                 let isPrimaryPolicy = (app.activationPolicy == .regular)

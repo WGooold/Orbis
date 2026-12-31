@@ -219,15 +219,33 @@ int main(int argc, char *argv[]) {
     bool savedMaximized = false;
     int savedPage = 0;
     QString savedSelectedAgent = QStringLiteral("codex");
-    const auto ensureVisibleGeometry = [](const QRect &saved) -> QRect {
+    const auto isOrbisVirtualStageScreen = [](const QScreen *screen) -> bool {
+        if (!screen) return false;
+        const QString name = screen->name();
+        const QString model = screen->model();
+        const QString serial = screen->serialNumber();
+        return name.contains(QStringLiteral("Orbis Stage"), Qt::CaseInsensitive)
+            || model.contains(QStringLiteral("OrbisStage"), Qt::CaseInsensitive)
+            || serial.startsWith(QStringLiteral("ORBISSTG"), Qt::CaseInsensitive);
+    };
+    const auto ensureVisibleGeometry = [&](const QRect &saved) -> QRect {
         if (!saved.isValid() || saved.width() <= 0 || saved.height() <= 0) return {};
         for (auto *screen : QGuiApplication::screens()) {
-            if (!screen) continue;
+            if (!screen || isOrbisVirtualStageScreen(screen)) continue;
             const QRect intersect = screen->availableGeometry().intersected(saved);
             if (intersect.width() >= 120 && intersect.height() >= 80) return saved;
         }
-        if (auto *primary = QGuiApplication::primaryScreen()) {
-            const QRect avail = primary->availableGeometry();
+        QScreen *fallback = QGuiApplication::primaryScreen();
+        if (isOrbisVirtualStageScreen(fallback)) {
+            for (auto *screen : QGuiApplication::screens()) {
+                if (screen && !isOrbisVirtualStageScreen(screen)) {
+                    fallback = screen;
+                    break;
+                }
+            }
+        }
+        if (fallback) {
+            const QRect avail = fallback->availableGeometry();
             const int w = qMin(saved.width(), avail.width());
             const int h = qMin(saved.height(), avail.height());
             return QRect(avail.x() + (avail.width() - w) / 2, avail.y() + (avail.height() - h) / 2, w, h);

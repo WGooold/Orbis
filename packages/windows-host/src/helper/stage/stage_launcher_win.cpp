@@ -542,7 +542,7 @@ std::wstring expandInteractiveUserPath(const std::wstring& raw, const std::wstri
 bool isNonAppShortcutLabel(const std::string& dispName) {
     const std::string l = trimAsciiWhitespace(stageToLowerAscii(dispName));
     if (l.empty()) return true;
-    if (l == "orbis host" || l == "orbishost" || l == "tailscale" || l == "run" || l == "website") {
+    if (l == "tailscale" || l == "run" || l == "website") {
         return true;
     }
     if (l.find("uninstall") != std::string::npos || dispName.find("卸载") != std::string::npos) {
@@ -568,8 +568,7 @@ bool isNonAppShortcutLabel(const std::string& dispName) {
 
 bool isInstallerOrHelperExeStem(const std::string& lowerStem) {
     if (lowerStem.empty()) return true;
-    if (lowerStem == "orbishost" ||
-        lowerStem == "orbis-desktop-helper" ||
+    if (lowerStem == "orbis-desktop-helper" ||
         lowerStem == "tailscale" ||
         lowerStem == "tailscale-ipn" ||
         lowerStem == "tailscaled" ||
@@ -1556,8 +1555,6 @@ std::wstring pickBestGuiExeInInstallDir(
     const std::string dirLower = ensureTrailingBackslashLower(
         normalizeWinPathSeparatorsLower(stageWideToUtf8(dir)));
     if (isBroadSharedContainerDirLower(dirLower)) return {};
-    const std::string& selfDir = selfHelperInstallDirLower();
-    if (!selfDir.empty() && dirLower.rfind(selfDir, 0) == 0) return {};
     if (dirLower.find("\\package cache\\") != std::string::npos ||
         dirLower.find("\\installer2\\") != std::string::npos ||
         dirLower.find("\\lib\\") != std::string::npos) {
@@ -1984,6 +1981,9 @@ bool isUnindexedBackgroundSystemOrHelperExe(
     const std::string& lowerPath,
     const std::string& lowerStem) {
     if (lowerPath.empty() || lowerStem.empty()) return true;
+    if (lowerStem == "orbishost" || lowerStem == "orbishost-qa") {
+        return false;
+    }
     const std::string& winRoot = windowsRootDirLower();
     if (!winRoot.empty() && lowerPath.rfind(winRoot, 0) == 0) {
         return true;
@@ -2204,6 +2204,23 @@ uint32_t resolveInteractiveUserSessionIdWin() {
         return sessId;
     }
     return 1;
+}
+
+bool isOrbisHostGuiExeWin(
+    const std::string& exePath,
+    const std::string& appName) {
+    const auto matchesHostStem = [](const std::string& s) {
+        return s == "orbishost" ||
+            s == "orbishost-qa" ||
+            s == "orbis host" ||
+            s == "orbis host qa";
+    };
+    const std::string exeStem = trimAsciiWhitespace(stageToLowerAscii(cleanStemName(exePath)));
+    if (!exeStem.empty()) {
+        return matchesHostStem(exeStem);
+    }
+    const std::string nameStem = trimAsciiWhitespace(stageToLowerAscii(cleanStemName(appName)));
+    return matchesHostStem(nameStem);
 }
 
 bool isProtectedFromStageQuitWin(
@@ -2552,8 +2569,15 @@ StageLauncherListResult queryStageLauncherWin(
                     appName = cleanStemName(fallbackExe);
                     exePath = fallbackExe;
                 }
-                if (isProtectedFromStageQuitWin(pid, exePath, appName)) {
+                if (isProtectedFromStageQuitWin(pid, exePath, appName) &&
+                    !isOrbisHostGuiExeWin(exePath, appName)) {
                     continue;
+                }
+                const std::string rawStemLower = stageToLowerAscii(appName);
+                if (rawStemLower == "orbishost") {
+                    appName = "Orbis Host";
+                } else if (rawStemLower == "orbishost-qa") {
+                    appName = "Orbis Host QA";
                 }
                 SessionProcNode node{};
                 node.pid = pid;
@@ -2561,7 +2585,7 @@ StageLauncherListResult queryStageLauncherWin(
                 node.appName = std::move(appName);
                 node.exePath = std::move(exePath);
                 node.lowerPath = normalizeWinPathSeparatorsLower(node.exePath);
-                node.lowerStem = stageToLowerAscii(node.appName);
+                node.lowerStem = rawStemLower;
                 procByPid[pid] = std::move(node);
             } while (Process32NextW(hSnap, &pe));
         }
@@ -2692,8 +2716,11 @@ StageLauncherListResult queryStageLauncherWin(
         std::string appName;
         std::string exePath;
         resolveEffectiveWindowProcess(hwnd, pid, appName, exePath);
-        if (stageToLowerAscii(appName) == "orbishost") {
-            continue;
+        const std::string lowerWinStem = stageToLowerAscii(appName);
+        if (lowerWinStem == "orbishost") {
+            appName = "Orbis Host";
+        } else if (lowerWinStem == "orbishost-qa") {
+            appName = "Orbis Host QA";
         }
 
         wchar_t titleBuf[512]{};
