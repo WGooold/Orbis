@@ -20,7 +20,7 @@ import type { StarterPackFileMap } from "./nle-declarative-packs.js";
  *   4. Full Blender Undo/Redo stack integration (`ed.undo_push`), 24-detent Timeline Dial, Insert Keyframe, Auto Keying, Save, and F12/Viewport Render.
  */
 
-export const ORBIS_BLENDER_BRIDGE_MANAGED_MARKER = "# orbis-managed-blender-stage-bridge: v5";
+export const ORBIS_BLENDER_BRIDGE_MANAGED_MARKER = "# orbis-managed-blender-stage-bridge: v6";
 const MANAGED_HEADER_PREFIX = "# orbis-managed-blender-stage-bridge:";
 const VERSION_DIR_RE = /^(\d+)\.(\d+)$/;
 
@@ -664,8 +664,8 @@ class OrbisBlenderWorkstationBridge:
             controls.append({
                 "kind": "slider",
                 "id": "insp_cam_lens",
-                "label": "镜头焦距",
-                "labelEn": "Focal Length",
+                "label": "焦距",
+                "labelEn": "Lens",
                 "icon": "camera.fill",
                 "min": lo_l,
                 "max": hi_l,
@@ -681,8 +681,8 @@ class OrbisBlenderWorkstationBridge:
                 controls.append({
                     "kind": "button",
                     "id": "insp_cam_dof",
-                    "label": "景深开关",
-                    "labelEn": "Use DOF",
+                    "label": "景深",
+                    "labelEn": "DOF",
                     "icon": "camera.aperture",
                     "behavior": "toggle",
                 })
@@ -693,8 +693,8 @@ class OrbisBlenderWorkstationBridge:
                 controls.append({
                     "kind": "slider",
                     "id": "insp_cam_fstop",
-                    "label": "光圈 f-stop",
-                    "labelEn": "Aperture f/",
+                    "label": "光圈",
+                    "labelEn": "f-stop",
                     "icon": "camera.aperture",
                     "min": 0.8,
                     "max": 22.0,
@@ -708,8 +708,8 @@ class OrbisBlenderWorkstationBridge:
             controls.append({
                 "kind": "button",
                 "id": "insp_lock_cam",
-                "label": "视口锁相机",
-                "labelEn": "Lock Cam to View",
+                "label": "锁相机",
+                "labelEn": "Lock",
                 "icon": "link",
                 "behavior": "toggle",
             })
@@ -734,8 +734,8 @@ class OrbisBlenderWorkstationBridge:
             controls.append({
                 "kind": "slider",
                 "id": "insp_light_energy",
-                "label": "灯光功率",
-                "labelEn": "Light Power",
+                "label": "功率",
+                "labelEn": "Power",
                 "icon": "sun.max.fill",
                 "min": lo_e,
                 "max": hi_e,
@@ -759,8 +759,8 @@ class OrbisBlenderWorkstationBridge:
                     controls.append({
                         "kind": "slider",
                         "id": "insp_light_size",
-                        "label": "柔光尺寸",
-                        "labelEn": "Light Size",
+                        "label": "尺寸",
+                        "labelEn": "Size",
                         "icon": "circle.dashed",
                         "min": lo_s,
                         "max": hi_s,
@@ -773,21 +773,23 @@ class OrbisBlenderWorkstationBridge:
                     break
             return controls, bindings, values
 
-        # Real Modifiers & Geometry Nodes on user's active object (max 4 controls)
+        # Real Modifiers & Geometry Nodes on user's active object (strict per-tab budget: <= 2 sliders, <= 2 toggle buttons)
+        slider_count = 0
+        button_count = 0
         mods = getattr(obj, "modifiers", [])
         for idx, mod in enumerate(mods):
-            if len(controls) >= 4:
+            if slider_count >= 2 and button_count >= 2:
                 break
             mtype = getattr(mod, "type", "")
-            mname = mod.name[:14]
-            if mtype == "SUBSURF":
+            mname = mod.name[:10]
+            if mtype == "SUBSURF" and slider_count < 2:
                 cid = f"mod.{idx}.levels"
                 cur = int(getattr(mod, "levels", 1))
                 controls.append({
                     "kind": "slider",
                     "id": cid,
-                    "label": f"{mname} · 视口细分",
-                    "labelEn": f"{mname} · Levels",
+                    "label": f"{mname}·细分",
+                    "labelEn": f"{mname}·Levels",
                     "icon": "slider.horizontal.3",
                     "min": 0,
                     "max": 6,
@@ -796,7 +798,8 @@ class OrbisBlenderWorkstationBridge:
                 })
                 bindings[cid] = ("mod_prop", obj.name, mod.name, "levels", int)
                 values[cid] = max(0, min(6, cur))
-            elif mtype == "BEVEL":
+                slider_count += 1
+            elif mtype == "BEVEL" and slider_count < 2:
                 cid_w = f"mod.{idx}.width"
                 cur_w = float(getattr(mod, "width", 0.05))
                 lo_w, hi_w, st_w = self._stable_slider_range(
@@ -809,8 +812,8 @@ class OrbisBlenderWorkstationBridge:
                 controls.append({
                     "kind": "slider",
                     "id": cid_w,
-                    "label": f"{mname} · 倒角宽度",
-                    "labelEn": f"{mname} · Width",
+                    "label": f"{mname}·宽度",
+                    "labelEn": f"{mname}·Width",
                     "icon": "slider.horizontal.3",
                     "min": lo_w,
                     "max": hi_w,
@@ -819,14 +822,15 @@ class OrbisBlenderWorkstationBridge:
                 })
                 bindings[cid_w] = ("mod_prop", obj.name, mod.name, "width", float)
                 values[cid_w] = round(max(lo_w, min(hi_w, cur_w)), 2)
-                if len(controls) < 4:
+                slider_count += 1
+                if slider_count < 2:
                     cid_s = f"mod.{idx}.segments"
                     cur_s = int(getattr(mod, "segments", 1))
                     controls.append({
                         "kind": "slider",
                         "id": cid_s,
-                        "label": f"{mname} · 倒角段数",
-                        "labelEn": f"{mname} · Segments",
+                        "label": f"{mname}·段数",
+                        "labelEn": f"{mname}·Segs",
                         "icon": "slider.horizontal.3",
                         "min": 1,
                         "max": 16,
@@ -835,7 +839,8 @@ class OrbisBlenderWorkstationBridge:
                     })
                     bindings[cid_s] = ("mod_prop", obj.name, mod.name, "segments", int)
                     values[cid_s] = max(1, min(16, cur_s))
-            elif mtype == "ARRAY":
+                    slider_count += 1
+            elif mtype == "ARRAY" and slider_count < 2:
                 cid = f"mod.{idx}.count"
                 cur = int(getattr(mod, "count", 2))
                 lo_c, hi_c, st_c = self._stable_slider_range(
@@ -848,8 +853,8 @@ class OrbisBlenderWorkstationBridge:
                 controls.append({
                     "kind": "slider",
                     "id": cid,
-                    "label": f"{mname} · 阵列数量",
-                    "labelEn": f"{mname} · Count",
+                    "label": f"{mname}·数量",
+                    "labelEn": f"{mname}·Count",
                     "icon": "slider.horizontal.3",
                     "min": int(lo_c),
                     "max": int(hi_c),
@@ -858,7 +863,8 @@ class OrbisBlenderWorkstationBridge:
                 })
                 bindings[cid] = ("mod_prop", obj.name, mod.name, "count", int)
                 values[cid] = max(int(lo_c), min(int(hi_c), cur))
-            elif mtype == "SOLIDIFY":
+                slider_count += 1
+            elif mtype == "SOLIDIFY" and slider_count < 2:
                 cid = f"mod.{idx}.thickness"
                 cur = float(getattr(mod, "thickness", 0.02))
                 lo_t, hi_t, st_t = self._stable_slider_range(
@@ -875,8 +881,8 @@ class OrbisBlenderWorkstationBridge:
                 controls.append({
                     "kind": "slider",
                     "id": cid,
-                    "label": f"{mname} · 厚度",
-                    "labelEn": f"{mname} · Thickness",
+                    "label": f"{mname}·厚度",
+                    "labelEn": f"{mname}·Thick",
                     "icon": "slider.horizontal.3",
                     "min": lo_t,
                     "max": hi_t,
@@ -885,16 +891,17 @@ class OrbisBlenderWorkstationBridge:
                 })
                 bindings[cid] = ("mod_prop", obj.name, mod.name, "thickness", float)
                 values[cid] = round(max(lo_t, min(hi_t, cur)), 2)
+                slider_count += 1
             elif mtype == "NODES" and getattr(mod, "node_group", None) is not None:
                 iface = getattr(mod.node_group, "interface", None)
                 items = getattr(iface, "items_tree", []) if iface is not None else []
                 for s_idx, item in enumerate(items):
-                    if len(controls) >= 4:
+                    if slider_count >= 2 and button_count >= 2:
                         break
                     if getattr(item, "item_type", "") != "SOCKET" or getattr(item, "in_out", "") != "INPUT":
                         continue
                     ident = getattr(item, "identifier", "")
-                    sname = (getattr(item, "name", "") or ident)[:16]
+                    sname = (getattr(item, "name", "") or ident)[:12]
                     stype = str(getattr(item, "socket_type", ""))
                     ok_gn, raw_val = _read_gn_input(mod, ident)
                     if not ok_gn:
@@ -904,16 +911,21 @@ class OrbisBlenderWorkstationBridge:
                     if cid in bindings:
                         cid = f"gn.{idx}.{s_idx}.{safe_ident[:20]}"
                     if stype == "NodeSocketBool" or isinstance(raw_val, bool):
+                        if button_count >= 2:
+                            continue
                         controls.append({
                             "kind": "button",
                             "id": cid,
-                            "label": f"{mname} · {sname}",
-                            "labelEn": f"{mname} · {sname}",
+                            "label": sname[:8],
+                            "labelEn": sname[:10],
                             "behavior": "toggle",
                         })
                         bindings[cid] = ("gn_input", obj.name, mod.name, ident, bool)
                         values[cid] = bool(raw_val)
+                        button_count += 1
                     elif (stype.startswith("NodeSocketInt") or stype.startswith("NodeSocketFloat")) and isinstance(raw_val, (int, float)):
+                        if slider_count >= 2:
+                            continue
                         is_int = stype.startswith("NodeSocketInt")
                         cur_f = float(raw_val)
 
@@ -939,8 +951,8 @@ class OrbisBlenderWorkstationBridge:
                         controls.append({
                             "kind": "slider",
                             "id": cid,
-                            "label": f"{mname} · {sname}",
-                            "labelEn": f"{mname} · {sname}",
+                            "label": f"{mname}·{sname}",
+                            "labelEn": f"{mname}·{sname}",
                             "icon": "slider.horizontal.3",
                             "min": lo_r,
                             "max": hi_r,
@@ -950,6 +962,7 @@ class OrbisBlenderWorkstationBridge:
                         bindings[cid] = ("gn_input", obj.name, mod.name, ident, int if is_int else float)
                         clamped = max(lo_r, min(hi_r, cur_f))
                         values[cid] = int(round(clamped)) if is_int else round(clamped, 2)
+                        slider_count += 1
 
         return controls, bindings, values
 
@@ -969,404 +982,364 @@ class OrbisBlenderWorkstationBridge:
         obj = self._active_object()
         mode = self._current_mode(obj)
         modes = self._supported_modes_for(obj)
+        is_mesh = getattr(obj, "type", "") == "MESH"
 
-        sections: list[dict] = [
-            {
-                "id": "viewport_nav",
-                "title": "免中键 3D 视口导航与视角",
-                "titleEn": "3D Viewport Navigation & Views",
-                "controls": [
-                    {
-                        "kind": "segmented",
-                        "id": "nav_mode",
-                        "label": "视口手势",
-                        "labelEn": "Nav",
-                        "options": [
-                            {"id": "ORBIT", "label": "环绕", "labelEn": "Orbit"},
-                            {"id": "PAN", "label": "平移", "labelEn": "Pan"},
-                            {"id": "DOLLY", "label": "推拉", "labelEn": "Dolly"},
-                        ],
-                    },
-                    {
-                        "kind": "imu",
-                        "id": "viewport_nav_pad",
-                        "label": "按住环绕 / 平移 / 推拉 3D 视口",
-                        "labelEn": "Hold to Orbit / Pan / Dolly 3D View",
-                        "icon": "move.3d",
-                        "tone": "accent",
-                        "wide": True,
-                        "hint": "按住划动或倾斜手机实时操控 3D 视口（锁相机时同步运镜）",
-                        "hintEn": "Hold & drag or tilt phone to navigate 3D viewport",
-                    },
-                    {
-                        "kind": "segmented",
-                        "id": "view_preset",
-                        "label": "视角",
-                        "labelEn": "View",
-                        "options": [
-                            {"id": "PERSP", "label": "透视", "labelEn": "Persp"},
-                            {"id": "FRONT", "label": "正视 1", "labelEn": "Front"},
-                            {"id": "RIGHT", "label": "右视 3", "labelEn": "Right"},
-                            {"id": "TOP", "label": "顶视 7", "labelEn": "Top"},
-                            {"id": "ORTHO", "label": "正交 5", "labelEn": "Ortho"},
-                        ],
-                    },
-                    {
-                        "kind": "button",
-                        "id": "frame_selected",
-                        "label": "聚焦选中 ·",
-                        "labelEn": "Frame Sel",
-                        "icon": "scope",
-                        "behavior": "tap",
-                        "tone": "accent",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "camera_view_toggle",
-                        "label": "摄像机 0",
-                        "labelEn": "Camera 0",
-                        "icon": "video.fill",
-                        "behavior": "toggle",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "clean_viewport",
-                        "label": "净空视口",
-                        "labelEn": "Clean View",
-                        "icon": "arrow.up.left.and.arrow.down.right",
-                        "behavior": "toggle",
-                    },
-                ],
-            },
-            {
-                "id": "mode_shading",
-                "title": "工作模式与视口着色",
-                "titleEn": "Workspace Mode & Shading",
-                "controls": [
-                    *(
-                        [
-                            {
-                                "kind": "segmented",
-                                "id": "object_mode",
-                                "label": "模式",
-                                "labelEn": "Mode",
-                                "options": [
-                                    {
-                                        "id": m,
-                                        "label": MODE_LABELS[m][0],
-                                        "labelEn": MODE_LABELS[m][1],
-                                    }
-                                    for m in modes
-                                ],
-                            }
-                        ]
-                        if len(modes) >= 2
-                        else []
-                    ),
-                    {
-                        "kind": "segmented",
-                        "id": "shading_mode",
-                        "label": "着色",
-                        "labelEn": "Shade",
-                        "options": [
-                            {"id": "WIREFRAME", "label": "线框", "labelEn": "Wire"},
-                            {"id": "SOLID", "label": "实体", "labelEn": "Solid"},
-                            {"id": "MATERIAL", "label": "材质", "labelEn": "Mat"},
-                            {"id": "RENDERED", "label": "渲染", "labelEn": "Render"},
-                        ],
-                    },
-                    {
-                        "kind": "button",
-                        "id": "xray_toggle",
-                        "label": "透显 X-Ray",
-                        "labelEn": "X-Ray",
-                        "icon": "eye",
-                        "behavior": "toggle",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "overlays_toggle",
-                        "label": "叠加辅助层",
-                        "labelEn": "Overlays",
-                        "icon": "circle.lefthalf.filled",
-                        "behavior": "toggle",
-                    },
-                ],
-            },
-        ]
+        # Tab 1: 3D Viewport Navigation (1 Hero IMU/Touch Pad + 1 row of 3 actions)
+        viewport_section = {
+            "id": "viewport_nav",
+            "title": "视口",
+            "titleEn": "View",
+            "controls": [
+                {
+                    "kind": "segmented",
+                    "id": "nav_mode",
+                    "label": "导航",
+                    "labelEn": "Nav",
+                    "options": [
+                        {"id": "ORBIT", "label": "环绕", "labelEn": "Orbit"},
+                        {"id": "PAN", "label": "平移", "labelEn": "Pan"},
+                        {"id": "DOLLY", "label": "推拉", "labelEn": "Dolly"},
+                    ],
+                },
+                {
+                    "kind": "imu",
+                    "id": "viewport_nav_pad",
+                    "label": "3D 视口",
+                    "labelEn": "3D View",
+                    "icon": "move.3d",
+                    "tone": "accent",
+                    "wide": True,
+                },
+                {
+                    "kind": "segmented",
+                    "id": "view_preset",
+                    "label": "视角",
+                    "labelEn": "View",
+                    "options": [
+                        {"id": "PERSP", "label": "透视", "labelEn": "Persp"},
+                        {"id": "FRONT", "label": "正视", "labelEn": "Front"},
+                        {"id": "RIGHT", "label": "右视", "labelEn": "Right"},
+                        {"id": "TOP", "label": "顶视", "labelEn": "Top"},
+                        {"id": "ORTHO", "label": "正交", "labelEn": "Ortho"},
+                    ],
+                },
+                {
+                    "kind": "button",
+                    "id": "frame_selected",
+                    "label": "聚焦",
+                    "labelEn": "Frame",
+                    "icon": "scope",
+                    "behavior": "tap",
+                    "tone": "accent",
+                },
+                {
+                    "kind": "button",
+                    "id": "camera_view_toggle",
+                    "label": "相机",
+                    "labelEn": "Cam",
+                    "icon": "video.fill",
+                    "behavior": "toggle",
+                },
+                {
+                    "kind": "button",
+                    "id": "clean_viewport",
+                    "label": "净空",
+                    "labelEn": "Clean",
+                    "icon": "arrow.up.left.and.arrow.down.right",
+                    "behavior": "toggle",
+                },
+            ],
+        }
 
-        # Section 3: Mode-specific professional productivity controls
-        if mode == "EDIT":
+        # Tab 2: Axis-Locked Transform & Selection (1 Hero Rotary Wheel + 1 row of <= 4 actions)
+        edit_mesh_axis = mode == "EDIT" and is_mesh
+        transform_buttons = (
+            [
+                {
+                    "kind": "button",
+                    "id": "mesh_select_all",
+                    "label": "全选",
+                    "labelEn": "All",
+                    "icon": "eye.fill",
+                    "behavior": "tap",
+                },
+                {
+                    "kind": "button",
+                    "id": "fine_mode",
+                    "label": "精调",
+                    "labelEn": "Fine",
+                    "icon": "dial.low.fill",
+                    "behavior": "toggle",
+                },
+            ]
+            if edit_mesh_axis
+            else [
+                {
+                    "kind": "button",
+                    "id": "select_prev_obj",
+                    "label": "上个",
+                    "labelEn": "Prev",
+                    "icon": "backward.end.fill",
+                    "behavior": "tap",
+                },
+                {
+                    "kind": "button",
+                    "id": "select_next_obj",
+                    "label": "下个",
+                    "labelEn": "Next",
+                    "icon": "forward.end.fill",
+                    "behavior": "tap",
+                },
+                {
+                    "kind": "button",
+                    "id": "local_view_toggle",
+                    "label": "独显",
+                    "labelEn": "Solo",
+                    "icon": "eye.fill",
+                    "behavior": "toggle",
+                },
+                {
+                    "kind": "button",
+                    "id": "fine_mode",
+                    "label": "精调",
+                    "labelEn": "Fine",
+                    "icon": "dial.low.fill",
+                    "behavior": "toggle",
+                },
+            ]
+        )
+        transform_section = {
+            "id": "transform_deck",
+            "title": "变换",
+            "titleEn": "Xform",
+            "controls": [
+                {
+                    "kind": "segmented",
+                    "id": "transform_channel",
+                    "label": "通道",
+                    "labelEn": "Xform",
+                    "options": [
+                        {"id": "LOC", "label": "移动", "labelEn": "Move"},
+                        {"id": "ROT", "label": "旋转", "labelEn": "Rot"},
+                        {"id": "SCALE", "label": "缩放", "labelEn": "Scale"},
+                    ],
+                },
+                {
+                    "kind": "segmented",
+                    "id": "transform_axis",
+                    "label": "轴向",
+                    "labelEn": "Axis",
+                    "options": [
+                        {"id": "X", "label": "X", "labelEn": "X"},
+                        {"id": "Y", "label": "Y", "labelEn": "Y"},
+                        {"id": "Z", "label": "Z", "labelEn": "Z"},
+                        (
+                            {"id": "NORMAL", "label": "法向", "labelEn": "Norm"}
+                            if edit_mesh_axis
+                            else {"id": "ALL", "label": "全轴", "labelEn": "XYZ"}
+                        ),
+                    ],
+                },
+                {
+                    "kind": "dial",
+                    "id": "transform_dial",
+                    "label": "变换",
+                    "labelEn": "Xform",
+                    "shuttle": False,
+                },
+                *transform_buttons,
+            ],
+        }
+
+        # Tab 3: Mode, Shading & Context Tools (stable section ID 'context_deck' across modes)
+        mode_selector = (
+            [
+                {
+                    "kind": "segmented",
+                    "id": "object_mode",
+                    "label": "模式",
+                    "labelEn": "Mode",
+                    "options": [
+                        {
+                            "id": m,
+                            "label": MODE_LABELS[m][0],
+                            "labelEn": MODE_LABELS[m][1],
+                        }
+                        for m in modes
+                    ],
+                }
+            ]
+            if len(modes) >= 2
+            else []
+        )
+        shading_selector = {
+            "kind": "segmented",
+            "id": "shading_mode",
+            "label": "着色",
+            "labelEn": "Shade",
+            "options": [
+                {"id": "WIREFRAME", "label": "线框", "labelEn": "Wire"},
+                {"id": "SOLID", "label": "实体", "labelEn": "Solid"},
+                {"id": "MATERIAL", "label": "材质", "labelEn": "Mat"},
+                {"id": "RENDERED", "label": "渲染", "labelEn": "Rndr"},
+            ],
+        }
+
+        if mode == "EDIT" and is_mesh:
             self._inspector_bindings = {}
-            is_mesh = getattr(obj, "type", "") == "MESH"
-            if is_mesh:
-                edit_controls: list[dict] = [
-                    {
-                        "kind": "segmented",
-                        "id": "edit_select_mode",
-                        "label": "元素",
-                        "labelEn": "Select",
-                        "options": [
-                            {"id": "VERT", "label": "顶点 1", "labelEn": "Vert"},
-                            {"id": "EDGE", "label": "边 2", "labelEn": "Edge"},
-                            {"id": "FACE", "label": "面 3", "labelEn": "Face"},
-                        ],
-                    },
-                    {
-                        "kind": "segmented",
-                        "id": "transform_channel",
-                        "label": "变换",
-                        "labelEn": "Xform",
-                        "options": [
-                            {"id": "LOC", "label": "移动 G", "labelEn": "Move"},
-                            {"id": "ROT", "label": "旋转 R", "labelEn": "Rotate"},
-                            {"id": "SCALE", "label": "缩放 S", "labelEn": "Scale"},
-                        ],
-                    },
-                    {
-                        "kind": "segmented",
-                        "id": "transform_axis",
-                        "label": "轴向",
-                        "labelEn": "Axis",
-                        "options": [
-                            {"id": "X", "label": "X 轴", "labelEn": "X"},
-                            {"id": "Y", "label": "Y 轴", "labelEn": "Y"},
-                            {"id": "Z", "label": "Z 轴", "labelEn": "Z"},
-                            {"id": "NORMAL", "label": "法向 N", "labelEn": "Normal"},
-                        ],
-                    },
-                    {
-                        "kind": "dial",
-                        "id": "transform_dial",
-                        "label": "选区轴向精密微调拨盘",
-                        "labelEn": "Selection Axis Precision Dial",
-                        "shuttle": False,
-                        "stepLabel": "步进",
-                        "stepLabelEn": "Step",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "mesh_extrude",
-                        "label": "挤出选区 E",
-                        "labelEn": "Extrude (E)",
-                        "icon": "arrow.up.left.and.arrow.down.right",
-                        "behavior": "tap",
-                        "tone": "accent",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "mesh_inset",
-                        "label": "内插面 I",
-                        "labelEn": "Inset (I)",
-                        "icon": "scope",
-                        "behavior": "tap",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "mesh_bevel",
-                        "label": "倒角 B",
-                        "labelEn": "Bevel (B)",
-                        "icon": "dial.medium.fill",
-                        "behavior": "tap",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "mesh_subdivide",
-                        "label": "细分选区",
-                        "labelEn": "Subdivide",
-                        "icon": "plus.magnifyingglass",
-                        "behavior": "tap",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "mesh_select_all",
-                        "label": "全选 / 清空",
-                        "labelEn": "All / None",
-                        "icon": "eye.fill",
-                        "behavior": "tap",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "mesh_delete",
-                        "label": "删除选中 X",
-                        "labelEn": "Delete (X)",
-                        "icon": "delete.left",
-                        "behavior": "tap",
-                        "tone": "danger",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "fine_mode",
-                        "label": "0.1x 精调",
-                        "labelEn": "0.1x Fine",
-                        "icon": "dial.low.fill",
-                        "behavior": "toggle",
-                    },
-                ]
-                sections.append({
-                    "id": "edit_modeling_deck",
-                    "title": "网格建模与选区轴向精修",
-                    "titleEn": "Mesh Modeling & Selection Transform",
-                    "controls": edit_controls,
-                })
-
+            context_controls: list[dict] = [
+                *mode_selector,
+                {
+                    "kind": "segmented",
+                    "id": "edit_select_mode",
+                    "label": "元素",
+                    "labelEn": "Elem",
+                    "options": [
+                        {"id": "VERT", "label": "点", "labelEn": "Vert"},
+                        {"id": "EDGE", "label": "边", "labelEn": "Edge"},
+                        {"id": "FACE", "label": "面", "labelEn": "Face"},
+                    ],
+                },
+                shading_selector,
+                {
+                    "kind": "button",
+                    "id": "mesh_extrude",
+                    "label": "挤出",
+                    "labelEn": "Extrude",
+                    "icon": "arrow.up.left.and.arrow.down.right",
+                    "behavior": "tap",
+                    "tone": "accent",
+                },
+                {
+                    "kind": "button",
+                    "id": "mesh_inset",
+                    "label": "内插",
+                    "labelEn": "Inset",
+                    "icon": "scope",
+                    "behavior": "tap",
+                },
+                {
+                    "kind": "button",
+                    "id": "mesh_bevel",
+                    "label": "倒角",
+                    "labelEn": "Bevel",
+                    "icon": "dial.medium.fill",
+                    "behavior": "tap",
+                },
+                {
+                    "kind": "button",
+                    "id": "mesh_delete",
+                    "label": "删除",
+                    "labelEn": "Delete",
+                    "icon": "delete.left",
+                    "behavior": "tap",
+                    "tone": "danger",
+                },
+            ]
         elif mode == "SCULPT":
             self._inspector_bindings = {}
-            sections.append({
-                "id": "sculpt_deck",
-                "title": "触屏雕刻笔刷与重构",
-                "titleEn": "Sculpt Brushes & Remesh",
-                "controls": [
-                    {
-                        "kind": "segmented",
-                        "id": "sculpt_brush",
-                        "label": "笔刷",
-                        "labelEn": "Brush",
-                        "options": [
-                            {"id": "DRAW", "label": "绘制", "labelEn": "Draw"},
-                            {"id": "CLAY_STRIPS", "label": "黏土", "labelEn": "Clay"},
-                            {"id": "CREASE", "label": "折痕", "labelEn": "Crease"},
-                            {"id": "GRAB", "label": "抓移", "labelEn": "Grab"},
-                            {"id": "SMOOTH", "label": "平滑", "labelEn": "Smooth"},
-                        ],
-                    },
-                    {
-                        "kind": "slider",
-                        "id": "sculpt_radius",
-                        "label": "笔刷半径",
-                        "labelEn": "Brush Radius",
-                        "icon": "paintbrush.pointed.fill",
-                        "min": 4,
-                        "max": 300,
-                        "step": 2,
-                        "unit": "px",
-                        "precision": 0,
-                    },
-                    {
-                        "kind": "slider",
-                        "id": "sculpt_strength",
-                        "label": "笔刷力度",
-                        "labelEn": "Brush Strength",
-                        "icon": "paintbrush.fill",
-                        "min": 0.05,
-                        "max": 1.0,
-                        "step": 0.05,
-                        "precision": 2,
-                    },
-                    {
-                        "kind": "button",
-                        "id": "sculpt_sym_x",
-                        "label": "X 轴镜像对称",
-                        "labelEn": "Symmetry X",
-                        "icon": "link",
-                        "behavior": "toggle",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "sculpt_remesh",
-                        "label": "体素重构网格",
-                        "labelEn": "Voxel Remesh",
-                        "icon": "cube.fill",
-                        "behavior": "tap",
-                    },
-                ],
-            })
-
+            context_controls = [
+                *mode_selector,
+                {
+                    "kind": "segmented",
+                    "id": "sculpt_brush",
+                    "label": "笔刷",
+                    "labelEn": "Brush",
+                    "options": [
+                        {"id": "DRAW", "label": "绘制", "labelEn": "Draw"},
+                        {"id": "CLAY_STRIPS", "label": "黏土", "labelEn": "Clay"},
+                        {"id": "CREASE", "label": "折痕", "labelEn": "Crease"},
+                        {"id": "GRAB", "label": "抓移", "labelEn": "Grab"},
+                        {"id": "SMOOTH", "label": "平滑", "labelEn": "Smooth"},
+                    ],
+                },
+                {
+                    "kind": "slider",
+                    "id": "sculpt_radius",
+                    "label": "半径",
+                    "labelEn": "Radius",
+                    "icon": "paintbrush.pointed.fill",
+                    "min": 4,
+                    "max": 300,
+                    "step": 2,
+                    "unit": "px",
+                    "precision": 0,
+                },
+                {
+                    "kind": "slider",
+                    "id": "sculpt_strength",
+                    "label": "力度",
+                    "labelEn": "Strength",
+                    "icon": "paintbrush.fill",
+                    "min": 0.05,
+                    "max": 1.0,
+                    "step": 0.05,
+                    "precision": 2,
+                },
+                {
+                    "kind": "button",
+                    "id": "sculpt_sym_x",
+                    "label": "对称",
+                    "labelEn": "Sym X",
+                    "icon": "link",
+                    "behavior": "toggle",
+                },
+                {
+                    "kind": "button",
+                    "id": "sculpt_remesh",
+                    "label": "重构",
+                    "labelEn": "Remesh",
+                    "icon": "cube.fill",
+                    "behavior": "tap",
+                },
+            ]
         else:
-            # OBJECT or POSE mode
-            sections.append({
-                "id": "object_transform_deck",
-                "title": "大纲选物与轴向锁定变换 (G/R/S)",
-                "titleEn": "Selection & Axis-Locked Transform",
-                "controls": [
-                    {
-                        "kind": "segmented",
-                        "id": "transform_channel",
-                        "label": "变换",
-                        "labelEn": "Xform",
-                        "options": [
-                            {"id": "LOC", "label": "位移 G", "labelEn": "Move"},
-                            {"id": "ROT", "label": "旋转 R", "labelEn": "Rotate"},
-                            {"id": "SCALE", "label": "缩放 S", "labelEn": "Scale"},
-                        ],
-                    },
-                    {
-                        "kind": "segmented",
-                        "id": "transform_axis",
-                        "label": "轴向",
-                        "labelEn": "Axis",
-                        "options": [
-                            {"id": "X", "label": "X 轴", "labelEn": "X"},
-                            {"id": "Y", "label": "Y 轴", "labelEn": "Y"},
-                            {"id": "Z", "label": "Z 轴", "labelEn": "Z"},
-                            {"id": "ALL", "label": "全轴", "labelEn": "XYZ"},
-                        ],
-                    },
-                    {
-                        "kind": "dial",
-                        "id": "transform_dial",
-                        "label": "轴向精密微调拨盘",
-                        "labelEn": "Axis Precision Transform Dial",
-                        "shuttle": False,
-                        "stepLabel": "步进",
-                        "stepLabelEn": "Step",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "select_prev_obj",
-                        "label": "上一物体",
-                        "labelEn": "Prev Obj",
-                        "icon": "backward.end.fill",
-                        "behavior": "tap",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "select_next_obj",
-                        "label": "下一物体",
-                        "labelEn": "Next Obj",
-                        "icon": "forward.end.fill",
-                        "behavior": "tap",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "local_view_toggle",
-                        "label": "独显选中 /",
-                        "labelEn": "Isolate /",
-                        "icon": "eye.fill",
-                        "behavior": "toggle",
-                    },
-                    {
-                        "kind": "button",
-                        "id": "fine_mode",
-                        "label": "0.1x 精调",
-                        "labelEn": "0.1x Fine",
-                        "icon": "dial.low.fill",
-                        "behavior": "toggle",
-                    },
-                ],
-            })
-
-            insp_ctrls, insp_bindings, _insp_vals = self._discover_inspector_controls(obj, space)
+            insp_ctrls, insp_bindings, _insp_vals = (
+                self._discover_inspector_controls(obj, space)
+                if mode in ("OBJECT", "POSE")
+                else ([], {}, {})
+            )
             self._inspector_bindings = insp_bindings
-            if insp_ctrls:
-                obj_title = obj.name[:18] if obj is not None else "当前物体"
-                sections.append({
-                    "id": "active_inspector",
-                    "title": f"选中属性与修改器 · {obj_title}",
-                    "titleEn": f"Active Inspector · {obj_title}",
-                    "controls": insp_ctrls,
-                })
+            context_controls = [
+                *mode_selector,
+                shading_selector,
+                *insp_ctrls,
+                {
+                    "kind": "button",
+                    "id": "xray_toggle",
+                    "label": "透显",
+                    "labelEn": "X-Ray",
+                    "icon": "eye",
+                    "behavior": "toggle",
+                },
+                {
+                    "kind": "button",
+                    "id": "overlays_toggle",
+                    "label": "辅助层",
+                    "labelEn": "Overlay",
+                    "icon": "circle.lefthalf.filled",
+                    "behavior": "toggle",
+                },
+            ]
 
-        sections.append({
+        context_section = {
+            "id": "context_deck",
+            "title": "模式",
+            "titleEn": "Mode",
+            "controls": context_controls,
+        }
+
+        # Tab 4: Timeline & Output (1 Hero Timeline Wheel + 1 row of 4 actions)
+        timeline_section = {
             "id": "timeline_delivery",
-            "title": "时间轴关键帧、历史与出图",
-            "titleEn": "Timeline, Keyframes & Output",
+            "title": "动画",
+            "titleEn": "Anim",
             "controls": [
                 {
                     "kind": "dial",
                     "id": "timeline_dial",
-                    "label": "逐帧时间轴 · 外圈播放穿梭",
-                    "labelEn": "Frame Jog · Outer Play Shuttle",
+                    "label": "帧",
+                    "labelEn": "Frame",
                     "shuttle": True,
                     "stepLabel": "1f",
                     "stepLabelEn": "1f",
@@ -1374,8 +1347,8 @@ class OrbisBlenderWorkstationBridge:
                 {
                     "kind": "button",
                     "id": "insert_keyframe",
-                    "label": "打关键帧 I",
-                    "labelEn": "Insert Key (I)",
+                    "label": "关键帧",
+                    "labelEn": "Key",
                     "icon": "diamond.fill",
                     "behavior": "tap",
                     "tone": "accent",
@@ -1383,46 +1356,46 @@ class OrbisBlenderWorkstationBridge:
                 {
                     "kind": "button",
                     "id": "auto_key_toggle",
-                    "label": "自动录帧",
-                    "labelEn": "Auto Key",
+                    "label": "自动帧",
+                    "labelEn": "Auto",
                     "icon": "record.circle",
                     "behavior": "toggle",
                     "tone": "danger",
                 },
                 {
                     "kind": "button",
-                    "id": "redo_action",
-                    "label": "重做 Redo",
-                    "labelEn": "Redo",
-                    "icon": "arrow.uturn.forward",
-                    "behavior": "tap",
-                },
-                {
-                    "kind": "button",
                     "id": "save_blend",
-                    "label": "保存工程",
-                    "labelEn": "Save .blend",
+                    "label": "保存",
+                    "labelEn": "Save",
                     "icon": "square.and.arrow.down",
                     "behavior": "tap",
                 },
                 {
                     "kind": "button",
                     "id": "render_still",
-                    "label": "渲染当前帧",
-                    "labelEn": "Render Frame",
+                    "label": "渲染",
+                    "labelEn": "Render",
                     "icon": "camera.shutter.button.fill",
                     "behavior": "tap",
                     "tone": "accent",
                 },
             ],
-        })
+        }
+
+        supports_transform_tab = mode in ("OBJECT", "POSE") or edit_mesh_axis
+        sections: list[dict] = [
+            viewport_section,
+            *([transform_section] if supports_transform_tab else []),
+            context_section,
+            timeline_section,
+        ]
 
         self._last_surface_sig = self._surface_signature()
         return {
             "pluginId": "blender-studio",
-            "title": "Blender 3D 专业工作台",
-            "titleEn": "Blender 3D Workstation",
-            "shortTitle": "Blender 台",
+            "title": "Blender",
+            "titleEn": "Blender",
+            "shortTitle": "Blender",
             "shortTitleEn": "Blender",
             "icon": "cube.transparent.fill",
             "status": {
@@ -1714,8 +1687,8 @@ class OrbisBlenderWorkstationBridge:
                 r3d.view_distance = span
             self._fallback_view["location"] = center
             self._fallback_view["distance"] = span
-            return (f"已聚焦 {obj.name}", f"Framed {obj.name}")
-        return ("当前无可聚焦的选中物体", "No selected object to frame")
+            return (f"{obj.name}", f"{obj.name}")
+        return ("未选中", "No Selection")
 
     # ── Mode Switching, Outliner Cycling, Axis Transform & Edit/Sculpt Operations ──
 
@@ -1771,12 +1744,12 @@ class OrbisBlenderWorkstationBridge:
 
         if mode == "EDIT":
             if getattr(obj, "type", "") != "MESH":
-                return ("当前仅网格编辑模式支持选区微调拨盘", "Selection dial is supported for Mesh Edit mode")
+                return ("不支持", "Unsupported")
             me = obj.data
             bm = bmesh.from_edit_mesh(me)
             sel_verts = [v for v in bm.verts if v.select]
             if not sel_verts:
-                return ("请先选中要变换的顶点/边/面", "Select vertices, edges, or faces first")
+                return ("未选中", "No Selection")
             self._prepare_undo(burst_key=burst_key)
             center = sum((v.co for v in sel_verts), Vector((0.0, 0.0, 0.0))) / len(sel_verts)
             use_per_vert_normal = False
@@ -1826,7 +1799,7 @@ class OrbisBlenderWorkstationBridge:
         if mode == "POSE":
             pbone = self._resolve_pose_bone(obj)
             if pbone is None:
-                return ("请先在姿态模式下选中要操作的骨骼", "Select a pose bone first")
+                return ("未选骨骼", "No Bone")
             target = pbone
             burst_key = f"xform:{obj.name}:{pbone.name}:POSE:{self._transform_channel}:{eff_axis}"
 
@@ -1899,14 +1872,14 @@ class OrbisBlenderWorkstationBridge:
             bm.select_flush(want)
             bmesh.update_edit_mesh(me)
             self._commit_undo("Toggle Select All")
-            return ("已全选网格" if want else "已清空选择", "Selected all" if want else "Deselected all")
+            return ("全选" if want else "清空", "All" if want else "None")
 
         if op_id == "mesh_extrude":
             sel_faces = [f for f in bm.faces if f.select]
             sel_edges = [e for e in bm.edges if e.select]
             sel_verts = [v for v in bm.verts if v.select]
             if not sel_verts:
-                return ("请先选中要挤出的面/边/点", "Select geometry before extruding")
+                return ("未选中", "No Selection")
             self._prepare_undo()
             if sel_faces:
                 region_edges = list({e for f in sel_faces for e in f.edges})
@@ -1963,24 +1936,24 @@ class OrbisBlenderWorkstationBridge:
             bm.normal_update()
             bmesh.update_edit_mesh(me)
             self._commit_undo("Extrude Selection")
-            return ("已挤出选区 · 旋转拨盘可继续微调深度", "Extruded · Turn dial to adjust offset")
+            return ("已挤出", "Extruded")
 
         if op_id == "mesh_inset":
             sel_faces = [f for f in bm.faces if f.select]
             if not sel_faces:
-                return ("内插面需先选中至少一个面", "Select faces before insetting")
+                return ("未选面", "No Face")
             self._prepare_undo()
             bmesh.ops.inset_region(bm, faces=sel_faces, thickness=0.1, depth=0.0, use_even_offset=True)
             bm.normal_update()
             bmesh.update_edit_mesh(me)
             self._commit_undo("Inset Faces")
-            return ("已完成内插面", "Inset faces")
+            return ("已内插", "Inset")
 
         if op_id == "mesh_bevel":
             sel_edges = [e for e in bm.edges if e.select]
             sel_verts = [v for v in bm.verts if v.select]
             if not sel_edges and not sel_verts:
-                return ("请先选中要倒角的边或顶点", "Select edges or vertices to bevel")
+                return ("未选中", "No Selection")
             self._prepare_undo()
             geom = [*sel_verts, *sel_edges] if sel_edges else sel_verts
             affect = "EDGES" if sel_edges else "VERTICES"
@@ -1988,18 +1961,18 @@ class OrbisBlenderWorkstationBridge:
             bm.normal_update()
             bmesh.update_edit_mesh(me)
             self._commit_undo("Bevel Selection")
-            return ("已完成选区倒角", "Beveled selection")
+            return ("已倒角", "Beveled")
 
         if op_id == "mesh_subdivide":
             sel_edges = [e for e in bm.edges if e.select]
             if not sel_edges:
-                return ("请先选中要细分的边或面", "Select edges or faces to subdivide")
+                return ("未选中", "No Selection")
             self._prepare_undo()
             bmesh.ops.subdivide_edges(bm, edges=sel_edges, cuts=1, use_grid_fill=True)
             bm.normal_update()
             bmesh.update_edit_mesh(me)
             self._commit_undo("Subdivide Selection")
-            return ("已细分选区", "Subdivided selection")
+            return ("已细分", "Subdivided")
 
         if op_id == "mesh_delete":
             self._prepare_undo()
@@ -2017,7 +1990,7 @@ class OrbisBlenderWorkstationBridge:
                     bmesh.ops.delete(bm, geom=targets, context="VERTS")
             bmesh.update_edit_mesh(me)
             self._commit_undo("Delete Mesh Elements")
-            return ("已删除选中元素", "Deleted selected elements")
+            return ("已删除", "Deleted")
 
         return None, None
 
@@ -2178,8 +2151,8 @@ class OrbisBlenderWorkstationBridge:
             self._last_pushed_state = dict(state)
             return {
                 "statePatch": state,
-                "notice": "检测到多个 Blender 窗口且未唯一对应当前 Stage 视口，请关闭多余窗口后操作",
-                "noticeEn": "Multiple Blender windows detected without unique Stage viewport match",
+                "notice": "多窗口冲突",
+                "noticeEn": "Multi-Window",
             }
         win, scr, area, reg, space = self._find_primary_view3d()
         r3d = getattr(space, "region_3d", None) if space is not None else None
@@ -2191,15 +2164,15 @@ class OrbisBlenderWorkstationBridge:
 
         if control_id == "undo_action" and event == "tap":
             if self._run_undo_or_redo(is_redo=False):
-                notice_zh, notice_en = "已撤销上一步", "Undid last step"
+                notice_zh, notice_en = "已撤销", "Undone"
             else:
-                notice_zh, notice_en = "已到达历史起点", "Nothing to undo"
+                notice_zh, notice_en = "无历史", "No Undo"
 
         elif control_id == "redo_action" and event == "tap":
             if self._run_undo_or_redo(is_redo=True):
-                notice_zh, notice_en = "已重做", "Redid step"
+                notice_zh, notice_en = "已重做", "Redone"
             else:
-                notice_zh, notice_en = "无可重做步骤", "Nothing to redo"
+                notice_zh, notice_en = "无重做", "No Redo"
 
         elif control_id == "nav_mode" and isinstance(value, str) and value in ("ORBIT", "PAN", "DOLLY"):
             self._nav_mode = value
@@ -2238,10 +2211,7 @@ class OrbisBlenderWorkstationBridge:
         elif control_id == "camera_view_toggle" and event == "tap":
             eff_cam = self._effective_viewport_camera(scene, space)
             if eff_cam is None:
-                if space is not None and bool(getattr(space, "use_local_camera", False)):
-                    notice_zh, notice_en = "当前视口启用了本地摄像机但未指定相机", "Viewport Local Camera is unset"
-                else:
-                    notice_zh, notice_en = "当前场景未设置摄像机", "No active camera in scene"
+                notice_zh, notice_en = "无摄像机", "No Camera"
             else:
                 cur_p = getattr(r3d, "view_perspective", self._fallback_view["perspective"]) if r3d is not None else self._fallback_view["perspective"]
                 nxt_p = "PERSP" if cur_p == "CAMERA" else "CAMERA"
@@ -2286,12 +2256,12 @@ class OrbisBlenderWorkstationBridge:
         elif control_id == "select_prev_obj" and event == "tap":
             picked = self._cycle_active_object(-1)
             if picked:
-                notice_zh, notice_en = f"已选中 {picked}", f"Selected {picked}"
+                notice_zh, notice_en = f"{picked}", f"{picked}"
 
         elif control_id == "select_next_obj" and event == "tap":
             picked = self._cycle_active_object(1)
             if picked:
-                notice_zh, notice_en = f"已选中 {picked}", f"Selected {picked}"
+                notice_zh, notice_en = f"{picked}", f"{picked}"
 
         elif control_id == "local_view_toggle" and event == "tap":
             if win is not None and scr is not None and area is not None and reg is not None and not bpy.app.background:
@@ -2357,9 +2327,9 @@ class OrbisBlenderWorkstationBridge:
                         bpy.ops.object.voxel_remesh()
                 else:
                     bpy.ops.object.voxel_remesh()
-                notice_zh, notice_en = "已完成体素重构网格", "Completed Voxel Remesh"
+                notice_zh, notice_en = "已重构", "Remeshed"
             except Exception:
-                notice_zh, notice_en = "当前网格状态不支持体素重构", "Voxel Remesh unavailable on current mesh"
+                notice_zh, notice_en = "不支持", "Unavailable"
 
         elif control_id in self._inspector_bindings:
             self._apply_inspector_control(scene, space, control_id, event, value)
@@ -2383,7 +2353,7 @@ class OrbisBlenderWorkstationBridge:
                 pbone = self._resolve_pose_bone(obj)
                 if pbone is None:
                     target = None
-                    notice_zh, notice_en = "请先在姿态模式下选中骨骼再打关键帧", "Select a pose bone before inserting keyframes"
+                    notice_zh, notice_en = "未选骨骼", "No Bone"
                 else:
                     target = pbone
             if target is not None:
@@ -2395,9 +2365,9 @@ class OrbisBlenderWorkstationBridge:
                 target.keyframe_insert(data_path=rot_dp, frame=f)
                 target.keyframe_insert(data_path="scale", frame=f)
                 self._commit_undo("Insert Keyframe")
-                notice_zh, notice_en = f"已在第 {f} 帧记录位置/旋转/缩放关键帧", f"Inserted Loc/Rot/Scale keyframe at F{f}"
+                notice_zh, notice_en = f"关键帧 F{f}", f"Key F{f}"
             elif notice_zh is None:
-                notice_zh, notice_en = "请先选中要打关键帧的物体", "Select an object before inserting keyframes"
+                notice_zh, notice_en = "未选中", "No Selection"
 
         elif control_id == "auto_key_toggle" and event == "tap":
             cur_ak = bool(getattr(scene.tool_settings, "use_keyframe_insert_auto", False))
@@ -2407,11 +2377,11 @@ class OrbisBlenderWorkstationBridge:
             if bpy.data.is_saved and bpy.data.filepath:
                 try:
                     bpy.ops.wm.save_mainfile()
-                    notice_zh, notice_en = f"已保存 {Path(bpy.data.filepath).name}", f"Saved {Path(bpy.data.filepath).name}"
-                except Exception as exc:
-                    notice_zh, notice_en = f"保存失败: {exc}", f"Save failed: {exc}"
+                    notice_zh, notice_en = "已保存", "Saved"
+                except Exception:
+                    notice_zh, notice_en = "保存失败", "Save Failed"
             else:
-                notice_zh, notice_en = "未命名新工程请先在桌面菜单指定首次保存路径", "Save untitled file once on desktop first"
+                notice_zh, notice_en = "尚未另存", "Unsaved"
 
         elif control_id == "render_still" and event == "tap" and not self._rendering:
             self._flush_pending_undo()
@@ -2437,7 +2407,7 @@ class OrbisBlenderWorkstationBridge:
                         with bpy.context.temp_override(window=win, screen=scr, area=area, region=reg):
                             bpy.ops.render.opengl(write_still=True)
                     else:
-                        notice_zh, notice_en = "当前场景无摄像机，无法执行离线渲染", "Add a scene camera to render"
+                        notice_zh, notice_en = "无摄像机", "No Camera"
                 finally:
                     scene.render.filepath = prev_path
                     ims.file_format = prev_fmt
@@ -2448,7 +2418,7 @@ class OrbisBlenderWorkstationBridge:
                             pass
                 if out_file.exists():
                     rendered_path = str(out_file)
-                    notice_zh, notice_en = "当前帧渲染完成 · 已复制至剪贴板", "Frame rendered · Copied to clipboard"
+                    notice_zh, notice_en = "已渲染", "Rendered"
             finally:
                 self._rendering = False
 
@@ -2563,7 +2533,7 @@ if __name__ == "__main__":
     register()
 `;
 
-const BLENDER_STDIO_WORKER_MJS = `// Standard Orbis Stage stdio JSON-RPC 2.0 plugin worker for blender-studio (v5 Pro Workstation).
+const BLENDER_STDIO_WORKER_MJS = `// Standard Orbis Stage stdio JSON-RPC 2.0 plugin worker for blender-studio (v6 Clean Hierarchy).
 import { existsSync, readFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
@@ -2587,33 +2557,199 @@ function callHost(method, params = {}) {
   writeStdout({ jsonrpc: "2.0", id, method, params });
 }
 
+const V6_CONTROL_PATCHES = {
+  viewport_nav_pad: { label: "3D 视口", labelEn: "3D View" },
+  frame_selected: { label: "聚焦", labelEn: "Frame" },
+  camera_view_toggle: { label: "相机", labelEn: "Cam" },
+  clean_viewport: { label: "净空", labelEn: "Clean" },
+  xray_toggle: { label: "透显", labelEn: "X-Ray" },
+  overlays_toggle: { label: "辅助层", labelEn: "Overlay" },
+  transform_dial: { label: "变换", labelEn: "Xform" },
+  select_prev_obj: { label: "上个", labelEn: "Prev" },
+  select_next_obj: { label: "下个", labelEn: "Next" },
+  local_view_toggle: { label: "独显", labelEn: "Solo" },
+  fine_mode: { label: "精调", labelEn: "Fine" },
+  mesh_select_all: { label: "全选", labelEn: "All" },
+  mesh_extrude: { label: "挤出", labelEn: "Extrude" },
+  mesh_inset: { label: "内插", labelEn: "Inset" },
+  mesh_bevel: { label: "倒角", labelEn: "Bevel" },
+  mesh_delete: { label: "删除", labelEn: "Delete" },
+  sculpt_radius: { label: "半径", labelEn: "Radius" },
+  sculpt_strength: { label: "力度", labelEn: "Strength" },
+  sculpt_sym_x: { label: "对称", labelEn: "Sym X" },
+  sculpt_remesh: { label: "重构", labelEn: "Remesh" },
+  insp_cam_lens: { label: "焦距", labelEn: "Lens" },
+  insp_cam_dof: { label: "景深", labelEn: "DOF" },
+  insp_cam_fstop: { label: "光圈", labelEn: "f-stop" },
+  insp_lock_cam: { label: "锁相机", labelEn: "Lock" },
+  insp_light_energy: { label: "功率", labelEn: "Power" },
+  insp_light_size: { label: "尺寸", labelEn: "Size" },
+  timeline_dial: { label: "帧", labelEn: "Frame" },
+  insert_keyframe: { label: "关键帧", labelEn: "Key" },
+  auto_key_toggle: { label: "自动帧", labelEn: "Auto" },
+  save_blend: { label: "保存", labelEn: "Save" },
+  render_still: { label: "渲染", labelEn: "Render" },
+};
+
+const V6_SEG_OPTION_LABELS = {
+  PERSP: ["透视", "Persp"],
+  FRONT: ["正视", "Front"],
+  RIGHT: ["右视", "Right"],
+  TOP: ["顶视", "Top"],
+  ORTHO: ["正交", "Ortho"],
+  LOC: ["移动", "Move"],
+  ROT: ["旋转", "Rot"],
+  SCALE: ["缩放", "Scale"],
+  X: ["X", "X"],
+  Y: ["Y", "Y"],
+  Z: ["Z", "Z"],
+  ALL: ["全轴", "XYZ"],
+  NORMAL: ["法向", "Norm"],
+  VERT: ["点", "Vert"],
+  EDGE: ["边", "Edge"],
+  FACE: ["面", "Face"],
+};
+
+function cleanControlForV6(ctrl) {
+  const next = { ...ctrl };
+  delete next.hint;
+  delete next.hintEn;
+  if (next.id === "transform_dial") {
+    delete next.stepLabel;
+    delete next.stepLabelEn;
+  }
+  const patch = V6_CONTROL_PATCHES[next.id];
+  if (patch) {
+    next.label = patch.label;
+    next.labelEn = patch.labelEn;
+  } else if (typeof next.label === "string") {
+    next.label = next.label
+      .replace(/ · 视口细分$/, "·细分")
+      .replace(/ · 倒角宽度$/, "·宽度")
+      .replace(/ · 倒角段数$/, "·段数")
+      .replace(/ · 阵列数量$/, "·数量")
+      .replace(/ · /g, "·");
+  }
+  if (next.kind === "segmented" && Array.isArray(next.options)) {
+    next.options = next.options.map((opt) => {
+      const mapped = V6_SEG_OPTION_LABELS[opt.id];
+      return mapped ? { ...opt, label: mapped[0], labelEn: mapped[1] } : opt;
+    });
+  }
+  return next;
+}
+
+/**
+ * Live-upgrades surfaces emitted by an already-running v5 Blender bridge (so unsaved running
+ * Blender projects immediately render the clean 4-tab v6 UI without requiring a restart).
+ */
+function normalizeBlenderSurface(surface) {
+  if (!surface || !Array.isArray(surface.sections)) return surface;
+  const secMap = new Map(surface.sections.map((s) => [s.id, s]));
+  if (!secMap.has("mode_shading")) {
+    return surface;
+  }
+  const byId = new Map();
+  for (const sec of surface.sections) {
+    for (const c of sec.controls || []) {
+      byId.set(c.id, cleanControlForV6(c));
+    }
+  }
+  const pick = (...ids) => ids.map((id) => byId.get(id)).filter(Boolean);
+
+  const viewportSec = {
+    id: "viewport_nav",
+    title: "视口",
+    titleEn: "View",
+    controls: pick("nav_mode", "viewport_nav_pad", "view_preset", "frame_selected", "camera_view_toggle", "clean_viewport"),
+  };
+
+  const hasObjectTransform = secMap.has("object_transform_deck");
+  const hasEditDeck = secMap.has("edit_modeling_deck");
+  const transformControls = hasEditDeck
+    ? pick("transform_channel", "transform_axis", "transform_dial", "mesh_select_all", "fine_mode")
+    : hasObjectTransform
+      ? pick("transform_channel", "transform_axis", "transform_dial", "select_prev_obj", "select_next_obj", "local_view_toggle", "fine_mode")
+      : [];
+
+  const contextControls = [];
+  if (byId.has("object_mode")) contextControls.push(byId.get("object_mode"));
+  if (hasEditDeck) {
+    contextControls.push(...pick("edit_select_mode", "shading_mode", "mesh_extrude", "mesh_inset", "mesh_bevel", "mesh_delete"));
+  } else if (secMap.has("sculpt_deck")) {
+    contextControls.push(...pick("sculpt_brush", "sculpt_radius", "sculpt_strength", "sculpt_sym_x", "sculpt_remesh"));
+  } else {
+    if (byId.has("shading_mode")) contextControls.push(byId.get("shading_mode"));
+    const insp = secMap.get("active_inspector");
+    if (insp && Array.isArray(insp.controls)) {
+      let sliders = 0;
+      let buttons = 0;
+      for (const rawCtrl of insp.controls) {
+        const cleaned = cleanControlForV6(rawCtrl);
+        if (cleaned.kind === "button" && !cleaned.wide) {
+          if (buttons >= 2) continue;
+          buttons += 1;
+        } else if (cleaned.kind === "slider") {
+          if (sliders >= 2) continue;
+          sliders += 1;
+        }
+        contextControls.push(cleaned);
+      }
+    }
+    contextControls.push(...pick("xray_toggle", "overlays_toggle"));
+  }
+
+  const timelineSec = {
+    id: "timeline_delivery",
+    title: "动画",
+    titleEn: "Anim",
+    controls: pick("timeline_dial", "insert_keyframe", "auto_key_toggle", "save_blend", "render_still"),
+  };
+
+  const outSections = [viewportSec];
+  if (transformControls.length > 0) {
+    outSections.push({ id: "transform_deck", title: "变换", titleEn: "Xform", controls: transformControls });
+  }
+  outSections.push({ id: "context_deck", title: "模式", titleEn: "Mode", controls: contextControls });
+  outSections.push(timelineSec);
+
+  return {
+    ...surface,
+    title: "Blender",
+    titleEn: "Blender",
+    shortTitle: "Blender",
+    shortTitleEn: "Blender",
+    sections: outSections,
+  };
+}
+
 function buildFallbackSurface() {
   return {
     pluginId: "blender-studio",
-    title: "Blender 3D 专业工作台",
-    titleEn: "Blender 3D Workstation",
-    shortTitle: "Blender 台",
+    title: "Blender",
+    titleEn: "Blender",
+    shortTitle: "Blender",
     shortTitleEn: "Blender",
     icon: "cube.transparent.fill",
     status: {
       id: "workspace_status",
-      actionId: "relaunch_blender_bridge",
-      actionLabel: "安全重开接入",
-      actionLabelEn: "Safe Relaunch",
-      actionIcon: "arrow.clockwise.circle.fill",
+      actionId: "fb_undo",
+      actionLabel: "撤销",
+      actionLabelEn: "Undo",
+      actionIcon: "arrow.uturn.backward",
     },
     pinnedIds: ["fb_frame_sel", "fb_tab_mode", "fb_undo", "relaunch_blender_bridge"],
     sections: [
       {
-        id: "bridge_upgrade_guide",
-        title: "快捷键模式运行中 · 重开即可挂载深度双向工作台",
-        titleEn: "Hotkey Mode · Relaunch for Live bpy Workstation",
+        id: "quick_keys",
+        title: "快捷",
+        titleEn: "Quick",
         controls: [
           {
             kind: "button",
             id: "relaunch_blender_bridge",
-            label: "安全保存退出并重开 Blender 挂载完整双向工作台",
-            labelEn: "Quit Safely & Reopen with Live Blender Bridge",
+            label: "接入双向桥",
+            labelEn: "Connect Bridge",
             icon: "arrow.clockwise.circle.fill",
             behavior: "tap",
             tone: "accent",
@@ -2622,8 +2758,8 @@ function buildFallbackSurface() {
           {
             kind: "button",
             id: "fb_frame_sel",
-            label: "聚焦选中 ·",
-            labelEn: "Frame Sel",
+            label: "聚焦",
+            labelEn: "Frame",
             icon: "scope",
             behavior: "tap",
             tone: "accent",
@@ -2631,62 +2767,25 @@ function buildFallbackSurface() {
           {
             kind: "button",
             id: "fb_tab_mode",
-            label: "物体 / 编辑 Tab",
-            labelEn: "Mode (Tab)",
+            label: "模式",
+            labelEn: "Mode",
             icon: "cube.fill",
             behavior: "tap",
           },
           {
             kind: "button",
-            id: "fb_view_front",
-            label: "正视图 1",
-            labelEn: "Front (1)",
-            behavior: "tap",
-          },
-          {
-            kind: "button",
-            id: "fb_view_right",
-            label: "右视图 3",
-            labelEn: "Right (3)",
-            behavior: "tap",
-          },
-          {
-            kind: "button",
-            id: "fb_view_top",
-            label: "顶视图 7",
-            labelEn: "Top (7)",
-            behavior: "tap",
-          },
-          {
-            kind: "button",
             id: "fb_view_cam",
-            label: "摄像机 0",
-            labelEn: "Camera (0)",
+            label: "相机",
+            labelEn: "Cam",
             icon: "video.fill",
             behavior: "tap",
           },
           {
             kind: "button",
             id: "fb_play",
-            label: "播放 / 暂停",
-            labelEn: "Play / Pause",
+            label: "播放",
+            labelEn: "Play",
             icon: "playpause.fill",
-            behavior: "tap",
-          },
-          {
-            kind: "button",
-            id: "fb_undo",
-            label: "撤销",
-            labelEn: "Undo",
-            icon: "arrow.uturn.backward",
-            behavior: "tap",
-          },
-          {
-            kind: "button",
-            id: "fb_redo",
-            label: "重做",
-            labelEn: "Redo",
-            icon: "arrow.uturn.forward",
             behavior: "tap",
           },
         ],
@@ -2696,13 +2795,7 @@ function buildFallbackSurface() {
 }
 
 function buildFallbackState() {
-  return {
-    workspace_status: {
-      text: "当前 Blender 早于桥接脚本启动 · 点右侧安全重开可同步选中属性与免中键视口",
-      textEn: "Blender started before bridge · Safe relaunch enables live inspector & 3D nav",
-      tone: "warning",
-    },
-  };
+  return {};
 }
 
 function closeBridge() {
@@ -2784,7 +2877,11 @@ async function connectBridge(targetParams) {
       return;
     }
     if (msg.method === "surface.updated" && msg.surface) {
-      writeStdout({ jsonrpc: "2.0", method: "surface.updated", params: { surface: msg.surface, state: msg.state || {} } });
+      writeStdout({
+        jsonrpc: "2.0",
+        method: "surface.updated",
+        params: { surface: normalizeBlenderSurface(msg.surface), state: msg.state || {} },
+      });
     } else if (msg.method === "state.patch" && msg.patch) {
       writeStdout({ jsonrpc: "2.0", method: "state.patch", params: { patch: msg.patch } });
     }
@@ -2809,7 +2906,7 @@ async function connectBridge(targetParams) {
       4000,
     );
     bridged = true;
-    return { surface: actRes.surface, state: actRes.state || {} };
+    return { surface: normalizeBlenderSurface(actRes.surface), state: actRes.state || {} };
   } catch {
     closeBridge();
     return null;
@@ -2887,14 +2984,66 @@ stdinRl.on("line", async (line) => {
       if (typeof res.renderedFilePath === "string" && res.renderedFilePath.length > 0) {
         callHost("host.clipboard_write_files", { paths: [res.renderedFilePath] });
       }
+      function normalizeNoticeZh(raw) {
+        if (typeof raw !== "string" || !raw) return undefined;
+        const s = raw.replace(/ · 旋转拨盘.*$/, "").trim();
+        if (!s) return undefined;
+        if (s === "已挤出选区") return "已挤出";
+        if (s.includes("至少一个面")) return "未选面";
+        if (s.includes("骨骼")) return "未选骨骼";
+        if (s.includes("首次保存路径") || s.includes("未命名新工程")) return "尚未另存";
+        if (s.includes("摄像机") || s.includes("未指定相机")) return "无摄像机";
+        if (s.includes("多个 Blender 窗口")) return "多窗口冲突";
+        if (s.includes("不支持")) return "不支持";
+        if (s.startsWith("请先选中") || s.includes("无可聚焦")) return "未选中";
+        if (s === "已撤销上一步") return "已撤销";
+        if (s === "已到达历史起点") return "无历史";
+        if (s === "无可重做步骤") return "无重做";
+        if (s === "已完成内插面") return "已内插";
+        if (s === "已完成选区倒角") return "已倒角";
+        if (s === "已细分选区") return "已细分";
+        if (s === "已删除选中元素") return "已删除";
+        if (s === "已完成体素重构网格") return "已重构";
+        if (s.startsWith("当前帧渲染完成")) return "已渲染";
+        const kf = s.match(/第\\s*(-?\\d+)\\s*帧/);
+        if (kf) return "关键帧 F" + kf[1];
+        return s.replace(/^(?:已选中|已聚焦)\\s+/, "");
+      }
+      function normalizeNoticeEn(raw) {
+        if (typeof raw !== "string" || !raw) return undefined;
+        const s = raw.replace(/ · Turn dial.*$/, "").trim();
+        if (!s) return undefined;
+        if (/faces before insetting/i.test(s)) return "No Face";
+        if (/pose bone/i.test(s)) return "No Bone";
+        if (/untitled file/i.test(s)) return "Unsaved";
+        if (/camera/i.test(s)) return "No Camera";
+        if (/Multiple Blender windows/i.test(s)) return "Multi-Window";
+        if (/unavailable|supported for Mesh/i.test(s)) return "Unsupported";
+        if (/^Select |No selected object/i.test(s)) return "No Selection";
+        if (s === "Undid last step") return "Undone";
+        if (s === "Nothing to undo") return "No Undo";
+        if (s === "Redid step") return "Redone";
+        if (s === "Nothing to redo") return "No Redo";
+        if (s === "Inset faces") return "Inset";
+        if (s === "Beveled selection") return "Beveled";
+        if (s === "Subdivided selection") return "Subdivided";
+        if (s === "Deleted selected elements") return "Deleted";
+        if (s === "Completed Voxel Remesh") return "Remeshed";
+        if (s.startsWith("Frame rendered")) return "Rendered";
+        const kf = s.match(/at F(-?\\d+)/);
+        if (kf) return "Key F" + kf[1];
+        return s.replace(/^(?:Selected|Framed)\\s+/, "");
+      }
+      const cleanNotice = normalizeNoticeZh(res.notice);
+      const cleanNoticeEn = normalizeNoticeEn(res.noticeEn);
       writeStdout({
         jsonrpc: "2.0",
         id,
         result: {
-          ...(res.surface ? { surface: res.surface } : {}),
+          ...(res.surface ? { surface: normalizeBlenderSurface(res.surface) } : {}),
           ...(res.statePatch ? { statePatch: res.statePatch } : {}),
-          ...(res.notice ? { notice: res.notice } : {}),
-          ...(res.noticeEn ? { noticeEn: res.noticeEn } : {}),
+          ...(cleanNotice ? { notice: cleanNotice } : {}),
+          ...(cleanNoticeEn ? { noticeEn: cleanNoticeEn } : {}),
         },
       });
       return;

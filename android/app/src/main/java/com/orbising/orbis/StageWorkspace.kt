@@ -258,6 +258,7 @@ internal fun <T> StageSlidingSegmentedBar(
     trackCorner: Dp = 14.dp,
     slotCorner: Dp = 10.5.dp,
     slotHeight: Dp = 36.dp,
+    trackPadding: Dp = 3.5.dp,
 ) {
     val palette = LocalOrbisPalette.current
     val motionEnabled = ValueAnimator.areAnimatorsEnabled()
@@ -274,7 +275,7 @@ internal fun <T> StageSlidingSegmentedBar(
             shape = RoundedCornerShape(trackCorner),
             style = NeumorphStyle.Raised,
             shadowScale = 0.38f,
-            contentPadding = 3.5.dp,
+            contentPadding = trackPadding,
         ) {
             BoxWithConstraints(
                 modifier = Modifier
@@ -1852,31 +1853,35 @@ private fun StageWorkspaceContent(
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                 )
             }
-        } else {
+        } else if (!isLandscape) {
             val activePluginSurface = ui.stagePluginSurface
             val showInlineSplitConsole =
                 activePluginSurface != null &&
-                    !isLandscape &&
                     !pluginSplitConsoleCollapsed &&
                     showPortraitBottomBar &&
                     launcherPresentation == StageLauncherPresentation.Hidden
-            if (showInlineSplitConsole && activePluginSurface != null) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
-                        .displayCutoutPadding()
-                        .padding(bottom = bottomBarReserve),
-                ) {
-                    RenderFramedStageBed(
-                        bedModifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                            .padding(start = 3.dp, end = 3.dp, top = 2.dp, bottom = 2.dp),
-                        forceShowCursor = ui.mouseSwitchState.capsuleVisible,
-                    )
-                    val maxConsoleH = (liveHeightDp * 0.42f).coerceIn(205f, 330f).dp
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(bottom = bottomBarReserve),
+            ) {
+                RenderFramedStageBed(
+                    bedModifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(
+                            start = 3.dp,
+                            end = 3.dp,
+                            top = 2.dp,
+                            bottom = if (showInlineSplitConsole) 2.dp else 0.dp,
+                        ),
+                    forceShowCursor = ui.mouseSwitchState.capsuleVisible,
+                )
+                if (showInlineSplitConsole && activePluginSurface != null) {
+                    val maxConsoleH = (liveHeightDp * 0.34f).coerceIn(216f, 236f).dp
                     StagePluginSplitConsolePanel(
                         surface = activePluginSurface,
                         pluginState = ui.stagePluginState,
@@ -1889,35 +1894,24 @@ private fun StageWorkspaceContent(
                             .padding(horizontal = 8.dp, vertical = 3.dp),
                     )
                 }
-            } else {
-                RenderFramedStageBed(
-                    bedModifier = Modifier
-                        .fillMaxSize()
-                        .then(
-                            if (!isLandscape) {
-                                Modifier
-                                    .statusBarsPadding()
-                                    .navigationBarsPadding()
-                                    .displayCutoutPadding()
-                                    .padding(start = 3.dp, end = 3.dp, top = 2.dp, bottom = bottomBarReserve)
-                            } else {
-                                Modifier
-                                    .then(
-                                        if (isInMultiWindow) {
-                                            Modifier
-                                                .statusBarsPadding()
-                                                .navigationBarsPadding()
-                                        } else {
-                                            Modifier
-                                        },
-                                    )
-                                    .displayCutoutPadding()
-                                    .padding(start = 3.dp, top = 3.dp, bottom = 3.dp, end = rightRailReserve + 3.dp)
-                            },
-                        ),
-                    forceShowCursor = ui.mouseSwitchState.capsuleVisible,
-                )
             }
+        } else {
+            RenderFramedStageBed(
+                bedModifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (isInMultiWindow) {
+                            Modifier
+                                .statusBarsPadding()
+                                .navigationBarsPadding()
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .displayCutoutPadding()
+                    .padding(start = 3.dp, top = 3.dp, bottom = 3.dp, end = rightRailReserve + 3.dp),
+                forceShowCursor = ui.mouseSwitchState.capsuleVisible,
+            )
         }
 
         AnimatedVisibility(

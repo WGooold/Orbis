@@ -34,7 +34,7 @@ export const OFFICIAL_STARTER_STAGE_PLUGIN_PACKS: readonly StarterPackFileMap[] 
 ];
 
 const STARTER_META_FILENAME = ".orbis-starter.json";
-const STARTER_PACK_GENERATION = 2;
+const STARTER_PACK_GENERATION = 3;
 
 interface StarterMetaRecord {
   generation: number;

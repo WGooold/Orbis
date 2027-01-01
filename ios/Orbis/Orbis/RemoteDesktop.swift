@@ -11035,9 +11035,23 @@ final class RemoteDesktopController: ObservableObject {
         let prevSent = lastSentStageViewport
         guard !viewport.isApproximatelyEqual(to: prevSent) else { return }
         stageViewportConfigureTask?.cancel()
-        if prevSent == nil {
-            if hasReceivedFrame && !stageFrameMatchesExpectedGeometry(shownArea: nil) {
-                beginStageLayoutSettling(prevShownArea: stageState?.shownArea, timeoutMs: 950)
+        let isDiscreteVerticalConsoleSnap: Bool = {
+            guard let prevSent else { return false }
+            return abs(viewport.width - prevSent.width) < 4.0 &&
+                abs(viewport.height - prevSent.height) >= 48.0 &&
+                abs(viewport.scale - prevSent.scale) < 0.05
+        }()
+        if prevSent == nil || isDiscreteVerticalConsoleSnap {
+            if prevSent == nil {
+                if hasReceivedFrame && !stageFrameMatchesExpectedGeometry(shownArea: nil) {
+                    beginStageLayoutSettling(prevShownArea: stageState?.shownArea, timeoutMs: 950)
+                }
+            } else if let prevSent {
+                let prevAspect = max(0.01, prevSent.width / prevSent.height)
+                let nextAspect = viewport.width / viewport.height
+                if abs(nextAspect - prevAspect) / prevAspect > 0.05 {
+                    beginStageLayoutSettling(prevShownArea: stageState?.shownArea, timeoutMs: 950)
+                }
             }
             let reqId = "host-desktop:cfg:stage-vp:" + UUID().uuidString
             let ok = send?(buildHostDesktopConfigureMessage(

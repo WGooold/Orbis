@@ -90,57 +90,160 @@ struct StagePluginSplitConsolePanel: View {
     let maxHeight: CGFloat
     let onCollapse: () -> Void
 
+    @State private var selectedSectionId: String = ""
+    @State private var collapseSwipeTriggered = false
+
+    private var resolvedSectionId: String {
+        if surface.sections.contains(where: { $0.id == selectedSectionId }) {
+            return selectedSectionId
+        }
+        return surface.sections.first?.id ?? ""
+    }
+
     var body: some View {
         let p = palette
         let panelShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let statusSpec = surface.status
+        let statusVal = statusSpec.flatMap { desktop.stagePluginState[$0.id]?.statusValue }
 
         VStack(spacing: 0) {
-            Button(action: {
-                OrbisHaptics.selectionChanged()
-                onCollapse()
-            }) {
-                HStack(spacing: 8) {
-                    Image(systemName: surface.icon ?? "cube.transparent")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(p.accent)
-                    Text(surface.displayTitle)
-                        .font(.orbisLabel(.semibold))
-                        .foregroundStyle(p.text)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    StageRecessedGrip(palette: p, width: 34, height: 4)
-                    Spacer(minLength: 8)
-                    HStack(spacing: 4) {
-                        Text(L10n.tr("收起控制台"))
-                            .font(.orbisCaption(.medium))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10.5, weight: .bold))
+            HStack(spacing: 7) {
+                if surface.sections.count >= 2 {
+                    let tabOptions = surface.sections.map { sec in
+                        StageSlidingSegmentedOption(
+                            id: sec.id,
+                            title: (sec.displayTitle?.isEmpty == false ? sec.displayTitle! : sec.id)
+                        )
                     }
-                    .foregroundStyle(p.secondary)
+                    StageSlidingSegmentedControl(
+                        palette: p,
+                        options: tabOptions,
+                        selection: resolvedSectionId,
+                        trackCorner: 10,
+                        slotCorner: 8,
+                        minHeight: 24,
+                        trackPadding: 2.5,
+                        onSelect: { nextId in
+                            selectedSectionId = nextId
+                        }
+                    )
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("stage-plugin-section-tabs")
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: surface.icon ?? "cube.transparent")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(p.accent)
+                        Text(surface.displayShortTitle)
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(p.text)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    StageRecessedGrip(palette: p, width: 32, height: 4)
+                    Spacer(minLength: 6)
                 }
-                .padding(.horizontal, 13)
-                .frame(height: 34)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("stage-plugin-console-collapse")
 
-            Rectangle()
-                .fill(p.outline.opacity(0.45))
-                .frame(height: 0.55)
+                if let statusSpec,
+                   let actionId = statusSpec.actionId {
+                    let actionIcon = statusVal?.actionIcon ?? statusSpec.actionIcon ?? "arrow.uturn.backward"
+                    let actionLabel = statusVal?.displayActionLabel ?? statusSpec.displayActionLabel ?? L10n.tr("撤销")
+                    Button {
+                        OrbisHaptics.commit()
+                        desktop.sendStagePluginAction(controlId: actionId, event: .tap)
+                    } label: {
+                        Image(systemName: actionIcon)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(desktop.controlEnabled ? p.accent : p.faint)
+                            .frame(width: 28, height: 26)
+                    }
+                    .buttonStyle(
+                        StagePorcelainButtonStyle(
+                            shape: RoundedRectangle(cornerRadius: 9, style: .continuous),
+                            palette: p,
+                            selected: false,
+                            intensity: 0.45
+                        )
+                    )
+                    .disabled(!desktop.controlEnabled)
+                    .accessibilityLabel(actionLabel)
+                    .accessibilityIdentifier("stage-plugin-status-action")
+                }
+
+                Button {
+                    OrbisHaptics.selectionChanged()
+                    onCollapse()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(p.secondary)
+                        .frame(width: 28, height: 26)
+                }
+                .buttonStyle(
+                    StagePorcelainButtonStyle(
+                        shape: RoundedRectangle(cornerRadius: 9, style: .continuous),
+                        palette: p,
+                        selected: false,
+                        intensity: 0.42
+                    )
+                )
+                .accessibilityLabel(L10n.tr("收起"))
+                .accessibilityIdentifier("stage-plugin-console-collapse")
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 10)
+                    .onChanged { drag in
+                        guard !collapseSwipeTriggered else { return }
+                        if drag.translation.height > 18 && abs(drag.translation.height) > abs(drag.translation.width) * 1.15 {
+                            collapseSwipeTriggered = true
+                            OrbisHaptics.selectionChanged()
+                            onCollapse()
+                        }
+                    }
+                    .onEnded { _ in
+                        collapseSwipeTriggered = false
+                    }
+            )
+
+            if let progress = statusVal?.progress {
+                GeometryReader { geo in
+                    let clamped = CGFloat(min(1, max(0, progress)))
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(p.outline.opacity(0.3))
+                        Capsule()
+                            .fill(p.accent)
+                            .frame(width: max(6, geo.size.width * clamped))
+                    }
+                }
+                .frame(height: 2.5)
                 .padding(.horizontal, 12)
+            } else {
+                Rectangle()
+                    .fill(p.outline.opacity(0.42))
+                    .frame(height: 0.55)
+                    .padding(.horizontal, 12)
+            }
 
             StagePluginDeckView(
                 palette: p,
                 desktop: desktop,
-                surface: surface
+                surface: surface,
+                externalSelectedSectionId: resolvedSectionId,
+                showSectionTabs: false
             )
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 5)
         }
         .frame(maxWidth: .infinity)
         .frame(maxHeight: maxHeight)
         .stagePorcelainSurface(panelShape, palette: p, inset: false, intensity: 0.58, fillColor: p.lift)
+        .onChange(of: surface.pluginId) { _, _ in
+            selectedSectionId = surface.sections.first?.id ?? ""
+        }
         .accessibilityIdentifier("stage-plugin-split-console")
     }
 }
@@ -149,120 +252,98 @@ struct StagePluginDeckView: View {
     let palette: OrbisPalette
     @ObservedObject var desktop: RemoteDesktopController
     let surface: StagePluginSurface
+    var externalSelectedSectionId: String? = nil
+    var showSectionTabs: Bool = true
+
+    @State private var internalSelectedSectionId: String = ""
+
+    private var activeSection: StagePluginSection? {
+        let wanted = externalSelectedSectionId ?? internalSelectedSectionId
+        if let matched = surface.sections.first(where: { $0.id == wanted }) {
+            return matched
+        }
+        return surface.sections.first
+    }
 
     var body: some View {
         let p = palette
+        let currentId = activeSection?.id ?? ""
 
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 9) {
-                if let statusSpec = surface.status {
-                    StagePluginStatusCapsuleView(
+        VStack(alignment: .leading, spacing: 7) {
+            if showSectionTabs && surface.sections.count >= 2 {
+                HStack(spacing: 7) {
+                    let tabOptions = surface.sections.map { sec in
+                        StageSlidingSegmentedOption(
+                            id: sec.id,
+                            title: (sec.displayTitle?.isEmpty == false ? sec.displayTitle! : sec.id)
+                        )
+                    }
+                    StageSlidingSegmentedControl(
                         palette: p,
-                        spec: statusSpec,
-                        statusValue: desktop.stagePluginState[statusSpec.id]?.statusValue,
-                        controlEnabled: desktop.controlEnabled,
-                        onTriggerAction: { actionId in
-                            OrbisHaptics.commit()
-                            desktop.sendStagePluginAction(controlId: actionId, event: .tap)
+                        options: tabOptions,
+                        selection: currentId,
+                        trackCorner: 10,
+                        slotCorner: 8,
+                        minHeight: 24,
+                        trackPadding: 2.5,
+                        onSelect: { nextId in
+                            internalSelectedSectionId = nextId
                         }
                     )
-                }
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("stage-plugin-section-tabs")
 
-                ForEach(surface.sections) { section in
+                    if let statusSpec = surface.status,
+                       let actionId = statusSpec.actionId {
+                        let statusVal = desktop.stagePluginState[statusSpec.id]?.statusValue
+                        let actionIcon = statusVal?.actionIcon ?? statusSpec.actionIcon ?? "arrow.uturn.backward"
+                        let actionLabel = statusVal?.displayActionLabel ?? statusSpec.displayActionLabel ?? L10n.tr("撤销")
+                        Button {
+                            OrbisHaptics.commit()
+                            desktop.sendStagePluginAction(controlId: actionId, event: .tap)
+                        } label: {
+                            Image(systemName: actionIcon)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(desktop.controlEnabled ? p.accent : p.faint)
+                                .frame(width: 28, height: 26)
+                        }
+                        .buttonStyle(
+                            StagePorcelainButtonStyle(
+                                shape: RoundedRectangle(cornerRadius: 9, style: .continuous),
+                                palette: p,
+                                selected: false,
+                                intensity: 0.45
+                            )
+                        )
+                        .disabled(!desktop.controlEnabled)
+                        .accessibilityLabel(actionLabel)
+                        .accessibilityIdentifier("stage-plugin-status-action")
+                    }
+                }
+            }
+
+            if let section = activeSection {
+                ViewThatFits(in: .vertical) {
                     StagePluginSectionCard(
                         palette: p,
                         desktop: desktop,
                         section: section
                     )
-                }
-            }
-            .padding(.vertical, 2)
-        }
-        .accessibilityIdentifier("stage-plugin-deck-scroll")
-    }
-}
 
-private struct StagePluginStatusCapsuleView: View {
-    let palette: OrbisPalette
-    let spec: StagePluginStatusBar
-    let statusValue: StagePluginStatusValue?
-    let controlEnabled: Bool
-    let onTriggerAction: (String) -> Void
-
-    private var dotColor: Color {
-        switch statusValue?.tone ?? .neutral {
-        case .live: return palette.success
-        case .accent: return palette.accent
-        case .warning: return Color.orange
-        case .neutral: return palette.secondary
-        }
-    }
-
-    var body: some View {
-        let p = palette
-        let wellShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        let actionLabel = statusValue?.displayActionLabel ?? spec.displayActionLabel
-        let actionIcon = statusValue?.actionIcon ?? spec.actionIcon ?? "sparkles"
-        let statusText = statusValue?.displayText ?? ""
-
-        VStack(spacing: 5) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 6.5, height: 6.5)
-
-                Text(statusText)
-                    .font(.orbisCaption(.medium))
-                    .foregroundStyle(p.text)
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
-
-                if let actionId = spec.actionId, let actionLabel, !actionLabel.isEmpty {
-                    Button {
-                        onTriggerAction(actionId)
-                    } label: {
-                        HStack(spacing: 4.5) {
-                            Image(systemName: actionIcon)
-                                .font(.system(size: 11.5, weight: .semibold))
-                            Text(actionLabel)
-                                .font(.orbisCaption(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(controlEnabled ? p.accent : p.faint)
-                        .padding(.horizontal, 11)
-                        .frame(height: 27)
-                    }
-                    .buttonStyle(
-                        StagePorcelainButtonStyle(
-                            shape: Capsule(),
+                    ScrollView(.vertical, showsIndicators: false) {
+                        StagePluginSectionCard(
                             palette: p,
-                            selected: false,
-                            intensity: 0.48
+                            desktop: desktop,
+                            section: section
                         )
-                    )
-                    .disabled(!controlEnabled)
-                    .accessibilityIdentifier("stage-plugin-status-action")
-                }
-            }
-
-            if let progress = statusValue?.progress {
-                GeometryReader { geo in
-                    let clamped = CGFloat(min(1, max(0, progress)))
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(p.outline.opacity(0.35))
-                        Capsule()
-                            .fill(p.accent)
-                            .frame(width: max(6, geo.size.width * clamped))
                     }
                 }
-                .frame(height: 3.5)
+                .accessibilityIdentifier("stage-plugin-deck-scroll")
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 7)
-        .stagePorcelainSurface(wellShape, palette: p, inset: true, intensity: 0.52)
+        .onChange(of: surface.pluginId) { _, _ in
+            internalSelectedSectionId = surface.sections.first?.id ?? ""
+        }
     }
 }
 
@@ -273,7 +354,7 @@ private struct StagePluginSectionCard: View {
 
     var body: some View {
         let p = palette
-        let gridButtonControls = section.controls.compactMap { ctrl -> StagePluginButtonControl? in
+        let gridButtons = section.controls.compactMap { ctrl -> StagePluginButtonControl? in
             if case .button(let b) = ctrl, !b.wide { return b }
             return nil
         }
@@ -282,126 +363,146 @@ private struct StagePluginSectionCard: View {
             return true
         }
 
-        VStack(alignment: .leading, spacing: 7) {
-            if let title = section.displayTitle, !title.isEmpty {
-                Text(title)
-                    .font(.orbisCaption(.semibold))
-                    .foregroundStyle(p.secondary)
-                    .padding(.horizontal, 3)
-            }
+        let flowRows = StagePluginSectionCard.groupFlowControls(flowControls)
 
-            ForEach(flowControls) { ctrl in
-                switch ctrl {
-                case .segmented(let seg):
-                    StagePluginSegmentedRow(
-                        palette: p,
-                        control: seg,
-                        selectedId: desktop.stagePluginState[seg.id]?.stringValue ?? seg.options.first?.id ?? "",
-                        enabled: desktop.controlEnabled,
-                        onSelect: { nextId in
-                            desktop.sendStagePluginAction(
-                                controlId: seg.id,
-                                event: .change,
-                                value: .string(nextId)
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(flowRows.enumerated()), id: \.offset) { _, rowCtrls in
+                if rowCtrls.count == 2,
+                   case .segmented(let segA) = rowCtrls[0],
+                   case .segmented(let segB) = rowCtrls[1] {
+                    GeometryReader { geo in
+                        let gap: CGFloat = 6
+                        let avail = max(120, geo.size.width - gap)
+                        let totalOpts = CGFloat(max(2, segA.options.count + segB.options.count))
+                        let wA = avail * CGFloat(segA.options.count) / totalOpts
+                        let wB = max(40, avail - wA)
+                        HStack(spacing: gap) {
+                            StagePluginSegmentedRow(
+                                palette: p,
+                                control: segA,
+                                selectedId: desktop.stagePluginState[segA.id]?.stringValue ?? segA.options.first?.id ?? "",
+                                enabled: desktop.controlEnabled,
+                                onSelect: { nextId in
+                                    desktop.sendStagePluginAction(
+                                        controlId: segA.id,
+                                        event: .change,
+                                        value: .string(nextId)
+                                    )
+                                }
                             )
-                        }
-                    )
-                case .slider(let slider):
-                    StagePluginPorcelainSlider(
-                        palette: p,
-                        control: slider,
-                        currentValue: desktop.stagePluginState[slider.id]?.numberValue ?? slider.min,
-                        enabled: desktop.controlEnabled,
-                        onValueChanged: { nextVal in
-                            desktop.sendStagePluginAction(
-                                controlId: slider.id,
-                                event: .change,
-                                value: .number(nextVal)
-                            )
-                        }
-                    )
-                case .scrub(let scrub):
-                    StagePluginPorcelainScrubBar(
-                        palette: p,
-                        control: scrub,
-                        currentVal: desktop.stagePluginState[scrub.id],
-                        enabled: desktop.controlEnabled,
-                        onScrubDelta: { delta in
-                            desktop.sendStagePluginAction(
-                                controlId: scrub.id,
-                                event: .change,
-                                value: .number(Double(delta)),
-                                isScrubDelta: true
-                            )
-                        }
-                    )
-                case .dial(let dial):
-                    StagePluginPorcelainRotaryDial(
-                        palette: p,
-                        control: dial,
-                        currentVal: desktop.stagePluginState[dial.id],
-                        enabled: desktop.controlEnabled,
-                        onJogTicks: { delta in
-                            desktop.sendStagePluginAction(
-                                controlId: dial.id,
-                                event: .change,
-                                value: .number(Double(delta)),
-                                isScrubDelta: true
-                            )
-                        },
-                        onShuttleSpeed: { speed in
-                            desktop.sendStagePluginAction(
-                                controlId: dial.id,
-                                event: .shuttle,
-                                value: .number(Double(speed))
-                            )
-                        }
-                    )
-                case .imu(let imuSpec):
-                    StagePluginPorcelainImuPad(
-                        palette: p,
-                        control: imuSpec,
-                        isActive: desktop.stagePluginState[imuSpec.id]?.boolValue ?? false,
-                        enabled: desktop.controlEnabled,
-                        onDown: {
-                            desktop.sendStagePluginAction(controlId: imuSpec.id, event: .down)
-                        },
-                        onImuSample: { sample in
-                            desktop.sendStagePluginAction(
-                                controlId: imuSpec.id,
-                                event: .imu,
-                                imu: sample
-                            )
-                        },
-                        onUp: {
-                            desktop.sendStagePluginAction(controlId: imuSpec.id, event: .up)
-                        }
-                    )
-                case .button(let wideBtn):
-                    StagePluginPorcelainButtonTile(
-                        palette: p,
-                        control: wideBtn,
-                        isActive: desktop.stagePluginState[wideBtn.id]?.boolValue ?? false,
-                        enabled: desktop.controlEnabled,
-                        onEvent: { ev in
-                            desktop.sendStagePluginAction(controlId: wideBtn.id, event: ev)
-                        }
-                    )
-                }
-            }
+                            .frame(width: wA)
 
-            if !gridButtonControls.isEmpty {
-                let columns = [
-                    GridItem(.flexible(minimum: 96), spacing: 8),
-                    GridItem(.flexible(minimum: 96), spacing: 8),
-                ]
-                LazyVGrid(columns: columns, spacing: 8) {
-                    ForEach(gridButtonControls) { btn in
+                            StagePluginSegmentedRow(
+                                palette: p,
+                                control: segB,
+                                selectedId: desktop.stagePluginState[segB.id]?.stringValue ?? segB.options.first?.id ?? "",
+                                enabled: desktop.controlEnabled,
+                                onSelect: { nextId in
+                                    desktop.sendStagePluginAction(
+                                        controlId: segB.id,
+                                        event: .change,
+                                        value: .string(nextId)
+                                    )
+                                }
+                            )
+                            .frame(width: wB)
+                        }
+                    }
+                    .frame(height: 29)
+                } else if let ctrl = rowCtrls.first {
+                    switch ctrl {
+                    case .segmented(let seg):
+                        StagePluginSegmentedRow(
+                            palette: p,
+                            control: seg,
+                            selectedId: desktop.stagePluginState[seg.id]?.stringValue ?? seg.options.first?.id ?? "",
+                            enabled: desktop.controlEnabled,
+                            onSelect: { nextId in
+                                desktop.sendStagePluginAction(
+                                    controlId: seg.id,
+                                    event: .change,
+                                    value: .string(nextId)
+                                )
+                            }
+                        )
+                    case .slider(let slider):
+                        StagePluginPorcelainSlider(
+                            palette: p,
+                            control: slider,
+                            currentValue: desktop.stagePluginState[slider.id]?.numberValue ?? slider.min,
+                            enabled: desktop.controlEnabled,
+                            onValueChanged: { nextVal in
+                                desktop.sendStagePluginAction(
+                                    controlId: slider.id,
+                                    event: .change,
+                                    value: .number(nextVal)
+                                )
+                            }
+                        )
+                    case .scrub(let scrub):
+                        StagePluginPorcelainScrubBar(
+                            palette: p,
+                            control: scrub,
+                            currentVal: desktop.stagePluginState[scrub.id],
+                            enabled: desktop.controlEnabled,
+                            onScrubDelta: { delta in
+                                desktop.sendStagePluginAction(
+                                    controlId: scrub.id,
+                                    event: .change,
+                                    value: .number(Double(delta)),
+                                    isScrubDelta: true
+                                )
+                            }
+                        )
+                    case .dial(let dial):
+                        StagePluginPorcelainRotaryDial(
+                            palette: p,
+                            control: dial,
+                            currentVal: desktop.stagePluginState[dial.id],
+                            enabled: desktop.controlEnabled,
+                            onJogTicks: { delta in
+                                desktop.sendStagePluginAction(
+                                    controlId: dial.id,
+                                    event: .change,
+                                    value: .number(Double(delta)),
+                                    isScrubDelta: true
+                                )
+                            },
+                            onShuttleSpeed: { speed in
+                                desktop.sendStagePluginAction(
+                                    controlId: dial.id,
+                                    event: .shuttle,
+                                    value: .number(Double(speed))
+                                )
+                            }
+                        )
+                    case .imu(let imuSpec):
+                        StagePluginPorcelainImuPad(
+                            palette: p,
+                            control: imuSpec,
+                            isActive: desktop.stagePluginState[imuSpec.id]?.boolValue ?? false,
+                            enabled: desktop.controlEnabled,
+                            onDown: {
+                                desktop.sendStagePluginAction(controlId: imuSpec.id, event: .down)
+                            },
+                            onImuSample: { sample in
+                                desktop.sendStagePluginAction(
+                                    controlId: imuSpec.id,
+                                    event: .imu,
+                                    imu: sample
+                                )
+                            },
+                            onUp: {
+                                desktop.sendStagePluginAction(controlId: imuSpec.id, event: .up)
+                            }
+                        )
+                    case .button(let btn):
                         StagePluginPorcelainButtonTile(
                             palette: p,
                             control: btn,
                             isActive: desktop.stagePluginState[btn.id]?.boolValue ?? false,
                             enabled: desktop.controlEnabled,
+                            compactStrip: false,
                             onEvent: { ev in
                                 desktop.sendStagePluginAction(controlId: btn.id, event: ev)
                             }
@@ -409,7 +510,57 @@ private struct StagePluginSectionCard: View {
                     }
                 }
             }
+
+            if !gridButtons.isEmpty {
+                let rowGroups = stride(from: 0, to: gridButtons.count, by: 4).map { start in
+                    Array(gridButtons[start..<min(start + 4, gridButtons.count)])
+                }
+                ForEach(Array(rowGroups.enumerated()), id: \.offset) { _, rowBtns in
+                    HStack(spacing: 6) {
+                        ForEach(rowBtns) { btn in
+                            StagePluginPorcelainButtonTile(
+                                palette: p,
+                                control: btn,
+                                isActive: desktop.stagePluginState[btn.id]?.boolValue ?? false,
+                                enabled: desktop.controlEnabled,
+                                compactStrip: rowBtns.count >= 3,
+                                onEvent: { ev in
+                                    desktop.sendStagePluginAction(controlId: btn.id, event: ev)
+                                }
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    private static func canPairSegmented(_ a: StagePluginSegmentedControl, _ b: StagePluginSegmentedControl) -> Bool {
+        guard a.options.count <= 3, b.options.count <= 4, (a.options.count + b.options.count) <= 7 else {
+            return false
+        }
+        let maxLenA = a.options.map { $0.displayLabel.count }.max() ?? 99
+        let maxLenB = b.options.map { $0.displayLabel.count }.max() ?? 99
+        return maxLenA <= 5 && maxLenB <= 5
+    }
+
+    private static func groupFlowControls(_ controls: [StagePluginControl]) -> [[StagePluginControl]] {
+        var rows: [[StagePluginControl]] = []
+        var i = 0
+        while i < controls.count {
+            if i + 1 < controls.count,
+               case .segmented(let segA) = controls[i],
+               case .segmented(let segB) = controls[i + 1],
+               canPairSegmented(segA, segB) {
+                rows.append([controls[i], controls[i + 1]])
+                i += 2
+            } else {
+                rows.append([controls[i]])
+                i += 1
+            }
+        }
+        return rows
     }
 }
 
@@ -432,9 +583,10 @@ private struct StagePluginSegmentedRow: View {
             palette: palette,
             options: options,
             selection: resolvedSelection,
-            trackCorner: 12,
-            slotCorner: 9,
-            minHeight: 32,
+            trackCorner: 10,
+            slotCorner: 8,
+            minHeight: 24,
+            trackPadding: 2.5,
             onSelect: { next in
                 guard enabled else { return }
                 onSelect(next)
@@ -482,7 +634,7 @@ private struct StagePluginPorcelainSlider: View {
 
     var body: some View {
         let p = palette
-        let trackShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let trackShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         let span = max(0.0001, control.max - control.min)
         let clamped = min(control.max, max(control.min, currentValue))
         let progress = CGFloat((clamped - control.min) / span)
@@ -494,12 +646,12 @@ private struct StagePluginPorcelainSlider: View {
                     .fill(p.accent.opacity(p.dark ? 0.22 : 0.14))
                     .frame(width: max(12, w * progress))
 
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     if let icon = control.icon, !icon.isEmpty {
                         Image(systemName: icon)
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(p.accent)
-                            .frame(width: 16)
+                            .frame(width: 15)
                     }
                     Text(control.displayLabel)
                         .font(.orbisCaption(.semibold))
@@ -507,11 +659,11 @@ private struct StagePluginPorcelainSlider: View {
                         .lineLimit(1)
                     Spacer(minLength: 6)
                     Text(control.formattedValue(clamped))
-                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundStyle(p.accent)
                         .lineLimit(1)
                 }
-                .padding(.horizontal, 11)
+                .padding(.horizontal, 10)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(trackShape)
@@ -535,7 +687,7 @@ private struct StagePluginPorcelainSlider: View {
                     }
             )
         }
-        .frame(height: 36)
+        .frame(height: 30)
         .stagePorcelainSurface(trackShape, palette: p, inset: true, intensity: 0.56)
         .opacity(enabled ? 1.0 : 0.55)
         .accessibilityIdentifier("stage-plugin-slider-\(control.id)")
@@ -562,7 +714,7 @@ private struct StagePluginPorcelainScrubBar: View {
 
     var body: some View {
         let p = palette
-        let grooveShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let grooveShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         let stepPt: CGFloat = 13.0
 
         ZStack {
@@ -570,12 +722,12 @@ private struct StagePluginPorcelainScrubBar: View {
                 ForEach(0..<15, id: \.self) { idx in
                     Capsule()
                         .fill(p.outline.opacity(idx == 7 ? 0.65 : 0.28))
-                        .frame(width: 1.5, height: idx % 3 == 0 ? 13 : 8)
+                        .frame(width: 1.5, height: idx % 3 == 0 ? 12 : 7.5)
                 }
             }
             .offset(x: visualShiftX)
 
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 if let icon = control.icon, !icon.isEmpty {
                     Image(systemName: icon)
                         .font(.system(size: 12, weight: .semibold))
@@ -588,23 +740,18 @@ private struct StagePluginPorcelainScrubBar: View {
 
                 Spacer(minLength: 4)
 
-                Text(L10n.tr("左右滑动微调"))
-                    .font(.orbisCaption())
-                    .foregroundStyle(p.secondary)
-                    .lineLimit(1)
-
                 if let badge = readingBadgeText {
                     Text(badge)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(p.accent)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(p.base.opacity(0.85), in: Capsule())
                 }
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 10)
         }
-        .frame(height: 36)
+        .frame(height: 30)
         .stagePorcelainSurface(grooveShape, palette: p, inset: true, intensity: 0.6)
         .contentShape(grooveShape)
         .gesture(
@@ -675,55 +822,53 @@ private struct StagePluginPorcelainRotaryDial: View {
 
     var body: some View {
         let p = palette
-        let cardShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let wheelDiameter: CGFloat = 104
+        let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let wheelDiameter: CGFloat = 52
+        let outerDiameter: CGFloat = 58
 
-        HStack(spacing: 12) {
-            // 1. Sculpted 24-Detent Porcelain Rotary Jog Wheel
+        HStack(spacing: 10) {
             ZStack {
                 Circle()
                     .fill(p.base)
-                    .frame(width: wheelDiameter + 10, height: wheelDiameter + 10)
-                    .stagePorcelainSurface(Circle(), palette: p, inset: true, intensity: 0.62)
+                    .frame(width: outerDiameter, height: outerDiameter)
+                    .stagePorcelainSurface(Circle(), palette: p, inset: true, intensity: 0.60)
 
                 Circle()
                     .fill(p.lift)
                     .frame(width: wheelDiameter, height: wheelDiameter)
-                    .stagePorcelainSurface(Circle(), palette: p, inset: false, intensity: 0.56, fillColor: p.lift)
+                    .stagePorcelainSurface(Circle(), palette: p, inset: false, intensity: 0.54, fillColor: p.lift)
 
-                // 24 precision machined rim ticks
                 ForEach(0..<24, id: \.self) { idx in
                     let angleDeg = Double(idx) * 15.0 + visualWheelRadians * 180.0 / .pi
                     Capsule()
                         .fill(idx % 6 == 0 ? p.accent.opacity(0.68) : p.outline.opacity(0.46))
-                        .frame(width: idx % 6 == 0 ? 2.0 : 1.3, height: idx % 6 == 0 ? 7.5 : 4.5)
-                        .offset(y: -(wheelDiameter * 0.5 - 8))
+                        .frame(width: idx % 6 == 0 ? 1.8 : 1.15, height: idx % 6 == 0 ? 5.5 : 3.5)
+                        .offset(y: -(wheelDiameter * 0.5 - 6))
                         .rotationEffect(.degrees(angleDeg))
                 }
 
-                // Machined finger dimple recess orbiting with finger angle
                 Circle()
                     .fill(p.accent.opacity(p.dark ? 0.34 : 0.22))
-                    .frame(width: 14, height: 14)
-                    .overlay(Circle().strokeBorder(p.accent.opacity(0.65), lineWidth: 0.8))
-                    .offset(y: -(wheelDiameter * 0.5 - 21))
+                    .frame(width: 10, height: 10)
+                    .overlay(Circle().strokeBorder(p.accent.opacity(0.65), lineWidth: 0.75))
+                    .offset(y: -(wheelDiameter * 0.5 - 15))
                     .rotationEffect(.radians(visualWheelRadians))
 
                 Text(readoutText)
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundStyle(shuttleStep != 0 ? p.accent : p.text)
                     .lineLimit(1)
             }
-            .frame(width: wheelDiameter + 10, height: wheelDiameter + 10)
+            .frame(width: outerDiameter, height: outerDiameter)
             .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 1)
                     .onChanged { drag in
                         guard enabled else { return }
-                        let center = CGPoint(x: (wheelDiameter + 10) * 0.5, y: (wheelDiameter + 10) * 0.5)
+                        let center = CGPoint(x: outerDiameter * 0.5, y: outerDiameter * 0.5)
                         let dx = Double(drag.location.x - center.x)
                         let dy = Double(drag.location.y - center.y)
-                        guard hypot(dx, dy) >= 10 else { return }
+                        guard hypot(dx, dy) >= 8 else { return }
                         let angle = atan2(dy, dx)
                         if let prev = prevTouchAngleRad {
                             let step = computeStageDialAngleDeltaTicks(
@@ -749,22 +894,25 @@ private struct StagePluginPorcelainRotaryDial: View {
                     }
             )
 
-            // 2. Right Info & Optional Spring-Return J/K/L Shuttle Collar
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: control.icon ?? "dial.medium.fill")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(p.accent)
                     Text(control.displayLabel)
-                        .font(.orbisLabel(.semibold))
+                        .font(.orbisCaption(.semibold))
                         .foregroundStyle(p.text)
                         .lineLimit(1)
+                    if let stepText = control.displayStepLabel, !stepText.isEmpty {
+                        Spacer(minLength: 4)
+                        Text(stepText)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(p.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(p.base.opacity(0.75), in: Capsule())
+                    }
                 }
-
-                Text(control.displayStepLabel ?? L10n.tr("旋转拨盘微调"))
-                    .font(.orbisCaption())
-                    .foregroundStyle(p.secondary)
-                    .lineLimit(1)
 
                 if control.shuttle {
                     GeometryReader { geo in
@@ -776,8 +924,6 @@ private struct StagePluginPorcelainRotaryDial: View {
                             HStack {
                                 Text("-3x")
                                 Spacer()
-                                Text(L10n.tr("变速穿梭"))
-                                Spacer()
                                 Text("+3x")
                             }
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -786,9 +932,9 @@ private struct StagePluginPorcelainRotaryDial: View {
 
                             Capsule()
                                 .fill(shuttleStep == 0 ? p.lift : p.accent)
-                                .frame(width: 40, height: 26)
+                                .frame(width: 42, height: 24)
                                 .overlay(
-                                    Text(shuttleStep == 0 ? "J·K·L" : (shuttleStep > 0 ? "+\(shuttleStep)x" : "\(shuttleStep)x"))
+                                    Text(shuttleStep == 0 ? "0×" : (shuttleStep > 0 ? "+\(shuttleStep)x" : "\(shuttleStep)x"))
                                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                                         .foregroundStyle(shuttleStep == 0 ? p.text : Color.white)
                                 )
@@ -825,13 +971,13 @@ private struct StagePluginPorcelainRotaryDial: View {
                             }
                         }
                     }
-                    .frame(height: 32)
+                    .frame(height: 30)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
         .stagePorcelainSurface(cardShape, palette: p, inset: false, intensity: 0.46)
         .onDisappear {
             finishShuttleIfNeeded()
@@ -844,7 +990,7 @@ private struct StagePluginPorcelainRotaryDial: View {
     }
 }
 
-// MARK: - Zero-Drift Hold-to-Stream 60Hz Phone IMU / Gyro Pad (`imu` Primitive)
+// MARK: - Zero-Drift Hold-to-Stream 60Hz Phone IMU / Touch Pad (`imu` Primitive)
 
 private struct StagePluginPorcelainImuPad: View {
     let palette: OrbisPalette
@@ -871,57 +1017,44 @@ private struct StagePluginPorcelainImuPad: View {
         let active = tracker.engaged || isActive
         let sample = tracker.liveSample
 
-        HStack(spacing: 11) {
-            // Live Artificial Horizon / Viewfinder Reticle
+        ZStack {
+            HStack(spacing: 8) {
+                if let icon = control.icon, !icon.isEmpty {
+                    Image(systemName: icon)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(active ? p.accent : p.secondary)
+                }
+                Text(control.displayLabel)
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(active ? p.accent : p.text)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if active {
+                    Text(String(format: "%+.0f° %+.0f°", sample.yaw, sample.pitch))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(p.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(p.base.opacity(0.9), in: Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+
             ZStack {
                 Circle()
-                    .strokeBorder(active ? p.accent.opacity(0.65) : p.outline.opacity(0.55), lineWidth: 1.1)
-                    .frame(width: 34, height: 34)
+                    .strokeBorder(active ? p.accent.opacity(0.65) : p.outline.opacity(0.5), lineWidth: 1.0)
+                    .frame(width: 28, height: 28)
                 Circle()
-                    .fill(active ? p.accent : p.secondary.opacity(0.55))
-                    .frame(width: 9, height: 9)
+                    .fill(active ? p.accent : p.secondary.opacity(0.45))
+                    .frame(width: 7.5, height: 7.5)
                     .offset(
-                        x: CGFloat(max(-10.0, min(10.0, sample.yaw * 0.24))),
-                        y: CGFloat(max(-10.0, min(10.0, -sample.pitch * 0.24)))
+                        x: CGFloat(max(-8.5, min(8.5, sample.yaw * 0.22))),
+                        y: CGFloat(max(-8.5, min(8.5, -sample.pitch * 0.22)))
                     )
             }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    if let icon = control.icon, !icon.isEmpty {
-                        Image(systemName: icon)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(active ? p.accent : p.text)
-                    }
-                    Text(control.displayLabel)
-                        .font(.orbisCaption(.semibold))
-                        .foregroundStyle(active ? p.accent : p.text)
-                        .lineLimit(1)
-                }
-                Text(control.displayHint ?? L10n.tr("按住倾斜手机或划动"))
-                    .font(.system(size: 10.5, weight: .regular))
-                    .foregroundStyle(p.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            if active {
-                Text(String(format: "%+.0f° %+.0f°", sample.yaw, sample.pitch))
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(p.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(p.base.opacity(0.9), in: Capsule())
-            } else {
-                Circle()
-                    .fill(control.tone == .accent ? p.accent : p.outline)
-                    .frame(width: 7, height: 7)
-            }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 50)
-        .stagePorcelainSurface(shape, palette: p, inset: active, intensity: 0.56)
+        .frame(height: 46)
+        .stagePorcelainSurface(shape, palette: p, inset: true, intensity: active ? 0.64 : 0.52)
         .overlay {
             if active {
                 shape.strokeBorder(p.accent.opacity(0.45), lineWidth: 1.1)
@@ -970,6 +1103,7 @@ private struct StagePluginPorcelainButtonTile: View {
     let control: StagePluginButtonControl
     let isActive: Bool
     let enabled: Bool
+    let compactStrip: Bool
     let onEvent: (StagePluginActionEvent) -> Void
 
     @State private var holding = false
@@ -991,13 +1125,14 @@ private struct StagePluginPorcelainButtonTile: View {
 
     var body: some View {
         let p = palette
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
 
         if control.behavior == .hold {
-            HStack(spacing: 6) {
+            HStack(spacing: compactStrip ? 4 : 6) {
+                if compactStrip { Spacer(minLength: 0) }
                 if let icon = control.icon, !icon.isEmpty {
                     Image(systemName: icon)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: compactStrip ? 11.5 : 12.5, weight: .semibold))
                         .foregroundStyle(tintColor)
                 }
                 Text(control.displayLabel)
@@ -1006,8 +1141,8 @@ private struct StagePluginPorcelainButtonTile: View {
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 11)
-            .frame(height: 36)
+            .padding(.horizontal, compactStrip ? 6 : 10)
+            .frame(height: 31)
             .stagePorcelainSurface(shape, palette: p, inset: holding || isActive, intensity: 0.5)
             .contentShape(shape)
             .gesture(
@@ -1047,10 +1182,11 @@ private struct StagePluginPorcelainButtonTile: View {
                 }
                 onEvent(.tap)
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: compactStrip ? 4 : 6) {
+                    if compactStrip { Spacer(minLength: 0) }
                     if let icon = control.icon, !icon.isEmpty {
                         Image(systemName: icon)
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(.system(size: compactStrip ? 11.5 : 12.5, weight: .semibold))
                             .foregroundStyle(tintColor)
                     }
                     Text(control.displayLabel)
@@ -1061,11 +1197,11 @@ private struct StagePluginPorcelainButtonTile: View {
                     if control.behavior == .toggle {
                         Circle()
                             .fill(isActive ? p.accent : p.outline.opacity(0.45))
-                            .frame(width: 6, height: 6)
+                            .frame(width: 5.5, height: 5.5)
                     }
                 }
-                .padding(.horizontal, 11)
-                .frame(height: 36)
+                .padding(.horizontal, compactStrip ? 6 : 10)
+                .frame(height: 31)
             }
             .buttonStyle(
                 StagePorcelainButtonStyle(
@@ -1121,29 +1257,25 @@ struct StagePluginMiniPod: View {
                 .frame(height: 30)
             }
             .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.42))
-            .accessibilityLabel(L10n.tr("展开控制台"))
+            .accessibilityLabel(surface.displayShortTitle)
             .accessibilityIdentifier("stage-plugin-pod-open")
 
             if !collapsed {
                 if let statusSpec = surface.status,
-                   let actionId = statusSpec.actionId,
-                   let actionLabel = statusVal?.displayActionLabel ?? statusSpec.displayActionLabel {
+                   let actionId = statusSpec.actionId {
+                    let actionIcon = statusVal?.actionIcon ?? statusSpec.actionIcon ?? "arrow.uturn.backward"
+                    let actionLabel = statusVal?.displayActionLabel ?? statusSpec.displayActionLabel ?? L10n.tr("撤销")
                     Button {
                         OrbisHaptics.commit()
                         desktop.sendStagePluginAction(controlId: actionId, event: .tap)
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: statusVal?.actionIcon ?? statusSpec.actionIcon ?? "sparkles")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(actionLabel)
-                                .font(.orbisCaption(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(p.accent)
-                        .padding(.horizontal, 9)
-                        .frame(height: 30)
+                        Image(systemName: actionIcon)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(p.accent)
+                            .frame(width: 30, height: 30)
                     }
-                    .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.45))
+                    .buttonStyle(StagePorcelainButtonStyle(shape: Circle(), palette: p, selected: false, intensity: 0.45))
+                    .accessibilityLabel(actionLabel)
                     .disabled(!desktop.controlEnabled)
                 }
 

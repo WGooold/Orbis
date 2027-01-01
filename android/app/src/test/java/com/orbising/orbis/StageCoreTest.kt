@@ -3820,4 +3820,95 @@ class StageCoreTest {
         assertFalse(shouldConfirmStageSwitch(windowFocus, "win-chrome-1"))
         assertTrue(shouldConfirmStageSwitch(windowFocus, "win-chrome-2"))
     }
+
+    @Test
+    fun stageViewportDoesNotCommitWatermarkOnFailedSendAndReflowsImmediatelyOnConsoleCollapse() {
+        val sent = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val allowWireSend = java.util.concurrent.atomic.AtomicBoolean(true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-viewport-reflow-test",
+            sendControl = { payload ->
+                if (!allowWireSend.get()) {
+                    false
+                } else {
+                    sent.add(payload)
+                    true
+                }
+            },
+            isReady = { true },
+            isTransportVerified = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            // Initial squashed viewport while split plugin console is expanded (409 x 412)
+            controller.updateStageViewport(409f, 412f, 2.75f)
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+
+            val startDeadline = System.nanoTime() + 1_500_000_000L
+            while (synchronized(sent) { sent.none { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.start" } } && System.nanoTime() < startDeadline) {
+                Thread.sleep(10L)
+            }
+            sent.clear()
+
+            // 1. User collapses plugin console (409 x 412 -> 409 x 812) DURING a transient transport drop (`sendControl == false`):
+            //    - Same-width discrete height jump (>= 48dp) attempts immediate 0ms dispatch without 120ms debounce lag
+            //    - Failed wire send MUST NOT stamp `lastSentStageViewport`, AND must self-heal via bounded retry even WITHOUT an external `onConnectionReady()` event!
+            allowWireSend.set(false)
+            controller.updateStageViewport(409f, 812f, 2.75f)
+            Thread.sleep(45L)
+            assertTrue(synchronized(sent) { sent.isEmpty() })
+
+            allowWireSend.set(true)
+            val retryDeadline = System.nanoTime() + 1_500_000_000L
+            while (synchronized(sent) {
+                sent.none {
+                    it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.configure" &&
+                        it["viewportPoints"]?.jsonObject?.get("height")?.jsonPrimitive?.content?.toDoubleOrNull() == 812.0
+                }
+            } && System.nanoTime() < retryDeadline) {
+                Thread.sleep(10L)
+            }
+            val recoveredCfg = synchronized(sent) {
+                sent.lastOrNull { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.configure" }
+            }
+            assertNotNull(recoveredCfg)
+            assertEquals(409.0, recoveredCfg!!["viewportPoints"]!!.jsonObject["width"]!!.jsonPrimitive.content.toDouble(), 0.01)
+            assertEquals(812.0, recoveredCfg["viewportPoints"]!!.jsonObject["height"]!!.jsonPrimitive.content.toDouble(), 0.01)
+
+            // 2. Normal console expand (812 -> 584) and collapse (584 -> 812) dispatch immediately (< 35ms, zero 120ms lag)
+            sent.clear()
+            controller.updateStageViewport(409f, 584f, 2.75f)
+            val expandDeadline = System.nanoTime() + 80_000_000L // strictly < 80ms (proves 0ms path, not 120ms debounce!)
+            while (synchronized(sent) { sent.isEmpty() } && System.nanoTime() < expandDeadline) {
+                Thread.sleep(5L)
+            }
+            assertEquals(
+                584.0,
+                synchronized(sent) { sent.last()["viewportPoints"]!!.jsonObject["height"]!!.jsonPrimitive.content.toDouble() },
+                0.01,
+            )
+
+            sent.clear()
+            controller.updateStageViewport(409f, 812f, 2.75f)
+            val collapseDeadline = System.nanoTime() + 80_000_000L
+            while (synchronized(sent) { sent.isEmpty() } && System.nanoTime() < collapseDeadline) {
+                Thread.sleep(5L)
+            }
+            assertEquals(
+                812.0,
+                synchronized(sent) { sent.last()["viewportPoints"]!!.jsonObject["height"]!!.jsonPrimitive.content.toDouble() },
+                0.01,
+            )
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
 }

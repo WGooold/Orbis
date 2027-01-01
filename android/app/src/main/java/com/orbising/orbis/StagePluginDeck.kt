@@ -16,6 +16,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -71,7 +72,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -133,7 +133,7 @@ internal fun stagePluginIconVector(raw: String?): ImageVector {
         "circle.dashed", "circle.lefthalf.filled", "sun.max.fill" -> OrbisSymbols.LightMode
         "plus.magnifyingglass", "magnifyingglass", "minus.magnifyingglass" -> Icons.Rounded.ZoomIn
         "delete.left", "delete.left.fill", "trash", "trash.fill" -> Icons.AutoMirrored.Rounded.Backspace
-        "scope", "dot.scope", "viewfinder", "Selection" -> Icons.Rounded.CenterFocusStrong
+        "scope", "dot.scope", "viewfinder", "selection" -> Icons.Rounded.CenterFocusStrong
         "eye", "eye.fill", "eye.slash" -> Icons.Rounded.Visibility
         "arrow.clockwise", "arrow.clockwise.circle.fill", "rotate.3d" -> Icons.Rounded.Refresh
         "square.and.arrow.down", "externaldrive.fill" -> Icons.Rounded.CheckCircle
@@ -229,7 +229,7 @@ private class StageAndroidImuSession(context: Context) {
     private fun publishCombined() {
         val combined = StagePluginImuSampleUi(
             pitch = (gyroSample.pitch + touchPitchOffset).coerceIn(-180.0, 180.0),
-            yaw = (gyroSample.yaw + touchYawOffset).coerceIn(-180.0, 180.0),
+            yaw = (gyroSample.yaw + touchYawOffset).coerceIn(-120.0, 180.0),
             roll = gyroSample.roll,
         )
         liveSample = combined
@@ -250,7 +250,20 @@ internal fun StagePluginSplitConsolePanel(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalOrbisPalette.current
+    val density = LocalDensity.current
     val view = LocalView.current
+    val currentOnCollapse by rememberUpdatedState(onCollapse)
+    var selectedSectionId by remember(surface.pluginId) {
+        mutableStateOf(surface.sections.firstOrNull()?.id.orEmpty())
+    }
+    val resolvedSectionId = if (surface.sections.any { it.id == selectedSectionId }) {
+        selectedSectionId
+    } else {
+        surface.sections.firstOrNull()?.id.orEmpty()
+    }
+    val statusSpec = surface.status
+    val statusVal = statusSpec?.let { pluginState[it.id]?.statusOrNull }
+    val swipeThresholdPx = with(density) { 18.dp.toPx() }
 
     CompositionLocalProvider(LocalOrbisSurface provides null) {
         NeumorphSurface(
@@ -267,71 +280,171 @@ internal fun StagePluginSplitConsolePanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(34.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            role = Role.Button,
-                        ) {
-                            performStageHapticTick(view, strong = false)
-                            onCollapse()
+                        .pointerInput(swipeThresholdPx) {
+                            var totalDy = 0f
+                            var fired = false
+                            detectVerticalDragGestures(
+                                onDragStart = {
+                                    totalDy = 0f
+                                    fired = false
+                                },
+                                onVerticalDrag = { change, dragAmount ->
+                                    if (!fired) {
+                                        totalDy += dragAmount
+                                        if (totalDy >= swipeThresholdPx) {
+                                            fired = true
+                                            change.consume()
+                                            performStageHapticTick(view, strong = false)
+                                            currentOnCollapse()
+                                        }
+                                    }
+                                },
+                            )
                         }
-                        .padding(horizontal = 13.dp)
-                        .testTag("stage-plugin-console-collapse"),
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    Icon(
-                        imageVector = stagePluginIconVector(surface.icon),
-                        contentDescription = null,
-                        tint = palette.accent,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text(
-                        text = surface.displayTitle,
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = palette.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    Spacer(Modifier.weight(1f))
-                    StageRecessedGrip(width = 34.dp, height = 4.dp)
-                    Spacer(Modifier.weight(1f))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Text(
-                            text = L10n.tr("收起控制台"),
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                            color = palette.muted,
-                            maxLines = 1,
+                    if (surface.sections.size >= 2) {
+                        val tabOptions = remember(surface.sections, AppLocalization.language) {
+                            surface.sections.map { sec ->
+                                StageSegmentOption(
+                                    value = sec.id,
+                                    label = sec.displayTitle?.takeIf { it.isNotBlank() } ?: sec.id,
+                                    testTag = "stage-plugin-tab-${sec.id}",
+                                )
+                            }
+                        }
+                        StageSlidingSegmentedBar(
+                            options = tabOptions,
+                            selectedValue = resolvedSectionId,
+                            onSelect = { nextId -> selectedSectionId = nextId },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("stage-plugin-section-tabs"),
+                            trackCorner = 10.dp,
+                            slotCorner = 8.dp,
+                            slotHeight = 24.dp,
+                            trackPadding = 2.5.dp,
                         )
+                    } else {
                         Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            imageVector = stagePluginIconVector(surface.icon),
                             contentDescription = null,
-                            tint = palette.muted,
-                            modifier = Modifier.size(14.dp),
+                            tint = palette.accent,
+                            modifier = Modifier.size(14.5.dp),
                         )
+                        Text(
+                            text = surface.displayShortTitle,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        StageRecessedGrip(width = 32.dp, height = 4.dp)
+                        Spacer(Modifier.weight(1f))
+                    }
+
+                    val actionId = statusSpec?.actionId
+                    if (!actionId.isNullOrEmpty()) {
+                        val actionIcon = statusVal?.actionIcon ?: statusSpec.actionIcon ?: "arrow.uturn.backward"
+                        val actionLabel = statusVal?.displayActionLabel ?: statusSpec.displayActionLabel ?: L10n.tr("撤销")
+                        CompositionLocalProvider(LocalOrbisSurface provides null) {
+                            NeumorphSurface(
+                                modifier = Modifier
+                                    .size(width = 28.dp, height = 26.dp)
+                                    .semantics { contentDescription = actionLabel }
+                                    .testTag("stage-plugin-status-action"),
+                                shape = RoundedCornerShape(9.dp),
+                                style = NeumorphStyle.Raised,
+                                shadowScale = 0.44f,
+                                enabled = controlEnabled,
+                                onClick = {
+                                    performStageHapticTick(view, strong = true)
+                                    controller?.sendStagePluginAction(
+                                        controlId = actionId,
+                                        event = StagePluginActionEvent.Tap,
+                                    )
+                                },
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                    Icon(
+                                        imageVector = stagePluginIconVector(actionIcon),
+                                        contentDescription = null,
+                                        tint = if (controlEnabled) palette.accent else palette.faint,
+                                        modifier = Modifier.size(13.5.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    CompositionLocalProvider(LocalOrbisSurface provides null) {
+                        NeumorphSurface(
+                            modifier = Modifier
+                                .size(width = 28.dp, height = 26.dp)
+                                .semantics { contentDescription = L10n.tr("收起") }
+                                .testTag("stage-plugin-console-collapse"),
+                            shape = RoundedCornerShape(9.dp),
+                            style = NeumorphStyle.Raised,
+                            shadowScale = 0.42f,
+                            onClick = {
+                                performStageHapticTick(view, strong = false)
+                                onCollapse()
+                            },
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = palette.muted,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp)
-                        .height(0.6.dp)
-                        .background(palette.hairline.copy(alpha = 0.5f)),
-                )
+                val progress = statusVal?.progress
+                if (progress != null) {
+                    val clamped = progress.toFloat().coerceIn(0f, 1f)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .height(2.5.dp)
+                            .clip(CircleShape)
+                            .background(palette.hairline.copy(alpha = 0.4f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(clamped.coerceAtLeast(0.03f))
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .background(palette.accent),
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .height(0.6.dp)
+                            .background(palette.hairline.copy(alpha = 0.45f)),
+                    )
+                }
 
                 StagePluginDeckView(
                     surface = surface,
                     pluginState = pluginState,
                     controlEnabled = controlEnabled,
                     controller = controller,
+                    externalSelectedSectionId = resolvedSectionId,
+                    showSectionTabs = false,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
                 )
             }
         }
@@ -345,149 +458,103 @@ internal fun StagePluginDeckView(
     controlEnabled: Boolean,
     controller: RemoteDesktopController?,
     modifier: Modifier = Modifier,
-) {
-    val view = LocalView.current
-    val scrollState = rememberScrollState()
-
-    Column(
-        modifier = modifier
-            .verticalScroll(scrollState)
-            .testTag("stage-plugin-deck-scroll"),
-        verticalArrangement = Arrangement.spacedBy(9.dp),
-    ) {
-        val statusSpec = surface.status
-        if (statusSpec != null) {
-            StagePluginStatusCapsule(
-                spec = statusSpec,
-                statusValue = pluginState[statusSpec.id]?.statusOrNull,
-                controlEnabled = controlEnabled,
-                onTriggerAction = { actionId ->
-                    performStageHapticTick(view, strong = true)
-                    controller?.sendStagePluginAction(
-                        controlId = actionId,
-                        event = StagePluginActionEvent.Tap,
-                    )
-                },
-            )
-        }
-
-        for (section in surface.sections) {
-            StagePluginSectionCard(
-                section = section,
-                pluginState = pluginState,
-                controlEnabled = controlEnabled,
-                controller = controller,
-            )
-        }
-    }
-}
-
-@Composable
-private fun StagePluginStatusCapsule(
-    spec: StagePluginStatusBarUi,
-    statusValue: StagePluginStatusValueUi?,
-    controlEnabled: Boolean,
-    onTriggerAction: (String) -> Unit,
+    externalSelectedSectionId: String? = null,
+    showSectionTabs: Boolean = true,
 ) {
     val palette = LocalOrbisPalette.current
-    val dotColor = when (statusValue?.tone ?: StagePluginStatusTone.Neutral) {
-        StagePluginStatusTone.Live -> palette.success
-        StagePluginStatusTone.Accent -> palette.accent
-        StagePluginStatusTone.Warning -> palette.warning
-        StagePluginStatusTone.Neutral -> palette.muted
+    val view = LocalView.current
+    val scrollState = rememberScrollState()
+    var internalSelectedSectionId by remember(surface.pluginId) {
+        mutableStateOf(surface.sections.firstOrNull()?.id.orEmpty())
     }
-    val actionLabel = statusValue?.displayActionLabel ?: spec.displayActionLabel
-    val actionIcon = statusValue?.actionIcon ?: spec.actionIcon ?: "sparkles"
-    val statusText = statusValue?.displayText.orEmpty()
+    val wantedId = externalSelectedSectionId ?: internalSelectedSectionId
+    val activeSection = surface.sections.firstOrNull { it.id == wantedId } ?: surface.sections.firstOrNull()
+    val currentId = activeSection?.id.orEmpty()
 
-    CompositionLocalProvider(LocalOrbisSurface provides null) {
-        NeumorphSurface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            style = NeumorphStyle.Pressed,
-            shadowScale = 0.50f,
-            contentPadding = 0.dp,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 11.dp, vertical = 7.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        if (showSectionTabs && surface.sections.size >= 2) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.5.dp)
-                            .clip(CircleShape)
-                            .background(dotColor),
-                    )
-                    Text(
-                        text = statusText,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                        color = palette.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    val actId = spec.actionId
-                    if (!actId.isNullOrEmpty() && !actionLabel.isNullOrEmpty()) {
-                        CompositionLocalProvider(LocalOrbisSurface provides null) {
-                            NeumorphSurface(
-                                modifier = Modifier
-                                    .height(27.dp)
-                                    .testTag("stage-plugin-status-action"),
-                                shape = CircleShape,
-                                style = NeumorphStyle.Raised,
-                                shadowScale = 0.44f,
-                                enabled = controlEnabled,
-                                onClick = { onTriggerAction(actId) },
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 11.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.5.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = stagePluginIconVector(actionIcon),
-                                        contentDescription = null,
-                                        tint = if (controlEnabled) palette.accent else palette.faint,
-                                        modifier = Modifier.size(13.dp),
-                                    )
-                                    Text(
-                                        text = actionLabel,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = if (controlEnabled) palette.accent else palette.faint,
-                                        maxLines = 1,
-                                    )
-                                }
+                val tabOptions = remember(surface.sections, AppLocalization.language) {
+                    surface.sections.map { sec ->
+                        StageSegmentOption(
+                            value = sec.id,
+                            label = sec.displayTitle?.takeIf { it.isNotBlank() } ?: sec.id,
+                            testTag = "stage-plugin-tab-${sec.id}",
+                        )
+                    }
+                }
+                StageSlidingSegmentedBar(
+                    options = tabOptions,
+                    selectedValue = currentId,
+                    onSelect = { nextId -> internalSelectedSectionId = nextId },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("stage-plugin-section-tabs"),
+                    trackCorner = 10.dp,
+                    slotCorner = 8.dp,
+                    slotHeight = 24.dp,
+                    trackPadding = 2.5.dp,
+                )
+
+                val statusSpec = surface.status
+                val actionId = statusSpec?.actionId
+                if (!actionId.isNullOrEmpty()) {
+                    val statusVal = pluginState[statusSpec.id]?.statusOrNull
+                    val actionIcon = statusVal?.actionIcon ?: statusSpec.actionIcon ?: "arrow.uturn.backward"
+                    val actionLabel = statusVal?.displayActionLabel ?: statusSpec.displayActionLabel ?: L10n.tr("撤销")
+                    CompositionLocalProvider(LocalOrbisSurface provides null) {
+                        NeumorphSurface(
+                            modifier = Modifier
+                                .size(width = 28.dp, height = 26.dp)
+                                .semantics { contentDescription = actionLabel }
+                                .testTag("stage-plugin-status-action"),
+                            shape = RoundedCornerShape(9.dp),
+                            style = NeumorphStyle.Raised,
+                            shadowScale = 0.44f,
+                            enabled = controlEnabled,
+                            onClick = {
+                                performStageHapticTick(view, strong = true)
+                                controller?.sendStagePluginAction(
+                                    controlId = actionId,
+                                    event = StagePluginActionEvent.Tap,
+                                )
+                            },
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                Icon(
+                                    imageVector = stagePluginIconVector(actionIcon),
+                                    contentDescription = null,
+                                    tint = if (controlEnabled) palette.accent else palette.faint,
+                                    modifier = Modifier.size(13.5.dp),
+                                )
                             }
                         }
                     }
                 }
+            }
+        }
 
-                val progress = statusValue?.progress
-                if (progress != null) {
-                    val clamped = progress.coerceIn(0.0, 1.0).toFloat()
-                    BoxWithConstraints(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.5.dp)
-                            .clip(CircleShape)
-                            .background(palette.hairline.copy(alpha = 0.42f)),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width((maxWidth * clamped).coerceAtLeast(6.dp))
-                                .fillMaxHeight()
-                                .clip(CircleShape)
-                                .background(palette.accent),
-                        )
-                    }
-                }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(scrollState)
+                .testTag("stage-plugin-deck-scroll"),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (activeSection != null) {
+                StagePluginSectionCard(
+                    section = activeSection,
+                    pluginState = pluginState,
+                    controlEnabled = controlEnabled,
+                    controller = controller,
+                )
             }
         }
     }
@@ -500,38 +567,91 @@ private fun StagePluginSectionCard(
     controlEnabled: Boolean,
     controller: RemoteDesktopController?,
 ) {
-    val palette = LocalOrbisPalette.current
-    val gridButtons = section.controls.mapNotNull { ctrl ->
-        (ctrl as? StagePluginControlUi.Button)?.takeIf { !it.wide }
+    val gridButtons = remember(section.controls) {
+        section.controls.mapNotNull { ctrl ->
+            (ctrl as? StagePluginControlUi.Button)?.takeIf { !it.wide }
+        }
     }
-    val flowControls = section.controls.filterNot { ctrl ->
-        ctrl is StagePluginControlUi.Button && !ctrl.wide
+    val flowControls = remember(section.controls) {
+        section.controls.filterNot { ctrl ->
+            ctrl is StagePluginControlUi.Button && !ctrl.wide
+        }
+    }
+
+    val flowRows = remember(flowControls, AppLocalization.language) {
+        val rows = mutableListOf<List<StagePluginControlUi>>()
+        var i = 0
+        while (i < flowControls.size) {
+            val a = flowControls[i] as? StagePluginControlUi.Segmented
+            val b = flowControls.getOrNull(i + 1) as? StagePluginControlUi.Segmented
+            val canPair = a != null &&
+                b != null &&
+                a.options.size <= 3 &&
+                b.options.size <= 4 &&
+                (a.options.size + b.options.size) <= 7 &&
+                a.options.all { it.displayLabel.length <= 5 } &&
+                b.options.all { it.displayLabel.length <= 5 }
+            if (canPair && a != null && b != null) {
+                rows.add(listOf(a, b))
+                i += 2
+            } else {
+                rows.add(listOf(flowControls[i]))
+                i += 1
+            }
+        }
+        rows
     }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        val title = section.displayTitle
-        if (!title.isNullOrEmpty()) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = palette.muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 3.dp),
-            )
-        }
-
-        for (ctrl in flowControls) {
+        for (rowCtrls in flowRows) {
+            if (rowCtrls.size == 2 &&
+                rowCtrls[0] is StagePluginControlUi.Segmented &&
+                rowCtrls[1] is StagePluginControlUi.Segmented
+            ) {
+                val segA = rowCtrls[0] as StagePluginControlUi.Segmented
+                val segB = rowCtrls[1] as StagePluginControlUi.Segmented
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    StagePluginSegmentedRow(
+                        control = segA,
+                        selectedId = pluginState[segA.id]?.stringOrNull ?: segA.options.firstOrNull()?.id.orEmpty(),
+                        enabled = controlEnabled,
+                        modifier = Modifier.weight(segA.options.size.coerceAtLeast(1).toFloat()),
+                        onSelect = { nextId ->
+                            controller?.sendStagePluginAction(
+                                controlId = segA.id,
+                                event = StagePluginActionEvent.Change,
+                                value = StagePluginValueUi.StringVal(nextId),
+                            )
+                        },
+                    )
+                    StagePluginSegmentedRow(
+                        control = segB,
+                        selectedId = pluginState[segB.id]?.stringOrNull ?: segB.options.firstOrNull()?.id.orEmpty(),
+                        enabled = controlEnabled,
+                        modifier = Modifier.weight(segB.options.size.coerceAtLeast(1).toFloat()),
+                        onSelect = { nextId ->
+                            controller?.sendStagePluginAction(
+                                controlId = segB.id,
+                                event = StagePluginActionEvent.Change,
+                                value = StagePluginValueUi.StringVal(nextId),
+                            )
+                        },
+                    )
+                }
+                continue
+            }
+            val ctrl = rowCtrls.firstOrNull() ?: continue
             when (ctrl) {
                 is StagePluginControlUi.Segmented -> {
-                    val selectedId = pluginState[ctrl.id]?.stringOrNull
-                        ?: ctrl.options.firstOrNull()?.id.orEmpty()
                     StagePluginSegmentedRow(
                         control = ctrl,
-                        selectedId = selectedId,
+                        selectedId = pluginState[ctrl.id]?.stringOrNull ?: ctrl.options.firstOrNull()?.id.orEmpty(),
                         enabled = controlEnabled,
                         onSelect = { nextId ->
                             controller?.sendStagePluginAction(
@@ -561,11 +681,11 @@ private fun StagePluginSectionCard(
                         control = ctrl,
                         currentVal = pluginState[ctrl.id],
                         enabled = controlEnabled,
-                        onScrubDelta = { delta ->
+                        onScrubDelta = { ticks ->
                             controller?.sendStagePluginAction(
                                 controlId = ctrl.id,
                                 event = StagePluginActionEvent.Change,
-                                value = StagePluginValueUi.NumberVal(delta.toDouble()),
+                                value = StagePluginValueUi.NumberVal(ticks.toDouble()),
                                 isScrubDelta = true,
                             )
                         },
@@ -576,11 +696,11 @@ private fun StagePluginSectionCard(
                         control = ctrl,
                         currentVal = pluginState[ctrl.id],
                         enabled = controlEnabled,
-                        onJogTicks = { delta ->
+                        onJogTicks = { ticks ->
                             controller?.sendStagePluginAction(
                                 controlId = ctrl.id,
                                 event = StagePluginActionEvent.Change,
-                                value = StagePluginValueUi.NumberVal(delta.toDouble()),
+                                value = StagePluginValueUi.NumberVal(ticks.toDouble()),
                                 isScrubDelta = true,
                             )
                         },
@@ -624,6 +744,7 @@ private fun StagePluginSectionCard(
                         control = ctrl,
                         isActive = pluginState[ctrl.id]?.boolOrNull == true,
                         enabled = controlEnabled,
+                        compactStrip = false,
                         onEvent = { ev ->
                             controller?.sendStagePluginAction(
                                 controlId = ctrl.id,
@@ -637,40 +758,26 @@ private fun StagePluginSectionCard(
         }
 
         if (gridButtons.isNotEmpty()) {
-            for (rowPair in gridButtons.chunked(2)) {
+            for (rowBtns in gridButtons.chunked(4)) {
+                val compact = rowBtns.size >= 3
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    val first = rowPair[0]
-                    StagePluginPorcelainButtonTile(
-                        control = first,
-                        isActive = pluginState[first.id]?.boolOrNull == true,
-                        enabled = controlEnabled,
-                        onEvent = { ev ->
-                            controller?.sendStagePluginAction(
-                                controlId = first.id,
-                                event = ev,
-                            )
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (rowPair.size > 1) {
-                        val second = rowPair[1]
+                    for (btn in rowBtns) {
                         StagePluginPorcelainButtonTile(
-                            control = second,
-                            isActive = pluginState[second.id]?.boolOrNull == true,
+                            control = btn,
+                            isActive = pluginState[btn.id]?.boolOrNull == true,
                             enabled = controlEnabled,
+                            compactStrip = compact,
                             onEvent = { ev ->
                                 controller?.sendStagePluginAction(
-                                    controlId = second.id,
+                                    controlId = btn.id,
                                     event = ev,
                                 )
                             },
                             modifier = Modifier.weight(1f),
                         )
-                    } else {
-                        Spacer(modifier = Modifier.weight(1f))
                     }
                 }
             }
@@ -684,6 +791,7 @@ private fun StagePluginSegmentedRow(
     selectedId: String,
     enabled: Boolean,
     onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier.fillMaxWidth(),
 ) {
     val options = remember(control.options, AppLocalization.language) {
         control.options.map { opt ->
@@ -706,13 +814,13 @@ private fun StagePluginSegmentedRow(
         onSelect = { next ->
             if (enabled) onSelect(next)
         },
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = modifier
             .alpha(if (enabled) 1f else 0.55f)
             .testTag("stage-plugin-seg-${control.id}"),
-        trackCorner = 12.dp,
-        slotCorner = 9.dp,
-        slotHeight = 32.dp,
+        trackCorner = 10.dp,
+        slotCorner = 8.dp,
+        slotHeight = 24.dp,
+        trackPadding = 2.5.dp,
     )
 }
 
@@ -730,7 +838,7 @@ private fun StagePluginPorcelainSlider(
     val span = (control.max - control.min).coerceAtLeast(0.0001)
     val clamped = currentValue.coerceIn(control.min, control.max)
     val progress = ((clamped - control.min) / span).toFloat().coerceIn(0f, 1f)
-    val trackShape = RoundedCornerShape(12.dp)
+    val trackShape = RoundedCornerShape(11.dp)
 
     fun snapToStep(raw: Double): Double {
         val c = raw.coerceIn(control.min, control.max)
@@ -742,7 +850,7 @@ private fun StagePluginPorcelainSlider(
         NeumorphSurface(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(36.dp)
+                .height(30.dp)
                 .alpha(if (enabled) 1f else 0.55f)
                 .testTag("stage-plugin-slider-${control.id}"),
             shape = trackShape,
@@ -803,16 +911,16 @@ private fun StagePluginPorcelainSlider(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 11.dp),
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (!control.icon.isNullOrEmpty()) {
                         Icon(
                             imageVector = stagePluginIconVector(control.icon),
                             contentDescription = null,
                             tint = palette.accent,
-                            modifier = Modifier.size(14.dp),
+                            modifier = Modifier.size(13.5.dp),
                         )
                     }
                     Text(
@@ -828,7 +936,6 @@ private fun StagePluginPorcelainSlider(
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp,
                         ),
                         color = palette.accent,
                         maxLines = 1,
@@ -851,11 +958,11 @@ private fun StagePluginPorcelainScrubBar(
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val currentOnScrubDelta by rememberUpdatedState(onScrubDelta)
-    val stepPx = with(density) { 13.dp.toPx() }.coerceAtLeast(4f)
-    val visualShiftPx = remember { Animatable(0f) }
+    val shiftPx = remember { Animatable(0f) }
+    val stepPx = with(density) { 13.dp.toPx() }
     val maxShiftPx = with(density) { 18.dp.toPx() }
 
-    val badgeText = when {
+    val badgeText: String? = when {
         !currentVal?.stringOrNull.isNullOrEmpty() -> currentVal?.stringOrNull
         currentVal?.numberOrNull != null -> "${currentVal.numberOrNull!!.roundToInt()}${control.unit.orEmpty()}"
         else -> null
@@ -865,58 +972,58 @@ private fun StagePluginPorcelainScrubBar(
         NeumorphSurface(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(36.dp)
+                .height(30.dp)
                 .alpha(if (enabled) 1f else 0.55f)
                 .pointerInput(enabled, stepPx) {
                     if (!enabled) return@pointerInput
-                    var accumulatedPx = 0f
+                    var accumPx = 0f
+                    var totalPx = 0f
                     detectHorizontalDragGestures(
                         onDragStart = {
-                            accumulatedPx = 0f
+                            accumPx = 0f
+                            totalPx = 0f
                         },
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()
-                            accumulatedPx += dragAmount
+                            accumPx += dragAmount
+                            totalPx += dragAmount
                             scope.launch {
-                                visualShiftPx.snapTo((visualShiftPx.value + dragAmount * 0.22f).coerceIn(-maxShiftPx, maxShiftPx))
+                                shiftPx.snapTo((totalPx * 0.18f).coerceIn(-maxShiftPx, maxShiftPx))
                             }
-                            val ticks = (accumulatedPx / stepPx).toInt()
+                            val ticks = (accumPx / stepPx).toInt()
                             if (ticks != 0) {
-                                accumulatedPx -= ticks * stepPx
+                                accumPx -= ticks * stepPx
                                 performStageHapticTick(view, strong = false)
                                 currentOnScrubDelta(ticks)
                             }
                         },
                         onDragEnd = {
-                            accumulatedPx = 0f
-                            scope.launch { visualShiftPx.animateTo(0f, spring(stiffness = 460f)) }
+                            scope.launch { shiftPx.animateTo(0f, spring(stiffness = 460f)) }
                         },
                         onDragCancel = {
-                            accumulatedPx = 0f
-                            scope.launch { visualShiftPx.animateTo(0f, spring(stiffness = 460f)) }
+                            scope.launch { shiftPx.animateTo(0f, spring(stiffness = 460f)) }
                         },
                     )
                 }
                 .testTag("stage-plugin-scrub-${control.id}"),
-            shape = RoundedCornerShape(12.dp),
+            shape = RoundedCornerShape(11.dp),
             style = NeumorphStyle.Pressed,
             shadowScale = 0.56f,
         ) {
-            Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center,
-            ) {
+            Box(modifier = Modifier.fillMaxSize()) {
                 Row(
-                    modifier = Modifier.offset { IntOffset(visualShiftPx.value.roundToInt(), 0) },
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .offset { IntOffset(shiftPx.value.roundToInt(), 0) },
                     horizontalArrangement = Arrangement.spacedBy(9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     for (idx in 0 until 15) {
                         Box(
                             modifier = Modifier
-                                .size(width = 1.5.dp, height = if (idx % 3 == 0) 13.dp else 8.dp)
+                                .size(width = 1.5.dp, height = if (idx % 3 == 0) 12.dp else 7.5.dp)
                                 .clip(CircleShape)
-                                .background(palette.hairline.copy(alpha = if (idx == 7) 0.7f else 0.32f)),
+                                .background(palette.hairline.copy(alpha = if (idx == 7) 0.72f else 0.34f)),
                         )
                     }
                 }
@@ -924,16 +1031,16 @@ private fun StagePluginPorcelainScrubBar(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 11.dp),
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (!control.icon.isNullOrEmpty()) {
                         Icon(
                             imageVector = stagePluginIconVector(control.icon),
                             contentDescription = null,
                             tint = palette.accent,
-                            modifier = Modifier.size(14.dp),
+                            modifier = Modifier.size(13.5.dp),
                         )
                     }
                     Text(
@@ -943,12 +1050,6 @@ private fun StagePluginPorcelainScrubBar(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = L10n.tr("左右滑动微调"),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.muted,
-                        maxLines = 1,
                     )
                     if (!badgeText.isNullOrEmpty()) {
                         Box(
@@ -1003,9 +1104,9 @@ private fun StagePluginPorcelainRotaryDial(
         else -> "0${control.unit.orEmpty()}"
     }
 
-    val wheelDiameter = 104.dp
-    val outerWellDiameter = 114.dp
-    val minRadiusPx = with(density) { 10.dp.toPx() }
+    val wheelDiameter = 52.dp
+    val outerWellDiameter = 58.dp
+    val minRadiusPx = with(density) { 8.dp.toPx() }
 
     CompositionLocalProvider(LocalOrbisSurface provides null) {
         NeumorphSurface(
@@ -1013,18 +1114,17 @@ private fun StagePluginPorcelainRotaryDial(
                 .fillMaxWidth()
                 .alpha(if (enabled) 1f else 0.55f)
                 .testTag("stage-plugin-dial-${control.id}"),
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(14.dp),
             style = NeumorphStyle.Raised,
             shadowScale = 0.46f,
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // 1. Sculpted 24-Detent Porcelain Rotary Jog Wheel
                 Box(
                     modifier = Modifier
                         .size(outerWellDiameter)
@@ -1096,11 +1196,11 @@ private fun StagePluginPorcelainRotaryDial(
                     val dimpleFill = palette.accent.copy(alpha = if (dark) 0.34f else 0.22f)
                     Canvas(modifier = Modifier.size(wheelDiameter)) {
                         val center = Offset(size.width * 0.5f, size.height * 0.5f)
-                        val rOuter = size.minDimension * 0.5f - 5.dp.toPx()
+                        val rOuter = size.minDimension * 0.5f - 4.dp.toPx()
                         for (idx in 0 until 24) {
                             val rad = Math.toRadians(idx * 15.0) + visualWheelRadians - Math.PI * 0.5
                             val major = idx % 6 == 0
-                            val len = if (major) 7.5.dp.toPx() else 4.5.dp.toPx()
+                            val len = if (major) 5.5.dp.toPx() else 3.5.dp.toPx()
                             val rInner = rOuter - len
                             val p1 = Offset(
                                 center.x + (rInner * cos(rad)).toFloat(),
@@ -1114,24 +1214,24 @@ private fun StagePluginPorcelainRotaryDial(
                                 color = if (major) accentColor.copy(alpha = 0.72f) else tickBaseColor.copy(alpha = 0.58f),
                                 start = p1,
                                 end = p2,
-                                strokeWidth = if (major) 2.dp.toPx() else 1.3.dp.toPx(),
+                                strokeWidth = if (major) 1.8.dp.toPx() else 1.15.dp.toPx(),
                                 cap = StrokeCap.Round,
                             )
                         }
 
-                        val dimpleOrbitR = size.minDimension * 0.5f - 21.dp.toPx()
+                        val dimpleOrbitR = size.minDimension * 0.5f - 15.dp.toPx()
                         val dimpleAngle = visualWheelRadians - Math.PI * 0.5
                         val dimpleCenter = Offset(
                             center.x + (dimpleOrbitR * cos(dimpleAngle)).toFloat(),
                             center.y + (dimpleOrbitR * sin(dimpleAngle)).toFloat(),
                         )
-                        val dimpleR = 7.dp.toPx()
+                        val dimpleR = 5.dp.toPx()
                         drawCircle(color = dimpleFill, radius = dimpleR, center = dimpleCenter)
                         drawCircle(
                             color = accentColor.copy(alpha = 0.65f),
                             radius = dimpleR,
                             center = dimpleCenter,
-                            style = Stroke(width = 0.85.dp.toPx()),
+                            style = Stroke(width = 0.75.dp.toPx()),
                         )
                     }
                     Text(
@@ -1139,51 +1239,62 @@ private fun StagePluginPorcelainRotaryDial(
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp,
+                            fontSize = 11.sp,
                         ),
                         color = if (shuttleStep != 0) palette.accent else palette.ink,
                         maxLines = 1,
                     )
                 }
 
-                // 2. Right Label & Optional Spring-Return J/K/L Shuttle Collar
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Icon(
                             imageVector = stagePluginIconVector(control.icon ?: "dial.medium.fill"),
                             contentDescription = null,
                             tint = palette.accent,
-                            modifier = Modifier.size(14.dp),
+                            modifier = Modifier.size(13.5.dp),
                         )
                         Text(
                             text = control.displayLabel,
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = palette.ink,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
+                        val stepText = control.displayStepLabel
+                        if (!stepText.isNullOrEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(palette.material.base.copy(alpha = 0.8f))
+                                    .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                            ) {
+                                Text(
+                                    text = stepText,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                    ),
+                                    color = palette.muted,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
-
-                    Text(
-                        text = control.displayStepLabel ?: L10n.tr("旋转拨盘微调"),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
 
                     if (control.shuttle) {
                         CompositionLocalProvider(LocalOrbisSurface provides null) {
                             NeumorphSurface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(32.dp),
+                                    .height(30.dp),
                                 shape = CircleShape,
                                 style = NeumorphStyle.Pressed,
                                 shadowScale = 0.54f,
@@ -1246,12 +1357,6 @@ private fun StagePluginPorcelainRotaryDial(
                                             color = palette.muted.copy(alpha = 0.8f),
                                         )
                                         Text(
-                                            text = L10n.tr("变速穿梭"),
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                            color = palette.muted.copy(alpha = 0.8f),
-                                            maxLines = 1,
-                                        )
-                                        Text(
                                             text = "+3x",
                                             style = MaterialTheme.typography.labelSmall.copy(
                                                 fontFamily = FontFamily.Monospace,
@@ -1264,7 +1369,7 @@ private fun StagePluginPorcelainRotaryDial(
                                     Box(
                                         modifier = Modifier
                                             .offset { IntOffset(shuttleOffsetPx.value.roundToInt(), 0) }
-                                            .size(width = 42.dp, height = 26.dp)
+                                            .size(width = 42.dp, height = 24.dp)
                                             .clip(CircleShape)
                                             .background(if (shuttleStep == 0) palette.material.lift else palette.accent)
                                             .border(
@@ -1276,7 +1381,7 @@ private fun StagePluginPorcelainRotaryDial(
                                     ) {
                                         Text(
                                             text = when {
-                                                shuttleStep == 0 -> "J·K·L"
+                                                shuttleStep == 0 -> "0×"
                                                 shuttleStep > 0 -> "+${shuttleStep}x"
                                                 else -> "${shuttleStep}x"
                                             },
@@ -1299,7 +1404,7 @@ private fun StagePluginPorcelainRotaryDial(
     }
 }
 
-// ── Zero-Drift Hold-to-Stream 60Hz Phone IMU / Gyro Pad (`imu` Primitive) ──
+// ── Zero-Drift Hold-to-Stream 60Hz Phone IMU / Touch Pad (`imu` Primitive) ──
 
 @Composable
 private fun StagePluginPorcelainImuPad(
@@ -1336,7 +1441,7 @@ private fun StagePluginPorcelainImuPad(
         NeumorphSurface(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(50.dp)
+                .height(46.dp)
                 .alpha(if (enabled) 1f else 0.55f)
                 .then(
                     if (active) {
@@ -1377,97 +1482,73 @@ private fun StagePluginPorcelainImuPad(
                 }
                 .testTag("stage-plugin-imu-${control.id}"),
             shape = shape,
-            style = if (active) NeumorphStyle.Pressed else NeumorphStyle.Raised,
-            shadowScale = 0.52f,
+            style = NeumorphStyle.Pressed,
+            shadowScale = if (active) 0.62f else 0.50f,
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(11.dp),
-            ) {
-                // Live Artificial Horizon / Viewfinder Reticle
+            Box(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (!control.icon.isNullOrEmpty()) {
+                        Icon(
+                            imageVector = stagePluginIconVector(control.icon),
+                            contentDescription = null,
+                            tint = if (active) palette.accent else palette.muted,
+                            modifier = Modifier.size(13.5.dp),
+                        )
+                    }
+                    Text(
+                        text = control.displayLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (active) palette.accent else palette.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    if (active) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(palette.material.base.copy(alpha = 0.9f))
+                                .padding(horizontal = 8.dp, vertical = 2.5.dp),
+                        ) {
+                            Text(
+                                text = String.format(Locale.ROOT, "%+.0f° %+.0f°", sample.yaw, sample.pitch),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 11.sp,
+                                ),
+                                color = palette.accent,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .align(Alignment.Center)
+                        .size(28.dp)
                         .border(
-                            width = 1.1.dp,
-                            color = if (active) palette.accent.copy(alpha = 0.65f) else palette.hairline.copy(alpha = 0.65f),
+                            width = 1.dp,
+                            color = if (active) palette.accent.copy(alpha = 0.65f) else palette.hairline.copy(alpha = 0.6f),
                             shape = CircleShape,
                         ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    val dotX = (sample.yaw * 0.24).coerceIn(-10.0, 10.0).dp
-                    val dotY = (-sample.pitch * 0.24).coerceIn(-10.0, 10.0).dp
+                    val dotX = (sample.yaw * 0.22).coerceIn(-8.5, 8.5).dp
+                    val dotY = (-sample.pitch * 0.22).coerceIn(-8.5, 8.5).dp
                     Box(
                         modifier = Modifier
                             .offset(x = dotX, y = dotY)
-                            .size(9.dp)
+                            .size(7.5.dp)
                             .clip(CircleShape)
-                            .background(if (active) palette.accent else palette.muted.copy(alpha = 0.55f)),
-                    )
-                }
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (!control.icon.isNullOrEmpty()) {
-                            Icon(
-                                imageVector = stagePluginIconVector(control.icon),
-                                contentDescription = null,
-                                tint = if (active) palette.accent else palette.ink,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                        Text(
-                            text = control.displayLabel,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (active) palette.accent else palette.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Text(
-                        text = control.displayHint ?: L10n.tr("按住倾斜手机或划动"),
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
-                        color = palette.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                if (active) {
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(palette.material.base.copy(alpha = 0.9f))
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            text = String.format(Locale.ROOT, "%+.0f° %+.0f°", sample.yaw, sample.pitch),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 11.sp,
-                            ),
-                            color = palette.accent,
-                            maxLines = 1,
-                        )
-                    }
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (control.tone == StagePluginTone.Accent) palette.accent else palette.hairline,
-                            ),
+                            .background(if (active) palette.accent else palette.muted.copy(alpha = 0.5f)),
                     )
                 }
             }
@@ -1480,6 +1561,7 @@ private fun StagePluginPorcelainButtonTile(
     control: StagePluginControlUi.Button,
     isActive: Boolean,
     enabled: Boolean,
+    compactStrip: Boolean,
     onEvent: (StagePluginActionEvent) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1487,7 +1569,7 @@ private fun StagePluginPorcelainButtonTile(
     val view = LocalView.current
     val currentOnEvent by rememberUpdatedState(onEvent)
     var holding by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(11.dp)
 
     val tintColor = when {
         !enabled -> palette.faint
@@ -1510,7 +1592,7 @@ private fun StagePluginPorcelainButtonTile(
         CompositionLocalProvider(LocalOrbisSurface provides null) {
             NeumorphSurface(
                 modifier = modifier
-                    .height(36.dp)
+                    .height(31.dp)
                     .alpha(if (enabled) 1f else 0.55f)
                     .pointerInput(enabled, control.id) {
                         if (!enabled) return@pointerInput
@@ -1539,17 +1621,18 @@ private fun StagePluginPorcelainButtonTile(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 11.dp),
+                        .padding(horizontal = if (compactStrip) 6.dp else 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = if (compactStrip) Arrangement.Center else Arrangement.spacedBy(6.dp),
                 ) {
                     if (!control.icon.isNullOrEmpty()) {
                         Icon(
                             imageVector = stagePluginIconVector(control.icon),
                             contentDescription = null,
                             tint = tintColor,
-                            modifier = Modifier.size(14.dp),
+                            modifier = Modifier.size(if (compactStrip) 13.dp else 14.dp),
                         )
+                        if (compactStrip) Spacer(Modifier.width(3.5.dp))
                     }
                     Text(
                         text = control.displayLabel,
@@ -1565,7 +1648,7 @@ private fun StagePluginPorcelainButtonTile(
         CompositionLocalProvider(LocalOrbisSurface provides null) {
             NeumorphSurface(
                 modifier = modifier
-                    .height(36.dp)
+                    .height(31.dp)
                     .testTag("stage-plugin-btn-${control.id}"),
                 shape = shape,
                 style = if (isActive) NeumorphStyle.Pressed else NeumorphStyle.Raised,
@@ -1580,17 +1663,18 @@ private fun StagePluginPorcelainButtonTile(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 11.dp),
+                        .padding(horizontal = if (compactStrip) 6.dp else 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = if (compactStrip) Arrangement.Center else Arrangement.spacedBy(6.dp),
                 ) {
                     if (!control.icon.isNullOrEmpty()) {
                         Icon(
                             imageVector = stagePluginIconVector(control.icon),
                             contentDescription = null,
                             tint = tintColor,
-                            modifier = Modifier.size(14.dp),
+                            modifier = Modifier.size(if (compactStrip) 13.dp else 14.dp),
                         )
+                        if (compactStrip) Spacer(Modifier.width(3.5.dp))
                     }
                     Text(
                         text = control.displayLabel,
@@ -1598,12 +1682,13 @@ private fun StagePluginPorcelainButtonTile(
                         color = tintColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                        modifier = if (compactStrip) Modifier.weight(1f, fill = false) else Modifier.weight(1f),
                     )
                     if (control.behavior == StagePluginButtonBehavior.Toggle) {
+                        if (compactStrip) Spacer(Modifier.width(3.dp))
                         Box(
                             modifier = Modifier
-                                .size(6.dp)
+                                .size(5.5.dp)
                                 .clip(CircleShape)
                                 .background(if (isActive) palette.accent else palette.hairline.copy(alpha = 0.55f)),
                         )
@@ -1652,7 +1737,7 @@ internal fun StagePluginMiniPod(
                 NeumorphSurface(
                     modifier = Modifier
                         .height(30.dp)
-                        .semantics { contentDescription = L10n.tr("展开控制台") }
+                        .semantics { contentDescription = surface.displayShortTitle }
                         .testTag("stage-plugin-pod-open"),
                     shape = CircleShape,
                     style = NeumorphStyle.Raised,
@@ -1698,11 +1783,12 @@ internal fun StagePluginMiniPod(
             if (!collapsed) {
                 val statusSpec = surface.status
                 val actionId = statusSpec?.actionId
-                val actionLabel = statusVal?.displayActionLabel ?: statusSpec?.displayActionLabel
-                if (!actionId.isNullOrEmpty() && !actionLabel.isNullOrEmpty()) {
+                if (!actionId.isNullOrEmpty()) {
+                    val actionIcon = statusVal?.actionIcon ?: statusSpec.actionIcon ?: "arrow.uturn.backward"
+                    val actionLabel = statusVal?.displayActionLabel ?: statusSpec.displayActionLabel ?: L10n.tr("撤销")
                     CompositionLocalProvider(LocalOrbisSurface provides null) {
                         NeumorphSurface(
-                            modifier = Modifier.height(30.dp),
+                            modifier = Modifier.size(30.dp),
                             shape = CircleShape,
                             style = NeumorphStyle.Raised,
                             shadowScale = 0.42f,
@@ -1715,22 +1801,12 @@ internal fun StagePluginMiniPod(
                                 )
                             },
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                                 Icon(
-                                    imageVector = stagePluginIconVector(statusVal?.actionIcon ?: statusSpec.actionIcon ?: "sparkles"),
-                                    contentDescription = null,
+                                    imageVector = stagePluginIconVector(actionIcon),
+                                    contentDescription = actionLabel,
                                     tint = if (controlEnabled) palette.accent else palette.faint,
-                                    modifier = Modifier.size(12.dp),
-                                )
-                                Text(
-                                    text = actionLabel,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (controlEnabled) palette.accent else palette.faint,
-                                    maxLines = 1,
+                                    modifier = Modifier.size(13.5.dp),
                                 )
                             }
                         }

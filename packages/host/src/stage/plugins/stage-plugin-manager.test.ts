@@ -8,7 +8,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { createConnection } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -200,12 +200,12 @@ describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Pac
     ).toBe(true);
   });
 
-  it("provisions & upgrades managed Blender startup hook to v5 without overwriting non-Orbis user scripts", () => {
+  it("provisions & upgrades managed Blender startup hook to v6 without overwriting non-Orbis user scripts", () => {
     const userBase = makeTempDir();
     mkdirSync(join(userBase, "5.3", "scripts", "startup"), { recursive: true });
     writeFileSync(
       join(userBase, "5.3", "scripts", "startup", "orbis_stage_bridge.py"),
-      "# orbis-managed-blender-stage-bridge: v4\n# old\n",
+      "# orbis-managed-blender-stage-bridge: v5\n# old\n",
       "utf8",
     );
     mkdirSync(join(userBase, "4.5", "scripts", "startup"), { recursive: true });
@@ -387,6 +387,29 @@ describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Pac
     expect(existsSync(premiereManifestPath)).toBe(true);
     expect(existsSync(blenderManifestPath)).toBe(true);
     expect(mgr.currentSurface?.pluginId).toBe("jianying-cut");
+
+    // Verify all 4 declarative NLE packs adhere to strict zero-explanatory-copy & single-row <=4 button hierarchy
+    for (const manifestPath of [
+      jianyingManifestPath,
+      finalcutManifestPath,
+      davinciManifestPath,
+      premiereManifestPath,
+    ]) {
+      const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
+      const surf = parsed.runtime.surface;
+      expect(surf.sections.length).toBeGreaterThanOrEqual(2);
+      for (const sec of surf.sections) {
+        expect(String(sec.title).length).toBeLessThanOrEqual(4);
+        const nonWideButtons = sec.controls.filter(
+          (c: { kind: string; wide?: boolean }) => c.kind === "button" && !c.wide,
+        );
+        expect(nonWideButtons.length).toBeLessThanOrEqual(4);
+        for (const ctrl of sec.controls) {
+          expect(ctrl.hint).toBeUndefined();
+          expect(ctrl.hintEn).toBeUndefined();
+        }
+      }
+    }
 
     // 剪映: Rotary dial jog + Cmd+B split + Q ripple trim start
     await mgr.handleAction("dev1", {
@@ -786,7 +809,7 @@ describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Pac
   });
 
   it.skipIf(!existsSync(LOCAL_BLENDER_BIN))(
-    "runs external stdio blender-studio v5 workstation end-to-end against live Blender 5.3 on a real user scene (zero scene pollution, 3D viewport nav, Object/Edit/Sculpt mode morphing, live modifiers/Geometry Nodes/Camera/Light inspector, bmesh modeling, and keyframes)",
+    "runs external stdio blender-studio v6 workstation end-to-end against live Blender 5.3 on a real user scene (zero explanatory copy, 4-tab single-layer hierarchy, zero scene pollution, 3D viewport nav, Object/Edit/Sculpt mode morphing, live modifiers/Geometry Nodes/Camera/Light inspector, bmesh modeling, and keyframes)",
     async () => {
       const stateDir = makeTempDir();
       const bridgeScriptPath = join(stateDir, "orbis_stage_bridge.py");
@@ -826,6 +849,9 @@ describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Pac
           "amp_sock.default_value = 1.5",
           "amp_sock.min_value = 0.0",
           "amp_sock.max_value = 10.0",
+          "for b_idx in range(3):",
+          "    bs = gn_tree.interface.new_socket(name=f'开关{b_idx}', in_out='INPUT', socket_type='NodeSocketBool')",
+          "    bs.default_value = True",
           "gn_in = gn_tree.nodes.new('NodeGroupInput')",
           "gn_out = gn_tree.nodes.new('NodeGroupOutput')",
           "gn_tree.links.new(gn_in.outputs['Geometry'], gn_out.inputs['Geometry'])",
@@ -990,8 +1016,21 @@ describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Pac
         await sendBl("transform_dial", "change", { value: 2 });
         await sendBl("fine_mode", "tap");
 
-        // 3. Real Modifier (`mod.0.levels`) & Geometry Nodes (`gn.1.*`) live inspector on UserHeroMesh
-        const inspSec = mgr.currentSurface?.sections.find((s) => s.id === "active_inspector");
+        // 3. Real Modifier (`mod.0.levels`) & Geometry Nodes (`gn.1.*`) live inspector on UserHeroMesh (inside stable `context_deck` tab)
+        expect(mgr.currentSurface?.sections.map((s) => s.id)).toEqual([
+          "viewport_nav",
+          "transform_deck",
+          "context_deck",
+          "timeline_delivery",
+        ]);
+        for (const sec of mgr.currentSurface?.sections ?? []) {
+          expect(String(sec.title).length).toBeLessThanOrEqual(4);
+          expect(sec.controls.filter((c) => c.kind === "button" && !("wide" in c && c.wide)).length).toBeLessThanOrEqual(4);
+          for (const ctrl of sec.controls) {
+            expect("hint" in ctrl ? ctrl.hint : undefined).toBeUndefined();
+          }
+        }
+        const inspSec = mgr.currentSurface?.sections.find((s) => s.id === "context_deck");
         expect(inspSec).toBeDefined();
         const gnCtrl = inspSec?.controls.find((c) => c.id.startsWith("gn.1."));
         expect(gnCtrl).toBeDefined();
@@ -1013,6 +1052,12 @@ describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Pac
 
         await sendBl("select_next_obj", "tap");
         expect(mgr.currentSurface?.sections.some((s) => s.controls.some((c) => c.id === "insp_cam_lens"))).toBe(true);
+        expect(mgr.currentSurface?.sections.some((s) => s.controls.some((c) => c.id === "insp_lock_cam"))).toBe(true);
+        expect(
+          mgr.currentSurface?.sections
+            .find((s) => s.id === "context_deck")
+            ?.controls.filter((c) => c.kind === "button").length,
+        ).toBeLessThanOrEqual(4);
         await sendBl("insp_cam_lens", "change", { value: 85 });
         await sendBl("insp_cam_fstop", "change", { value: 1.8 });
 
@@ -1020,19 +1065,25 @@ describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Pac
         await sendBl("select_next_obj", "tap");
         expect(String((mgr.currentState.workspace_status as { text?: string })?.text ?? "")).toContain("UserHeroMesh");
 
-        // 5. Switch to EDIT mode -> surface morphs to `edit_modeling_deck` -> Select All + Face Extrude (sets NORMAL axis) + Normal dial + Inset + Bevel
+        // 5. Switch to EDIT mode -> `context_deck` morphs in-place (preserving tab IDs!) -> Select All + Face Extrude (sets NORMAL axis) + Normal dial + Inset + Bevel
         await sendBl("object_mode", "change", { value: "EDIT" });
-        expect(mgr.currentSurface?.sections.some((s) => s.id === "edit_modeling_deck")).toBe(true);
+        expect(mgr.currentSurface?.sections.find((s) => s.id === "context_deck")?.controls.some((c) => c.id === "mesh_extrude")).toBe(true);
         await sendBl("edit_select_mode", "change", { value: "FACE" });
         await sendBl("mesh_select_all", "tap");
         await sendBl("mesh_extrude", "tap");
+        expect(String(surfaces.at(-1)?.notice ?? patches.at(-1)?.notice ?? "")).not.toContain("旋转拨盘");
         await sendBl("transform_dial", "change", { value: 2 });
         await sendBl("mesh_inset", "tap");
         await sendBl("mesh_bevel", "tap");
 
-        // 6. Switch to SCULPT mode -> surface morphs to `sculpt_deck` -> Radius & Strength update unified_paint_settings
+        // 6. Switch to SCULPT mode -> `context_deck` morphs in-place to sculpt controls, and non-applicable `transform_deck` hides cleanly!
         await sendBl("object_mode", "change", { value: "SCULPT" });
-        expect(mgr.currentSurface?.sections.some((s) => s.id === "sculpt_deck")).toBe(true);
+        expect(mgr.currentSurface?.sections.map((s) => s.id)).toEqual([
+          "viewport_nav",
+          "context_deck",
+          "timeline_delivery",
+        ]);
+        expect(mgr.currentSurface?.sections.find((s) => s.id === "context_deck")?.controls.some((c) => c.id === "sculpt_radius")).toBe(true);
         await sendBl("sculpt_radius", "change", { value: 96 });
         await sendBl("sculpt_strength", "change", { value: 0.75 });
 
@@ -1474,5 +1525,195 @@ describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Pac
       ),
     ).toBe(true);
     await mgr.deactivateAll("stage_exited");
+  });
+
+  it("normalizes live running v5 Blender bridge surfaces into v6 hierarchy (preserving Camera lock_cam, capping GN boolean buttons <= 4, hiding Sculpt transform tab, and stripping extrude tutorial prose)", async () => {
+    const stateDir = makeTempDir();
+    const fakePid = 924200;
+    const token = "v5-live-token-123456";
+    const v5CameraSurface = {
+      pluginId: "blender-studio",
+      title: "Blender 3D 专业工作台",
+      shortTitle: "Blender 台",
+      sections: [
+        {
+          id: "viewport_nav",
+          title: "免中键 3D 视口导航与视角",
+          controls: [
+            { kind: "segmented", id: "nav_mode", options: [{ id: "ORBIT", label: "环绕" }, { id: "PAN", label: "平移" }] },
+            { kind: "imu", id: "viewport_nav_pad", label: "按住环绕 / 平移 / 推拉 3D 视口", hint: "按住划动或倾斜手机", wide: true },
+            { kind: "segmented", id: "view_preset", options: [{ id: "PERSP", label: "透视" }, { id: "FRONT", label: "正视 1" }] },
+            { kind: "button", id: "frame_selected", label: "聚焦选中 ·" },
+            { kind: "button", id: "camera_view_toggle", label: "摄像机 0", behavior: "toggle" },
+            { kind: "button", id: "clean_viewport", label: "净空视口", behavior: "toggle" },
+          ],
+        },
+        {
+          id: "mode_shading",
+          title: "工作模式与视口着色",
+          controls: [
+            { kind: "segmented", id: "shading_mode", options: [{ id: "WIREFRAME", label: "线框" }, { id: "SOLID", label: "实体" }] },
+            { kind: "button", id: "xray_toggle", label: "透显 X-Ray", behavior: "toggle" },
+            { kind: "button", id: "overlays_toggle", label: "叠加辅助层", behavior: "toggle" },
+          ],
+        },
+        {
+          id: "object_transform_deck",
+          title: "大纲选物与轴向锁定变换 (G/R/S)",
+          controls: [
+            { kind: "segmented", id: "transform_channel", options: [{ id: "LOC", label: "位移 G" }, { id: "ROT", label: "旋转 R" }] },
+            { kind: "segmented", id: "transform_axis", options: [{ id: "X", label: "X 轴" }, { id: "ALL", label: "全轴" }] },
+            { kind: "dial", id: "transform_dial", label: "轴向精密微调拨盘", shuttle: false, stepLabel: "步进" },
+            { kind: "button", id: "select_prev_obj", label: "上一物体" },
+            { kind: "button", id: "select_next_obj", label: "下一物体" },
+            { kind: "button", id: "local_view_toggle", label: "独显选中 /", behavior: "toggle" },
+            { kind: "button", id: "fine_mode", label: "0.1x 精调", behavior: "toggle" },
+          ],
+        },
+        {
+          id: "active_inspector",
+          title: "选中属性与修改器 · Camera",
+          controls: [
+            { kind: "slider", id: "insp_cam_lens", label: "镜头焦距", min: 12, max: 200, step: 1 },
+            { kind: "button", id: "insp_cam_dof", label: "景深开关", behavior: "toggle" },
+            { kind: "slider", id: "insp_cam_fstop", label: "光圈 f-stop", min: 0.8, max: 22, step: 0.1 },
+            { kind: "button", id: "insp_lock_cam", label: "视口锁相机", behavior: "toggle" },
+            { kind: "button", id: "gn.0.extra_bool", label: "多余布尔", behavior: "toggle" },
+          ],
+        },
+        {
+          id: "timeline_delivery",
+          title: "时间轴关键帧、历史与出图",
+          controls: [
+            { kind: "dial", id: "timeline_dial", label: "逐帧时间轴", shuttle: true },
+            { kind: "button", id: "insert_keyframe", label: "打关键帧 I" },
+            { kind: "button", id: "auto_key_toggle", label: "自动录帧", behavior: "toggle" },
+            { kind: "button", id: "redo_action", label: "重做 Redo" },
+            { kind: "button", id: "save_blend", label: "保存工程" },
+            { kind: "button", id: "render_still", label: "渲染当前帧" },
+          ],
+        },
+      ],
+    };
+
+    const v5SculptSurface = {
+      ...v5CameraSurface,
+      sections: [
+        v5CameraSurface.sections[0]!,
+        v5CameraSurface.sections[1]!,
+        {
+          id: "sculpt_deck",
+          title: "触屏雕刻笔刷与重构",
+          controls: [
+            { kind: "segmented", id: "sculpt_brush", options: [{ id: "DRAW", label: "绘制" }, { id: "SMOOTH", label: "平滑" }] },
+            { kind: "slider", id: "sculpt_radius", label: "笔刷半径", min: 4, max: 300, step: 2 },
+            { kind: "slider", id: "sculpt_strength", label: "笔刷力度", min: 0.05, max: 1, step: 0.05 },
+            { kind: "button", id: "sculpt_sym_x", label: "X 轴镜像对称", behavior: "toggle" },
+            { kind: "button", id: "sculpt_remesh", label: "体素重构网格" },
+          ],
+        },
+        v5CameraSurface.sections[4]!,
+      ],
+    };
+
+    const srv = createServer((sock) => {
+      let buf = "";
+      sock.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        while (buf.includes("\n")) {
+          const idx = buf.indexOf("\n");
+          const raw = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!raw) continue;
+          const msg = JSON.parse(raw);
+          if (msg.method === "auth") {
+            sock.write(JSON.stringify({ id: msg.id, ok: msg.token === token, pid: fakePid }) + "\n");
+          } else if (msg.method === "activate") {
+            sock.write(JSON.stringify({ id: msg.id, ok: true, surface: v5CameraSurface, state: {} }) + "\n");
+          } else if (msg.method === "invoke") {
+            sock.write(
+              JSON.stringify({
+                id: msg.id,
+                ok: true,
+                surface: v5SculptSurface,
+                statePatch: {},
+                notice: "已挤出选区 · 旋转拨盘可继续微调深度",
+                noticeEn: "Extruded · Turn dial to adjust offset",
+              }) + "\n",
+            );
+          } else if (msg.method === "deactivate") {
+            sock.write(JSON.stringify({ id: msg.id, ok: true }) + "\n");
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    const port = (srv.address() as { port: number }).port;
+    writeFileSync(
+      join(stateDir, `blender-bridge-${fakePid}.json`),
+      JSON.stringify({ pid: fakePid, port, token, blenderVersion: "5.3.0" }),
+      "utf8",
+    );
+
+    try {
+      const { helper } = createFakeHelper();
+      const notices: string[] = [];
+      const mgr = new StagePluginManager({
+        helper,
+        stateDir,
+        platform: "darwin",
+        provisionBlenderHook: false,
+        callbacks: {
+          deviceSupportsStagePlugins: () => true,
+          deviceCanControlStagePlugins: () => true,
+          getActiveStagePid: () => fakePid,
+          sendPluginSurface: (_did, msg) => {
+            if (msg.notice) notices.push(msg.notice);
+          },
+          sendPluginState: (_did, msg) => {
+            if (msg.notice) notices.push(msg.notice);
+          },
+        },
+      });
+      await mgr.syncFocus({
+        deviceId: "dev1",
+        sessionId: "sess-v5",
+        windowId: "win-v5",
+        pid: fakePid,
+        bundleId: "org.blenderfoundation.blender",
+        appName: "Blender",
+      });
+
+      expect(mgr.currentSurface?.sections.map((s) => s.id)).toEqual([
+        "viewport_nav",
+        "transform_deck",
+        "context_deck",
+        "timeline_delivery",
+      ]);
+      const ctxSec = mgr.currentSurface?.sections.find((s) => s.id === "context_deck");
+      expect(ctxSec?.controls.some((c) => c.id === "insp_lock_cam")).toBe(true);
+      expect(ctxSec?.controls.filter((c) => c.kind === "button").length).toBe(4);
+      const navPad = mgr.currentSurface?.sections[0]?.controls.find((c) => c.id === "viewport_nav_pad");
+      expect(navPad && "hint" in navPad ? navPad.hint : undefined).toBeUndefined();
+
+      await mgr.handleAction("dev1", {
+        type: "host.desktop.stage.plugin.action",
+        requestId: "act-v5-1",
+        sessionId: "sess-v5",
+        pluginId: "blender-studio",
+        controlId: "mesh_extrude",
+        event: "tap",
+      });
+      // Sculpt surface from v5 omits non-applicable `transform_deck` and strips tutorial extrude notice!
+      expect(mgr.currentSurface?.sections.map((s) => s.id)).toEqual([
+        "viewport_nav",
+        "context_deck",
+        "timeline_delivery",
+      ]);
+      expect(notices.at(-1)).toBe("已挤出");
+      await mgr.deactivateAll("shutdown");
+    } finally {
+      srv.close();
+    }
   });
 });

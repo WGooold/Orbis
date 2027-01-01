@@ -7589,16 +7589,39 @@ internal class RemoteDesktopController(
             pendingStageModeReqId = reqId
             pendingStageModeDeadlineMs = clockMs() + 6_000L
             trackedRequestIds.add(reqId)
-            lastSentStageViewport = stageViewportPoints
+            val vpSnapshot = stageViewportPoints
             sendControlOffMainThread(
                 buildHostDesktopConfigurePayload(
                     sessionId = sid,
                     requestId = reqId,
                     stageMode = RemoteDesktopStageMode.Stage,
-                    viewportPoints = stageViewportPoints,
+                    viewportPoints = vpSnapshot,
                     requestKeyframe = true,
                 ),
+                onDispatched = { sent ->
+                    onStageViewportDispatched(sid, vpSnapshot, sent)
+                },
             )
+        }
+    }
+
+    private fun onStageViewportDispatched(
+        sid: String,
+        sentViewport: RemoteDesktopStageViewport?,
+        sent: Boolean,
+    ) {
+        if (sentViewport == null || mutableUi.value.sessionId != sid || controlTxClosed.get()) return
+        if (sent) {
+            lastSentStageViewport = sentViewport
+            return
+        }
+        if (stageViewportDebounceJob?.isActive != true) {
+            stageViewportDebounceJob = scope.launch {
+                delay(180L)
+                if (!controlTxClosed.get() && mutableUi.value.sessionId == sid) {
+                    flushPendingStageViewportIfNeeded()
+                }
+            }
         }
     }
 
@@ -7612,7 +7635,7 @@ internal class RemoteDesktopController(
         stageViewportDebounceJob = null
         val reqId = connectionRequestId()
         trackedRequestIds.add(reqId)
-        val ok = sendControlOffMainThread(
+        sendControlOffMainThread(
             buildHostDesktopConfigurePayload(
                 sessionId = sid,
                 requestId = reqId,
@@ -7620,10 +7643,10 @@ internal class RemoteDesktopController(
                 viewportPoints = pending,
                 requestKeyframe = true,
             ),
+            onDispatched = { sent ->
+                onStageViewportDispatched(sid, pending, sent)
+            },
         )
-        if (ok) {
-            lastSentStageViewport = pending
-        }
     }
 
     fun updateStageViewport(widthDp: Float, heightDp: Float, scale: Float) {
@@ -7634,7 +7657,7 @@ internal class RemoteDesktopController(
             height = heightDp.toDouble().coerceIn(80.0, 8192.0),
             scale = clampedScale,
         )
-        if (next.isEquivalentTo(stageViewportPoints)) return
+        if (next.isEquivalentTo(stageViewportPoints) && next.isEquivalentTo(lastSentStageViewport)) return
         stageViewportPoints = next
         val cur = mutableUi.value
         val sid = cur.sessionId ?: return
@@ -7642,13 +7665,26 @@ internal class RemoteDesktopController(
         val prevSent = lastSentStageViewport
         if (next.isEquivalentTo(prevSent)) return
         stageViewportDebounceJob?.cancel()
-        if (prevSent == null) {
-            if (cur.videoWidth > 0 && !stageFrameMatchesExpectedGeometry(cur.videoWidth, cur.videoHeight, null)) {
-                beginStageLayoutSettling(cur.hostState?.stage?.shownArea, timeoutMs = 950L)
+        stageViewportDebounceJob = null
+        val isDiscreteVerticalConsoleSnap = prevSent != null &&
+            kotlin.math.abs(next.width - prevSent.width) < 4.0 &&
+            kotlin.math.abs(next.height - prevSent.height) >= 48.0 &&
+            kotlin.math.abs(next.scale - prevSent.scale) < 0.05
+        if (prevSent == null || isDiscreteVerticalConsoleSnap) {
+            if (prevSent == null) {
+                if (cur.videoWidth > 0 && !stageFrameMatchesExpectedGeometry(cur.videoWidth, cur.videoHeight, null)) {
+                    beginStageLayoutSettling(cur.hostState?.stage?.shownArea, timeoutMs = 950L)
+                }
+            } else {
+                val prevAspect = (prevSent.width / prevSent.height).coerceAtLeast(0.01)
+                val nextAspect = next.width / next.height
+                if (kotlin.math.abs(nextAspect - prevAspect) / prevAspect > 0.05) {
+                    beginStageLayoutSettling(cur.hostState?.stage?.shownArea, timeoutMs = 950L)
+                }
             }
             val reqId = connectionRequestId()
             trackedRequestIds.add(reqId)
-            val ok = sendControlOffMainThread(
+            sendControlOffMainThread(
                 buildHostDesktopConfigurePayload(
                     sessionId = sid,
                     requestId = reqId,
@@ -7656,10 +7692,10 @@ internal class RemoteDesktopController(
                     viewportPoints = next,
                     requestKeyframe = true,
                 ),
+                onDispatched = { sent ->
+                    onStageViewportDispatched(sid, next, sent)
+                },
             )
-            if (ok) {
-                lastSentStageViewport = next
-            }
             return
         }
         val prevAspect = (prevSent.width / prevSent.height).coerceAtLeast(0.01)
@@ -7675,7 +7711,7 @@ internal class RemoteDesktopController(
             if (latestViewport.isEquivalentTo(lastSentStageViewport)) return@launch
             val reqId = connectionRequestId()
             trackedRequestIds.add(reqId)
-            val ok = sendControlOffMainThread(
+            sendControlOffMainThread(
                 buildHostDesktopConfigurePayload(
                     sessionId = sid,
                     requestId = reqId,
@@ -7683,10 +7719,10 @@ internal class RemoteDesktopController(
                     viewportPoints = latestViewport,
                     requestKeyframe = true,
                 ),
+                onDispatched = { sent ->
+                    onStageViewportDispatched(sid, latestViewport, sent)
+                },
             )
-            if (ok) {
-                lastSentStageViewport = latestViewport
-            }
         }
     }
 
@@ -7718,24 +7754,30 @@ internal class RemoteDesktopController(
                 },
             )
         }
+        if (mode == RemoteDesktopStageMode.Desktop) {
+            lastSentStageViewport = null
+        }
         val sid = cur.sessionId
         if (sid != null && startDispatchedSessionId == sid && isReady() && cur.stageNegotiated) {
             val reqId = connectionRequestId()
             pendingStageModeReqId = reqId
             pendingStageModeDeadlineMs = clockMs() + 6_000L
             trackedRequestIds.add(reqId)
-            if (mode == RemoteDesktopStageMode.Stage) {
-                lastSentStageViewport = stageViewportPoints
-            }
+            val vpSnapshot = if (mode == RemoteDesktopStageMode.Stage) stageViewportPoints else null
             sendControlOffMainThread(
                 buildHostDesktopConfigurePayload(
                     sessionId = sid,
                     requestId = reqId,
                     stageMode = mode,
-                    viewportPoints = if (mode == RemoteDesktopStageMode.Stage) stageViewportPoints else null,
+                    viewportPoints = vpSnapshot,
                     privacyCover = if (desiredStagePrivacyCover) true else null,
                     requestKeyframe = true,
                 ),
+                onDispatched = { sent ->
+                    if (sent && mode == RemoteDesktopStageMode.Stage && vpSnapshot != null && mutableUi.value.sessionId == sid) {
+                        lastSentStageViewport = vpSnapshot
+                    }
+                },
             )
         }
     }
@@ -8125,6 +8167,7 @@ internal class RemoteDesktopController(
         data class Ordered(
             val payload: JsonObject,
             val allowAfterStop: Boolean,
+            val onDispatched: ((Boolean) -> Unit)? = null,
         ) : ControlTxEntry
 
         class Coalescable(
@@ -8150,8 +8193,15 @@ internal class RemoteDesktopController(
         runCatching { android.os.Looper.getMainLooper() != null }.getOrDefault(false)
 
     private fun clearControlTxQueue() {
-        synchronized(controlTxLock) {
+        val dropped = synchronized(controlTxLock) {
+            val list = controlTxQueue.toList()
             controlTxQueue.clear()
+            list
+        }
+        for (entry in dropped) {
+            if (entry is ControlTxEntry.Ordered) {
+                runCatching { entry.onDispatched?.invoke(false) }
+            }
         }
     }
 
@@ -8199,10 +8249,16 @@ internal class RemoteDesktopController(
             }
             when (next) {
                 is ControlTxEntry.Ordered -> {
-                    if (controlTxClosed.get() && !next.allowAfterStop) continue
-                    if (next.allowAfterStop || isReady()) {
-                        runCatching { sendControl(next.payload) }
+                    if (controlTxClosed.get() && !next.allowAfterStop) {
+                        runCatching { next.onDispatched?.invoke(false) }
+                        continue
                     }
+                    val sent = if (next.allowAfterStop || isReady()) {
+                        runCatching { sendControl(next.payload) }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    runCatching { next.onDispatched?.invoke(sent) }
                 }
                 is ControlTxEntry.Coalescable -> {
                     if (controlTxClosed.get()) continue
@@ -8218,14 +8274,24 @@ internal class RemoteDesktopController(
         payload: JsonObject,
         coalescableKey: String? = null,
         allowAfterStop: Boolean = false,
+        onDispatched: ((Boolean) -> Unit)? = null,
     ): Boolean {
         if (!hasAndroidMainLooper() || Thread.currentThread() === controlTxThread) {
-            return sendControl(payload)
+            val ok = sendControl(payload)
+            onDispatched?.invoke(ok)
+            return ok
         }
-        if (!allowAfterStop && !isReady()) return false
-        if (controlTxClosed.get()) return sendControl(payload)
-        return synchronized(controlTxLock) {
-            if (coalescableKey != null) {
+        if (!allowAfterStop && !isReady()) {
+            onDispatched?.invoke(false)
+            return false
+        }
+        if (controlTxClosed.get()) {
+            val ok = sendControl(payload)
+            onDispatched?.invoke(ok)
+            return ok
+        }
+        val scheduled = synchronized(controlTxLock) {
+            if (coalescableKey != null && onDispatched == null) {
                 var merged = false
                 for (idx in controlTxQueue.lastIndex downTo 0) {
                     when (val existing = controlTxQueue[idx]) {
@@ -8243,10 +8309,20 @@ internal class RemoteDesktopController(
                     controlTxQueue.addLast(ControlTxEntry.Coalescable(coalescableKey, payload))
                 }
             } else {
-                controlTxQueue.addLast(ControlTxEntry.Ordered(payload, allowAfterStop))
+                controlTxQueue.addLast(ControlTxEntry.Ordered(payload, allowAfterStop, onDispatched))
             }
             scheduleControlTxDrainLocked()
         }
+        if (!scheduled) {
+            synchronized(controlTxLock) {
+                if (onDispatched != null) {
+                    val idx = controlTxQueue.indexOfLast { it is ControlTxEntry.Ordered && it.onDispatched === onDispatched }
+                    if (idx >= 0) controlTxQueue.removeAt(idx)
+                }
+            }
+            onDispatched?.invoke(false)
+        }
+        return scheduled
     }
 
     private val directControlClient: RemoteDesktopUdpClient?

@@ -13,7 +13,9 @@
 - Orbis Bot 提示词、上下文组装与记忆体系严格遵守 [ADR-0116](docs/adr/0116-bot-prompt-assembly-and-targeted-memory-architecture.md)：System Prompt 仅保留核心身份、硬边界与底座适配，工具细则下沉至 Tool description；上下文严格按静态核心 -> `SOUL.md`/`MEMORY.md`/索引 -> 动态现场排序以保前缀缓存，未命中条件的规则（如后台静默、配额告警、未启用引擎特例）不注入；记忆与专题索引采用高指向性触发描述与 `When X -> Do Y` 具体事实，禁止泛化原则堆砌、跨层重复（`SOUL.md`/`skills/`/`MEMORY.md`）或重启无变更重灌。
 - 性能优化保持既有体验与同步语义，见 [ADR-0060](docs/adr/0060-mobile-relay-history-performance.md)；业务结果未确认时先核对。
 - 兼容性仅以已发版 Git tag（已有用户运行的版本）为边界，覆盖已发布 Host、Relay、App 与 Pi／Claude 等适配器的交叉版本组合及回退，见 [ADR-0064](docs/adr/0064-protocol-compatibility.md)。尚未进入任何已发版 tag 的提交直接按目标形态修改或替换，不保留过渡兼容层；已发版契约新增字段与能力按对端实际解析规则协商，注册帧与后续更新统一适配，可选字段和相同协议号仍须验证已发版旧端能否接收。
-- APP UI 避免解释性、补充性文案；确需提供时，须判断并采用低干扰的呈现形式，例如通过不显眼的 info 图标按钮点击后展示提示。
+- **UI 零解释性文字与强主次层级（硬性红线）**：
+  - **严禁解释性文案**：APP 与操控台/插件 UI 严禁出现说明书式、教学式或自夸式文字（如“免中键 3D 视口导航”、“按住倾斜手机或划动”、“旋转拨盘微调”等解释标题、副标题、横幅或括号快捷键赘述）；只保留高辨识度图标或最精炼的 2～4 字标准领域原词。确需提供低频说明时，仅允许通过不显眼的 info 图标点击后按需展示。
+  - **强视觉层级与按钮克制**：严禁将多个分区或几十个同权重按钮平铺堆砌成杂乱长列表；操控面板须通过顶层轻量页签保持单屏单层聚焦，每层以 **1 个核心交互主控件**（如触控板、精密拨盘、主滑块）为视觉重心，辅以至多 **1 行（3～4 个）高频操作胶囊**，果断砍除低频凑数按钮。
 - **路径与文件名中间省略保后缀（`S09`）**：单行或受限宽度展示目录路径、文件路径与文件名时，严禁直接对整串做尾部截断（`TextOverflow.Ellipsis` / `.truncationMode(.tail)` / `Text.ElideRight`）吃掉末级目录或扩展名。纯目录路径从中间省略并保留末级目录名（Android `MiddleEllipsizedText`、iOS `.truncationMode(.middle)`、Qt `Text.ElideMiddle`）；文件名及带文件名的路径必须**省略主名中间、完整保留扩展名**（含 `.tar.gz`、`.d.ts` 等复合扩展名，形如 `主名前缀…主名末尾.扩展名`，无扩展名或 `.DS_Store` 等点文件直接对全名中间省略），同时在读屏语义（`contentDescription` / `accessibilityLabel`）与桌面悬停提示中保留未省略全名。各端统一复用 `FileNameText` / `MiddleEllipsizedText` 等共用组件，禁止在工作区、附件、下载、变更清单等视图裸写尾部省略文本。
 - 新 feature / 场景使用新 ID，行为变化同步简述、实现及相关测试。
 - 跨端共享目录与资产统一在 `shared/` 维护唯一事实源并由脚本生成，禁止手改各端生成产物或分散硬编码：Agent 目录改 `shared/agent-catalog.json` 后运行 `python3 scripts/generate-agent-catalog.py`；Bot 头像与固定入口图标改 `shared/bot-avatar-catalog.json`、`shared/bot-avatars/` 及 `localization/mobile.json` 后运行 `python3 scripts/generate-bot-avatar-catalog.py` 与 `python3 scripts/generate-mobile-localizations.py`（CI 通过 `--check` 校验一致）。

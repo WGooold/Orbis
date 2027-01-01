@@ -800,8 +800,8 @@ struct StageWorkspaceView: View {
                                    !keyboardActive,
                                    launcherState == .closed {
                                     let maxConsoleH = min(
-                                        340,
-                                        max(210, (geo.size.height - effSafe.top - effSafe.bottom) * 0.44)
+                                        236,
+                                        max(216, (geo.size.height - effSafe.top - effSafe.bottom) * 0.34)
                                     )
                                     StagePluginSplitConsolePanel(
                                         palette: p,
@@ -2923,6 +2923,7 @@ struct StageSlidingSegmentedControl<ID: Hashable>: View {
     var trackCorner: CGFloat = 14
     var slotCorner: CGFloat = 10.5
     var minHeight: CGFloat = 36
+    var trackPadding: CGFloat = 3.5
     let onSelect: (ID) -> Void
 
     @Namespace private var recessNamespace
@@ -2963,7 +2964,7 @@ struct StageSlidingSegmentedControl<ID: Hashable>: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(3.5)
+        .padding(trackPadding)
         .stagePorcelainSurface(trackShape, palette: palette, inset: false, intensity: 0.42)
     }
 }
