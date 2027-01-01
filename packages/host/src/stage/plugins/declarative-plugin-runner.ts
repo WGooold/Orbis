@@ -4,7 +4,6 @@ import {
   type DeclarativePluginBinding,
   type ResolvedInputModifier,
   type StagePluginActivateResult,
-  type StagePluginDeactivateReason,
   type StagePluginEnvironment,
   type StagePluginFocusTarget,
   type StagePluginHostCallbacks,
@@ -314,7 +313,7 @@ export class DeclarativeStagePluginInstance implements StagePluginInstance {
     }
   }
 
-  async deactivate(_reason: StagePluginDeactivateReason): Promise<void> {
+  async deactivate(): Promise<void> {
     await this.#releaseHeldAndShuttle();
     if (this.#restorableToggles.size > 0) {
       const pid = this.#target?.pid;

@@ -625,7 +625,12 @@ describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Pac
     const stateDir = makeTempDir();
     const { helper, inputs, windowActions } = createFakeHelper();
     const surfaces: HostDesktopStagePluginSurfaceMessage[] = [];
-    const reopenedApps: Array<{ deviceId: string; sessionId: string; bundleId?: string; appName?: string }> = [];
+    const reopenedApps: Array<{
+      deviceId: string;
+      sessionId: string;
+      bundleId?: string | undefined;
+      appName?: string | undefined;
+    }> = [];
     let controlAllowed = false;
     let liveStagePid: number | undefined = undefined;
     let starterPreparedCalls = 0;
@@ -1071,7 +1076,7 @@ describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Pac
         await sendBl("edit_select_mode", "change", { value: "FACE" });
         await sendBl("mesh_select_all", "tap");
         await sendBl("mesh_extrude", "tap");
-        expect(String(surfaces.at(-1)?.notice ?? patches.at(-1)?.notice ?? "")).not.toContain("旋转拨盘");
+        expect(String(patches.at(-1)?.notice ?? "")).not.toContain("旋转拨盘");
         await sendBl("transform_dial", "change", { value: 2 });
         await sendBl("mesh_inset", "tap");
         await sendBl("mesh_bevel", "tap");
@@ -1667,9 +1672,7 @@ describe("StagePluginManager Pure Open Foundation & Pro Productivity Starter Pac
           deviceSupportsStagePlugins: () => true,
           deviceCanControlStagePlugins: () => true,
           getActiveStagePid: () => fakePid,
-          sendPluginSurface: (_did, msg) => {
-            if (msg.notice) notices.push(msg.notice);
-          },
+          sendPluginSurface: () => {},
           sendPluginState: (_did, msg) => {
             if (msg.notice) notices.push(msg.notice);
           },
