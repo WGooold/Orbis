@@ -83,6 +83,8 @@ class AppUpdateTest {
         assertFalse(isAllowedUpdateDownloadUrl(untrustedUrl))
         assertFalse(isAllowedUpdateDownloadUrl("https://orbising.com/v1/site"))
         assertTrue(isAllowedUpdateDownloadUrl("https://orbising.com/downloads/orbis.apk"))
+        assertTrue(isAllowedUpdateDownloadUrl("https://downloads.orbising.com/downloads/orbis.apk"))
+        assertTrue(isAllowedUpdateDownloadUrl("https://downloads.orbising.com/downloads/orbis-universal.apk"))
 
         val untrustedJson = """
             {

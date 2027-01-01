@@ -18,7 +18,7 @@ internal const val ORBIS_DOWNLOAD_PAGE_URL = "https://orbising.com/#download"
 internal const val APP_UPDATE_AUTO_CHECK_INTERVAL_MS = 4L * 60L * 60L * 1000L
 internal const val APP_UPDATE_SNOOZE_DURATION_MS = 24L * 60L * 60L * 1000L
 
-private val ALLOWED_UPDATE_HOSTS = setOf("orbising.com")
+private val ALLOWED_UPDATE_HOSTS = setOf("orbising.com", "downloads.orbising.com")
 private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
 private val updateJson = Json { ignoreUnknownKeys = true }
 
