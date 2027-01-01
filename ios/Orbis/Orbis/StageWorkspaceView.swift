@@ -271,6 +271,12 @@ struct StageWorkspaceView: View {
     @State private var tabletopDeckCollapsed = false
     @State private var manualHalfScreenDeck = false
     @State private var cDeckMode: StageCDeckMode = .keyboard
+    @State private var pluginSplitConsoleCollapsed = false
+    @State private var pluginMiniPodCollapsed = false
+    @State private var pluginPodOffset: CGSize = .zero
+    @State private var pluginPodDragBase: CGSize = .zero
+    @State private var pluginSheetOpen = false
+    @State private var lastAutoFocusedPluginId: String? = nil
     @State private var isLargeFormatContainer = false
     @State private var isSystemVerticalToolbarChrome = false
     @State private var canToggleHalfScreenDeckState = false
@@ -788,6 +794,33 @@ struct StageWorkspaceView: View {
                                 .padding(.top, canvasTopPad)
                                 .padding(.bottom, canvasBottomPad)
 
+                                if let pluginSurface = desktop.stagePluginSurface,
+                                   layout.chromeMode == .bottomBar,
+                                   !pluginSplitConsoleCollapsed,
+                                   !keyboardActive,
+                                   launcherState == .closed {
+                                    let maxConsoleH = min(
+                                        236,
+                                        max(216, (geo.size.height - effSafe.top - effSafe.bottom) * 0.34)
+                                    )
+                                    StagePluginSplitConsolePanel(
+                                        palette: p,
+                                        desktop: desktop,
+                                        surface: pluginSurface,
+                                        maxHeight: maxConsoleH,
+                                        onCollapse: {
+                                            withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                                                pluginSplitConsoleCollapsed = true
+                                            }
+                                        }
+                                    )
+                                    .padding(.leading, layout.compactBottomBar ? max(8, effSafe.leading + 6) : max(12, effSafe.leading + 10))
+                                    .padding(.trailing, layout.compactBottomBar ? max(8, effSafe.trailing + 6) : max(12, effSafe.trailing + 10))
+                                    .padding(.top, 4)
+                                    .padding(.bottom, 2)
+                                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                                }
+
                                 if layout.chromeMode == .bottomBar {
                                     let barFade = max(0, min(1, 1.0 - Double(livePeekFraction) * 1.45))
                                     let barLift = -min(18, liveLauncherHeightPt * 0.14)
@@ -869,6 +902,53 @@ struct StageWorkspaceView: View {
 
                         let overlayCenterX = layout.primaryOverlayFrame.midX
                         let overlayShiftX = overlayCenterX - geo.size.width * 0.5
+
+                        // Floating Mist Porcelain Stage Plugin Mini Pod (collapsed split console or landscape rail mode)
+                        if let pluginSurface = desktop.stagePluginSurface,
+                           launcherState == .closed,
+                           !keyboardActive,
+                           !isTabletopMode,
+                           (pluginSplitConsoleCollapsed || layout.chromeMode != .bottomBar) {
+                            let maxDx = max(24, layout.primaryOverlayFrame.width * 0.5 - 120)
+                            let maxDy = max(24, layout.primaryOverlayFrame.height - canvasTopPad - 96)
+                            let clampedDx = min(maxDx, max(-maxDx, pluginPodOffset.width))
+                            let clampedDy = min(maxDy, max(-maxDy, pluginPodOffset.height))
+                            VStack {
+                                Spacer()
+                                StagePluginMiniPod(
+                                    palette: p,
+                                    desktop: desktop,
+                                    surface: pluginSurface,
+                                    collapsed: $pluginMiniPodCollapsed,
+                                    onExpandConsole: {
+                                        withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                                            if layout.chromeMode == .bottomBar {
+                                                pluginSplitConsoleCollapsed = false
+                                            } else if layout.canToggleHalfScreenDeck {
+                                                cDeckMode = .plugin
+                                                tabletopDeckCollapsed = false
+                                                manualHalfScreenDeck = true
+                                            } else {
+                                                pluginSheetOpen = true
+                                            }
+                                        }
+                                    },
+                                    onDragChanged: { translation in
+                                        pluginPodOffset = CGSize(
+                                            width: pluginPodDragBase.width + translation.width,
+                                            height: pluginPodDragBase.height + translation.height
+                                        )
+                                    },
+                                    onDragEnded: {
+                                        pluginPodOffset = CGSize(width: clampedDx, height: clampedDy)
+                                        pluginPodDragBase = pluginPodOffset
+                                    }
+                                )
+                                .padding(.bottom, layout.chromeMode == .bottomBar ? (effSafe.bottom + 62) : max(14, effSafe.bottom + 10))
+                                .offset(x: overlayShiftX + clampedDx, y: clampedDy)
+                            }
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                        }
 
                         // Draggable Tactile Porcelain Mouse Microswitch & Wheel Capsule (`[左键 | 中键↕ | 右键 | 滚轮 | ✕]`)
                         if desktop.mouseSwitchState.capsuleVisible, desktop.controlEnabled, launcherState == .closed {
@@ -1300,12 +1380,63 @@ struct StageWorkspaceView: View {
         .sheet(isPresented: $menuSheetOpen) {
             StageAppMenuSheet(
                 desktop: desktop,
+                onOpenPluginConsole: desktop.stagePluginSurface != nil ? {
+                    menuSheetOpen = false
+                    withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                        if canToggleHalfScreenDeckState {
+                            cDeckMode = .plugin
+                            tabletopDeckCollapsed = false
+                            manualHalfScreenDeck = true
+                        } else if containerHeightState >= 520 {
+                            pluginSplitConsoleCollapsed = false
+                        } else {
+                            pluginSheetOpen = true
+                        }
+                    }
+                } : nil,
                 onDismiss: { menuSheetOpen = false }
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             .presentationBackground(p.base)
             .modifier(StageAdaptiveFormSheetModifier(isLargeFormat: isLargeFormatContainer))
+        }
+        .sheet(isPresented: $pluginSheetOpen) {
+            if let pluginSurface = desktop.stagePluginSurface {
+                VStack(spacing: 0) {
+                    StagePluginSplitConsolePanel(
+                        palette: p,
+                        desktop: desktop,
+                        surface: pluginSurface,
+                        maxHeight: .infinity,
+                        onCollapse: { pluginSheetOpen = false }
+                    )
+                }
+                .padding(12)
+                .background(p.base.ignoresSafeArea())
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.hidden)
+                .presentationBackground(p.base)
+                .modifier(StageAdaptiveFormSheetModifier(isLargeFormat: isLargeFormatContainer))
+            }
+        }
+        .onChange(of: desktop.stagePluginSurface?.pluginId) { _, nextPluginId in
+            withAnimation(reduced ? nil : .spring(response: 0.28, dampingFraction: 0.88)) {
+                if let nextPluginId {
+                    if nextPluginId != lastAutoFocusedPluginId {
+                        lastAutoFocusedPluginId = nextPluginId
+                        pluginSplitConsoleCollapsed = false
+                        pluginMiniPodCollapsed = false
+                        cDeckMode = .plugin
+                    }
+                } else {
+                    lastAutoFocusedPluginId = nil
+                    pluginSheetOpen = false
+                    if cDeckMode == .plugin {
+                        cDeckMode = .keyboard
+                    }
+                }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             updateKeyboardHeight(from: note, hiding: false)
@@ -2779,12 +2910,12 @@ private struct StageWorkspaceMenuDiscButton: View {
 
 // MARK: - VITALITY-02 Sliding-Recess Porcelain Segmented Control
 
-private struct StageSlidingSegmentedOption<ID: Hashable>: Identifiable {
+struct StageSlidingSegmentedOption<ID: Hashable>: Identifiable {
     let id: ID
     let title: String
 }
 
-private struct StageSlidingSegmentedControl<ID: Hashable>: View {
+struct StageSlidingSegmentedControl<ID: Hashable>: View {
     @Environment(\.orbisReduceMotion) private var reduced
     let palette: OrbisPalette
     let options: [StageSlidingSegmentedOption<ID>]
@@ -2792,6 +2923,7 @@ private struct StageSlidingSegmentedControl<ID: Hashable>: View {
     var trackCorner: CGFloat = 14
     var slotCorner: CGFloat = 10.5
     var minHeight: CGFloat = 36
+    var trackPadding: CGFloat = 3.5
     let onSelect: (ID) -> Void
 
     @Namespace private var recessNamespace
@@ -2832,7 +2964,7 @@ private struct StageSlidingSegmentedControl<ID: Hashable>: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(3.5)
+        .padding(trackPadding)
         .stagePorcelainSurface(trackShape, palette: palette, inset: false, intensity: 0.42)
     }
 }
@@ -4176,6 +4308,7 @@ struct PhoneSignaturePadSheet: View {
 
 private struct StageAppMenuSheet: View {
     @ObservedObject var desktop: RemoteDesktopController
+    var onOpenPluginConsole: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -4250,6 +4383,41 @@ private struct StageAppMenuSheet: View {
                 if desktop.stageMenuLoading {
                     OrbisStatusDot(tone: p.accent, working: true)
                 }
+            }
+
+            if let pluginSurface = desktop.stagePluginSurface, let onOpenPluginConsole {
+                Button {
+                    OrbisHaptics.selectionChanged()
+                    onOpenPluginConsole()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: pluginSurface.icon ?? "cube.transparent")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(p.accent)
+                        Text(pluginSurface.displayTitle)
+                            .font(.orbisLabel(.semibold))
+                            .foregroundStyle(p.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        Text(L10n.tr("展开控制台"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(p.accent)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(p.accent)
+                    }
+                    .padding(.horizontal, 13)
+                    .frame(height: 38)
+                }
+                .buttonStyle(
+                    StagePorcelainButtonStyle(
+                        shape: RoundedRectangle(cornerRadius: 13, style: .continuous),
+                        palette: p,
+                        selected: false,
+                        intensity: 0.48
+                    )
+                )
+                .accessibilityIdentifier("stage-menu-open-plugin-console")
             }
 
             // Recessed porcelain search well
@@ -5868,19 +6036,33 @@ private struct StageTabletopControlDeckView<
                 .buttonStyle(StagePorcelainButtonStyle(shape: Capsule(), palette: p, selected: false, intensity: 0.42))
                 .accessibilityIdentifier("stage-tabletop-app-pill")
 
+                let hasPlugin = desktop.stagePluginSurface != nil
+                let cDeckOptions: [StageSlidingSegmentedOption<StageCDeckMode>] = {
+                    var list: [StageSlidingSegmentedOption<StageCDeckMode>] = []
+                    if let pluginSurface = desktop.stagePluginSurface {
+                        list.append(
+                            StageSlidingSegmentedOption(
+                                id: StageCDeckMode.plugin,
+                                title: pluginSurface.displayShortTitle
+                            )
+                        )
+                    }
+                    list.append(StageSlidingSegmentedOption(id: StageCDeckMode.keyboard, title: L10n.tr("键盘")))
+                    list.append(StageSlidingSegmentedOption(id: StageCDeckMode.trackpad, title: L10n.tr("触控板")))
+                    return list
+                }()
+                let effectiveDeckMode: StageCDeckMode = (!hasPlugin && cDeckMode == .plugin) ? .keyboard : cDeckMode
+
                 StageSlidingSegmentedControl(
                     palette: p,
-                    options: [
-                        StageSlidingSegmentedOption(id: StageCDeckMode.keyboard, title: L10n.tr("键盘")),
-                        StageSlidingSegmentedOption(id: StageCDeckMode.trackpad, title: L10n.tr("触控板")),
-                    ],
-                    selection: cDeckMode,
+                    options: cDeckOptions,
+                    selection: effectiveDeckMode,
                     trackCorner: 12,
                     slotCorner: 9,
                     minHeight: compactHeader ? 24 : 27,
                     onSelect: { next in cDeckMode = next }
                 )
-                .frame(width: 136)
+                .frame(width: hasPlugin ? 198 : 136)
                 .accessibilityIdentifier("stage-cdeck-mode-toggle")
 
                 Spacer(minLength: 2)
@@ -5935,7 +6117,16 @@ private struct StageTabletopControlDeckView<
                 )
             }
 
-            if cDeckMode == .keyboard {
+            if cDeckMode == .plugin, let pluginSurface = desktop.stagePluginSurface {
+                StagePluginDeckView(
+                    palette: p,
+                    desktop: desktop,
+                    surface: pluginSurface
+                )
+                .padding(.horizontal, 4)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityIdentifier("stage-cdeck-plugin")
+            } else if cDeckMode == .keyboard || (cDeckMode == .plugin && desktop.stagePluginSurface == nil) {
                 StagePorcelainKeyboardDeckView(
                     palette: p,
                     desktop: desktop,

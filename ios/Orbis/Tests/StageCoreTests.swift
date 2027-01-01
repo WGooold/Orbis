@@ -2932,6 +2932,177 @@ struct StageCoreTests {
         #expect(fallbackLog.snapshot() == ["bh:down", "bh:up", "bh:post"])
     }
 
+    @Test("ADR-0158 Stage Plugin 6 Porcelain primitives, wrap-safe rotary dial ticks, gimbal-lock-free IMU quaternion delta, and surface/state lifecycle")
+    @MainActor
+    func adr0158StagePluginPrimitivesKinematicsAndLifecycle() throws {
+        // 1. Bidirectional feature gating (`host.desktop.stage.plugins.v1` requires both sides + `host.desktop.stage.v1`)
+        #expect(readyAdmitsDesktopStagePlugins([
+            "hostFeatures": [hostRemoteDesktopFeature, hostDesktopStageFeature, hostDesktopStagePluginsFeature],
+            "deviceFeatures": [hostRemoteDesktopFeature, hostDesktopStageFeature, hostDesktopStagePluginsFeature],
+        ]))
+        #expect(!readyAdmitsDesktopStagePlugins([
+            "hostFeatures": [hostRemoteDesktopFeature, hostDesktopStageFeature],
+            "deviceFeatures": [hostRemoteDesktopFeature, hostDesktopStageFeature, hostDesktopStagePluginsFeature],
+        ]))
+
+        // 2. Rotary dial wrap-safe tick math across `-pi / +pi` seam (24 detents/rev = pi/12 rad/tick)
+        let cwWrap = computeStageDialAngleDeltaTicks(
+            prevAngleRad: .pi - 0.10,
+            nextAngleRad: -.pi + 0.20,
+            accumulatedRad: 0.0
+        )
+        #expect(cwWrap.ticks == 1)
+        let ccwWrap = computeStageDialAngleDeltaTicks(
+            prevAngleRad: -.pi + 0.10,
+            nextAngleRad: .pi - 0.20,
+            accumulatedRad: 0.0
+        )
+        #expect(ccwWrap.ticks == -1)
+
+        // 3. Gimbal-lock-free relative body-frame IMU orientation even when phone is held upright at 90 deg pitch!
+        let s45 = sqrt(0.5)
+        let anchorVertical90 = (w: s45, x: s45, y: 0.0, z: 0.0)
+        // Panning 30 deg left around phone's body +Y axis (`q_current = q_anchor * q_body_yaw(30deg)`)
+        let half30 = 15.0 * .pi / 180.0
+        let cy = cos(half30), sy = sin(half30)
+        let curPanned = (
+            w: anchorVertical90.w * cy,
+            x: anchorVertical90.x * cy,
+            y: anchorVertical90.w * sy,
+            z: anchorVertical90.x * sy
+        )
+        let relImu = computeStageRelativeImuDegrees(anchorQuat: anchorVertical90, currentQuat: curPanned)
+        #expect(abs(relImu.yaw - 30.0) < 0.15)
+        #expect(abs(relImu.pitch) < 0.15)
+        #expect(abs(relImu.roll) < 0.15)
+
+        // 4. RemoteDesktopController surface, state patch, 220ms slider echo guard, IMU & shuttle wire encoding, and teardown
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        desktop.setSupportsDesktopStage(true)
+        desktop.setSupportsDesktopStagePlugins(true)
+        #expect(desktop.startSession())
+        let sid = try #require(desktop.activeSessionId)
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "activeSessionId": sid,
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [["id": "1", "name": "Stage", "width": 1440, "height": 900, "isPrimary": true]],
+            "stage": ["mode": "stage", "backend": "cg_virtual_display", "activeWindowId": "w-1"],
+        ])
+
+        let rawSurfaceDict: [String: Any] = [
+            "type": "host.desktop.stage.plugin.surface",
+            "sessionId": sid,
+            "revision": 1,
+            "surface": [
+                "pluginId": "blender-studio",
+                "title": "Blender 3D 专业工作台",
+                "titleEn": "Blender 3D Workstation",
+                "shortTitle": "Blender 台",
+                "shortTitleEn": "Blender",
+                "status": ["id": "workspace_status", "actionId": "undo_action", "actionLabel": "撤销"],
+                "sections": [
+                    [
+                        "id": "main",
+                        "controls": [
+                            ["kind": "imu", "id": "viewport_nav_pad", "label": "3D 视口导航", "tone": "accent"],
+                            ["kind": "dial", "id": "transport_dial", "label": "飞梭", "shuttle": true, "unit": "f"],
+                            ["kind": "slider", "id": "dof_fstop", "label": "景深", "min": 0.8, "max": 16.0, "step": 0.2, "unit": "f/", "precision": 1],
+                            ["kind": "slider", "id": "subsurf_levels", "label": "视口细分", "min": 0, "max": 6, "step": 1, "unit": "lv", "precision": 0],
+                            ["kind": "segmented", "id": "object_mode", "options": [["id": "OBJECT", "label": "物体"], ["id": "EDIT", "label": "编辑"], ["id": "SCULPT", "label": "雕刻"]]],
+                            ["kind": "scrub", "id": "timeline_scrub", "label": "搓帧"],
+                            ["kind": "button", "id": "auto_key_toggle", "label": "自动录帧", "behavior": "toggle"],
+                        ],
+                    ],
+                ],
+                "pinnedIds": ["auto_key_toggle"],
+            ],
+            "state": [
+                "workspace_status": ["text": "Project.blend · Cube [物体] · F1/250", "tone": "neutral"],
+                "dof_fstop": 2.4,
+                "subsurf_levels": 0,
+                "transport_dial": 1,
+                "auto_key_toggle": true,
+                "object_mode": "OBJECT",
+            ],
+        ]
+        // Round-trip through real JSONSerialization (where JSON 0 and 1 become NSNumber that can bridge to Bool)
+        let wireData = try JSONSerialization.data(withJSONObject: rawSurfaceDict)
+        let wireDecoded = try #require(try JSONSerialization.jsonObject(with: wireData) as? [String: Any])
+        desktop.consumeStagePluginSurface(wireDecoded)
+        let surf = try #require(desktop.stagePluginSurface)
+        #expect(surf.pluginId == "blender-studio")
+        #expect(surf.sections.first?.controls.count == 7)
+        if case .slider(let dofCtrl) = surf.sections[0].controls[2] {
+            #expect(dofCtrl.formattedValue(1.4) == "f/1.4")
+        } else {
+            Issue.record("Expected dof_fstop slider at index 2")
+        }
+        if case .slider(let subCtrl) = surf.sections[0].controls[3] {
+            #expect(subCtrl.min == 0.0)
+            #expect(subCtrl.step == 1.0)
+            #expect(subCtrl.formattedValue(0) == "0 lv")
+        } else {
+            Issue.record("Expected subsurf_levels slider with min=0, step=1 to survive JSONSerialization")
+        }
+        #expect(desktop.stagePluginState["subsurf_levels"] == .number(0))
+        #expect(desktop.stagePluginState["transport_dial"] == .number(1))
+        #expect(desktop.stagePluginState["auto_key_toggle"] == .bool(true))
+
+        // Local slider drag sets optimistic value & guards against stale server patch within 220ms
+        sent.removeAll()
+        desktop.sendStagePluginAction(controlId: "dof_fstop", event: .change, value: .number(1.2))
+        #expect(desktop.stagePluginState["dof_fstop"]?.numberValue == 1.2)
+        desktop.consumeStagePluginState([
+            "type": "host.desktop.stage.plugin.state",
+            "sessionId": sid,
+            "pluginId": "blender-studio",
+            "revision": 2,
+            "patch": ["dof_fstop": 2.4, "auto_key_toggle": true],
+            "notice": "已开启自动录帧",
+        ])
+        #expect(desktop.stagePluginState["dof_fstop"]?.numberValue == 1.2)
+        #expect(desktop.stagePluginState["auto_key_toggle"]?.boolValue == true)
+        #expect(desktop.stageNotice == "已开启自动录帧")
+
+        // IMU down -> imu sample -> up & shuttle brake=0 serialize properly
+        sent.removeAll()
+        desktop.sendStagePluginAction(controlId: "director_imu", event: .down)
+        desktop.sendStagePluginAction(
+            controlId: "director_imu",
+            event: .imu,
+            imu: StagePluginImuSample(pitch: 14.5, yaw: -22.0, roll: 2.5)
+        )
+        desktop.sendStagePluginAction(controlId: "director_imu", event: .up)
+        desktop.sendStagePluginAction(controlId: "transport_dial", event: .shuttle, value: .number(0))
+
+        let pluginActions = sent.filter { ($0["type"] as? String) == "host.desktop.stage.plugin.action" }
+        #expect(pluginActions.map { $0["event"] as? String ?? "" } == ["down", "imu", "up", "shuttle"])
+        let imuDict = try #require(pluginActions[1]["imu"] as? [String: Double])
+        #expect(imuDict["yaw"] == -22.0)
+
+        // Null surface clears plugin state cleanly
+        desktop.consumeStagePluginSurface([
+            "type": "host.desktop.stage.plugin.surface",
+            "sessionId": sid,
+            "revision": 5,
+            "surface": NSNull(),
+            "state": [:],
+        ])
+        #expect(desktop.stagePluginSurface == nil)
+        #expect(desktop.stagePluginState.isEmpty)
+        desktop.stopSession(sendStop: false)
+    }
+
     @Test("Stage switching curtain confirms on post-switch windowId transitions without process-name heuristics")
     func stageSwitchingCurtainWindowTransitionConfirmation() {
         let chromeLnk = "C:\\Users\\demo\\TaskBar\\Google Chrome.lnk"

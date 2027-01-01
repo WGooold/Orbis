@@ -1124,6 +1124,7 @@ final class HostConnection: ObservableObject {
     @Published private(set) var supportsDesktopStage = false {
         didSet { if oldValue != supportsDesktopStage { homeViewRevision &+= 1 } }
     }
+    @Published private(set) var supportsDesktopStagePlugins = false
     @Published private(set) var supportsDesktopNotifications = false {
         didSet { if oldValue != supportsDesktopNotifications { homeViewRevision &+= 1 } }
     }
@@ -1162,6 +1163,7 @@ final class HostConnection: ObservableObject {
             ? [
                 hostRemoteDesktopFeature,
                 hostDesktopStageFeature,
+                hostDesktopStagePluginsFeature,
                 hostDesktopNotificationsFeature,
                 hostDesktopHevcFeature,
                 hostDesktopMomentumFeature,
@@ -1236,6 +1238,7 @@ final class HostConnection: ObservableObject {
         supportsHostResources = false
         supportsRemoteDesktop = false
         supportsDesktopStage = false
+        supportsDesktopStagePlugins = false
         supportsDesktopNotifications = false
         desktopCapabilitiesConfirmed = false
         pendingDeviceFeatures = nil
@@ -5112,6 +5115,7 @@ final class HostConnection: ObservableObject {
                features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature) ||
                features.contains(hostRemoteDesktopFeature) && !readyAdmitsRemoteDesktop(message) ||
                features.contains(hostDesktopStageFeature) && !readyAdmitsDesktopStage(message) ||
+               features.contains(hostDesktopStagePluginsFeature) && !readyAdmitsDesktopStagePlugins(message) ||
                features.contains(hostDesktopNotificationsFeature) && !readyAdmitsDesktopNotifications(message) ||
                features.contains(hostDesktopHevcFeature) && !readyAdmitsDesktopHevc(message) ||
                features.contains(hostDesktopMomentumFeature) && !readyAdmitsDesktopMomentum(message) ||
@@ -5217,6 +5221,7 @@ final class HostConnection: ObservableObject {
             let hostOffersDesktop = (message["hostFeatures"] as? [String])?.contains(hostRemoteDesktopFeature) == true
             let remoteDesktopAdmitted = readyAdmitsRemoteDesktop(message)
             let desktopStageAdmitted = remoteDesktopAdmitted && readyAdmitsDesktopStage(message)
+            let desktopStagePluginsAdmitted = desktopStageAdmitted && readyAdmitsDesktopStagePlugins(message)
             let desktopNotificationsAdmitted = remoteDesktopAdmitted && readyAdmitsDesktopNotifications(message)
             let desktopHevcAdmitted = remoteDesktopAdmitted && readyAdmitsDesktopHevc(message)
             let desktopMomentumAdmitted = remoteDesktopAdmitted && readyAdmitsDesktopMomentum(message)
@@ -5231,8 +5236,10 @@ final class HostConnection: ObservableObject {
             }
             supportsRemoteDesktop = remoteDesktopAdmitted
             supportsDesktopStage = desktopStageAdmitted
+            supportsDesktopStagePlugins = desktopStagePluginsAdmitted
             supportsDesktopNotifications = desktopNotificationsAdmitted
             remoteDesktop.setSupportsDesktopStage(desktopStageAdmitted)
+            remoteDesktop.setSupportsDesktopStagePlugins(desktopStagePluginsAdmitted)
             remoteDesktop.setSupportsDesktopNotifications(desktopNotificationsAdmitted)
             remoteDesktop.setSupportsDesktopHevc(desktopHevcAdmitted)
             remoteDesktop.setSupportsDesktopMomentum(desktopMomentumAdmitted)
@@ -5799,6 +5806,12 @@ final class HostConnection: ObservableObject {
         case "host.desktop.stage.event":
             guard channel != nil, supportsRemoteDesktop, supportsDesktopStage else { return }
             remoteDesktop.consumeStageEvent(message)
+        case "host.desktop.stage.plugin.surface":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage, supportsDesktopStagePlugins else { return }
+            remoteDesktop.consumeStagePluginSurface(message)
+        case "host.desktop.stage.plugin.state":
+            guard channel != nil, supportsRemoteDesktop, supportsDesktopStage, supportsDesktopStagePlugins else { return }
+            remoteDesktop.consumeStagePluginState(message)
         case "host.shared_workspace.roots.result":
             guard channel != nil else { return }
             let requestId = message["requestId"] as? String ?? ""
@@ -6061,6 +6074,7 @@ final class HostConnection: ObservableObject {
                 "host.desktop.stage.launcher.state", "host.desktop.stage.window.action.result",
                 "host.desktop.stage.text.commit.result", "host.desktop.stage.menu.state",
                 "host.desktop.stage.menu.invoke.result", "host.desktop.stage.event",
+                "host.desktop.stage.plugin.surface", "host.desktop.stage.plugin.state",
                 "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result",
                 "host.shared_workspace.write_file.result", "host.shared_workspace.rename.result",
                 "host.shared_workspace.locate.result", "host.shared_workspace.dependencies.result",

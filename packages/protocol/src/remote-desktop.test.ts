@@ -654,4 +654,153 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
     });
     expect(momentumInput.type).toBe("host.desktop.input");
   });
+
+  it("validates ADR-0158 Stage Plugin Host 6 Porcelain primitives (including dial & imu) while keeping StageState strict", () => {
+    const surfaceMsg = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.stage.plugin.surface",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      revision: 1,
+      surface: {
+        pluginId: "blender-studio",
+        title: "Blender 3D 专业工作台",
+        titleEn: "Blender 3D Workstation",
+        shortTitle: "Blender 台",
+        shortTitleEn: "Blender",
+        icon: "cube.transparent.fill",
+        status: {
+          id: "workspace_status",
+          actionId: "undo_action",
+          actionLabel: "撤销",
+          actionLabelEn: "Undo",
+        },
+        sections: Array.from({ length: 6 }, (_, sIdx) =>
+          sIdx === 0
+            ? {
+                id: "viewport_nav",
+                title: "免中键 3D 视口导航与视角",
+                controls: [
+                  {
+                    kind: "imu" as const,
+                    id: "viewport_nav_pad",
+                    label: "按住环绕 / 平移 / 推拉 3D 视口",
+                    labelEn: "Hold to Orbit / Pan / Dolly 3D View",
+                    icon: "move.3d",
+                    tone: "accent" as const,
+                    wide: true,
+                    hint: "按住划动或倾斜手机实时操控 3D 视口",
+                  },
+                  {
+                    kind: "dial" as const,
+                    id: "timeline_dial",
+                    label: "逐帧时间轴",
+                    labelEn: "Frame Jog / Shuttle",
+                    shuttle: true,
+                    unit: "f",
+                  },
+                  {
+                    kind: "slider" as const,
+                    id: "insp_cam_fstop",
+                    label: "光圈 f-stop",
+                    min: 0.8,
+                    max: 22,
+                    step: 0.1,
+                    unit: "f/",
+                    precision: 1,
+                  },
+                  {
+                    kind: "segmented" as const,
+                    id: "workspace_page",
+                    options: [
+                      { id: "MEDIA", label: "媒体" },
+                      { id: "CUT", label: "快编" },
+                      { id: "EDIT", label: "剪辑" },
+                      { id: "COLOR", label: "调色" },
+                      { id: "FAIRLIGHT", label: "音频" },
+                      { id: "DELIVER", label: "交付" },
+                    ],
+                  },
+                  {
+                    kind: "scrub" as const,
+                    id: "timeline_zoom",
+                    label: "轨道缩放",
+                  },
+                  ...Array.from({ length: 7 }, (__, bIdx) => ({
+                    kind: "button" as const,
+                    id: `pro_btn_${bIdx}`,
+                    label: `工具 ${bIdx}`,
+                    behavior: "tap" as const,
+                  })),
+                ],
+              }
+            : {
+                id: `sec_${sIdx}`,
+                controls: [
+                  {
+                    kind: "button" as const,
+                    id: `sec_btn_${sIdx}`,
+                    label: `操作 ${sIdx}`,
+                  },
+                ],
+              },
+        ),
+        pinnedIds: ["pro_btn_0"],
+      },
+      state: {
+        workspace_status: { text: "Scene.blend · Cube [物体] · F12/240", tone: "neutral" },
+        timeline_dial: "F12",
+        insp_cam_fstop: 1.4,
+        workspace_page: "COLOR",
+        pro_btn_0: false,
+      },
+    });
+    expect(
+      surfaceMsg.type === "host.desktop.stage.plugin.surface" &&
+        surfaceMsg.surface?.sections.length === 6 &&
+        surfaceMsg.surface.sections[0]?.controls.length === 12,
+    ).toBe(true);
+
+    const imuAction = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.plugin.action",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-imu-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      pluginId: "blender-studio",
+      controlId: "viewport_nav_pad",
+      event: "imu",
+      imu: { pitch: 12.5, yaw: -24.2, roll: 3.1 },
+    });
+    expect(imuAction.type === "host.desktop.stage.plugin.action" && imuAction.imu?.yaw).toBe(-24.2);
+
+    const shuttleAction = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.stage.plugin.action",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-shuttle-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      pluginId: "video-studio",
+      controlId: "transport_dial",
+      event: "shuttle",
+      value: 2,
+    });
+    expect(shuttleAction.type === "host.desktop.stage.plugin.action" && shuttleAction.value).toBe(2);
+
+    // Must never leak unknown plugin keys into legacy strict RemoteDesktopStageStateSchema (v0.1.37/v0.1.38 interop)
+    expect(() =>
+      RelayToDeviceMessageSchema.parse({
+        type: "host.desktop.state",
+        protocolVersion: PROTOCOL_VERSION,
+        platform: "darwin",
+        policy: { enabled: true, allowInput: true },
+        permissions: { screenRecording: "granted", accessibility: "granted" },
+        displays: [],
+        supportedCodecs: ["h264"],
+        stage: {
+          mode: "stage",
+          backend: "cg_virtual_display",
+          activeWindowId: "1024",
+          activePluginId: "blender-studio",
+        },
+      }),
+    ).toThrow();
+  });
 });

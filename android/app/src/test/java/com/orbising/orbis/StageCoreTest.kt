@@ -3610,6 +3610,155 @@ class StageCoreTest {
     }
 
     @Test
+    fun stagePluginsNegotiateParse6PrimitivesWrapDialQuaternionImuAndCoalesceActions() {
+        val readyBoth = buildJsonObject {
+            put("hostFeatures", kotlinx.serialization.json.buildJsonArray {
+                add(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP))
+                add(JsonPrimitive(HOST_FEATURE_DESKTOP_STAGE))
+                add(JsonPrimitive(HOST_FEATURE_DESKTOP_STAGE_PLUGINS))
+            })
+            put("deviceFeatures", kotlinx.serialization.json.buildJsonArray {
+                add(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP))
+                add(JsonPrimitive(HOST_FEATURE_DESKTOP_STAGE))
+                add(JsonPrimitive(HOST_FEATURE_DESKTOP_STAGE_PLUGINS))
+            })
+        }
+        assertTrue(readyAdmitsRemoteDesktopStagePlugins(readyBoth))
+
+        // Wrap-safe 24-detent rotary dial math across +PI -> -PI seam
+        val cwWrap = computeStageDialAngleDeltaTicks(
+            prevAngleRad = Math.PI - 0.14,
+            nextAngleRad = -Math.PI + 0.16,
+            accumulatedRad = 0.0,
+        )
+        assertEquals(1, cwWrap.ticks)
+
+        // Gimbal-lock-free relative body-frame quaternion IMU even at 90deg vertical pitch
+        val s45 = kotlin.math.sqrt(0.5)
+        val anchorVertical = doubleArrayOf(s45, s45, 0.0, 0.0)
+        assertEquals(
+            StagePluginImuSampleUi(0.0, 0.0, 0.0),
+            computeStageRelativeImuDegrees(
+                anchorVertical[0], anchorVertical[1], anchorVertical[2], anchorVertical[3],
+                anchorVertical[0], anchorVertical[1], anchorVertical[2], anchorVertical[3],
+            ),
+        )
+        val halfYaw = 15.0 * Math.PI / 180.0
+        val cy = kotlin.math.cos(halfYaw)
+        val sy = kotlin.math.sin(halfYaw)
+        // Post-multiply body-frame Y rotation: q_cur = q_anchor * (cy + sy * j), where i * j = +k
+        val curYawed = doubleArrayOf(
+            anchorVertical[0] * cy - anchorVertical[2] * sy,
+            anchorVertical[1] * cy - anchorVertical[3] * sy,
+            anchorVertical[0] * sy + anchorVertical[2] * cy,
+            anchorVertical[1] * sy + anchorVertical[3] * cy,
+        )
+        val relSample = computeStageRelativeImuDegrees(
+            anchorVertical[0], anchorVertical[1], anchorVertical[2], anchorVertical[3],
+            curYawed[0], curYawed[1], curYawed[2], curYawed[3],
+        )
+        assertEquals(30.0, relSample.yaw, 0.05)
+        assertEquals(0.0, relSample.pitch, 0.05)
+
+        // Parse 6-primitive surface + controller lifecycle
+        val surfaceJson = json.parseToJsonElement(
+            """
+            {
+              "type": "host.desktop.stage.plugin.surface",
+              "sessionId": "s-plug-1",
+              "revision": 1,
+              "surface": {
+                "pluginId": "blender-studio",
+                "title": "Blender 3D 专业工作台",
+                "shortTitle": "Blender 台",
+                "status": { "id": "workspace_status", "actionId": "undo_action", "actionLabel": "撤销" },
+                "pinnedIds": ["play"],
+                "sections": [{
+                  "id": "main",
+                  "controls": [
+                    { "kind": "button", "id": "play", "label": "播放", "behavior": "toggle" },
+                    { "kind": "segmented", "id": "mode", "options": [{"id": "OBJECT", "label": "物体"}, {"id": "EDIT", "label": "编辑"}, {"id": "SCULPT", "label": "雕刻"}] },
+                    { "kind": "slider", "id": "dof", "label": "光圈", "min": 0.5, "max": 8.0, "step": 0.1, "unit": "f/", "precision": 1 },
+                    { "kind": "scrub", "id": "frame", "label": "帧步进", "unit": "f" },
+                    { "kind": "dial", "id": "jog", "label": "飞梭", "shuttle": true },
+                    { "kind": "imu", "id": "viewport_nav_pad", "label": "3D 视口导航", "tone": "accent" }
+                  ]
+                }]
+              },
+              "state": { "dof": 1.4, "mode": "OBJECT" }
+            }
+            """
+        ).jsonObject
+        val surfaceMsg = parseHostDesktopStagePluginSurfaceMessage(surfaceJson)
+        assertNotNull(surfaceMsg?.surface)
+        assertEquals(6, surfaceMsg!!.surface!!.sections.first().controls.size)
+        val dofCtrl = surfaceMsg.surface!!.sections.first().controls[2] as StagePluginControlUi.Slider
+        assertEquals("f/1.4", dofCtrl.formattedValue(1.4))
+
+        val sent = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-stage-plugins-test",
+            sendControl = { payload ->
+                sent.add(payload)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            controller.setStagePluginsFeatureNegotiated(true)
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            val sid = controller.uiState.value.sessionId!!
+
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    for ((k, v) in surfaceJson) {
+                        if (k == "sessionId") put("sessionId", JsonPrimitive(sid)) else put(k, v)
+                    }
+                },
+            )
+            assertEquals("blender-studio", controller.uiState.value.stagePluginSurface?.pluginId)
+            assertEquals(1.4, controller.uiState.value.stagePluginState["dof"]?.numberOrNull ?: 0.0, 0.01)
+
+            sent.clear()
+            // Segmented switch dispatches immediately (0ms)
+            controller.sendStagePluginAction(
+                controlId = "mode",
+                event = StagePluginActionEvent.Change,
+                value = StagePluginValueUi.StringVal("SCULPT"),
+            )
+            val segAction = synchronized(sent) {
+                sent.lastOrNull { it["type"]?.jsonPrimitive?.content == "host.desktop.stage.plugin.action" }
+            }
+            assertNotNull(segAction)
+            assertEquals("SCULPT", segAction!!["value"]?.jsonPrimitive?.content)
+
+            // IMU down -> sample -> up flushes cleanly
+            sent.clear()
+            controller.sendStagePluginAction(controlId = "viewport_nav_pad", event = StagePluginActionEvent.Down)
+            controller.sendStagePluginAction(
+                controlId = "viewport_nav_pad",
+                event = StagePluginActionEvent.Imu,
+                imu = StagePluginImuSampleUi(pitch = 12.5, yaw = -24.0, roll = 0.0),
+            )
+            controller.sendStagePluginAction(controlId = "viewport_nav_pad", event = StagePluginActionEvent.Up)
+            val imuEvents = synchronized(sent) {
+                sent.filter { it["type"]?.jsonPrimitive?.content == "host.desktop.stage.plugin.action" }
+                    .mapNotNull { it["event"]?.jsonPrimitive?.content }
+            }
+            assertEquals(listOf("down", "imu", "up"), imuEvents)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun stageSwitchingCurtainConfirmsOnPostSwitchWindowTransitionsWithoutStringGuessing() {
         val chromeLnk = "C:\\Users\\demo\\TaskBar\\Google Chrome.lnk"
         val emptyLaunch = StageSwitchingTargetUi(
@@ -3670,5 +3819,96 @@ class StageCoreTest {
         )
         assertFalse(shouldConfirmStageSwitch(windowFocus, "win-chrome-1"))
         assertTrue(shouldConfirmStageSwitch(windowFocus, "win-chrome-2"))
+    }
+
+    @Test
+    fun stageViewportDoesNotCommitWatermarkOnFailedSendAndReflowsImmediatelyOnConsoleCollapse() {
+        val sent = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val allowWireSend = java.util.concurrent.atomic.AtomicBoolean(true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-viewport-reflow-test",
+            sendControl = { payload ->
+                if (!allowWireSend.get()) {
+                    false
+                } else {
+                    sent.add(payload)
+                    true
+                }
+            },
+            isReady = { true },
+            isTransportVerified = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.setStageFeatureNegotiated(true)
+            // Initial squashed viewport while split plugin console is expanded (409 x 412)
+            controller.updateStageViewport(409f, 412f, 2.75f)
+            controller.onScreenStarted()
+            controller.onConnectionReady()
+            val sid = controller.uiState.value.sessionId
+            assertNotNull(sid)
+
+            val startDeadline = System.nanoTime() + 1_500_000_000L
+            while (synchronized(sent) { sent.none { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.start" } } && System.nanoTime() < startDeadline) {
+                Thread.sleep(10L)
+            }
+            sent.clear()
+
+            // 1. User collapses plugin console (409 x 412 -> 409 x 812) DURING a transient transport drop (`sendControl == false`):
+            //    - Same-width discrete height jump (>= 48dp) attempts immediate 0ms dispatch without 120ms debounce lag
+            //    - Failed wire send MUST NOT stamp `lastSentStageViewport`, AND must self-heal via bounded retry even WITHOUT an external `onConnectionReady()` event!
+            allowWireSend.set(false)
+            controller.updateStageViewport(409f, 812f, 2.75f)
+            Thread.sleep(45L)
+            assertTrue(synchronized(sent) { sent.isEmpty() })
+
+            allowWireSend.set(true)
+            val retryDeadline = System.nanoTime() + 1_500_000_000L
+            while (synchronized(sent) {
+                sent.none {
+                    it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.configure" &&
+                        it["viewportPoints"]?.jsonObject?.get("height")?.jsonPrimitive?.content?.toDoubleOrNull() == 812.0
+                }
+            } && System.nanoTime() < retryDeadline) {
+                Thread.sleep(10L)
+            }
+            val recoveredCfg = synchronized(sent) {
+                sent.lastOrNull { it["type"]?.jsonPrimitive?.contentOrNull == "host.desktop.configure" }
+            }
+            assertNotNull(recoveredCfg)
+            assertEquals(409.0, recoveredCfg!!["viewportPoints"]!!.jsonObject["width"]!!.jsonPrimitive.content.toDouble(), 0.01)
+            assertEquals(812.0, recoveredCfg["viewportPoints"]!!.jsonObject["height"]!!.jsonPrimitive.content.toDouble(), 0.01)
+
+            // 2. Normal console expand (812 -> 584) and collapse (584 -> 812) dispatch immediately (< 35ms, zero 120ms lag)
+            sent.clear()
+            controller.updateStageViewport(409f, 584f, 2.75f)
+            val expandDeadline = System.nanoTime() + 80_000_000L // strictly < 80ms (proves 0ms path, not 120ms debounce!)
+            while (synchronized(sent) { sent.isEmpty() } && System.nanoTime() < expandDeadline) {
+                Thread.sleep(5L)
+            }
+            assertEquals(
+                584.0,
+                synchronized(sent) { sent.last()["viewportPoints"]!!.jsonObject["height"]!!.jsonPrimitive.content.toDouble() },
+                0.01,
+            )
+
+            sent.clear()
+            controller.updateStageViewport(409f, 812f, 2.75f)
+            val collapseDeadline = System.nanoTime() + 80_000_000L
+            while (synchronized(sent) { sent.isEmpty() } && System.nanoTime() < collapseDeadline) {
+                Thread.sleep(5L)
+            }
+            assertEquals(
+                812.0,
+                synchronized(sent) { sent.last()["viewportPoints"]!!.jsonObject["height"]!!.jsonPrimitive.content.toDouble() },
+                0.01,
+            )
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
     }
 }

@@ -204,6 +204,7 @@ internal class HostConnection(
             listOf(
                 HOST_FEATURE_REMOTE_DESKTOP,
                 HOST_FEATURE_DESKTOP_STAGE,
+                HOST_FEATURE_DESKTOP_STAGE_PLUGINS,
                 HOST_FEATURE_DESKTOP_NOTIFICATIONS,
                 HOST_FEATURE_DESKTOP_HEVC,
                 HOST_FEATURE_DESKTOP_MOMENTUM,
@@ -4957,7 +4958,9 @@ internal class HostConnection(
                         stageType == "host.desktop.stage.text.commit.result" ||
                         stageType == "host.desktop.stage.menu.state" ||
                         stageType == "host.desktop.stage.menu.invoke.result" ||
-                        stageType == "host.desktop.stage.event"
+                        stageType == "host.desktop.stage.event" ||
+                        stageType == "host.desktop.stage.plugin.surface" ||
+                        stageType == "host.desktop.stage.plugin.state"
                     ) {
                         remoteDesktop.consumeStageMessage(stageType, incomingMessage)
                         continue
@@ -5315,6 +5318,7 @@ internal class HostConnection(
                     val hostOffersDesktop = HOST_FEATURE_REMOTE_DESKTOP in lastHostAdvertisedFeatures
                     val supportsDesktop = readyAdmitsRemoteDesktop(incomingMessage)
                     val supportsDesktopStage = readyAdmitsRemoteDesktopStage(incomingMessage)
+                    val supportsDesktopStagePlugins = readyAdmitsRemoteDesktopStagePlugins(incomingMessage)
                     val supportsDesktopNotifications = readyAdmitsDesktopNotifications(incomingMessage)
                     val supportsDesktopHevc = readyAdmitsDesktopHevc(incomingMessage)
                     val supportsDesktopMomentum = readyAdmitsDesktopMomentum(incomingMessage)
@@ -5331,6 +5335,7 @@ internal class HostConnection(
                         filteredReady.set(null)
                         if (!fallback) negotiatingDeviceFeatures = false
                         remoteDesktop.setStageFeatureNegotiated(supportsDesktopStage)
+                        remoteDesktop.setStagePluginsFeatureNegotiated(supportsDesktopStagePlugins)
                         remoteDesktop.setNotificationsFeatureNegotiated(supportsDesktopNotifications)
                         remoteDesktop.setHevcFeatureNegotiated(supportsDesktopHevc)
                         remoteDesktop.setMomentumFeatureNegotiated(supportsDesktopMomentum)

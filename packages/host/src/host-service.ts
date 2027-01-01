@@ -143,6 +143,7 @@ import {
   HOST_FEATURE_DESKTOP_MOMENTUM,
   HOST_FEATURE_DESKTOP_NOTIFICATIONS,
   HOST_FEATURE_DESKTOP_STAGE,
+  HOST_FEATURE_DESKTOP_STAGE_PLUGINS,
   HOST_FEATURE_SESSION_P2P,
   HOST_FEATURE_P2P_V2,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
@@ -3369,6 +3370,9 @@ export class HostService {
     if (envelope.type?.startsWith("host.desktop.stage.") && !this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_STAGE)) {
       return undefined;
     }
+    if (envelope.type?.startsWith("host.desktop.stage.plugin.") && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_STAGE_PLUGINS)) {
+      return undefined;
+    }
     if (envelope.type === "host.desktop.notification" && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_DESKTOP_NOTIFICATIONS)) {
       return undefined;
     }
@@ -3827,7 +3831,7 @@ export class HostService {
         HOST_FEATURE_REMOTE_DESKTOP,
         HOST_FEATURE_DESKTOP_HEVC,
         ...(process.platform === "darwin" || this.#remoteDesktopManager.isNativeMomentumSupported() ? [HOST_FEATURE_DESKTOP_MOMENTUM] : []),
-        ...(process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isStageSupported() ? [HOST_FEATURE_DESKTOP_STAGE] : []),
+        ...(process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isStageSupported() ? [HOST_FEATURE_DESKTOP_STAGE, HOST_FEATURE_DESKTOP_STAGE_PLUGINS] : []),
         ...(process.platform === "darwin" || process.platform === "win32" || this.#remoteDesktopManager.isNotificationsSupported() ? [HOST_FEATURE_DESKTOP_NOTIFICATIONS] : []),
         HOST_FEATURE_SESSION_P2P,
         HOST_FEATURE_P2P_V2,
@@ -7314,6 +7318,17 @@ export class HostService {
       if ((previous?.has(HOST_FEATURE_DESKTOP_STAGE) || leaseFeatures?.has(HOST_FEATURE_DESKTOP_STAGE)) && !nextDesktopStage) {
         this.#remoteDesktopManager.handleDeviceStageWithdrawn(deviceId);
       }
+      const nextDesktopStagePlugins =
+        nextDesktopStage && message.features.includes(HOST_FEATURE_DESKTOP_STAGE_PLUGINS);
+      const desktopStagePluginsChanged =
+        !!previous?.has(HOST_FEATURE_DESKTOP_STAGE_PLUGINS) !== nextDesktopStagePlugins;
+      if (
+        (previous?.has(HOST_FEATURE_DESKTOP_STAGE_PLUGINS) ||
+          leaseFeatures?.has(HOST_FEATURE_DESKTOP_STAGE_PLUGINS)) &&
+        !nextDesktopStagePlugins
+      ) {
+        this.#remoteDesktopManager.handleDeviceStagePluginsWithdrawn(deviceId);
+      }
       const nextDesktopHevc =
         message.features.includes(HOST_FEATURE_REMOTE_DESKTOP) &&
         message.features.includes(HOST_FEATURE_DESKTOP_HEVC);
@@ -7356,6 +7371,7 @@ export class HostService {
       const agyDesktopArchiveChanged = !!previous?.has(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE) !== message.features.includes(DEVICE_FEATURE_AGY_DESKTOP_ARCHIVE);
       this.#deviceFeatures.set(deviceId, new Set(message.features.filter(feature =>
         (feature !== HOST_FEATURE_DESKTOP_STAGE || stageCapableHost) &&
+        (feature !== HOST_FEATURE_DESKTOP_STAGE_PLUGINS || nextDesktopStage) &&
         (feature !== HOST_FEATURE_DESKTOP_HEVC || message.features.includes(HOST_FEATURE_REMOTE_DESKTOP)) &&
         (feature !== HOST_FEATURE_DESKTOP_MOMENTUM || (momentumCapableHost && message.features.includes(HOST_FEATURE_REMOTE_DESKTOP))) &&
         (feature !== HOST_FEATURE_DESKTOP_NOTIFICATIONS || (notifCapableHost && message.features.includes(HOST_FEATURE_REMOTE_DESKTOP))) &&
@@ -7377,7 +7393,7 @@ export class HostService {
       this.#syncPredictionInterests();
       this.#syncAgyDesktopReachability();
       const after = this.#agentView(deviceId);
-      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !desktopHevcChanged && !desktopMomentumChanged && !desktopNotificationsChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW) && hadPromptSuggestions === message.features.includes(DEVICE_FEATURE_PROMPT_SUGGESTIONS)) {
+      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !desktopStageChanged && !desktopStagePluginsChanged && !desktopHevcChanged && !desktopMomentumChanged && !desktopNotificationsChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && !agyDesktopArchiveChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW) && hadPromptSuggestions === message.features.includes(DEVICE_FEATURE_PROMPT_SUGGESTIONS)) {
         // A path change can lose the acknowledgement after the declaration was applied.
         // Confirm retries on their own path without resetting the device view again.
         if (previous?.has(HOST_FEATURE_SESSION_P2P)) {
@@ -7392,6 +7408,9 @@ export class HostService {
       this.#sendToDeviceOn(deviceId, path, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
       if (!previous?.has(HOST_FEATURE_SESSION_P2P) && message.features.includes(HOST_FEATURE_SESSION_P2P)) {
         this.#sessionP2pManager.publishCandidates(deviceId);
+      }
+      if (desktopStagePluginsChanged && nextDesktopStagePlugins) {
+        this.#remoteDesktopManager.handleDeviceStagePluginsConfirmed(deviceId);
       }
       if (nextDesktopNotifications) {
         this.#remoteDesktopManager.setDeviceNotificationsCapable(deviceId, true);
@@ -7702,6 +7721,13 @@ export class HostService {
       if (
         isHostDesktopStageDeviceRequest(message) &&
         !this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_STAGE)
+      ) {
+        this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown });
+        return;
+      }
+      if (
+        message.type === "host.desktop.stage.plugin.action" &&
+        !this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_STAGE_PLUGINS)
       ) {
         this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown });
         return;
@@ -9542,6 +9568,7 @@ export class HostService {
     if (
       feature === HOST_FEATURE_REMOTE_DESKTOP ||
       feature === HOST_FEATURE_DESKTOP_STAGE ||
+      feature === HOST_FEATURE_DESKTOP_STAGE_PLUGINS ||
       feature === HOST_FEATURE_DESKTOP_HEVC ||
       feature === HOST_FEATURE_DESKTOP_MOMENTUM
     ) {
@@ -9620,6 +9647,10 @@ export class HostService {
     const hadDesktop = this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_REMOTE_DESKTOP);
     if (hadDesktop && elapsedMs < 60_000) {
       const hadStage = this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_STAGE);
+      const hadStagePlugins = this.#hasEffectiveDesktopFeature(
+        deviceId,
+        HOST_FEATURE_DESKTOP_STAGE_PLUGINS,
+      );
       const hadHevc = this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_HEVC);
       const hadMomentum = this.#hasEffectiveDesktopFeature(deviceId, HOST_FEATURE_DESKTOP_MOMENTUM);
       this.#desktopLeaseFeatures.set(
@@ -9627,6 +9658,7 @@ export class HostService {
         new Set<string>([
           HOST_FEATURE_REMOTE_DESKTOP,
           ...(hadStage ? [HOST_FEATURE_DESKTOP_STAGE] : []),
+          ...(hadStagePlugins ? [HOST_FEATURE_DESKTOP_STAGE_PLUGINS] : []),
           ...(hadHevc ? [HOST_FEATURE_DESKTOP_HEVC] : []),
           ...(hadMomentum ? [HOST_FEATURE_DESKTOP_MOMENTUM] : []),
         ]),
@@ -9675,6 +9707,9 @@ export class HostService {
       const hadDesktopStage =
         existingFeatures?.has(HOST_FEATURE_DESKTOP_STAGE) === true ||
         leaseFeatures?.has(HOST_FEATURE_DESKTOP_STAGE) === true;
+      const hadDesktopStagePlugins =
+        existingFeatures?.has(HOST_FEATURE_DESKTOP_STAGE_PLUGINS) === true ||
+        leaseFeatures?.has(HOST_FEATURE_DESKTOP_STAGE_PLUGINS) === true;
       const hadDesktopHevc =
         existingFeatures?.has(HOST_FEATURE_DESKTOP_HEVC) === true ||
         leaseFeatures?.has(HOST_FEATURE_DESKTOP_HEVC) === true;
@@ -9695,6 +9730,7 @@ export class HostService {
         const preservedDesktop = new Set<string>([
           HOST_FEATURE_REMOTE_DESKTOP,
           ...(hadDesktopStage ? [HOST_FEATURE_DESKTOP_STAGE] : []),
+          ...(hadDesktopStagePlugins ? [HOST_FEATURE_DESKTOP_STAGE_PLUGINS] : []),
           ...(hadDesktopHevc ? [HOST_FEATURE_DESKTOP_HEVC] : []),
           ...(hadDesktopMomentum ? [HOST_FEATURE_DESKTOP_MOMENTUM] : []),
         ]);

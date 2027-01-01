@@ -5,6 +5,7 @@ import {
   RemoteDesktopStageViewportSchema,
 } from "./remote-desktop-stage.js";
 export * from "./remote-desktop-stage.js";
+export * from "./remote-desktop-stage-plugin.js";
 
 /** ADR-0120 capability token advertising Remote Desktop viewing and input support. */
 export const HOST_FEATURE_REMOTE_DESKTOP = "host.desktop.v1";

@@ -12,6 +12,7 @@ internal const val HOST_FEATURE_RESOURCES = "host.resources.v1"
 internal const val HOST_FEATURE_SHARED_WORKSPACE = "host.workspace.v1"
 internal const val HOST_FEATURE_REMOTE_DESKTOP = "host.desktop.v1"
 internal const val HOST_FEATURE_DESKTOP_STAGE = "host.desktop.stage.v1"
+internal const val HOST_FEATURE_DESKTOP_STAGE_PLUGINS = "host.desktop.stage.plugins.v1"
 internal const val HOST_FEATURE_DESKTOP_NOTIFICATIONS = "host.desktop.notifications.v1"
 internal const val HOST_FEATURE_DESKTOP_HEVC = "host.desktop.hevc.v1"
 internal const val HOST_FEATURE_DESKTOP_MOMENTUM = "host.desktop.momentum.v1"
@@ -53,6 +54,10 @@ internal fun readyAdmitsRemoteDesktopStage(ready: JsonObject): Boolean =
     readyAdmitsRemoteDesktop(ready) &&
         HOST_FEATURE_DESKTOP_STAGE in ready.features("hostFeatures") &&
         HOST_FEATURE_DESKTOP_STAGE in ready.features("deviceFeatures")
+internal fun readyAdmitsRemoteDesktopStagePlugins(ready: JsonObject): Boolean =
+    readyAdmitsRemoteDesktopStage(ready) &&
+        HOST_FEATURE_DESKTOP_STAGE_PLUGINS in ready.features("hostFeatures") &&
+        HOST_FEATURE_DESKTOP_STAGE_PLUGINS in ready.features("deviceFeatures")
 internal fun readyAdmitsDesktopNotifications(ready: JsonObject): Boolean =
     readyAdmitsRemoteDesktop(ready) &&
         HOST_FEATURE_DESKTOP_NOTIFICATIONS in ready.features("hostFeatures") &&
@@ -170,6 +175,7 @@ internal fun requestedAgentFeatures(
         (HOST_FEATURE_SHARED_WORKSPACE !in features || HOST_FEATURE_SHARED_WORKSPACE in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_REMOTE_DESKTOP !in features || readyAdmitsRemoteDesktop(ready)) &&
         (HOST_FEATURE_DESKTOP_STAGE !in features || readyAdmitsRemoteDesktopStage(ready)) &&
+        (HOST_FEATURE_DESKTOP_STAGE_PLUGINS !in features || readyAdmitsRemoteDesktopStagePlugins(ready)) &&
         (HOST_FEATURE_DESKTOP_NOTIFICATIONS !in features || readyAdmitsDesktopNotifications(ready)) &&
         (HOST_FEATURE_DESKTOP_HEVC !in features || readyAdmitsDesktopHevc(ready)) &&
         (HOST_FEATURE_DESKTOP_MOMENTUM !in features || readyAdmitsDesktopMomentum(ready)) &&
